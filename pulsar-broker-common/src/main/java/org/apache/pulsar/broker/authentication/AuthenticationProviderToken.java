@@ -23,7 +23,7 @@ import static org.apache.pulsar.broker.web.AuthenticationFilter.AuthenticatedDat
 import static org.apache.pulsar.broker.web.AuthenticationFilter.AuthenticatedRoleAttributeName;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.ExpiredJwtException;
-import io.jsonwebtoken.Jwt;
+import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
@@ -33,8 +33,9 @@ import io.jsonwebtoken.security.SignatureException;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.security.Key;
+import java.util.Collection;
 import java.util.Date;
-import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import javax.naming.AuthenticationException;
@@ -140,7 +141,7 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
 
         long allowedSkew = getConfTokenAllowedClockSkewSeconds(config);
 
-        this.parser = Jwts.parserBuilder()
+        this.parser = Jwts.parser()
                 .setAllowedClockSkewSeconds(allowedSkew)
                 .setSigningKey(this.validationKey)
                 .build();
@@ -172,7 +173,7 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
     public CompletableFuture<Set<String>> authenticateRolesAsync(AuthenticationDataSource authData, String roleClaim) {
         try {
             Set<String> roles = AuthTokenUtils.rolesFromClaim(
-                    authenticateClaims(authData).getBody().get(roleClaim));
+                    authenticateClaims(authData).getPayload().get(roleClaim));
             authenticationMetricsToken.recordSuccess();
             return CompletableFuture.completedFuture(roles);
         } catch (Exception e) {
@@ -180,7 +181,7 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
         }
     }
 
-    private Jwt<?, Claims> authenticateClaims(AuthenticationDataSource authData) throws AuthenticationException {
+    private Jws<Claims> authenticateClaims(AuthenticationDataSource authData) throws AuthenticationException {
         String token;
         try {
             // Get Token
@@ -246,9 +247,9 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
     }
 
     @SuppressWarnings("unchecked")
-    private Jwt<?, Claims> authenticateToken(final String token) throws AuthenticationException {
+    private Jws<Claims> authenticateToken(final String token) throws AuthenticationException {
         try {
-            Jwt<?, Claims> jwt = parser.parseClaimsJws(token);
+            Jws<Claims> jwt = parser.parseClaimsJws(token);
 
             if (audienceClaim != null) {
                 Object object = jwt.getBody().get(audienceClaim);
@@ -256,8 +257,8 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
                     throw new JwtException("Found null Audience in token, for claimed field: " + audienceClaim);
                 }
 
-                if (object instanceof List) {
-                    List<String> audiences = (List<String>) object;
+                if (object instanceof Collection) {
+                    Collection<String> audiences = (Collection<String>) object;
                     // audience not contains this broker, throw exception.
                     if (audiences.stream().noneMatch(audienceInToken -> audienceInToken.equals(audience))) {
                         incrementFailureMetric(ErrorCode.INVALID_AUDIENCES);
@@ -290,15 +291,13 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
         }
     }
 
-    private String getPrincipal(Jwt<?, Claims> jwt) {
+    private String getPrincipal(Jws<Claims> jwt) {
         try {
             return jwt.getBody().get(roleClaim, String.class);
         } catch (RequiredTypeException requiredTypeException) {
-            List list = jwt.getBody().get(roleClaim, List.class);
-            if (list != null && !list.isEmpty() && list.get(0) instanceof String) {
-                return (String) list.get(0);
-            }
-            return null;
+            Collection list = jwt.getBody().get(roleClaim, Collection.class);
+            Optional<String> firstEntry = list.stream().findFirst().map(Object::toString);
+            return firstEntry.orElse(null);
         }
     }
 
@@ -376,7 +375,7 @@ public class AuthenticationProviderToken implements TokenAuthenticationProvider 
         private final SocketAddress remoteAddress;
         private final SSLSession sslSession;
         private AuthenticationDataSource authenticationDataSource;
-        private Jwt<?, Claims> jwt;
+        private Jws<Claims> jwt;
         private long expiration;
 
         TokenAuthenticationState(
