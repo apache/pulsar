@@ -24,6 +24,7 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
+import io.prometheus.client.Counter;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,7 +33,9 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nonnull;
@@ -71,6 +74,10 @@ import org.slf4j.LoggerFactory;
  * While reader cache for the namespace was removed, the topic policies will remove automatically.
  */
 public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesService {
+
+    private static final Counter POLICY_CACHE_INIT_TIMEOUTS = Counter.build(
+            "pulsar_broker_topic_policies_cache_init_timeout_count",
+            "Number of timeouts initializing the topic policies cache for a namespace.").register();
 
     private final PulsarService pulsarService;
     private final HashSet localCluster;
@@ -309,7 +316,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
         MutablePair<TopicPoliciesCacheNotInitException, TopicPolicies> result = new MutablePair<>();
         policyCacheInitMap.compute(topicName.getNamespaceObject(), (k, initialized) -> {
-            if (initialized == null || !initialized.isDone()) {
+            if (initialized == null || !initialized.isDone() || initialized.isCompletedExceptionally()) {
                 result.setLeft(new TopicPoliciesCacheNotInitException());
             } else {
                 TopicPolicies topicPolicies =
@@ -418,16 +425,35 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                     CompletableFuture<Void> existingFuture =
                             policyCacheInitMap.putIfAbsent(namespace, initNamespacePolicyFuture);
                     if (existingFuture == null) {
-                        final CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerCompletableFuture =
-                                newReader(namespace);
+                        if (closed.get()) {
+                            clearPolicyCache(namespace, initNamespacePolicyFuture);
+                            return initNamespacePolicyFuture;
+                        }
+                        final CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerCompletableFuture;
+                        try {
+                            scheduleInitPoliciesCacheTimeout(namespace, initNamespacePolicyFuture);
+                            readerCompletableFuture = newReader(namespace, initNamespacePolicyFuture);
+                        } catch (RuntimeException e) {
+                            initNamespacePolicyFuture.completeExceptionally(e);
+                            clearPolicyCache(namespace, initNamespacePolicyFuture);
+                            return initNamespacePolicyFuture;
+                        }
+                        if (readerCompletableFuture == null || initNamespacePolicyFuture.isDone()) {
+                            return initNamespacePolicyFuture;
+                        }
                         ownedBundlesCountPerNamespace.putIfAbsent(namespace, new AtomicInteger(1));
                         readerCompletableFuture
                                 .thenCompose(reader -> {
+                                    if (initNamespacePolicyFuture.isDone()) {
+                                        return CompletableFuture.completedFuture(null);
+                                    }
                                     final CompletableFuture<Void> stageFuture = new CompletableFuture<>();
-                                    initPolicesCache(reader, stageFuture);
-                                    return stageFuture
-                                            // Read policies in background
-                                            .thenAccept(__ -> readMorePoliciesAsync(reader));
+                                    initPolicesCache(reader, stageFuture, initNamespacePolicyFuture);
+                                    return stageFuture.thenAccept(__ -> {
+                                        if (!initNamespacePolicyFuture.isDone()) {
+                                            readMorePoliciesAsync(reader, initNamespacePolicyFuture);
+                                        }
+                                    });
                                 }).thenApply(__ -> {
                                     initNamespacePolicyFuture.complete(null);
                                     return null;
@@ -436,7 +462,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                         log.error("[{}] occur exception on reader of __change_events topic. "
                                                 + "try to clean the reader.", namespace, ex);
                                         initNamespacePolicyFuture.completeExceptionally(ex);
-                                        cleanCacheAndCloseReader(namespace, false);
+                                        clearPolicyCache(namespace, initNamespacePolicyFuture);
                                     } catch (Throwable cleanupEx) {
                                         // Adding this catch to avoid break callback chain
                                         log.error("[{}] Failed to cleanup reader on __change_events topic",
@@ -452,13 +478,36 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 });
     }
 
-    private CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> newReader(NamespaceName ns) {
-        return readerCaches.compute(ns, (__, existingFuture) -> {
-            if (existingFuture == null) {
-                return createSystemTopicClient(ns);
+    private void scheduleInitPoliciesCacheTimeout(NamespaceName namespace, CompletableFuture<Void> initFuture) {
+        long timeoutSeconds = pulsarService.getConfiguration().getTopicPoliciesCacheInitTimeoutSeconds();
+        if (timeoutSeconds <= 0) {
+            return;
+        }
+        // Every topic in the namespace waits for the same __change_events reader to reach the end.
+        ScheduledFuture<?> timeout = pulsarService.getExecutor().schedule(() -> {
+            TimeoutException error = new TimeoutException("Timed out after " + timeoutSeconds
+                    + " seconds initializing the topic policies cache for namespace " + namespace);
+            if (initFuture.completeExceptionally(error)) {
+                POLICY_CACHE_INIT_TIMEOUTS.inc();
+                log.error("[{}] Timed out initializing the topic policies cache after {} seconds. "
+                        + "Closing the stuck __change_events reader.", namespace, timeoutSeconds);
+                clearPolicyCache(namespace, initFuture);
             }
-            return existingFuture;
-        });
+        }, timeoutSeconds, TimeUnit.SECONDS);
+        initFuture.whenComplete((__, ex) -> timeout.cancel(false));
+    }
+
+    private CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> newReader(
+            NamespaceName ns, CompletableFuture<Void> initFuture) {
+        // Reserve the reader without calling client code under a map lock. Cleanup may detach this
+        // reservation while creation is in flight and will close the reader when it becomes available.
+        var pending = new CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>();
+        var reader = readerCaches.compute(ns, (__, existing) ->
+                existing == null && policyCacheInitMap.get(ns) == initFuture ? pending : existing);
+        if (reader == pending) {
+            FutureUtil.completeAfter(pending, createSystemTopicClient(ns));
+        }
+        return reader;
     }
 
     protected CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> createSystemTopicClient(
@@ -514,12 +563,17 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 });
     }
 
-    private void initPolicesCache(SystemTopicClient.Reader<PulsarEvent> reader, CompletableFuture<Void> future) {
+    private void initPolicesCache(SystemTopicClient.Reader<PulsarEvent> reader, CompletableFuture<Void> future,
+                                  CompletableFuture<Void> initFuture) {
         if (closed.get()) {
             future.completeExceptionally(new BrokerServiceException(getClass().getName() + " is closed."));
             return;
         }
         reader.hasMoreEventsAsync().whenComplete((hasMore, ex) -> {
+            if (initFuture.isDone()) {
+                future.complete(null);
+                return;
+            }
             if (ex != null) {
                 log.error("[{}] Failed to check the move events for the system topic",
                         reader.getSystemTopic().getTopicName(), ex);
@@ -528,12 +582,16 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             }
             if (hasMore) {
                 reader.readNextAsync().thenAccept(msg -> {
+                    if (initFuture.isDone()) {
+                        future.complete(null);
+                        return;
+                    }
                     refreshTopicPoliciesCache(msg);
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Loop next event reading for system topic.",
                                 reader.getSystemTopic().getTopicName().getNamespaceObject());
                     }
-                    initPolicesCache(reader, future);
+                    initPolicesCache(reader, future, initFuture);
                 }).exceptionally(e -> {
                     log.error("[{}] Failed to read event from the system topic.",
                             reader.getSystemTopic().getTopicName(), e);
@@ -573,11 +631,31 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         if (cleanWriterCache) {
             writerCaches.synchronous().invalidate(namespace);
         }
-        CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture = readerCaches.remove(namespace);
-
         if (cleanOwnedBundlesCount) {
             ownedBundlesCountPerNamespace.remove(namespace);
         }
+        clearPolicyCache(namespace, null);
+    }
+
+    @VisibleForTesting
+    void clearPolicyCache(NamespaceName namespace, CompletableFuture<Void> expectedInit) {
+        // Detach the reader and cached policies before a retry can install a new initialization.
+        MutablePair<CompletableFuture<Void>, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> removed =
+                new MutablePair<>();
+        policyCacheInitMap.compute(namespace, (ns, current) -> {
+            if (expectedInit != null && current != expectedInit) {
+                return current;
+            }
+            removed.setLeft(current);
+            removed.setRight(readerCaches.remove(ns));
+            policiesCache.entrySet().removeIf(entry -> Objects.equals(entry.getKey().getNamespaceObject(), ns));
+            globalPoliciesCache.entrySet().removeIf(entry -> Objects.equals(entry.getKey().getNamespaceObject(), ns));
+            return null;
+        });
+
+        // Completing a future or closing a reader can run callbacks synchronously. Keep both outside compute().
+        failPendingPolicyCacheInit(namespace, removed.getLeft());
+        var readerFuture = removed.getRight();
         if (readerFuture != null && !readerFuture.isCompletedExceptionally()) {
             readerFuture.thenCompose(SystemTopicClient.Reader::closeAsync)
                     .exceptionally(ex -> {
@@ -585,11 +663,14 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                         return null;
                     });
         }
+    }
 
-        policyCacheInitMap.compute(namespace, (k, v) -> {
-            policiesCache.entrySet().removeIf(entry -> Objects.equals(entry.getKey().getNamespaceObject(), namespace));
-            return null;
-        });
+    private void failPendingPolicyCacheInit(NamespaceName namespace, CompletableFuture<Void> initFuture) {
+        if (initFuture != null && !initFuture.isDone()) {
+            initFuture.completeExceptionally(new BrokerServiceException(
+                    "Topic policies cache initialization for namespace " + namespace
+                            + " was aborted because the cached state was cleared"));
+        }
     }
 
     /**
@@ -598,29 +679,31 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * Note: You should not do any blocking call here. because it will affect
      * #{@link SystemTopicBasedTopicPoliciesService#getTopicPoliciesAsync(TopicName)} method to block loading topic.
      */
-    private void readMorePoliciesAsync(SystemTopicClient.Reader<PulsarEvent> reader) {
-        if (closed.get()) {
-            cleanCacheAndCloseReader(reader.getSystemTopic().getTopicName().getNamespaceObject(), false);
+    private void readMorePoliciesAsync(SystemTopicClient.Reader<PulsarEvent> reader,
+                                       CompletableFuture<Void> initFuture) {
+        NamespaceName namespace = reader.getSystemTopic().getTopicName().getNamespaceObject();
+        if (closed.get() || policyCacheInitMap.get(namespace) != initFuture) {
             return;
         }
         reader.readNextAsync()
                 .thenAccept(msg -> {
-                    refreshTopicPoliciesCache(msg);
-                    notifyListener(msg);
+                    if (policyCacheInitMap.get(namespace) == initFuture) {
+                        refreshTopicPoliciesCache(msg);
+                        notifyListener(msg);
+                    }
                 })
                 .whenComplete((__, ex) -> {
                     if (ex == null) {
-                        readMorePoliciesAsync(reader);
+                        readMorePoliciesAsync(reader, initFuture);
                     } else {
                         Throwable cause = FutureUtil.unwrapCompletionException(ex);
                         if (cause instanceof PulsarClientException.AlreadyClosedException) {
                             log.info("Closing the topic policies reader for {}",
                                     reader.getSystemTopic().getTopicName());
-                            cleanCacheAndCloseReader(
-                                    reader.getSystemTopic().getTopicName().getNamespaceObject(), false);
+                            clearPolicyCache(namespace, initFuture);
                         } else {
                             log.warn("Read more topic polices exception, read again.", ex);
-                            readMorePoliciesAsync(reader);
+                            readMorePoliciesAsync(reader, initFuture);
                         }
                     }
                 });
@@ -780,6 +863,11 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
     }
 
     @VisibleForTesting
+    Map<NamespaceName, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> getReaderCaches() {
+        return readerCaches;
+    }
+
+    @VisibleForTesting
     long getReaderCacheCount() {
         return readerCaches.size();
     }
@@ -838,6 +926,11 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
     @Override
     public void close() throws Exception {
         if (closed.compareAndSet(false, true)) {
+            policyCacheInitMap.forEach((namespace, initFuture) -> {
+                if (policyCacheInitMap.remove(namespace, initFuture)) {
+                    failPendingPolicyCacheInit(namespace, initFuture);
+                }
+            });
             writerCaches.synchronous().invalidateAll();
             readerCaches.values().forEach(future -> {
                 if (future != null && !future.isCompletedExceptionally()) {
