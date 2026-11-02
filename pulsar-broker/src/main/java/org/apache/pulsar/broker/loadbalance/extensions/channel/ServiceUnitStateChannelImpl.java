@@ -1200,7 +1200,9 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         log.error("Failed to close topics under bundle:{} in {} ms",
                                 bundle.toString(), unloadBundleTime, ex);
                         if (!disconnectClients) {
-                            pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                            // The failed transfer leaves the bundle owned by this broker, so a topic whose close
+                            // failed keeps serving its clients until a later close of the bundle closes it.
+                            pulsar.getBrokerService().cleanFencedTopicsFromCache(bundle, topicFutures);
                         }
                     } else {
                         log.info("Unloading bundle:{} with {} topics completed in {} ms",
