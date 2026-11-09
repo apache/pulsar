@@ -25,6 +25,8 @@ import io.netty.util.HashedWheelTimer;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.Producer;
@@ -53,6 +55,10 @@ public class ExclusiveProducerTest extends BrokerTestBase {
     @AfterClass(alwaysRun = true)
     protected void cleanup() throws Exception {
         internalCleanup();
+    }
+
+    private Optional<Topic> getTopicReference(String topic) {
+        return pulsar.getBrokerService().getTopicReference(topic);
     }
 
     @DataProvider(name = "topics")
@@ -218,13 +224,21 @@ public class ExclusiveProducerTest extends BrokerTestBase {
     @Test(dataProvider = "topics")
     public void testProducerTasksCleanupWhenUsingExclusiveProducers(String type, boolean partitioned) throws Exception {
         String topic = newTopic(type, partitioned);
-        Producer<String> p1 = pulsarClient.newProducer(Schema.STRING)
+
+        // Use a dedicated client so we can assert zero pending timeouts without interference
+        // from operations on the shared client.
+        @Cleanup
+        PulsarClient dedicatedClient = PulsarClient.builder()
+                .serviceUrl(pulsar.getBrokerServiceUrl())
+                .build();
+
+        Producer<String> p1 = dedicatedClient.newProducer(Schema.STRING)
                 .topic(topic)
                 .accessMode(ProducerAccessMode.Exclusive)
                 .create();
 
         try {
-            pulsarClient.newProducer(Schema.STRING)
+            dedicatedClient.newProducer(Schema.STRING)
                     .topic(topic)
                     .accessMode(ProducerAccessMode.Exclusive)
                     .create();
@@ -235,7 +249,7 @@ public class ExclusiveProducerTest extends BrokerTestBase {
 
         p1.close();
 
-        HashedWheelTimer timer = (HashedWheelTimer) ((PulsarClientImpl) pulsarClient).timer();
+        HashedWheelTimer timer = (HashedWheelTimer) ((PulsarClientImpl) dedicatedClient).timer();
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(timer.pendingTimeouts(), 0));
     }
 
@@ -449,6 +463,37 @@ public class ExclusiveProducerTest extends BrokerTestBase {
                 .subscribe();
 
         simpleTest(topic);
+    }
+
+    @Test
+    public void testFencingDoesNotDeadlockWithConcurrentProducerClose() throws Exception {
+        String topic = newTopic("persistent", false);
+        @Cleanup
+        Producer<String> p1 = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.ExclusiveWithFencing)
+                .create();
+        AbstractTopic brokerTopic = (AbstractTopic) getTopicReference(topic).orElseThrow();
+        var brokerP1 = brokerTopic.getProducers().get(p1.getProducerName());
+
+        @Cleanup("shutdownNow")
+        ExecutorService fencingThread = Executors.newSingleThreadExecutor();
+        CompletableFuture<CompletableFuture<Void>> closing = new CompletableFuture<>();
+        Thread closingThread = new Thread(() -> closing.complete(brokerP1.close(true)), "test-closing-producer");
+        closingThread.setDaemon(true);
+
+        // The test thread holds the topic lock, so that a regression fails the timed get instead of leaving a real
+        // deadlock behind, which would block the broker shared with the other tests.
+        brokerTopic.lock.writeLock().lock();
+        try {
+            closingThread.start();
+            Awaitility.await().until(() -> brokerTopic.lock.hasQueuedThread(closingThread));
+            // What AbstractTopic#incrementTopicEpochIfNeeded does when fencing out p1 with the topic lock held
+            fencingThread.submit(() -> brokerP1.close(true)).get(5, TimeUnit.SECONDS);
+        } finally {
+            brokerTopic.lock.writeLock().unlock();
+        }
+        closing.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
     }
 
     private String newTopic(String type, boolean isPartitioned) throws Exception {
