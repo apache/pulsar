@@ -31,12 +31,15 @@ import io.netty.buffer.ByteBuf;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Data;
@@ -44,7 +47,7 @@ import lombok.Getter;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ClearBacklogCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
-import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesWithStartCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -62,9 +65,11 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.MessageExpirer;
 import org.apache.pulsar.broker.service.Replicator;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.GeoReplicationProducerImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.OpSendMsgStats;
 import org.apache.pulsar.client.impl.ProducerImpl;
@@ -72,16 +77,24 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.SendCallback;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.ReplicatorHealth;
+import org.apache.pulsar.common.policies.data.ReplicatorInternalStats;
+import org.apache.pulsar.common.policies.data.ReplicatorInternalStats.Failure;
+import org.apache.pulsar.common.policies.data.ReplicatorInternalStats.ProducerRetry;
+import org.apache.pulsar.common.policies.data.ReplicatorInternalStats.ReadTask;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.stats.Rate;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public abstract class PersistentReplicator extends AbstractReplicator
-        implements Replicator, ReadEntriesCallback, DeleteCallback, MessageExpirer {
+        implements Replicator, ReadEntriesWithStartCallback, DeleteCallback, MessageExpirer {
+
+    private final ReplicationDiagnostics diagnostics;
 
     protected final PersistentTopic topic;
     protected final ManagedCursor cursor;
@@ -134,6 +147,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         this.topic = localTopic;
         this.localSchemaTopicName = TopicName.getPartitionedTopicName(localTopicName).toString();
         this.cursor = Objects.requireNonNull(cursor);
+        this.diagnostics = new ReplicationDiagnostics();
         this.expiryMonitor = new PersistentMessageExpiryMonitor(localTopic,
                 Codec.decode(cursor.getName()), cursor, null);
 
@@ -169,7 +183,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 doCloseProducerAsync(producer, () -> {});
                 throw new ClassCastException(producer.getClass().getName() + " can not be cast to ProducerImpl");
             }
-            // Trigger a new read.
+            diagnostics.producerStarted(producerImpl);
             log.info("[{}] Created replicator producer, Replicator state: {}", replicatorId, state);
             backOff.reset();
             // activate cursor: so, entries can be cached.
@@ -257,6 +271,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                             readLimitOnMsg,
                             readLimitOnByte);
                 }
+                diagnostics.setWaitingForDispatchRate(true);
                 return new ReadLimits(-1, -1);
             }
             // use given permits if no rate limit configured, otherwise limit to returned rate limiter permits
@@ -272,6 +287,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         int maxReadBatchSize = Math.min(readBatchSize, getMaxReadBatchSize());
         readLimitOnMsg = Math.min(readLimitOnMsg, maxReadBatchSize);
 
+        diagnostics.setWaitingForDispatchRate(false);
         return new ReadLimits((int) readLimitOnMsg, readLimitOnByte);
     }
 
@@ -304,6 +320,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
             return;
         }
         InFlightTask newInFlightTask = null;
+        long readGeneration = 0;
         ReadLimits readLimits = null;
         synchronized (inFlightTasks) {
             if (hasPendingRead()) {
@@ -326,6 +343,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     if (readLimits.isReadable()) {
                         newInFlightTask = createOrRecycleInFlightTaskIntoQueue(cursor.getReadPosition(),
                                 readLimits.messages);
+                        readGeneration = newInFlightTask.generation;
                     } else {
                         // no rate limiter permits from rate limit
                         if (log.isDebugEnabled()) {
@@ -351,12 +369,31 @@ public abstract class PersistentReplicator extends AbstractReplicator
             log.debug("[{}] Schedule read of {} messages or {} bytes", replicatorId,
                     newInFlightTask.readingEntries, readLimits.bytes);
         }
-        cursor.asyncReadEntriesOrWait(newInFlightTask.readingEntries, readLimits.bytes, this,
-                newInFlightTask/* Context object */, topic.getMaxReadPosition());
+        diagnostics.readRequested();
+        try {
+            cursor.asyncReadEntriesOrWait(newInFlightTask.readingEntries, readLimits.bytes, this,
+                    newInFlightTask, topic.getMaxReadPosition());
+        } catch (Throwable error) {
+            Throwable cause = failureCause(error);
+            synchronized (inFlightTasks) {
+                // A callback can complete this batch and recycle its task before submission returns.
+                if (newInFlightTask.generation != readGeneration || newInFlightTask.entries != null) {
+                    return;
+                }
+                completeFailedReadTask(newInFlightTask, cause);
+            }
+            handleReadFailure(ManagedLedgerException.getManagedLedgerException(cause), newInFlightTask);
+        }
+    }
+
+    @Override
+    public void readEntriesStarted(Object ctx) {
+        diagnostics.readStarted();
     }
 
     @Override
     public void readEntriesComplete(List<Entry> entries, Object ctx) {
+        diagnostics.readCompleted();
         if (log.isDebugEnabled()) {
             log.debug("[{}] Read entries complete of {} messages", replicatorId, entries.size());
         }
@@ -492,6 +529,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         @Override
         public void sendComplete(Throwable exception, OpSendMsgStats opSendMsgStats) {
             if (exception != null && !(exception instanceof PulsarClientException.InvalidMessageException)) {
+                replicator.recordPublishFailure(exception);
                 log.error("[{}] Error producing on remote broker， in-flight messages: {}, producer pending queue size:"
                         + " {}",
                         replicator.replicatorId, replicator.inFlightTasks,
@@ -507,6 +545,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     log.debug("[{}] Message persisted on remote broker", replicator.replicatorId, exception);
                 }
                 inFlightTask.incCompletedEntries();
+                replicator.diagnostics.sendCompleted(exception == null);
                 replicator.cursor.asyncDelete(entry.getPosition(), replicator, entry.getPosition());
             }
             entry.release();
@@ -589,7 +628,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     @Override
     public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-        completeFailedReadTask(ctx);
+        completeFailedReadTask(ctx, exception);
+        handleReadFailure(exception, ctx);
+    }
+
+    private void handleReadFailure(ManagedLedgerException exception, Object ctx) {
         if (state != Started) {
             log.info("[{}] Replicator was disconnected while reading entries."
                             + " Stop reading. Replicator state: {}",
@@ -621,7 +664,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
         brokerService.executor().schedule(this::readMoreEntries, waitTimeMillis, TimeUnit.MILLISECONDS);
     }
 
-    private void completeFailedReadTask(Object ctx) {
+    private void completeFailedReadTask(Object ctx, Throwable exception) {
         if (!(ctx instanceof InFlightTask)) {
             log.error("[{}] Unexpected read entries failed context {}", replicatorId, ctx);
             return;
@@ -629,6 +672,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         InFlightTask inFlightTask = (InFlightTask) ctx;
         if (inFlightTask.entries == null) {
+            inFlightTask.readFailureMessage = diagnostics.readFailed(inFlightTask.readPos, exception);
             inFlightTask.setEntries(Collections.emptyList());
         } else {
             log.error("[{}] Unexpected completed in-flight task in read entries failed callback. inFlightTask={}",
@@ -761,6 +805,57 @@ public abstract class PersistentReplicator extends AbstractReplicator
         stats.msgRateExpired = msgExpired.getRate() + expiryMonitor.getMessageExpiryRate();
     }
 
+    /** Carries an action authored by the local broker while preserving the reported exception type. */
+    protected static final class TargetMetadataFailure extends CompletionException {
+        final String action;
+
+        private TargetMetadataFailure(String action) {
+            super(new PulsarServerException(action));
+            this.action = action;
+        }
+
+        static TargetMetadataFailure missingTopic(int partitions) {
+            String type = partitions == 0 ? "non-partitioned topic" : "partitioned topic with " + partitions
+                    + " partitions";
+            return new TargetMetadataFailure("Target topic does not exist. Create a " + type
+                    + " on the target or enable createTopicToRemoteClusterForReplication on the source.");
+        }
+
+        static TargetMetadataFailure partitionMismatch(int source, int target) {
+            return new TargetMetadataFailure("Partition count mismatch (source=" + source + ", target=" + target
+                    + "). Check partitioned topic metadata on both clusters.");
+        }
+    }
+
+    @Override
+    protected void producerStartFailed(Throwable error, boolean preparingTopic) {
+        diagnostics.producerStartFailed(error, preparingTopic);
+    }
+
+    protected final void recordSendStarted() {
+        diagnostics.sendStarted();
+    }
+
+    protected void recordPublishFailure(Throwable error) {
+        diagnostics.publishFailed(error);
+    }
+
+    private static Throwable failureCause(Throwable error) {
+        return Objects.requireNonNullElse(FutureUtil.unwrapCompletionException(error), error);
+    }
+
+    void entryPersisted(Position position) {
+        diagnostics.entryPersisted(position);
+    }
+
+    ReplicatorInternalStats internalStats() {
+        return diagnostics.internalStats();
+    }
+
+    void updateReplicationDiagnostics(ReplicatorStatsImpl row) {
+        diagnostics.updateStats(row);
+    }
+
     public ReplicatorStatsImpl computeStats() {
         stats.replicationBacklog = cursor.getNumberOfEntriesInBacklog(false);
         stats.connected = isConnected();
@@ -886,6 +981,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
         int readingEntries;
         volatile List<Entry> entries;
         volatile int completedEntries;
+        volatile String readFailureMessage;
+        long generation;
         volatile boolean skipReadResultDueToCursorRewind;
         final String replicatorId;
 
@@ -902,6 +999,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
             this.readingEntries = readingEntries;
             this.entries = null;
             this.completedEntries = 0;
+            this.readFailureMessage = null;
+            generation++;
             this.skipReadResultDueToCursorRewind = false;
         }
 
@@ -1082,5 +1181,242 @@ public abstract class PersistentReplicator extends AbstractReplicator
     @VisibleForTesting
     String getReplicatorId() {
         return  replicatorId;
+    }
+
+    /** Diagnostic history follows the replicator across producer reconnects. */
+    private final class ReplicationDiagnostics {
+        private static final long HEALTH_WINDOW_MS = TimeUnit.MINUTES.toMillis(1);
+        private static final ReplicatorHealth HEALTHY = new ReplicatorHealth(true, null);
+        private final long createdAt = System.currentTimeMillis();
+        private volatile long pendingSince;
+        private volatile long lastCursorReadStartedAt;
+        private volatile long lastSendStartedAt;
+        private volatile long lastReplicationSucceededAt;
+        private volatile long lastAcknowledgedAt;
+        private volatile Failure lastProducerStartFailure;
+        private volatile Failure lastReadFailure;
+        private volatile Failure lastPublishFailure;
+        private volatile ProducerRetry lastProducerRetry;
+        private volatile ReplicatorHealth startupFailureHealth;
+        private volatile ReplicatorHealth retryingReadHealth;
+        private volatile boolean waitingForDispatchRate;
+
+        private ReplicationDiagnostics() {
+            if (cursor.getNumberOfEntriesInBacklog(true) > 0) {
+                pendingSince = createdAt;
+            }
+        }
+
+        private void producerStarted(ProducerImpl<?> current) {
+            startupFailureHealth = null;
+            if (current instanceof GeoReplicationProducerImpl geo) {
+                geo.setRetryListener((reason, position) -> {
+                    if (producer == geo) {
+                        lastProducerRetry = new ProducerRetry(System.currentTimeMillis(), reason, position);
+                    }
+                });
+            }
+        }
+
+        private void setWaitingForDispatchRate(boolean waiting) {
+            if (waiting && pendingSince == 0 && cursor.getNumberOfEntriesInBacklog(true) > 0) {
+                pendingSince = System.currentTimeMillis();
+            }
+            waitingForDispatchRate = waiting;
+        }
+
+        private void readRequested() {
+            lastCursorReadStartedAt = 0;
+        }
+
+        private void readStarted() {
+            long now = System.currentTimeMillis();
+            lastCursorReadStartedAt = now;
+            // A publish may race insertion of a newly constructed replicator into the topic's map.
+            if (pendingSince == 0) {
+                pendingSince = now;
+            }
+        }
+
+        private void readCompleted() {
+            retryingReadHealth = null;
+        }
+
+        /** Records the failure and returns the error text for the in-flight batch. */
+        private String readFailed(Position readPos, Throwable cause) {
+            String type = cause.getClass().getSimpleName();
+            String detail = cause.getMessage();
+            boolean noDetail = detail == null || detail.isBlank();
+            String summary = noDetail ? type + " (no exception message)" : type;
+            String message = noDetail ? summary : type + ": " + detail;
+            if (readPos != null) {
+                message = "readPos=" + readPos + " " + message;
+            }
+            long timestamp = System.currentTimeMillis();
+            lastReadFailure = new Failure(timestamp, message);
+            String batch = readPos == null ? "a batch" : "the batch starting at " + readPos;
+            retryingReadHealth = new ReplicatorHealth(false, "Retrying the source cursor read for " + batch
+                    + " after " + summary + ". Check lastReadFailure in stats-internal and the source broker log at "
+                    + timestamp + ".");
+            return Objects.requireNonNullElse(detail, type);
+        }
+
+        private void sendStarted() {
+            lastSendStartedAt = System.currentTimeMillis();
+        }
+
+        private void sendCompleted(boolean acknowledged) {
+            long now = System.currentTimeMillis();
+            lastReplicationSucceededAt = now;
+            // Skipping an invalid message requests a cursor delete without a target ACK.
+            if (acknowledged) {
+                lastAcknowledgedAt = now;
+            }
+        }
+
+        private void producerStartFailed(Throwable error, boolean preparingTopic) {
+            Throwable cause = failureCause(error);
+            String action;
+            if (error instanceof TargetMetadataFailure metadataFailure) {
+                action = metadataFailure.action;
+            } else if (preparingTopic && cause instanceof PulsarAdminException.NotAuthorizedException) {
+                action = "Topic preparation was denied. Verify the replication credentials "
+                        + "and topic metadata permissions.";
+            } else if (preparingTopic) {
+                action = "Topic preparation failed. Check both clusters' topic metadata, "
+                        + "partition counts and Admin URLs.";
+            } else if (cause instanceof PulsarClientException.AuthorizationException) {
+                action = "Producer creation was denied. Check the replication identity's "
+                        + "publish permission on the target.";
+            } else {
+                action = "Producer creation failed. Check the target broker connection and replication credentials.";
+            }
+            lastProducerStartFailure = new Failure(System.currentTimeMillis(), cause.getClass().getSimpleName()
+                    + ": " + action);
+            startupFailureHealth = new ReplicatorHealth(false, action + " See lastProducerStartFailure "
+                    + "in stats-internal and the source broker log at its timestamp.");
+        }
+
+        private void publishFailed(Throwable error) {
+            Throwable cause = failureCause(error);
+            if (!(cause instanceof PulsarClientException.InvalidMessageException)) {
+                lastPublishFailure = new Failure(System.currentTimeMillis(), cause.getClass().getSimpleName());
+            }
+        }
+
+        private void entryPersisted(Position position) {
+            // The first entry after the mark starts a new observation window even after a long idle period.
+            Position mark = cursor.getMarkDeletedPosition();
+            if (mark != null && position.compareTo(mark) > 0 && (pendingSince == 0
+                    || (position.getLedgerId() == mark.getLedgerId() && position.getEntryId() == mark.getEntryId() + 1)
+                    || (position.getEntryId() == 0 && cursor.getManagedLedger().getPreviousPosition(position)
+                            .compareTo(mark) <= 0))) {
+                pendingSince = System.currentTimeMillis();
+            }
+        }
+
+        private ReplicatorInternalStats internalStats() {
+            var current = producer;
+            var geo = current instanceof GeoReplicationProducerImpl p ? p : null;
+            Integer queueSize = geo == null ? null : geo.getPendingEntryCount();
+            Boolean compatible = geo == null ? null : geo.getSendingMessageSchemaCompatible();
+            List<ReadTask> tasks = new ArrayList<>();
+            synchronized (inFlightTasks) {
+                for (InFlightTask task : inFlightTasks) {
+                    if (!task.isDone()) {
+                        tasks.add(new ReadTask(Objects.toString(task.readPos, null), task.readingEntries,
+                                task.entries == null ? null : task.entries.size(), task.completedEntries,
+                                task.skipReadResultDueToCursorRewind, task.readFailureMessage));
+                    }
+                }
+            }
+            return new ReplicatorInternalStats(queueSize, producerQueueSize, compatible,
+                    lastProducerStartFailure, lastReadFailure, lastPublishFailure, lastProducerRetry, tasks);
+        }
+
+        private void updateStats(ReplicatorStatsImpl row) {
+            State lifecycle = state;
+            var current = producer;
+            var geo = current instanceof GeoReplicationProducerImpl p ? p : null;
+            row.replicatorState = lifecycle.name().toUpperCase(Locale.ROOT);
+            row.producerState = geo == null ? null : geo.getReplicationProducerState();
+            long read = lastCursorReadStartedAt;
+            row.lastCursorReadStartedAt = read != 0 && cursor.hasMoreEntries()
+                    && cursor.getReadPosition().compareTo(topic.getMaxReadPosition()) <= 0 ? read : null;
+            long send = lastSendStartedAt;
+            row.lastSendStartedAt = send == 0 ? null : send;
+            long success = lastReplicationSucceededAt;
+            row.lastReplicationSucceededAt = success == 0 ? null : success;
+            row.replicatorHealth = health(row, lifecycle, geo);
+        }
+
+        private ReplicatorHealth health(ReplicatorStatsImpl row, State lifecycle, GeoReplicationProducerImpl geo) {
+            if (lifecycle == Terminated || lifecycle == Terminating) {
+                return null;
+            }
+            ReplicatorHealth startup = startupFailureHealth;
+            if (startup != null) {
+                return startup;
+            }
+            int queueSize = geo == null ? 0 : geo.getPendingQueueSize();
+            if (row.replicationBacklog == 0 && queueSize == 0) {
+                return HEALTHY;
+            }
+            long cutoff = System.currentTimeMillis() - HEALTH_WINDOW_MS;
+            long markAdvanced = cursor.getLastMarkDeleteAdvancedAt();
+            if (lastAcknowledgedAt >= cutoff || (markAdvanced >= createdAt && markAdvanced >= cutoff)) {
+                return HEALTHY;
+            }
+            long start = pendingSince;
+            if (start == 0 || start > cutoff) {
+                return null;
+            }
+            if ("TERMINATED".equals(row.producerState)) {
+                return new ReplicatorHealth(false, "The target topic is terminated and cannot accept "
+                        + "replicated messages. Check lastPublishFailure in stats-internal.");
+            }
+            if (geo != null && Boolean.FALSE.equals(geo.getSendingMessageSchemaCompatible())) {
+                return new ReplicatorHealth(false, "The target rejected the schema of the next message to replicate. "
+                        + "Compare the source and target topic schemas and check the target schema "
+                        + "compatibility policy.");
+            }
+            if ("REGISTERING_SCHEMA".equals(row.producerState)) {
+                return new ReplicatorHealth(false, "Schema registration on the target is pending. "
+                        + "Check the target broker logs for the registration request.");
+            }
+            if (queueSize > 0) {
+                ProducerRetry retry = lastProducerRetry;
+                if (retry != null && GeoReplicationProducerImpl.DEDUPLICATION_UNDECIDED.equals(retry.reason())
+                        && geo.isQueueHeadAt(retry.sourcePosition())) {
+                    return new ReplicatorHealth(false, "The target could not determine whether source entry "
+                            + retry.sourcePosition() + " was already persisted. Check lastProducerRetry "
+                            + "in stats-internal and outstanding writes on the target.");
+                }
+                String latestRetry = retry == null ? "" : " The latest producer retry was " + retry.reason()
+                        + " at " + retry.timestamp() + ". See lastProducerRetry in stats-internal.";
+                return new ReplicatorHealth(false, "Sends await target acknowledgements." + latestRetry
+                        + " Check producerQueueSize, lastPublishFailure and target storage or connection errors.");
+            }
+            if (waitingForDispatchRate) {
+                return new ReplicatorHealth(false,
+                        "Check the effective replicatorDispatchRate and its available permits.");
+            }
+            ReplicatorHealth failedRead = retryingReadHealth;
+            if (failedRead != null) {
+                return failedRead;
+            }
+            if (row.lastCursorReadStartedAt != null) {
+                return new ReplicatorHealth(false, "Check inFlightTasks and lastReadFailure in stats-internal "
+                        + "for a stalled source cursor read.");
+            }
+            Position next = cursor.getReadPosition();
+            if (next.compareTo(topic.getMaxReadPosition()) > 0
+                    && next.compareTo(cursor.getManagedLedger().getLastConfirmedEntry()) <= 0) {
+                return new ReplicatorHealth(false, "The next cursor entry is beyond the readable position. "
+                        + "Compare readPosition with maxReadPosition in transaction-buffer-stats.");
+            }
+            return new ReplicatorHealth(false, "Check inFlightTasks, the replication cursor and lastPublishFailure "
+                    + "in stats-internal.");
+        }
     }
 }

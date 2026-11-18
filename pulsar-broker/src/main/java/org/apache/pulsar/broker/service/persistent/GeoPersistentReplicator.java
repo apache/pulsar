@@ -99,12 +99,9 @@ public class GeoPersistentReplicator extends PersistentReplicator {
         // Remote topic doesn't exist - create it
         if (remotePartitions == -1) {
             if (!brokerService.getPulsar().getConfig().isCreateTopicToRemoteClusterForReplication()) {
-                String errorMsg = String.format("[%s] Can not start replicator because there is no topic on"
-                                + " the remote cluster. Please create a %s on the remote cluster",
-                        replicatorId, localPartitions == 0 ? "non-partitioned topic"
-                                : "partitioned topic with " + localPartitions + " partitions");
-                log.error(errorMsg);
-                return CompletableFuture.failedFuture(new PulsarServerException(errorMsg));
+                TargetMetadataFailure failure = TargetMetadataFailure.missingTopic(localPartitions);
+                log.error(failure.action);
+                return CompletableFuture.failedFuture(failure);
             }
 
             CompletableFuture<Void> createFuture = localPartitions == 0
@@ -125,11 +122,9 @@ public class GeoPersistentReplicator extends PersistentReplicator {
         }
 
         // Incompatible partitions
-        String errorMsg = String.format("[%s] Can not start replicator because the partitions between"
-                        + " local and remote cluster are different. local: %s, remote: %s",
-                replicatorId, localPartitions, remotePartitions);
-        log.error(errorMsg);
-        return CompletableFuture.failedFuture(new PulsarServerException(errorMsg));
+        TargetMetadataFailure failure = TargetMetadataFailure.partitionMismatch(localPartitions, remotePartitions);
+        log.error(failure.action);
+        return CompletableFuture.failedFuture(failure);
     }
 
     private CompletableFuture<Void> createRemoteTopicIfDoesNotExist(String partitionedTopic) {
@@ -294,7 +289,13 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Publishing {}:{}", replicatorId, entry.getLedgerId(), entry.getEntryId());
                     }
-                    producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
+                    recordSendStarted();
+                    try {
+                        producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
+                    } catch (Throwable error) {
+                        recordPublishFailure(error);
+                        throw error;
+                    }
                     atLeastOneMessageSentForReplication = true;
                 }
             }
