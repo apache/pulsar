@@ -88,6 +88,11 @@ public interface AsyncCallbacks {
         void readEntriesFailed(ManagedLedgerException exception, Object ctx);
     }
 
+    /** A caller that distinguishes waiting for new entries from reading available entries. */
+    interface ReadEntriesWithStartCallback extends ReadEntriesCallback {
+        void readEntriesStarted(Object ctx);
+    }
+
     interface ReadEntryCallback {
         void readEntryComplete(Entry entry, Object ctx);
 

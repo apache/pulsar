@@ -207,6 +207,12 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             assertTrue(replicatorStats.getMsgThroughputIn() > 0);
             assertNotNull(replicatorStats.getInboundConnection());
             assertNotNull(replicatorStats.getInboundConnectedSince());
+            assertNull(replicatorStats.getReplicatorState());
+            ReplicatorStats outbound = admin1.topics().getStats(topic).getReplication().get(cluster2);
+            assertEquals(outbound.getReplicatorState(), "STARTED");
+            assertEquals(outbound.getProducerState(), "READY");
+            assertNotNull(outbound.getLastReplicationSucceededAt());
+            assertTrue(outbound.getReplicatorHealth().healthy());
             // The connected attribute means out-bound connection so far.
             assertFalse(replicatorStats.isConnected());
         });
