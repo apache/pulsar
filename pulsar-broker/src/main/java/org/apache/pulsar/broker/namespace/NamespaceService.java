@@ -50,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -286,6 +287,20 @@ public class NamespaceService implements AutoCloseable {
     public Optional<NamespaceBundle> getBundleIfPresent(TopicName topicName) {
         Optional<NamespaceBundles> bundles = bundleFactory.getBundlesIfPresent(topicName.getNamespaceObject());
         return bundles.map(b -> b.findBundle(topicName));
+    }
+
+    /** A loaded fenced topic must verify its legacy namespace lock before it can be loaded again. */
+    public void requireFreshOwnershipBeforeReadmission(TopicName topicName) {
+        if (!ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
+            ownershipCache.requireFreshOwnershipBeforeReadmission(topicName);
+        }
+    }
+
+    public Supplier<CompletableFuture<Boolean>> newTopicOwnershipChecker(TopicName topicName) {
+        if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
+            return () -> checkTopicOwnership(topicName);
+        }
+        return ownershipCache.newTopicOwnershipChecker(topicName);
     }
 
     public NamespaceBundle getBundle(TopicName topicName) {
@@ -1358,7 +1373,7 @@ public class NamespaceService implements AutoCloseable {
             // TODO: Add unit tests cover it.
             return loadManager.get().checkOwnershipAsync(Optional.of(topicName), bundle);
         } else {
-            return ownershipCache.checkOwnershipAsync(bundle);
+            return ownershipCache.checkOwnershipAsync(topicName, bundle);
         }
     }
 
@@ -1922,6 +1937,7 @@ public class NamespaceService implements AutoCloseable {
 
     @Override
     public void close() {
+        ownershipCache.clearFencedTopicReadmissions();
         namespaceClients.forEach((cluster, client) -> {
             try {
                 client.shutdown();

@@ -1235,8 +1235,10 @@ public class BrokerService implements Closeable {
                     systemTopicLoadFuture.thenRun(() -> {
                         final var inserted = new MutableBoolean(false);
                         final var cachedFuture = topics.computeIfAbsent(topicName.toString(), ___ -> {
+                            context.setOwnershipChecker(pulsar.getNamespaceService()
+                                    .newTopicOwnershipChecker(topicName));
                             inserted.setTrue();
-                            return loadOrCreatePersistentTopic(context);
+                            return topicFuture;
                         });
                         if (inserted.isFalse()) {
                             // This case should happen rarely when the same topic is loaded concurrently because we
@@ -1251,6 +1253,9 @@ public class BrokerService implements Closeable {
                                     topicFuture.completeExceptionally(e);
                                 }
                             });
+                        } else {
+                            // Validation can enter the namespace lock. Start it after releasing the topics map lock.
+                            loadOrCreatePersistentTopic(context);
                         }
                     }).exceptionally(e -> {
                         log.warn("[{}] Topic creation encountered an exception"
@@ -1861,9 +1866,12 @@ public class BrokerService implements Closeable {
             checkTopicExists = CompletableFuture.completedFuture(null);
         }
         final var topicFuture = context.getTopicFuture();
+        if (context.getOwnershipChecker() == null) {
+            context.setOwnershipChecker(pulsar.getNamespaceService().newTopicOwnershipChecker(context.getTopicName()));
+        }
         // ServiceUnitNotReadyException is classified as bundle_unloading when the topic future completes.
         checkTopicExists.thenCompose(__ ->
-                context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(topic)))
+                context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(context)))
                 .thenRun(() -> {
                     final Semaphore topicLoadSemaphore = topicLoadRequestSemaphore.get();
 
@@ -1956,7 +1964,7 @@ public class BrokerService implements Closeable {
         final var topic = topicName.toString();
         final var topicFuture = context.getTopicFuture();
         // ServiceUnitNotReadyException is classified as bundle_unloading when the topic future completes.
-        context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(topic)).thenRun(() -> {
+        context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(context)).thenRun(() -> {
             CompletableFuture<Map<String, String>> propertiesFuture;
             if (context.getProperties() == null) {
                 //Read properties from storage when loading topic.
@@ -2468,6 +2476,23 @@ public class BrokerService implements Closeable {
         }
     }
 
+    /** Install the reload gate before the fenced topic can remove its cache entry. */
+    public void requireFreshOwnershipBeforeTopicReadmission(PersistentTopic failedTopic) {
+        try {
+            topics.computeIfPresent(failedTopic.getName(), (topic, future) -> {
+                if (future.isDone() && !future.isCompletedExceptionally()
+                        && future.join().orElse(null) == failedTopic) {
+                    pulsar.getNamespaceService().requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
+                }
+                return future;
+            });
+        } catch (RuntimeException e) {
+            // The caller must still close the fenced topic. Without the gate, a reload uses the cached ownership.
+            log.warn("[{}] Failed to require fresh namespace ownership before reloading the fenced topic",
+                    failedTopic.getName(), e);
+        }
+    }
+
     public void updateRates() {
         synchronized (pulsarStats) {
             pulsarStats.updateStats(multiLayerTopicsMap);
@@ -2640,6 +2665,17 @@ public class BrokerService implements Closeable {
                         return FutureUtil.failedFuture(new ServiceUnitNotReadyException(msg));
                     }
                 }));
+    }
+
+    private CompletableFuture<Void> checkTopicNsOwnership(TopicLoadingContext context) {
+        return FutureUtil.supplySafely(context.getOwnershipChecker()).thenCompose(owned -> {
+            if (owned && !context.isClosed() && !context.getTopicFuture().isCompletedExceptionally()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return FutureUtil.failedFuture(new ServiceUnitNotReadyException(
+                    "Namespace ownership changed while loading topic " + context.getTopicName()
+                            + ". Please redo the lookup."));
+        });
     }
 
     public CompletableFuture<Integer> unloadServiceUnit(NamespaceBundle serviceUnit,
@@ -3690,7 +3726,8 @@ public class BrokerService implements Closeable {
         TopicLoadingContext topicLoadingContext = contextAndPointPair.getLeft();
         final String topic = topicLoadingContext.getTopicName().toString();
         // ServiceUnitNotReadyException is classified as bundle_unloading when the topic future completes.
-        topicLoadingContext.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(topic)).thenRun(() -> {
+        topicLoadingContext.trace(TopicLoadingTracePoints.OWNERSHIP,
+                checkTopicNsOwnership(topicLoadingContext)).thenRun(() -> {
             CompletableFuture<Optional<Topic>> pendingFuture = topicLoadingContext.getTopicFuture();
             final Semaphore topicLoadSemaphore = topicLoadRequestSemaphore.get();
             final boolean acquiredPermit = topicLoadSemaphore.tryAcquire();
@@ -3711,6 +3748,11 @@ public class BrokerService implements Closeable {
             inactivityMonitor.schedule(this::createPendingLoadTopic, 100, MILLISECONDS);
             return null;
         });
+    }
+
+    @VisibleForTesting
+    int getPendingTopicLoadCount() {
+        return pendingTopicLoadingQueue.size();
     }
 
     /**
