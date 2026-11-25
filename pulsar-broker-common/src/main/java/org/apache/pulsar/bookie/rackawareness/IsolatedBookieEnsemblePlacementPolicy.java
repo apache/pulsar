@@ -96,7 +96,7 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
         try {
             store = BookieRackAffinityMapping.getMetadataStore(conf);
         } catch (MetadataException e) {
-            throw new RuntimeException(METADATA_STORE_INSTANCE + " failed initialized");
+            throw new RuntimeException(METADATA_STORE_INSTANCE + " failed initialized: " + e.getMessage(), e);
         }
         Set<String> primaryIsolationGroups = new HashSet<>();
         Set<String> secondaryIsolationGroups = new HashSet<>();
