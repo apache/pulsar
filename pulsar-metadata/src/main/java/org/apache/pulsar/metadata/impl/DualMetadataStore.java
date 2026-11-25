@@ -260,6 +260,14 @@ public class DualMetadataStore implements MetadataStoreExtended {
     }
 
     @Override
+    public CompletableFuture<Void> sync(String path) {
+        return switch (migrationState.getPhase()) {
+            case NOT_STARTED, PREPARATION, COPYING, FAILED -> sourceStore.sync(path);
+            case COMPLETED -> targetStore.sync(path);
+        };
+    }
+
+    @Override
     public CompletableFuture<Optional<GetResult>> get(String path) {
         return switch (migrationState.getPhase()) {
             case NOT_STARTED, PREPARATION, COPYING, FAILED -> sourceStore.get(path);

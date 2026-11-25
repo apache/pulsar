@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
@@ -515,19 +516,18 @@ public class BrokerServiceTopicDeletionTest {
             CompletableFuture<Void> ownership = new CompletableFuture<>();
             CompletableFuture<Void> dequeued = new CompletableFuture<>();
             AtomicInteger ownershipChecks = new AtomicInteger();
+            NamespaceService namespaceService = fixture.service().getNamespaceService();
             doAnswer(invocation -> {
-                int check = ownershipChecks.incrementAndGet();
-                // The checks before the topic policy wait and before the load is queued.
-                if (check <= 2) {
-                    return CompletableFuture.completedFuture(null);
-                }
-                if (check == 3) {
-                    dequeued.complete(null);
-                    return ownership;
-                }
-                return invocation.callRealMethod();
-            }).when(realBroker).checkTopicNsOwnership(name);
-            doReturn(CompletableFuture.completedFuture(null)).when(realBroker).checkTopicNsOwnership(followingName);
+                Supplier<CompletableFuture<Boolean>> captured =
+                        (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
+                return (Supplier<CompletableFuture<Boolean>>) () -> {
+                    if (ownershipChecks.incrementAndGet() == 2) {
+                        dequeued.complete(null);
+                        return ownership.thenCompose(ignored -> captured.get());
+                    }
+                    return captured.get();
+                };
+            }).when(namespaceService).newTopicOwnershipChecker(TopicName.get(name));
             CompletableFuture<Void> queued = new CompletableFuture<>();
             CompletableFuture<Void> followingQueued = new CompletableFuture<>();
             doAnswer(invocation -> {
