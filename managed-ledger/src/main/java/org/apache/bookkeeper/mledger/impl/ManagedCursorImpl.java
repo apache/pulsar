@@ -464,6 +464,41 @@ public class ManagedCursorImpl implements ManagedCursor {
         this.ledgerForceRecovery = getConfig().isLedgerForceRecovery();
     }
 
+    /**
+     * Adopts the stored record as the cached one unless a concurrent write or refresh has already
+     * moved the cache past its version. The version check and the publication run in one critical
+     * section: with them split, a conflict refresh waiting on its asynchronous ownership check
+     * could complete on another thread in between and install a newer snapshot that this update
+     * would then roll back.
+     *
+     * @return whether the record was adopted; retained-ledger cleanup and the completion of the
+     *         caller's future stay with the caller, outside the lock
+     */
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat) {
+        // The three fields describe one persisted cursor state: the properties are rebuilt from
+        // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
+        // is written last: a lock-free reader that observes the new stat then also observes the
+        // new properties, as the pre-existing volatile ordering guaranteed.
+        Map<String, String> rebuiltProperties = new HashMap<>();
+        for (int i = 0; i < cursorInfo.getCursorPropertiesCount(); i++) {
+            StringProperty property = cursorInfo.getCursorPropertyAt(i);
+            rebuiltProperties.put(property.getName(), property.getValue());
+        }
+        synchronized (cursorPropertiesLock) {
+            Stat localStat = this.cursorLedgerStat;
+            // Don't go back from a version a concurrent write or refresh has moved past.
+            boolean notOlder = localStat == null
+                    || localStat.getCreationTimestamp() != stat.getCreationTimestamp()
+                    || localStat.getVersion() <= stat.getVersion();
+            if (notOlder) {
+                this.managedCursorInfo = cursorInfo;
+                this.cursorProperties = Collections.unmodifiableMap(rebuiltProperties);
+                this.cursorLedgerStat = stat;
+            }
+            return notOlder;
+        }
+    }
+
     private void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
@@ -584,7 +619,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
                         log.info("Updated ledger cursor");
-                        updateCursorLedgerStat(copy, stat);
+                        // A delayed success reply can arrive after a conflict refresh or a later
+                        // write has already moved the cache past this write's version. The check
+                        // and the publication are atomic, so a concurrent refresh cannot install
+                        // a newer snapshot in between; a committed reply too old to adopt still
+                        // reports success.
+                        if (adoptCursorInfoIfNotOlder(copy, stat)) {
+                            deleteUnreferencedRetainedCursorLedgers(copy, stat);
+                        }
                         updateCursorPropertiesResult.complete(result);
                     }
 
@@ -594,7 +636,51 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .attr("properties", newProperties)
                                 .exception(e)
                                 .log("Error while updating ledger cursor properties");
-                        updateCursorPropertiesResult.completeExceptionally(e);
+                        // Read first: the ownership may move between the check and the read.
+                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+                            @Override
+                            public void operationComplete(ManagedCursorInfo current, Stat stat) {
+                                // The publication id identifies this attempt's own committed write.
+                                // MetaStoreImpl stamps one on every cursor-info write; a store that
+                                // stamps none cannot be recognized, and the call fails with the
+                                // original error.
+                                boolean ownWrite = !copy.getPublication().isEmpty()
+                                        && copy.getPublication().equals(current.getPublication());
+                                Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
+                                if (ledger.mlOwnershipChecker == null) {
+                                    // Without a checker, adopt only this cursor's own write, never
+                                    // another writer's version, and not once the cursor is closed.
+                                    if (ownWrite) {
+                                        if (!state.isClosed() && adoptCursorInfoIfNotOlder(current, stat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        updateCursorPropertiesResult.complete(null);
+                                    } else {
+                                        fail.run();
+                                    }
+                                    return;
+                                }
+                                FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
+                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
+                                        if (adoptCursorInfoIfNotOlder(current, stat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        if (ownWrite) {
+                                            updateCursorPropertiesResult.complete(null);
+                                            return;
+                                        }
+                                    }
+                                    fail.run();
+                                });
+                            }
+
+                            @Override
+                            public void operationFailed(MetaStoreException readError) {
+                                // Best effort: the cache keeps the pre-write state and the caller
+                                // sees the original error.
+                                updateCursorPropertiesResult.completeExceptionally(e);
+                            }
+                        });
                     }
                 });
 
