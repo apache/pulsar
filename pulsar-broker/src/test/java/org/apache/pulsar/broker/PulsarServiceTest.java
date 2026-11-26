@@ -30,6 +30,8 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertSame;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.logging.log4j.Level;
@@ -50,6 +54,7 @@ import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.functions.worker.WorkerConfig;
@@ -79,10 +84,24 @@ import org.testng.annotations.Test;
 public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
     private boolean useStaticPorts = false;
+    private volatile Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl>
+            healthCheckerClientFactory;
 
     @Override
     protected void setup() throws Exception {
         super.internalSetup();
+    }
+
+    @Override
+    protected void beforePulsarStart(PulsarService pulsar) throws Exception {
+        super.beforePulsarStart(pulsar);
+        // Stubbed before the broker starts, since its threads call the spy too: Mockito takes a call from any thread
+        // that lands in a doReturn(...).when(pulsar) stubbing as the stubbed call
+        doAnswer(invocation -> {
+            Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl> factory =
+                    healthCheckerClientFactory;
+            return factory != null ? factory.apply(invocation.getArgument(0)) : invocation.callRealMethod();
+        }).when(pulsar).createClientImpl(any(Consumer.class));
     }
 
     @AfterMethod(alwaysRun = true)
@@ -90,6 +109,7 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     protected void cleanup() throws Exception {
         super.internalCleanup();
         useStaticPorts = false;
+        healthCheckerClientFactory = null;
     }
 
     @Override
@@ -402,6 +422,37 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         } catch (Exception e) {
             assertTrue(e instanceof PulsarClientException.TimeoutException);
         }
+    }
+
+    @Test
+    public void testCloseClosesHealthCheckerBeingCreated() throws Exception {
+        setup();
+        PulsarClientImpl healthCheckerClient = mock(PulsarClientImpl.class);
+        AtomicBoolean monitorHeldOnClose = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            monitorHeldOnClose.set(Thread.holdsLock(pulsar));
+            return null;
+        }).when(healthCheckerClient).close();
+        Thread closingThread = new Thread(pulsar::closeAsync, "closing-broker");
+        // The broker starts closing while getHealthChecker() creates the health checker under the service's lock,
+        // and the creation ends once the close waits for that lock
+        healthCheckerClientFactory = customizer -> {
+            Thread creatingThread = Thread.currentThread();
+            closingThread.start();
+            Awaitility.await().until(() -> {
+                ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(closingThread.getId());
+                return threadInfo != null
+                        && threadInfo.getThreadState() == Thread.State.BLOCKED
+                        && threadInfo.getLockOwnerId() == creatingThread.getId();
+            });
+            return healthCheckerClient;
+        };
+
+        pulsar.getHealthChecker();
+        closingThread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(closingThread.isAlive()).as("close still running").isFalse();
+        verify(healthCheckerClient).close();
+        assertThat(monitorHeldOnClose.get()).isFalse();
     }
 
     @DataProvider
