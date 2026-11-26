@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -27,8 +28,11 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
+import org.apache.pulsar.broker.delayed.bucket.BucketNotExistException;
 import org.apache.pulsar.broker.delayed.proto.DelayedIndex;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
@@ -244,4 +248,21 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         FutureUtil.waitForAll(futures).join();
     }
 
+    @Test
+    public void testMissingLedgerOnMetadataServerIsTreatedAsAlreadyDeleted() {
+        // The metadata-store BK driver reports -25 for a ledger whose metadata is gone; like -7,
+        // there is nothing left to clean up.
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
+        assertThat(bucketSnapshotStorage.deleteBucketSnapshot(42L)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testOpenLedgerMapsMissingOnMetadataServerToBucketNotExist() {
+        // Recovery must see -25 like -7, so a stale property self-heals.
+        pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.NoSuchLedgerExistsOnMetadataServerException);
+        assertThat(bucketSnapshotStorage.getBucketSnapshotMetadata(42L))
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BucketNotExistException.class);
+    }
 }
