@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -79,8 +80,7 @@ public class BaseResources<T> {
         try {
             return getChildrenAsync(path).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to get children of " + path, e);
         }
@@ -125,8 +125,7 @@ public class BaseResources<T> {
         try {
             return getAsync(path).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to get data from " + path, e);
         }
@@ -147,8 +146,7 @@ public class BaseResources<T> {
         try {
             setAsync(path, modifyFunction).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to set data for " + path, e);
         }
@@ -162,8 +160,7 @@ public class BaseResources<T> {
         try {
             setWithCreateAsync(path, createFunction).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to set/create " + path, e);
         }
@@ -177,8 +174,7 @@ public class BaseResources<T> {
         try {
             createAsync(path, data).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to create " + path, e);
         }
@@ -192,8 +188,7 @@ public class BaseResources<T> {
         try {
             deleteAsync(path).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to delete " + path, e);
         }
@@ -207,12 +202,13 @@ public class BaseResources<T> {
         log.info("Deleting path: {}", path);
         CompletableFuture<Void> future = new CompletableFuture<>();
         cache.delete(path).whenComplete((ignore, ex) -> {
-            if (ex != null && ex.getCause() instanceof MetadataStoreException.NotFoundException) {
+            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+            if (cause instanceof MetadataStoreException.NotFoundException) {
                 log.info("Path {} did not exist in metadata store", path);
                 future.complete(null);
-            } else if (ex != null) {
+            } else if (cause != null) {
                 log.info("Failed to delete path from metadata store: {}", path, ex);
-                future.completeExceptionally(ex);
+                future.completeExceptionally(cause);
             } else {
                 log.info("Deleted path from metadata store: {}", path);
                 future.complete(null);
@@ -225,8 +221,7 @@ public class BaseResources<T> {
         try {
             return cache.exists(path).get(operationTimeoutSec, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
-            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
-                    : new MetadataStoreException(e.getCause());
+            throw unwrapAsMetadataStoreException(e);
         } catch (Exception e) {
             throw new MetadataStoreException("Failed to check exist " + path, e);
         }
@@ -238,6 +233,10 @@ public class BaseResources<T> {
 
     public int getOperationTimeoutSec() {
         return operationTimeoutSec;
+    }
+
+    static MetadataStoreException unwrapAsMetadataStoreException(ExecutionException failure) {
+        return MetadataStoreException.wrap(FutureUtil.unwrapCompletionException(failure));
     }
 
     protected static String joinPath(String... parts) {

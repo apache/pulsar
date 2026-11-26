@@ -187,11 +187,12 @@ public class TenantResources extends BaseResources<TenantInfo> {
                                 }
                                 return null;
                             }).exceptionally(ex2 -> {
-                                if (ex2.getCause() instanceof MetadataStoreException.ContentDeserializationException) {
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex2);
+                                if (cause instanceof MetadataStoreException.ContentDeserializationException) {
                                     // it's not a valid namespace-node
                                     checkNs.complete(null);
                                 } else {
-                                    checkNs.completeExceptionally(ex2);
+                                    checkNs.completeExceptionally(cause);
                                 }
                                 return null;
                             });
@@ -199,12 +200,12 @@ public class TenantResources extends BaseResources<TenantInfo> {
                 FutureUtil.waitForAll(activeNamespaceListFuture).thenAccept(r -> {
                     activeNamespaceFuture.complete(null);
                 }).exceptionally(ex -> {
-                    activeNamespaceFuture.completeExceptionally(ex.getCause());
+                    activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
                     return null;
                 });
             });
         }).exceptionally(ex -> {
-            activeNamespaceFuture.completeExceptionally(ex.getCause());
+            activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
             return null;
         });
         return activeNamespaceFuture;
