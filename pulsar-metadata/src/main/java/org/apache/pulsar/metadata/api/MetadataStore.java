@@ -23,9 +23,9 @@ import com.google.common.annotations.Beta;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
 import org.slf4j.Logger;
@@ -144,7 +144,8 @@ public interface MetadataStore extends AutoCloseable {
     default CompletableFuture<Void> deleteIfExists(String path, Optional<Long> expectedVersion) {
         return delete(path, expectedVersion)
                 .exceptionally(e -> {
-                    if (e.getCause() instanceof NotFoundException) {
+                    Throwable cause = FutureUtil.unwrapCompletionException(e);
+                    if (cause instanceof NotFoundException) {
                         LOGGER.info("Path {} not found while deleting (this is not a problem)", path);
                         return null;
                     } else {
@@ -153,7 +154,7 @@ public interface MetadataStore extends AutoCloseable {
                         } else {
                             LOGGER.info("Failed to delete path {} with expected version {}", path, expectedVersion, e);
                         }
-                        throw new CompletionException(e);
+                        throw FutureUtil.wrapToCompletionException(cause);
                     }
                 });
     }
