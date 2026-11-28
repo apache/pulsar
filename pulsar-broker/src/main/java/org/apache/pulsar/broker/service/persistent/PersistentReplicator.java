@@ -952,7 +952,6 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     private static final Logger log = LoggerFactory.getLogger(PersistentReplicator.class);
 
-    @VisibleForTesting
     public ManagedCursor getCursor() {
         return cursor;
     }
