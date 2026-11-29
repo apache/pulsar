@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -44,18 +45,21 @@ import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTerminatedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
@@ -64,6 +68,166 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
+
+    @Test(timeOut = 20000)
+    public void synchronousCursorInitializationFailureDoesNotPoisonSameNameRetry() throws Exception {
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(
+                "cursor-initialization-sync-failure", initManagedLedgerConfig(defaultConfig())));
+        CursorInitializationProbe owner = new CursorInitializationProbe(false);
+        CursorInitializationProbe joining = new CursorInitializationProbe(false);
+        AtomicInteger positionCalls = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (positionCalls.incrementAndGet() == 1) {
+                // Join through the public API while the first initialization owns the published future.
+                ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, joining, null);
+                throw new IllegalStateException("injected first-position initialization failure");
+            }
+            return invocation.callRealMethod();
+        }).when(ledger).getFirstPosition();
+
+        Throwable escaped = null;
+        try {
+            ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, owner, null);
+        } catch (Throwable error) {
+            escaped = error;
+        }
+        CursorInitializationProbe retry = new CursorInitializationProbe(false);
+        ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, retry, null);
+        // Baseline leaves an incomplete future behind: this real same-name retry cannot complete.
+        ManagedCursor cursor = retry.result.get(5, TimeUnit.SECONDS);
+        assertTrue(escaped == null, "Initialization errors must use the failed callback: " + escaped);
+        assertTrue(owner.result.isCompletedExceptionally());
+        assertTrue(joining.result.isCompletedExceptionally());
+        assertEquals(owner.completed.get(), 0);
+        assertEquals(owner.failed.get(), 1);
+        assertEquals(joining.completed.get(), 0);
+        assertEquals(joining.failed.get(), 1);
+        assertEquals(retry.completed.get(), 1);
+        assertEquals(retry.failed.get(), 0);
+        assertEquals(cursor.getName(), "same-name");
+        cursor.close();
+        ledger.close();
+    }
+
+    @Test(timeOut = 20000)
+    public void successfulCursorCallbacksAreNotFailedAgainWhenObserversThrow() throws Exception {
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(
+                "cursor-initialization-callback-failure", initManagedLedgerConfig(defaultConfig())));
+        CursorInitializationProbe owner = new CursorInitializationProbe(true);
+        CursorInitializationProbe joining = new CursorInitializationProbe(true);
+        AtomicBoolean joined = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (joined.compareAndSet(false, true)) {
+                ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, joining, null);
+            }
+            return invocation.callRealMethod();
+        }).when(ledger).getFirstPosition();
+
+        ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, owner, null);
+        ManagedCursor cursor = owner.result.get(5, TimeUnit.SECONDS);
+        assertEquals(joining.result.get(5, TimeUnit.SECONDS), cursor);
+        assertEquals(owner.completed.get(), 1);
+        assertEquals(owner.failed.get(), 0);
+        assertEquals(joining.completed.get(), 1);
+        assertEquals(joining.failed.get(), 0);
+        CursorInitializationProbe cached = new CursorInitializationProbe(false);
+        ledger.asyncOpenCursor("same-name", InitialPosition.Earliest, cached, null);
+        assertEquals(cached.result.get(5, TimeUnit.SECONDS), cursor);
+        cursor.close();
+        ledger.close();
+    }
+
+    private static final class CursorInitializationProbe implements OpenCursorCallback {
+        private final CompletableFuture<ManagedCursor> result = new CompletableFuture<>();
+        private final AtomicInteger completed = new AtomicInteger();
+        private final AtomicInteger failed = new AtomicInteger();
+        private final boolean throwAfterSuccess;
+
+        private CursorInitializationProbe(boolean throwAfterSuccess) {
+            this.throwAfterSuccess = throwAfterSuccess;
+        }
+
+        @Override
+        public void openCursorComplete(ManagedCursor cursor, Object ctx) {
+            completed.incrementAndGet();
+            result.complete(cursor);
+            if (throwAfterSuccess) {
+                throw new IllegalStateException("injected observer failure after successful initialization");
+            }
+        }
+
+        @Override
+        public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+            failed.incrementAndGet();
+            result.completeExceptionally(exception);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void earliestCursorOnReopenedTerminatedLedgerPreservesRetainedEntries() throws Exception {
+        String name = "terminated-fresh-earliest-retained-entries";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setRetentionTime(-1, TimeUnit.HOURS);
+        config.setRetentionSizeInMB(-1);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        Position first = ledger.addEntry("entry-0".getBytes());
+        Position last = ledger.addEntry("entry-1".getBytes());
+        assertEquals(ledger.terminate(), last);
+        ledger.close();
+
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        assertFalse(reopened.getLedgersInfo().isEmpty());
+        ManagedCursor cursor = reopened.openCursor("fresh-earliest", InitialPosition.Earliest);
+        assertEquals(reopened.getFirstPosition(), PositionFactory.create(first.getLedgerId(), -1));
+        List<Entry> entries = cursor.readEntries(10);
+        try {
+            assertEquals(entries.size(), 2);
+            assertEquals(entries.get(0).getPosition(), first);
+            assertEquals(entries.get(1).getPosition(), last);
+            assertEquals(entries.get(0).getData(), "entry-0".getBytes());
+            assertEquals(entries.get(1).getData(), "entry-1".getBytes());
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        assertFalse(cursor.hasMoreEntries());
+        try {
+            cursor.readEntriesOrWait(1);
+            fail("All retained entries must be replayed before terminal exhaustion");
+        } catch (NoMoreEntriesToReadException expected) {
+            // Exact retained entries were observed before the terminal signal.
+        }
+        cursor.close();
+        reopened.close();
+    }
+
+    @Test(timeOut = 20000)
+    public void openEarliestCursorOnReopenedEmptyTerminatedLedger() throws Exception {
+        String name = "empty-terminated-fresh-earliest";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        Position terminatedPosition = ledger.terminate();
+        assertEquals(terminatedPosition.getEntryId(), -1L);
+        ledger.close();
+
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        assertTrue(reopened.isTerminated());
+        // Recovery discards the empty data ledger and creates no new ledger after termination.
+        assertTrue(reopened.getLedgersInfo().isEmpty());
+        ManagedCursor cursor = reopened.openCursor("fresh-earliest", InitialPosition.Earliest);
+        assertEquals(reopened.getFirstPosition(), terminatedPosition);
+        assertEquals(cursor.getMarkDeletedPosition(), terminatedPosition);
+        assertEquals(cursor.getReadPosition(), terminatedPosition.getNext());
+        assertFalse(cursor.hasMoreEntries());
+        assertEquals(cursor.readEntries(1), Collections.emptyList());
+        try {
+            cursor.readEntriesOrWait(1);
+            fail("A fully drained terminated ledger must signal end of topic");
+        } catch (NoMoreEntriesToReadException expected) {
+            // The fresh cursor must complete normally before reporting terminal exhaustion.
+        }
+        cursor.close();
+        reopened.close();
+    }
 
     @Test(timeOut = 20000)
     public void terminateSimple() throws Exception {
@@ -182,6 +346,73 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertThat(recoveredTermination.isDone()).as("Recovered durable termination completes immediately").isTrue();
         assertThat(recoveredTermination.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
         assertThat(putCount.get()).isEqualTo(putsAfterTermination);
+    }
+
+    @Test(timeOut = 20000)
+    public void closedLedgerRejectsFirstTermination() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("close-before-terminate");
+        ledger.close();
+
+        assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerAlreadyClosedException.class);
+        assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+        assertThat(factory.getManagedLedgerInfo(ledger.getName()).terminatedPosition).isNull();
+    }
+
+    @Test(timeOut = 20000, dataProvider = "terminationMetadataFailures")
+    public void duplicateTerminateAfterCloseSharesExistingAttempt(boolean metadataFails) throws Exception {
+        String ledgerName = "duplicate-terminate-after-close";
+        String ledgerPath = "/managed-ledgers/" + ledgerName;
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl spyStoreFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) spyStoreFactory.open(ledgerName,
+                initManagedLedgerConfig(defaultConfig()));
+        Position lastPosition = ledger.addEntry(new byte[] {1});
+
+        CompletableFuture<Void> updateStarted = new CompletableFuture<>();
+        CompletableFuture<Void> releaseUpdate = new CompletableFuture<>();
+        MetadataStoreException injectedFailure = new MetadataStoreException("termination metadata unavailable");
+        AtomicInteger writes = new AtomicInteger();
+        doAnswer(invocation -> {
+            writes.incrementAndGet();
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            updateStarted.complete(null);
+            return releaseUpdate.thenCompose(ignored -> metadataStore.put(ledgerPath, value, expectedVersion));
+        }).when(spyStore).put(eq(ledgerPath), any(byte[].class), any());
+
+        CompletableFuture<Position> termination = terminateAsync(ledger);
+        CompletableFuture<Position> pendingDuplicate;
+        try {
+            updateStarted.get(5, TimeUnit.SECONDS);
+            ledger.close();
+            pendingDuplicate = terminateAsync(ledger);
+            assertThat(pendingDuplicate).isNotDone();
+            assertThatThrownBy(() -> ledger.asyncMigrate().get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerAlreadyClosedException.class);
+        } finally {
+            if (metadataFails) {
+                releaseUpdate.completeExceptionally(injectedFailure);
+            } else {
+                releaseUpdate.complete(null);
+            }
+        }
+
+        if (metadataFails) {
+            Throwable failure = termination.handle((position, error) -> error).get(5, TimeUnit.SECONDS);
+            assertThat(failure).isInstanceOf(ManagedLedgerException.class).hasRootCause(injectedFailure);
+            assertThat(pendingDuplicate.handle((position, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+            assertThatThrownBy(() -> terminateAsync(ledger).get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerAlreadyClosedException.class);
+            assertThat(spyStoreFactory.getManagedLedgerInfo(ledgerName).terminatedPosition).isNull();
+        } else {
+            assertThat(termination.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+            assertThat(pendingDuplicate.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+            assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+        }
+        assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+        assertThat(writes).hasValue(1);
     }
 
     @Test(timeOut = 20000)

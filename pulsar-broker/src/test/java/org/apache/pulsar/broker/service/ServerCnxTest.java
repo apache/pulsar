@@ -40,6 +40,7 @@ import static org.mockito.Mockito.same;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -80,6 +81,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -124,11 +126,17 @@ import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerWrapper;
+import org.apache.pulsar.broker.lookup.LookupResult;
+import org.apache.pulsar.broker.lookup.TopicLookupBase;
+import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
+import org.apache.pulsar.broker.resources.ClusterResources;
+import org.apache.pulsar.broker.resources.ClusterResources.ClusterPoliciesResources;
 import org.apache.pulsar.broker.resources.TopicListener;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.ServerCnx.State;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
@@ -140,6 +148,9 @@ import org.apache.pulsar.broker.service.utils.ClientChannelHelper;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.topiclistlimit.TopicListMemoryLimiter;
 import org.apache.pulsar.broker.topiclistlimit.TopicListSizeResultCache;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5.TcAssignmentsSnapshot;
+import org.apache.pulsar.broker.transaction.metadata.TcLeader;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -165,6 +176,7 @@ import org.apache.pulsar.common.api.proto.CommandGetSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespaceResponse;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
+import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse.LookupType;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadataResponse;
 import org.apache.pulsar.common.api.proto.CommandPing;
 import org.apache.pulsar.common.api.proto.CommandProducerSuccess;
@@ -177,6 +189,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandSuccess;
+import org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsUpdate;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
@@ -280,6 +293,11 @@ public class ServerCnxTest {
         doReturn(CompletableFuture.completedFuture(mock(NamespaceBundle.class))).when(namespaceService)
                 .getBundleAsync(any());
         doReturn(CompletableFuture.completedFuture(true)).when(namespaceService).checkBundleOwnership(any(), any());
+        doAnswer(invocation -> {
+            TopicName topicName = invocation.getArgument(0);
+            return (Supplier<CompletableFuture<Boolean>>) () -> brokerService
+                    .checkTopicNsOwnership(topicName.toString()).thenApply(__ -> true);
+        }).when(namespaceService).newTopicOwnershipChecker(any());
         doReturn(true).when(namespaceService).isServiceUnitOwned(any());
         doReturn(CompletableFuture.completedFuture(topics)).when(namespaceService).getListOfTopicsByProperties(
                 eq(NamespaceName.get("use", "ns-abc")), eq(CommandGetTopicsOfNamespace.Mode.ALL), any());
@@ -328,6 +346,156 @@ public class ServerCnxTest {
     private <T> T ownMock(T mock) {
         ownedMocks.add(mock);
         return mock;
+    }
+
+    @Test(timeOut = 30000)
+    public void testTcAssignmentsWatchDoesNotPublishOlderSnapshotLast() throws Exception {
+        List<Runnable> listeners = new ArrayList<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        TransactionCoordinatorV5 coordinator = connectTcAssignmentsWatch(listeners, registrations);
+        CompletableFuture<TcAssignmentsSnapshot> oldSnapshot = new CompletableFuture<>();
+        CompletableFuture<TcAssignmentsSnapshot> newSnapshot = new CompletableFuture<>();
+        when(coordinator.buildAssignmentsSnapshot()).thenReturn(oldSnapshot, newSnapshot);
+
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        listeners.get(0).run();
+        channel.runPendingTasks();
+        // The newer metadata read finishes first. An independent older build used to publish
+        // after it and permanently rewind the client's full routing map without another event.
+        newSnapshot.complete(tcAssignmentsSnapshot("broker-new"));
+        channel.runPendingTasks();
+        oldSnapshot.complete(tcAssignmentsSnapshot("broker-old"));
+        List<CommandWatchTcAssignmentsUpdate> updates = readTcAssignmentsUpdates();
+
+        assertThat(updates).isNotEmpty();
+        assertThat(updates.get(updates.size() - 1).getSnapshot().getAssignmentAt(0).getBrokerServiceUrl())
+                .as("the last published full snapshot must not rewind to the old broker")
+                .isEqualTo("pulsar://broker-new:6650");
+        assertThat(updates).as("coalesce the invalidated build into one current snapshot").hasSize(1);
+        verify(coordinator, times(2)).buildAssignmentsSnapshot();
+    }
+
+    @Test(timeOut = 30000)
+    public void testTcAssignmentsWatchReusedIdRejectsPreviousSessionCompletion() throws Exception {
+        List<Runnable> listeners = new ArrayList<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        TransactionCoordinatorV5 coordinator = connectTcAssignmentsWatch(listeners, registrations);
+        CompletableFuture<TcAssignmentsSnapshot> oldSnapshot = new CompletableFuture<>();
+        CompletableFuture<TcAssignmentsSnapshot> newSnapshot = new CompletableFuture<>();
+        when(coordinator.buildAssignmentsSnapshot()).thenReturn(oldSnapshot, newSnapshot);
+
+        // The Java client doesn't reuse a watch ID on a connection, but the protocol doesn't prevent a
+        // client from doing it, and the broker then replaces the previous watch.
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        channel.writeInbound(Commands.newWatchTcAssignmentsClose(41));
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        newSnapshot.complete(tcAssignmentsSnapshot("broker-new"));
+        channel.runPendingTasks();
+        oldSnapshot.complete(tcAssignmentsSnapshot("broker-old"));
+        List<CommandWatchTcAssignmentsUpdate> updates = readTcAssignmentsUpdates();
+
+        assertThat(updates).isNotEmpty();
+        assertThat(updates.get(updates.size() - 1).getSnapshot().getAssignmentAt(0).getBrokerServiceUrl())
+                .as("a previous watch session cannot overwrite a replacement using the same watch ID")
+                .isEqualTo("pulsar://broker-new:6650");
+        assertThat(updates).hasSize(1);
+        verify(registrations.get(0)).close();
+        // A callback already enqueued by the deregistered listener must also be fenced.
+        listeners.get(0).run();
+        assertThat(readTcAssignmentsUpdates()).isEmpty();
+        verify(coordinator, times(2)).buildAssignmentsSnapshot();
+    }
+
+    @Test(timeOut = 30000)
+    public void testTcAssignmentsWatchReusedIdCancelsPreviousRepush() throws Exception {
+        List<Runnable> listeners = new ArrayList<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        TransactionCoordinatorV5 coordinator = connectTcAssignmentsWatch(listeners, registrations);
+        when(coordinator.buildAssignmentsSnapshot()).thenReturn(
+                CompletableFuture.completedFuture(new TcAssignmentsSnapshot(1, Map.of())),
+                CompletableFuture.completedFuture(tcAssignmentsSnapshot("broker-new")));
+
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        List<CommandWatchTcAssignmentsUpdate> initial = readTcAssignmentsUpdates();
+        assertThat(initial).hasSize(1);
+        assertThat(initial.get(0).getSnapshot().getAssignmentsCount()).isZero();
+        channel.writeInbound(Commands.newWatchTcAssignmentsClose(41));
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        assertThat(readTcAssignmentsUpdates()).hasSize(1);
+
+        channel.advanceTimeBy(1, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+        assertThat(readTcAssignmentsUpdates()).as("the closed session's delayed repush must be cancelled").isEmpty();
+        verify(coordinator, times(2)).buildAssignmentsSnapshot();
+        verify(registrations.get(0)).close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testTcAssignmentsWatchRetriesAfterSynchronousBuildFailure() throws Exception {
+        List<Runnable> listeners = new ArrayList<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        TransactionCoordinatorV5 coordinator = connectTcAssignmentsWatch(listeners, registrations);
+        when(coordinator.buildAssignmentsSnapshot())
+                .thenThrow(new IllegalStateException("injected synchronous failure"))
+                .thenReturn(CompletableFuture.completedFuture(tcAssignmentsSnapshot("broker-new")));
+
+        channel.writeInbound(Commands.newWatchTcAssignments(41));
+        assertThat(readTcAssignmentsUpdates()).isEmpty();
+        // Like a failed build, the throw schedules a repush rather than leaving the watch building forever.
+        channel.advanceTimeBy(1, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+        List<CommandWatchTcAssignmentsUpdate> updates = readTcAssignmentsUpdates();
+        assertThat(updates).hasSize(1);
+        assertThat(updates.get(0).getSnapshot().getAssignmentAt(0).getBrokerServiceUrl())
+                .isEqualTo("pulsar://broker-new:6650");
+        verify(coordinator, times(2)).buildAssignmentsSnapshot();
+    }
+
+    private TransactionCoordinatorV5 connectTcAssignmentsWatch(List<Runnable> listeners,
+                                                               List<AutoCloseable> registrations) throws Exception {
+        svcConfig.setScalableTopicsEnabled(true);
+        svcConfig.setTransactionCoordinatorEnabled(true);
+        svcConfig.setTransactionCoordinatorScalableTopicsEnabled(true);
+        svcConfig.setKeepAliveIntervalSeconds(60);
+        // Its invocations record the listeners, which reference the connection and so the broker
+        TransactionCoordinatorV5 coordinator = ownMock(mock(TransactionCoordinatorV5.class));
+        doReturn(coordinator).when(pulsar).getTransactionCoordinatorV5();
+        when(coordinator.registerAssignmentChangeListener(any())).thenAnswer(invocation -> {
+            listeners.add(invocation.getArgument(0));
+            AutoCloseable registration = mock(AutoCloseable.class);
+            registrations.add(registration);
+            return registration;
+        });
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        return coordinator;
+    }
+
+    private static TcAssignmentsSnapshot tcAssignmentsSnapshot(String broker) {
+        return new TcAssignmentsSnapshot(1, Map.of(0,
+                new TcLeader(broker + ":8080", "pulsar://" + broker + ":6650", null, "http://" + broker + ":8080")));
+    }
+
+    private List<CommandWatchTcAssignmentsUpdate> readTcAssignmentsUpdates() {
+        channel.runPendingTasks();
+        List<CommandWatchTcAssignmentsUpdate> updates = new ArrayList<>();
+        for (ByteBuf frame; (frame = channel.readOutbound()) != null;) {
+            try {
+                frame.readInt();
+                int commandSize = frame.readInt();
+                BaseCommand command = new BaseCommand();
+                command.parseFrom(frame, commandSize);
+                if (command.getType() == Type.PING) {
+                    continue;
+                }
+                assertThat(command.getType()).isEqualTo(Type.WATCH_TC_ASSIGNMENTS_UPDATE);
+                updates.add(new CommandWatchTcAssignmentsUpdate().copyFrom(command.getWatchTcAssignmentsUpdate()));
+            } finally {
+                frame.release();
+            }
+        }
+        return updates;
     }
 
     @Test(timeOut = 30000)
@@ -982,6 +1150,116 @@ public class ServerCnxTest {
         assertEquals(serverCnx.getState(), State.Failed);
         assertFalse(serverCnx.isActive());
         channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] lookupAuthorizationRoles() {
+        String denied = "Client is not authorized to Lookup";
+        String providerFailure = "Exception occurred while trying to authorize lookup";
+        return new Object[][]{
+                {"pass.pass", null, null},
+                {"pass.fail", null, denied},
+                {"pass.error", null, providerFailure},
+                {"pass.throw", null, providerFailure},
+                {"pass.proxy", "pass.pass", null},
+                {"pass.fail", "pass.pass", denied},
+                {"pass.proxy", "pass.fail", denied}
+        };
+    }
+
+    @Test(dataProvider = "lookupAuthorizationRoles")
+    public void testLookupAuthorizesEachRoleOnce(String role, String originalRole, String errorMessage)
+            throws Exception {
+        AuthenticationProvider authenticationProvider = new MockAuthenticationProvider();
+        String authMethod = authenticationProvider.getAuthMethodName();
+        AuthenticationService authenticationService = mock(AuthenticationService.class);
+        when(authenticationService.getAuthenticationProvider(authMethod)).thenReturn(authenticationProvider);
+        when(brokerService.getAuthenticationService()).thenReturn(authenticationService);
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthenticateOriginalAuthData(true);
+        if (originalRole != null) {
+            svcConfig.setProxyRoles(Set.of(role));
+        }
+        svcConfig.setAuthorizationEnabled(true);
+        svcConfig.setAuthorizationProvider(MockAuthorizationProvider.class.getName());
+        MockAuthorizationProvider provider;
+        try (var construction = Mockito.mockConstruction(MockAuthorizationProvider.class,
+                Mockito.withSettings().defaultAnswer(CALLS_REAL_METHODS))) {
+            AuthorizationService authorizationService = new AuthorizationService(svcConfig,
+                    pulsarTestContext.getPulsarResources());
+            doReturn(authorizationService).when(brokerService).getAuthorizationService();
+            provider = ownMock(construction.constructed().get(0));
+        }
+
+        TopicName topic = TopicName.get(successTopicName);
+        CompletableFuture<Boolean> proxyPermission = new CompletableFuture<>();
+        doReturn(proxyPermission).when(provider)
+                .allowTopicOperationAsync(eq(topic), eq("pass.proxy"), eq(TopicOperation.LOOKUP), any());
+        Mockito.doThrow(new IllegalStateException("Provider failed before returning a future")).when(provider)
+                .allowTopicOperationAsync(eq(topic), eq("pass.throw"), eq(TopicOperation.LOOKUP), any());
+        Policies policies = new Policies();
+        policies.replication_clusters.add(svcConfig.getClusterName());
+        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(topic.getNamespaceObject(),
+                policies);
+        LookupResult owner = LookupResult.builder().type(LookupResult.Type.BrokerUrl)
+                .brokerServiceUrl("pulsar://owner:6650").build();
+        CompletableFuture<LookupOptions> lookupStarted = new CompletableFuture<>();
+        CompletableFuture<Optional<LookupResult>> ownerFuture = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            lookupStarted.complete(invocation.getArgument(1));
+            return ownerFuture;
+        }).when(namespaceService).getBrokerServiceUrlAsync(eq(topic), any());
+
+        resetChannel();
+        serverCnx.cancelKeepAliveTask();
+        channel.writeInbound(originalRole == null
+                ? Commands.newConnect(authMethod, role, "test")
+                : Commands.newConnect(authMethod, role, "test", "localhost", originalRole, originalRole, authMethod));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        var lookupSemaphore = brokerService.getLookupRequestSemaphore();
+        int permits = lookupSemaphore.availablePermits();
+        Map<String, String> properties = Map.of("key", "first");
+        channel.writeInbound(Commands.newLookup(topic.toString(), "first-listener", true, 123, properties));
+        if ("pass.proxy".equals(role)) {
+            // Decode a second LOOKUP on the same channel while the first is waiting for the proxy's permission.
+            channel.writeInbound(Commands.newLookup("invalid/topic/with/four-parts", "second-listener", false, 124,
+                    Map.of("key", "second")));
+            CommandLookupTopicResponse invalid = (CommandLookupTopicResponse) getResponse();
+            assertThat(invalid.getRequestId()).isEqualTo(124L);
+            assertThat(invalid.getError()).isEqualTo(ServerError.InvalidTopicName);
+            assertThat(lookupStarted.isDone()).isFalse();
+            assertThat(channel.outboundMessages()).isEmpty();
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits - 1);
+            proxyPermission.complete(true);
+        }
+        if (errorMessage == null) {
+            LookupOptions options = lookupStarted.get(10, TimeUnit.SECONDS);
+            assertThat(options.isAuthoritative()).isTrue();
+            assertThat(options.getAdvertisedListenerName()).isEqualTo("first-listener");
+            assertThat(options.getProperties()).isEqualTo(properties);
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits - 1);
+            assertThat(channel.outboundMessages()).isEmpty();
+            ownerFuture.complete(Optional.of(owner));
+        }
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) getResponse();
+        assertThat(response.getRequestId()).isEqualTo(123L);
+        Awaitility.await().untilAsserted(() -> assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits));
+        if (errorMessage == null) {
+            assertThat(response.getResponse()).isEqualTo(LookupType.Connect);
+            assertThat(response.getBrokerServiceUrl()).isEqualTo("pulsar://owner:6650");
+            assertThat(response.hasError()).isFalse();
+        } else {
+            assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+            assertThat(response.getError()).isEqualTo(ServerError.AuthorizationError);
+            assertThat(response.getMessage()).isEqualTo(errorMessage);
+            verify(namespaceService, never()).getBrokerServiceUrlAsync(eq(topic), any());
+        }
+        verify(provider, times(originalRole == null ? 1 : 2)).allowTopicOperationAsync(any(), any(), any(), any());
+        verify(provider).allowTopicOperationAsync(topic, role, TopicOperation.LOOKUP, serverCnx.getAuthData());
+        if (originalRole != null) {
+            verify(provider).allowTopicOperationAsync(topic, originalRole, TopicOperation.LOOKUP,
+                    serverCnx.getOriginalAuthData());
+        }
     }
 
     // This test used to be in the ServerCnxAuthorizationTest class, but it was migrated here because the mocking
@@ -2973,6 +3251,99 @@ public class ServerCnxTest {
     }
 
     @Test(timeOut = 30000)
+    public void testSubscribeReturnsMigrationErrorWhenMigrationUrlLookupFails() throws Exception {
+        resetChannel();
+        try {
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+
+            doReturn(CompletableFuture.failedFuture(new TopicMigratedException("topic already migrated")))
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            var clusterPolicies = failMigrationUrlLookup();
+
+            long requestId = 17;
+            channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, 1, requestId,
+                    SubType.Exclusive, 0, "consumer", 0));
+            CommandError error = (CommandError) getResponse();
+            verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
+            assertThat(error.getRequestId()).isEqualTo(requestId);
+            assertThat(error.getError())
+                    .as("subscribe response error code after migration URL lookup failure")
+                    .isEqualTo(ServerError.UnknownError);
+            assertThat(error.getMessage())
+                    .as("original migration error message returned to the subscriber")
+                    .isEqualTo("topic already migrated");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCreateProducerReturnsMigrationErrorWhenMigrationUrlLookupFails() throws Exception {
+        resetChannel();
+        try {
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+
+            doReturn(CompletableFuture.failedFuture(new TopicMigratedException("topic already migrated")))
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            var clusterPolicies = failMigrationUrlLookup();
+
+            long requestId = 17;
+            channel.writeInbound(Commands.newProducer(successTopicName, 1, requestId, "producer", Map.of(), false));
+            CommandError error = (CommandError) getResponse();
+            verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
+            assertThat(error.getRequestId()).isEqualTo(requestId);
+            assertThat(error.getError()).as("create producer response error code").isEqualTo(ServerError.UnknownError);
+            assertThat(error.getMessage()).as("original topic migration error").isEqualTo("topic already migrated");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAddProducerReturnsMigrationErrorWhenMigrationUrlLookupFails() throws Exception {
+        resetChannel();
+        try {
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+
+            Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+            doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            var migrationError = new TopicMigratedException("topic already migrated");
+            doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
+            var clusterPolicies = failMigrationUrlLookup();
+
+            long requestId = 17;
+            channel.writeInbound(Commands.newProducer(successTopicName, 1, requestId, "producer", Map.of(), false));
+            CommandError error = (CommandError) getResponse();
+            verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
+            assertThat(error.getRequestId()).isEqualTo(requestId);
+            assertThat(error.getError()).as("add producer response error code").isEqualTo(ServerError.UnknownError);
+            assertThat(error.getMessage()).as("original add producer migration error")
+                    .isEqualTo(migrationError.toString());
+
+            var producer = ArgumentCaptor.forClass(Producer.class);
+            verify(topic).addProducer(producer.capture(), any());
+            verify(topic).removeProducer(same(producer.getValue()));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private ClusterPoliciesResources failMigrationUrlLookup() {
+        var clusterResources = mock(ClusterResources.class);
+        var clusterPolicies = mock(ClusterPoliciesResources.class);
+        var resources = pulsar.getPulsarResources();
+        doReturn(clusterResources).when(resources).getClusterResources();
+        when(clusterResources.getClusterPoliciesResources()).thenReturn(clusterPolicies);
+        when(clusterPolicies.getClusterPoliciesAsync(svcConfig.getClusterName()))
+                .thenReturn(CompletableFuture.failedFuture(new TimeoutException("metadata lookup timed out")));
+        return clusterPolicies;
+    }
+
+    @Test(timeOut = 30000)
     public void testUnsupportedBatchMsgSubscribeCommand() throws Exception {
         final String failSubName = "failSub";
 
@@ -3803,6 +4174,87 @@ public class ServerCnxTest {
         assertEquals(res.getError(), ServerError.InvalidTopicName);
 
         channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] lookupValidationFailures() {
+        String namespace = "persistent://tenant/missing/";
+        return new Object[][]{
+                {namespace + "-partition-0", null, null},
+                {namespace + "topic", ServerError.TopicNotFound, "Namespace not found"}
+        };
+    }
+
+    @Test(dataProvider = "lookupValidationFailures", timeOut = 30000)
+    public void testLookupValidationFailure(String topic, ServerError expectedError, String expectedMessage)
+            throws Exception {
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        var lookupSemaphore = brokerService.getLookupRequestSemaphore();
+        int permits = lookupSemaphore.availablePermits();
+
+        channel.writeInbound(Commands.newLookup(topic, false, 17));
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) getResponse();
+        assertThat(response.getRequestId()).isEqualTo(17L);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        // The malformed partition row only exercises the response and permit release.
+        if (expectedError != null) {
+            assertThat(response.getError()).isEqualTo(expectedError);
+            assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits));
+    }
+
+    @DataProvider
+    public Object[][] lookupTopicHelperAuthorizationFailures() {
+        return new Object[][]{
+                {CompletableFuture.completedFuture(false), ServerError.AuthorizationError,
+                        "Don't have permission to connect to this namespace"},
+                {CompletableFuture.failedFuture(new RuntimeException("Provider failed")), ServerError.ServiceNotReady,
+                        "Provider failed"}
+        };
+    }
+
+    @Test(dataProvider = "lookupTopicHelperAuthorizationFailures")
+    public void testLookupTopicHelperPreservesAuthorizationErrors(CompletableFuture<Boolean> authorization,
+                                                                  ServerError expectedError, String expectedMessage)
+            throws Exception {
+        svcConfig.setAuthorizationEnabled(true);
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+        TopicName topic = TopicName.get(successTopicName);
+        String role = "client";
+        AuthenticationDataSource authData = AuthenticationDataAnonymous.INSTANCE;
+        doReturn(authorization).when(authorizationService)
+                .allowTopicOperationAsync(topic, TopicOperation.LOOKUP, null, role, null, authData);
+
+        ByteBuf frame = TopicLookupBase.lookupTopicAsync(pulsar, topic, false, role, null, authData, null, 18,
+                null, Collections.emptyMap()).get(10, TimeUnit.SECONDS);
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) clientChannelHelper.getCommand(frame);
+        assertThat(response.getRequestId()).isEqualTo(18L);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        assertThat(response.getError()).isEqualTo(expectedError);
+        assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        verify(authorizationService).allowTopicOperationAsync(topic, TopicOperation.LOOKUP, null, role, null, authData);
+        verify(namespaceService, never()).getBrokerServiceUrlAsync(eq(topic), any());
+    }
+
+    @Test
+    public void testLookupTopicHelperRejectsDisabledScalableTopicBeforeAuthorization() throws Exception {
+        svcConfig.setScalableTopicsEnabled(false);
+        svcConfig.setAuthorizationEnabled(true);
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+
+        TopicName topic = TopicName.get("topic://tenant/namespace/scalable");
+        ByteBuf frame = TopicLookupBase.lookupTopicAsync(pulsar, topic, false, "client", null,
+                AuthenticationDataAnonymous.INSTANCE, null, 18, null, Collections.emptyMap())
+                .get(10, TimeUnit.SECONDS);
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) clientChannelHelper.getCommand(frame);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        assertThat(response.getError()).isEqualTo(ServerError.InvalidTopicName);
+        verifyNoInteractions(authorizationService);
     }
 
     @Test(timeOut = 30000)
