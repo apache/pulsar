@@ -4924,6 +4924,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 promise.completeExceptionally(new ManagedLedgerFencedException("Can't trim fenced ledger"));
                 return;
             }
+            if (currentState == State.FencedForDeletion && !isTruncate) {
+                // An ordinary retention trim that was queued before the ledger was fenced for
+                // deletion must not drop ledger references or launch detached BookKeeper deletes
+                // ahead of the delete's truncate, which awaits the physical deletes and reports
+                // failures. The delete truncate handles these ledgers.
+                log.debug("Skipping ordinary retention trim since the managed ledger is fenced for deletion");
+                trimmerMutex.unlock();
+                promise.complete(null);
+                return;
+            }
             // The slowest position below only covers the cursors in the container: a cursor that is still being
             // recovered (or created) isn't there yet, and its mark-delete position may be in any ledger
             if (!uninitializedCursors.isEmpty()) {
@@ -5107,18 +5117,21 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     /**
      * Deletes the BookKeeper copies of the ledgers a deletion-fenced trim selected, before their references
      * are dropped from the ledger metadata. A failure fails the returned future, leaving the ledgers listed
-     * so a later delete can retry the cleanup.
+     * so a later delete can retry the cleanup. Each ledger is deleted with a single BookKeeper attempt:
+     * the awaited whole-ledger delete must surface a failure promptly instead of waiting out retries
+     * behind the 30-second synchronous delete timeout. Ordinary retention trim keeps its asynchronous
+     * deletes with backoff.
      */
     private CompletableFuture<Void> deleteBookKeeperLedgersForDeleteTrim(
             List<LedgerInfo> ledgersToDelete, List<LedgerInfo> offloadedLedgersToDelete) {
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (LedgerInfo ls : ledgersToDelete) {
             if (!ls.getOffloadContext().isBookkeeperDeleted()) {
-                futures.add(asyncDeleteLedger(ls.getLedgerId(), DEFAULT_LEDGER_DELETE_RETRIES));
+                futures.add(asyncDeleteLedger(ls.getLedgerId(), 1));
             }
         }
         for (LedgerInfo ls : offloadedLedgersToDelete) {
-            futures.add(asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()));
+            futures.add(asyncDeleteLedger(ls.getLedgerId(), 1));
         }
         return FutureUtil.waitForAll(futures);
     }
@@ -5449,6 +5462,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void cleanupOffloadedLedgerData(long ledgerId, LedgerInfo info) {
+        if (!ownsLedgerData()) {
+            // A shadow managed ledger lists its source's ledgers and must never delete the source's
+            // offloaded data: the BookKeeper deletes already skip ledgers it does not own, and the
+            // offloaded cleanup must skip them too, whichever caller reaches this helper.
+            log.debug().attr("ledgerId", ledgerId)
+                    .log("Skipping offloaded cleanup for ledger not owned by this managed ledger");
+            return;
+        }
         if (info.getOffloadContext().hasUidMsb()) {
             UUID uuid = new UUID(info.getOffloadContext().getUidMsb(), info.getOffloadContext().getUidLsb());
             OffloadUtils.cleanupOffloaded(ledgerId, uuid, config,

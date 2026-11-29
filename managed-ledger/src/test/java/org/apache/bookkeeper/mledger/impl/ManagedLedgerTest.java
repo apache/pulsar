@@ -4617,6 +4617,173 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 .get(5, TimeUnit.SECONDS)).isFalse();
     }
 
+    @Test(timeOut = 60000)
+    public void testDeleteShadowDoesNotDeleteSourceOffloadedData() throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config = config.setRetentionTime(10, TimeUnit.MINUTES)
+                .setRetentionSizeInMB(10)
+                .setLedgerOffloader(offloader);
+        String sourceName = "testDeleteShadowDoesNotDeleteSourceOffloadedData-source";
+        ManagedLedger source = factory.open(sourceName, config);
+        for (int i = 0; i < 5; i++) {
+            source.addEntry(("entry-" + i).getBytes());
+        }
+        source.offloadPrefix(source.getLastConfirmedEntry());
+        List<Long> offloadedIds = new ArrayList<>(offloader.offloadedLedgers());
+        assertEquals(offloadedIds.size(), 2, "Expected the two closed ledgers to be offloaded");
+
+        // The shadow shares the source's namespace offloader and imports the source's ledger
+        // list, including the offload contexts, but it does not own that data.
+        ManagedLedgerConfig shadowConfig = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        shadowConfig.setShadowSourceName(sourceName);
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic");
+        shadowConfig.setProperties(properties);
+        shadowConfig.setLedgerOffloader(offloader);
+        String shadowName = "testDeleteShadowDoesNotDeleteSourceOffloadedData-shadow";
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl) factory.open(shadowName, shadowConfig);
+        assertTrue(shadow.getLedgersInfo().keySet().containsAll(offloadedIds),
+                "Shadow should import the source's offloaded ledgers");
+
+        DeleteLedgerCallback deletion = mock(DeleteLedgerCallback.class);
+        factory.asyncDelete(shadowName, deletion, null);
+        verify(deletion, timeout(5000)).deleteLedgerComplete(null);
+
+        // The offloaded cleanup is fire-and-forget: give a stray delete a chance to land
+        // before asserting the source copies survived.
+        Thread.sleep(2000);
+        assertThat(offloader.deletedOffloads()).isEmpty();
+        assertThat(offloader.offloadedLedgers()).containsExactlyInAnyOrderElementsOf(offloadedIds);
+        assertTrue(bkc.getLedgers().containsAll(offloadedIds),
+                "BookKeeper copies of the source ledgers must survive the shadow delete");
+        assertThat(metadataStore.exists("/managed-ledgers/" + sourceName)
+                .get(5, TimeUnit.SECONDS)).isTrue();
+        assertTrue(((ManagedLedgerImpl) source).getLedgersInfo().keySet().containsAll(offloadedIds),
+                "Source should still list its offloaded ledgers");
+    }
+
+    @Test(timeOut = 300000)
+    public void testQueuedRetentionTrimSkippedAfterFencingForDeletion() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        ManagedLedger ledger = factory.open(
+                "testQueuedRetentionTrimSkippedAfterFencingForDeletion", config);
+        ledger.openCursor("slow-cursor");
+        for (int i = 0; i < 5; i++) {
+            ledger.addEntry(("entry-" + i).getBytes());
+        }
+        ledger.close();
+
+        Map<String, CompletableFuture<Void>> recoveryGates = new ConcurrentHashMap<>();
+        recoveryGates.put("slow-cursor", new CompletableFuture<>());
+        // Fail the BookKeeper delete of the oldest ledger (a ledger the retention trim selects)
+        // while the remaining ledgers delete fine.
+        AtomicBoolean failDeletes = new AtomicBoolean(true);
+        BookKeeper spyBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory2 = createFactoryWithGatedCursorRecovery(recoveryGates, spyBookKeeper);
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory2.open(ledger.getName(),
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2)
+                        .setRetentionTime(0, TimeUnit.SECONDS).setLazyCursorRecovery(true));
+        long oldestLedgerId = new ArrayList<>(reopened.getLedgersInfo().keySet()).get(0);
+        doAnswer(invocation -> {
+            long ledgerId = (long) invocation.getArguments()[0];
+            AsyncCallback.DeleteCallback cb = (AsyncCallback.DeleteCallback) invocation.getArguments()[1];
+            Object ctx = invocation.getArguments()[2];
+            if (ledgerId == oldestLedgerId && failDeletes.get()) {
+                cb.deleteComplete(BKException.Code.BookieHandleNotAvailableException, ctx);
+            } else {
+                bkc.asyncDeleteLedger(ledgerId, cb, ctx);
+            }
+            return null;
+        }).when(spyBookKeeper).asyncDeleteLedger(any(long.class), any(AsyncCallback.DeleteCallback.class), any());
+
+        // Queue an ordinary retention trim while the cursor is still recovering: it defers
+        // until the recovery finishes, so it is still queued when the delete fences the ledger.
+        CompletableFuture<Void> ordinaryTrim = new CompletableFuture<>();
+        reopened.trimConsumedLedgersInBackground(ordinaryTrim);
+        // Let the trim queue (its deferred tick is 100 ms out) before fencing the ledger.
+        Thread.sleep(50);
+        AtomicReference<ManagedLedgerException> deleteError = new AtomicReference<>();
+        CountDownLatch deleteDone = new CountDownLatch(1);
+        factory2.asyncDelete(ledger.getName(), new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                deleteDone.countDown();
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException e, Object ctx) {
+                deleteError.set(e);
+                deleteDone.countDown();
+            }
+        }, null);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(reopened.getState())
+                        .isEqualTo(ManagedLedgerImpl.State.FencedForDeletion));
+        recoveryGates.get("slow-cursor").complete(null);
+
+        // The queued trim ran but must have skipped: it leaves the expired ledgers for the
+        // delete truncate instead of dropping their references ahead of it.
+        assertNull(ordinaryTrim.get(10, TimeUnit.SECONDS));
+        assertTrue(deleteDone.await(30, TimeUnit.SECONDS),
+                "Delete should report the failed BookKeeper delete");
+        assertNotNull(deleteError.get(),
+                "Delete should fail when a trimmed ledger cannot be removed from BookKeeper");
+        assertThat(reopened.getLedgersInfo().keySet()).contains(oldestLedgerId);
+        assertThat(bkc.getLedgers()).contains(oldestLedgerId);
+    }
+
+    @Test(timeOut = 120000)
+    public void testSyncDeleteSurfacesBookKeeperErrorWithoutTimeout() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        ManagedLedger ledger = factory.open(
+                "testSyncDeleteSurfacesBookKeeperErrorWithoutTimeout", config);
+        for (int i = 0; i < 5; i++) {
+            ledger.addEntry(("entry-" + i).getBytes());
+        }
+        ledger.close();
+
+        BookKeeper spyBookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory2 = createFactoryWithGatedCursorRecovery(
+                new ConcurrentHashMap<>(), spyBookKeeper);
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory2.open(ledger.getName(),
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
+        long oldestLedgerId = new ArrayList<>(reopened.getLedgersInfo().keySet()).get(0);
+        doAnswer(invocation -> {
+            long ledgerId = (long) invocation.getArguments()[0];
+            AsyncCallback.DeleteCallback cb = (AsyncCallback.DeleteCallback) invocation.getArguments()[1];
+            Object ctx = invocation.getArguments()[2];
+            if (ledgerId == oldestLedgerId) {
+                cb.deleteComplete(BKException.Code.BookieHandleNotAvailableException, ctx);
+            } else {
+                bkc.asyncDeleteLedger(ledgerId, cb, ctx);
+            }
+            return null;
+        }).when(spyBookKeeper).asyncDeleteLedger(any(long.class), any(AsyncCallback.DeleteCallback.class), any());
+
+        // The synchronous delete must surface the BookKeeper error, not the 30-second timeout:
+        // the awaited whole-ledger delete takes a single BookKeeper attempt per ledger.
+        long startNanos = System.nanoTime();
+        ManagedLedgerException thrown = null;
+        try {
+            reopened.delete();
+        } catch (ManagedLedgerException e) {
+            thrown = e;
+        }
+        long elapsedSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - startNanos);
+        assertNotNull(thrown, "Sync delete should report the BookKeeper failure");
+        assertThat(thrown.getMessage()).doesNotContain("Timeout");
+        assertThat(elapsedSeconds).isLessThan(30);
+        // The failed ledger stays listed, so the caller can retry the delete.
+        assertThat(reopened.getLedgersInfo().keySet()).contains(oldestLedgerId);
+        assertThat(bkc.getLedgers()).contains(oldestLedgerId);
+    }
+
     @Test
     public void testFailedLazyCursorRecoveryBlocksTrimmingUntilRecovered() throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
