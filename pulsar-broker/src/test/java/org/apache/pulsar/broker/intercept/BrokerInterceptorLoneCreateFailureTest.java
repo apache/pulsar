@@ -31,6 +31,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -42,9 +43,6 @@ public class BrokerInterceptorLoneCreateFailureTest extends ProducerConsumerBase
         conf.setSystemTopicEnabled(false);
         conf.setTopicLevelPoliciesEnabled(false);
         enableBrokerInterceptor = true;
-        BrokerInterceptorPartialFailureTest.SelectiveFailingInterceptor.FAIL_CREATE.set(true);
-        BrokerInterceptorPartialFailureTest.SelectiveFailingInterceptor.FAIL_CLOSE.set(false);
-        BrokerInterceptorPartialFailureTest.SelectiveFailingInterceptor.resetCloseInvocations();
         super.internalSetup();
         super.producerBaseSetup();
     }
@@ -58,7 +56,13 @@ public class BrokerInterceptorLoneCreateFailureTest extends ProducerConsumerBase
     @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
+        BrokerInterceptorPartialFailureTest.SelectiveFailingInterceptor.resetStaticState();
         super.internalCleanup();
+    }
+
+    @BeforeMethod(alwaysRun = true)
+    public void configureCreateFailure() {
+        BrokerInterceptorPartialFailureTest.SelectiveFailingInterceptor.prepareCreateFailure();
     }
 
     @Test

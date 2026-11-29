@@ -85,7 +85,12 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
     @BeforeMethod(alwaysRun = true)
     public void resetInterceptorCounters() {
         counterBrokerInterceptor.reset();
-        SelectiveFailingInterceptor.resetCloseInvocations();
+        SelectiveFailingInterceptor.resetStaticState();
+    }
+
+    @AfterClass(alwaysRun = true)
+    public void resetSelectiveFailingInterceptorStaticState() {
+        SelectiveFailingInterceptor.resetStaticState();
     }
 
     @Test(groups = CREATE_FAILURE)
@@ -173,6 +178,19 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         static void resetCloseInvocations() {
             PRODUCER_CLOSE_INVOCATIONS.set(0);
             CONSUMER_CLOSE_INVOCATIONS.set(0);
+        }
+
+        /** Clears shared static state so other test classes in the same JVM are not affected. */
+        static void resetStaticState() {
+            FAIL_CREATE.set(false);
+            FAIL_CLOSE.set(false);
+            resetCloseInvocations();
+        }
+
+        static void prepareCreateFailure() {
+            FAIL_CREATE.set(true);
+            FAIL_CLOSE.set(false);
+            resetCloseInvocations();
         }
 
         @Override
