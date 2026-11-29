@@ -79,6 +79,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.jspecify.annotations.Nullable;
 
 public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     private static final Logger LOG = Logger.get(MultiTopicsConsumerImpl.class);
@@ -983,14 +984,16 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
             String topic = ((TopicMessageId) topicMessage.getMessageId()).getOwnerTopic();
             SeekTarget<T> target = topic == null ? null : targets.get(topic);
-            // Remove the selected child's messages even after replacement. Seeking the current child also
-            // invalidates any messages still queued from an earlier subscription to the same topic.
-            if (target != null && (target.consumer() == topicMessage.receivedByconsumer
-                    || target.consumer() == consumers.get(topic))) {
-                discarded.add(message);
-                return true;
+            if (target == null) {
+                return false;
             }
-            return false;
+            // Keep messages only from the current replacement. Earlier subscriptions may also have left messages.
+            ConsumerImpl<T> current = consumers.get(topic);
+            if (current != null && current != target.consumer() && current == topicMessage.receivedByconsumer) {
+                return false;
+            }
+            discarded.add(message);
+            return true;
         });
         discarded.forEach(this::discardIncomingMessage);
         // Dropping the messages may make room for the paused consumers. One that seeks stops again, until the seek

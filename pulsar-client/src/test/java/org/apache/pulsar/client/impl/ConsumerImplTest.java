@@ -1123,6 +1123,50 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testSeekRetriesWhenConnectionDetachesDuringCommandEncoding() {
+        PulsarClientImpl client = consumer.getClient();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ClientCnx detachedConnection = mock(ClientCnx.class);
+        consumer.setClientCnx(detachedConnection);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotConnectedException());
+        }).when(detachedConnection).sendRequestWithId(any(ByteBuf.class), anyLong());
+
+        AtomicReference<ByteBuf> unsentCommand = new AtomicReference<>();
+        CompletableFuture<Void> seek;
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, invocation -> {
+            Object result = invocation.callRealMethod();
+            if ("newSeek".equals(invocation.getMethod().getName())) {
+                unsentCommand.set((ByteBuf) result);
+                consumer.connectionClosed(detachedConnection, Optional.of(0L), Optional.empty());
+            }
+            return result;
+        })) {
+            seek = consumer.seekAsync(1L);
+        }
+
+        verify(detachedConnection, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        assertThat(unsentCommand.get().refCnt()).isZero();
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+
+        ClientCnx reconnected = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(reconnected);
+        consumer.setState(HandlerState.State.Ready);
+        retry.getValue().run();
+
+        assertThat(seek).isCompleted();
+        verify(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+    }
+
+    @Test
     public void testSeekFailsWhenRetrySchedulingIsRejected() {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);

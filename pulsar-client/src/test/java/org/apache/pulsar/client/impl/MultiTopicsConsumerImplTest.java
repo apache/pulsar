@@ -785,13 +785,26 @@ public class MultiTopicsConsumerImplTest {
         assertThat(receives).hasSize(2);
     }
 
-    @Test(timeOut = 10000)
-    public void testSeekPreservesMessagesFromConsumerReplacedDuringSelection() throws Exception {
+    @DataProvider
+    public static Object[][] ackTimeoutBackoffEnabled() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 10000, dataProvider = "ackTimeoutBackoffEnabled")
+    public void testSeekPreservesMessagesFromConsumerReplacedDuringSelection(boolean ackTimeoutBackoff)
+            throws Exception {
         String topic = "persistent://public/default/topic-partition-0";
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscription");
         conf.setAckTimeoutMillis(60_000);
+        if (ackTimeoutBackoff) {
+            conf.setAckTimeoutRedeliveryBackoff(MultiplierRedeliveryBackoff.builder().build());
+        }
         MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer(conf);
+        // The shared queue can still hold messages from an earlier subscription.
+        ConsumerImpl<byte[]> previous = addPartitionConsumer(parent, topic, null, 10);
+        parent.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, 0, 0, 0), previous));
         ConsumerImpl<byte[]> original = addPartitionConsumer(parent, topic, null, 10);
         TopicMessageIdImpl unacked = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 0, 0));
         MessageImpl<byte[]> queued = newMessage(topic, 1, 1, 0);
@@ -816,6 +829,33 @@ public class MultiTopicsConsumerImplTest {
         } finally {
             parent.getUnAckedMessageTracker().close();
         }
+    }
+
+    @Test(timeOut = 10000)
+    public void testSeekDiscardsEarlierMessagesWhenSelectedTopicIsRemoved() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        ConsumerImpl<byte[]> original = addPartitionConsumer(parent, topic, null, 10);
+        parent.allTopicPartitionsNumber.incrementAndGet();
+        when(original.unsubscribeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        parent.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, 0, 1, 0), original));
+        parent.unsubscribeAsync(topic).join();
+        assertThat(parent.getTotalIncomingMessages()).isEqualTo(1);
+
+        ConsumerImpl<byte[]> selected = addPartitionConsumer(parent, topic, null, 10);
+        parent.allTopicPartitionsNumber.incrementAndGet();
+        when(selected.unsubscribeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        CompletableFuture<Void> seek = parent.seekAsync(selectedTopic -> {
+            parent.unsubscribeAsync(selectedTopic).join();
+            return MessageId.earliest;
+        });
+
+        assertThat(expectThrows(CompletionException.class, seek::join).getCause())
+                .isExactlyInstanceOf(PulsarClientException.class)
+                .hasMessage("Consumer for topic " + topic + " was removed or replaced before seek");
+        verify(selected, never()).seekAsyncAtPosition(any());
+        assertThat(parent.receive(0, TimeUnit.MILLISECONDS)).isNull();
     }
 
     @Test(timeOut = 10000)

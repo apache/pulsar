@@ -3053,10 +3053,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                              LongFunction<ByteBuf> encodeCommand, Backoff backoff, long remainingTime) {
         ClientCnx cnx = cnx();
         State state = getState();
-        if (state == State.Closing || state == State.Closed) {
-            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
-            return;
-        }
         // Disconnect clears the connection before changing the state to Connecting.
         if (cnx != null && state == State.Ready && cnx == cnx()) {
             // The retry task holds only the seek position. Allocate the buffer at the point of sending it.
@@ -3069,48 +3065,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 failSeek(t);
                 return;
             }
-            MessageIdAdv originSeekMessageId = seekMessageId;
-            seekMessageId = seekId;
-            log.info().attr("seekBy", seekBy)
-                    .log("Seeking subscription to");
-
-            final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
-            hasSoughtByTimestamp = byTimestamp;
-            cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
-                log.info().attr("seekBy", seekBy)
-                        .log("Successfully reset subscription to");
-                acknowledgmentsGroupingTracker.flushAndClean();
-
-                lastDequeuedMessageId = MessageId.earliest;
-
-                seekCount.incrementAndGet();
-                clearIncomingMessages();
-                CompletableFuture<Void> future = null;
-                synchronized (this) {
-                    if (!hasParentConsumer && cnx() == null) {
-                        // It's during reconnection, complete the seek future after connection is established
-                        seekStatus.set(SeekStatus.COMPLETED);
-                    } else {
-                        future = seekFuture;
-                        startMessageId = seekMessageId;
-                        seekStatus.set(SeekStatus.NOT_STARTED);
-                    }
-                }
-                if (future != null) {
-                    future.complete(null);
-                }
-            }).exceptionally(e -> {
-                seekMessageId = originSeekMessageId;
-                hasSoughtByTimestamp = originalHasSoughtByTimestamp;
-                log.error().exceptionMessage(e.getCause())
-                        .log("Failed to reset subscription");
-
-                failSeek(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to seek the subscription %s of the topic %s to %s",
-                                        subscription, topicName.toString(), seekBy)));
-                return null;
-            });
+            // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
+            state = getState();
+            if (state == State.Ready && cnx == cnx()) {
+                sendSeek(cnx, requestId, seek, seekId, byTimestamp, seekBy);
+                return;
+            }
+            seek.release();
+        }
+        if (state == State.Closing || state == State.Closed) {
+            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
             return;
         }
 
@@ -3133,6 +3097,52 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     String.format("Seek retry for subscription %s of topic %s was rejected",
                             subscription, topicName.toString()), e));
         }
+    }
+
+    private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
+                          boolean byTimestamp, String seekBy) {
+        MessageIdAdv originSeekMessageId = seekMessageId;
+        seekMessageId = seekId;
+        log.info().attr("seekBy", seekBy)
+                .log("Seeking subscription to");
+
+        final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
+        hasSoughtByTimestamp = byTimestamp;
+        cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
+            log.info().attr("seekBy", seekBy)
+                    .log("Successfully reset subscription to");
+            acknowledgmentsGroupingTracker.flushAndClean();
+
+            lastDequeuedMessageId = MessageId.earliest;
+
+            seekCount.incrementAndGet();
+            clearIncomingMessages();
+            CompletableFuture<Void> future = null;
+            synchronized (this) {
+                if (!hasParentConsumer && cnx() == null) {
+                    // It's during reconnection, complete the seek future after connection is established
+                    seekStatus.set(SeekStatus.COMPLETED);
+                } else {
+                    future = seekFuture;
+                    startMessageId = seekMessageId;
+                    seekStatus.set(SeekStatus.NOT_STARTED);
+                }
+            }
+            if (future != null) {
+                future.complete(null);
+            }
+        }).exceptionally(e -> {
+            seekMessageId = originSeekMessageId;
+            hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            log.error().exceptionMessage(e.getCause())
+                    .log("Failed to reset subscription");
+
+            failSeek(
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to seek the subscription %s of the topic %s to %s",
+                                    subscription, topicName.toString(), seekBy)));
+            return null;
+        });
     }
 
     private void failSeek(Throwable throwable) {
