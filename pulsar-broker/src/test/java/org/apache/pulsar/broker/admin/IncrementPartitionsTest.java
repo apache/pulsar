@@ -54,8 +54,10 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper.Op;
+import org.apache.zookeeper.ZooDefs;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -192,9 +194,70 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
         return initialMetadata;
     }
 
+    @DataProvider
+    public Object[][] recreatedPartitionCounts() {
+        return new Object[][]{{8, 422}, {1, 409}};
+    }
+
+    @Test(dataProvider = "recreatedPartitionCounts")
+    public void testSamePartitionCountRepairDoesNotOverwriteRecreatedMetadata(int recreatedCount, int statusCode)
+            throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/recreated-topic"));
+        String metadataPath = "/admin/partitioned-topics/" + topic.getPersistenceNamingEncoding();
+        var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        resources.createPartitionedTopicAsync(topic, new PartitionedTopicMetadata(2, Map.of("key", "original")))
+                .get(10, TimeUnit.SECONDS);
+        Map<String, String> recreatedProperties = Map.of("key", "recreated");
+        byte[] recreatedMetadata = ObjectMapperFactory.getMapper().writer()
+                .writeValueAsBytes(new PartitionedTopicMetadata(recreatedCount, recreatedProperties));
+        BrokerService brokerService = pulsar.getBrokerService();
+        CompletableFuture<Void> resumeRead = new CompletableFuture<>();
+        var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
+        try {
+            var repair = admin.topics().updatePartitionedTopicAsync(topic.toString(), 2, true, true);
+            assertThat(initialMetadata.get(10, TimeUnit.SECONDS).partitions).isEqualTo(2);
+
+            CompletableFuture<Void> recreated = new CompletableFuture<>();
+            // Replace the znode after the repair's first read. A versioned write against the original
+            // znode would still match version zero on the replacement.
+            mockZooKeeperGlobal.failConditional(null, (op, path) -> {
+                if ((op != Op.SYNC && op != Op.SET) || !metadataPath.equals(path)) {
+                    return false;
+                }
+                try {
+                    mockZooKeeperGlobal.delete(path, 0);
+                    mockZooKeeperGlobal.create(path, recreatedMetadata, ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                            CreateMode.PERSISTENT);
+                    recreated.complete(null);
+                } catch (KeeperException | InterruptedException e) {
+                    recreated.completeExceptionally(e);
+                }
+                return true;
+            });
+            resumeRead.complete(null);
+            recreated.get(10, TimeUnit.SECONDS);
+            repair.handle((ignored, error) -> null).get(10, TimeUnit.SECONDS);
+
+            var metadata = resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
+                    .orElseThrow();
+            assertThat(metadata.partitions).isEqualTo(recreatedCount);
+            assertThat(metadata.properties).isEqualTo(recreatedProperties);
+            assertThat(mockZooKeeperGlobal.exists(metadataPath, false).getVersion()).isZero();
+            assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topic.getPartition(1))
+                    .get(10, TimeUnit.SECONDS)).isFalse();
+            var failure = expectThrows(ExecutionException.class, () -> repair.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOfSatisfying(PulsarAdminException.class,
+                    error -> assertEquals(error.getStatusCode(), statusCode));
+        } finally {
+            resumeRead.complete(null);
+            doCallRealMethod().when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
+        }
+    }
+
     @Test
     public void testSamePartitionCountRepairsMissingPartition() throws Exception {
         TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/repair-partition"));
+        String metadataPath = "/admin/partitioned-topics/" + topic.getPersistenceNamingEncoding();
         Map<String, String> properties = Map.of("key", "value");
         var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
         resources.createPartitionedTopicAsync(topic, new PartitionedTopicMetadata(2, properties))
@@ -205,6 +268,7 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
         admin.topics().createSubscription(firstPartition, "subscription", MessageId.earliest);
         var topicResources = pulsar.getPulsarResources().getTopicResources();
         assertThat(topicResources.persistentTopicExists(missingPartition).get(10, TimeUnit.SECONDS)).isFalse();
+        int metadataVersion = mockZooKeeperGlobal.exists(metadataPath, false).getVersion();
 
         admin.topics().updatePartitionedTopic(topic.toString(), 2);
 
@@ -214,6 +278,7 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
                 .orElseThrow();
         assertThat(metadata.partitions).isEqualTo(2);
         assertThat(metadata.properties).isEqualTo(properties);
+        assertThat(mockZooKeeperGlobal.exists(metadataPath, false).getVersion()).isEqualTo(metadataVersion);
     }
 
     @Test

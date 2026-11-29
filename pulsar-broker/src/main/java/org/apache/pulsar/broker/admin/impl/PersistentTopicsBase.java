@@ -482,14 +482,28 @@ public class PersistentTopicsBase extends AdminResource {
                     checkFuture = CompletableFuture.completedFuture(null);
                 }
                 return checkFuture.thenCompose(ignored -> {
-                    CompletableFuture<Void> updateMetadataFuture = namespaceResources().getPartitionedTopicResources()
-                            .updatePartitionedTopicAsync(topicName, metadata -> {
-                                // Revalidate on every CAS attempt, including a same-count repair.
-                                validatePartitionedTopicUpdate(metadata, expectPartitions);
-                                metadata.partitions = expectPartitions;
-                                return metadata;
-                            });
-                    return updateMetadataFuture
+                    CompletableFuture<Void> metadataFuture;
+                    if (expectPartitions == currentMetadataPartitions) {
+                        // Repair uses a fresh read and leaves the parent metadata untouched.
+                        metadataFuture = pulsarService.getBrokerService()
+                                .fetchPartitionedTopicMetadataAsync(topicName, true)
+                                .thenAccept(metadata -> {
+                                    validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                    if (metadata.partitions != expectPartitions) {
+                                        throw new RestException(Status.CONFLICT, String.format(
+                                                "Topic %s changed from %s to %s partitions while preparing to repair.",
+                                                topicName, expectPartitions, metadata.partitions));
+                                    }
+                                });
+                    } else {
+                        metadataFuture = namespaceResources().getPartitionedTopicResources()
+                                .updatePartitionedTopicAsync(topicName, metadata -> {
+                                    validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                    metadata.partitions = expectPartitions;
+                                    return metadata;
+                                });
+                    }
+                    return metadataFuture
                             .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
                             .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
                                     IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
