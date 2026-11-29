@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Cleanup;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -64,15 +65,22 @@ public class NettyDirectMemoryGaugesTest {
                 .isGreaterThanOrEqualTo(-1);
     }
 
-    @Test
-    public void testANameThatOtherCodeRegisteredStaysWithThatCode() {
+    @DataProvider
+    public Object[][] gaugeNames() {
+        return new Object[][]{{USED}, {MAX}};
+    }
+
+    @Test(dataProvider = "gaugeNames")
+    public void testANameThatOtherCodeRegisteredStaysWithThatCode(String takenName) {
         PrometheusRegistry registry = new PrometheusRegistry();
-        registerOtherGauge(registry, MAX);
+        registerOtherGauge(registry, takenName);
         new NettyDirectMemoryGauges(registry).registerOnce();
         assertThat(scrapeGauges(registry))
-                .as("Netty direct memory gauges in a scrape of the registry where other code has %s", MAX)
+                .as("Netty direct memory gauges in a scrape of the registry where other code has %s", takenName)
                 .containsExactlyInAnyOrder(USED, MAX);
-        assertThat(gaugeValue(registry, MAX)).as("value of %s, which other code registered", MAX).isEqualTo(42);
+        assertThat(gaugeValue(registry, takenName))
+                .as("value of %s, which other code registered", takenName)
+                .isEqualTo(42);
     }
 
     @Test
