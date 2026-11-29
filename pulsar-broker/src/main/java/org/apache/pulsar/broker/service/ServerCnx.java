@@ -484,13 +484,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // Connection is gone, close the producers immediately
         producers.forEach((producerId, producerFuture) -> {
             // prevent race conditions in completing producers
-            if (!producerFuture.isDone()
-                    && producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
+            if (!producerFuture.isDone()) {
+                // Remove before completing: producerFuture.whenComplete drops producersUnderCreation on the same thread.
                 Producer pending = producersUnderCreation.remove(producerId);
-                if (pending != null) {
-                    pending.closeNow(true);
+                if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
+                    if (pending != null) {
+                        pending.closeNow(true);
+                    }
+                    return;
                 }
-                return;
+                if (pending != null) {
+                    producersUnderCreation.put(producerId, pending);
+                }
             }
             if (producerFuture.isDone() && !producerFuture.isCompletedExceptionally()) {
                 producerFuture.getNow(null).closeNow(true);

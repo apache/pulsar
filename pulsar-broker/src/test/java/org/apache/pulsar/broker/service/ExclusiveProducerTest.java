@@ -250,6 +250,45 @@ public class ExclusiveProducerTest extends SharedPulsarBaseTest {
     }
 
     @Test(dataProvider = "topics")
+    public void testDroppedWaitForExclusiveConnectionDoesNotBlockSharedProducer(String type, boolean partitioned)
+            throws Exception {
+        String topic = newTopic(type, partitioned);
+
+        @Cleanup
+        Producer<String> shared = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.Shared)
+                .create();
+
+        @Cleanup
+        PulsarClient waiterClient = PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .build();
+
+        CompletableFuture<Producer<String>> queuedFuture = waiterClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.WaitForExclusive)
+                .createAsync();
+
+        waitForQueuedProducers(topic, 1);
+        assertFalse(queuedFuture.isDone());
+
+        waiterClient.close();
+
+        String queueTopic = admin.topics().getPartitionedTopicMetadata(topic).partitions > 0
+                ? TopicName.get(topic).getPartition(0).toString() : topic;
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(
+                ((AbstractTopic) getTopicReference(queueTopic).orElseThrow()).getWaitingProducersCount(), 0));
+
+        @Cleanup
+        Producer<String> anotherShared = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.Shared)
+                .create();
+        anotherShared.send("after-waiter-disconnect");
+    }
+
+    @Test(dataProvider = "topics")
     public void testSharedProducerCloseWithWaitForExclusiveProducer(String type, boolean partitioned) throws Exception {
         String topic = newTopic(type, partitioned);
         Producer<String> p1 = pulsarClient.newProducer(Schema.STRING)
