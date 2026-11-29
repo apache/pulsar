@@ -112,6 +112,7 @@ import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
+import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.mockito.Answers;
 import org.testng.annotations.AfterClass;
@@ -172,6 +173,8 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             CompletableFuture.failedFuture(new RuntimeException("failed"));
     private final AtomicReference<CompletableFuture<Void>> brokerHealthCheck =
             new AtomicReference<>(FAILED_HEALTH_CHECK);
+    // What the registry says about its registration, or null for what it really is
+    private final AtomicReference<Boolean> brokerRegistered = new AtomicReference<>();
 
     @DataProvider(name = "serviceUnitStateTableViewClassName")
     public static Object[][] serviceUnitStateTableViewClassName() {
@@ -214,11 +217,16 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         brokerLookups.clear();
         selectedBroker.set(null);
         brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        brokerRegistered.set(null);
         registry = spy(new BrokerRegistryImpl(pulsar1));
         doAnswer(invocation -> {
             var lookup = brokerLookups.get(invocation.getArgument(0, String.class));
             return lookup != null ? lookup : invocation.callRealMethod();
         }).when(registry).lookupAsync(any());
+        doAnswer(invocation -> {
+            var registered = brokerRegistered.get();
+            return registered != null ? registered : invocation.callRealMethod();
+        }).when(registry).isRegistered();
         registry.start();
         pulsarAdmin = spy(pulsar.getAdminClient());
         doAnswer(invocation -> failBrokerHealthChecks.get() ? brokers : invocation.callRealMethod())
@@ -1726,6 +1734,100 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             assertFalse(channel1.isOwner(bundle));
         } finally {
             enableChannels();
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithOwnerLookupInFlight() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+
+        var tableView = getTableView(channel1);
+        // What the view of broker1 holds once a transfer to broker2 has reached it. Stubbed before the channel gets
+        // it: other threads call the channel's view.
+        var viewAfterTransfer = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)).when(viewAfterTransfer).get(bundle);
+        // From now on an owner lookup on broker1 waits for the registration of broker1
+        var registration = new CompletableFuture<Object>();
+        brokerLookups.put(brokerId1, registration);
+        try {
+            var lookupBeforeTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(lookupBeforeTransfer)
+                    .as("the owner lookup on broker1, which waits for the registration of broker1").isNotDone();
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with an owner lookup in flight").isTrue();
+
+            // The transfer has reached the view of broker1, and the channel has not handled it yet, so the owner
+            // lookup from before the transfer is still there
+            setTableView(channel1, viewAfterTransfer);
+            var lookupAfterTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, which names broker2").isFalse();
+
+            registration.complete(Optional.of(brokerId1));
+            Assertions.assertThat(lookupAfterTransfer.get(5, TimeUnit.SECONDS))
+                    .as("the answer of the owner lookup after the transfer, which joined the one from before it")
+                    .contains(brokerId1);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, after the owner lookup answered broker1")
+                    .isFalse();
+        } finally {
+            // Also settles the lookups that still wait for it when an assertion above failed
+            registration.complete(Optional.of(brokerId1));
+            brokerLookups.remove(brokerId1);
+            setTableView(channel1, tableView);
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewByState() throws Exception {
+        var tableView = getTableView(channel1);
+        var viewData = new AtomicReference<ServiceUnitStateData>();
+        // Stubbed before the channel gets it: other threads call the channel's view
+        var view = spy(tableView);
+        doAnswer(invocation -> viewData.get()).when(view).get(bundle);
+        try {
+            setTableView(channel1, view);
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view holds as Owned by broker1").isTrue();
+
+            for (var notOwned : List.of(
+                    new ServiceUnitStateData(Owned, brokerId2, brokerId1, 1),
+                    new ServiceUnitStateData(Assigning, brokerId1, 1),
+                    new ServiceUnitStateData(Releasing, brokerId1, brokerId2, 1),
+                    new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new ServiceUnitStateData(Free, null, brokerId1, 1),
+                    new ServiceUnitStateData(Deleted, null, brokerId1, 1))) {
+                viewData.set(notOwned);
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns a bundle that its view holds as %s", notOwned).isFalse();
+            }
+            viewData.set(null);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view does not hold").isFalse();
+
+            // Owned by broker1 in its view, but not certain
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            ((ServiceUnitStateChannelImpl) channel1).disable();
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while its channel is disabled").isFalse();
+            } finally {
+                ((ServiceUnitStateChannelImpl) channel1).enable();
+            }
+            brokerRegistered.set(false);
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while broker1 is not registered").isFalse();
+            } finally {
+                brokerRegistered.set(null);
+            }
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with the channel enabled and broker1 registered")
+                    .isTrue();
+        } finally {
+            setTableView(channel1, tableView);
         }
     }
 

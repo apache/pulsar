@@ -1868,18 +1868,19 @@ public class BrokerService implements Closeable {
         CompletableFuture<Boolean> ownsBundle;
         if (heartbeatBroker != null && heartbeatBroker.equals(pulsar.getBrokerId())) {
             ownsBundle = CompletableFuture.completedFuture(true);
+        } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
+            // The owner lookup that checkTopicOwnership does on the extensible load manager shares a lookup that is in
+            // flight and waits for an ownership change in progress, so it can answer with the owner from before a
+            // transfer. Read the bundle's state as this broker has received it instead.
+            ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
         } else {
             // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
             // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
             // over. Checking once more is then the plain bundle check. The reservation keeps the topic from being
-            // loaded, and so from being fenced again, in between. The extensible load manager has no such marker.
-            // On the extensible load manager, an owner lookup that reads the bundle as Owned and then, on its second
-            // read, as Releasing waits for the bundle's next state. The release publishes that state only after its
-            // close, which waits for this reservation, so the lookup gives up after
-            // loadBalancerInFlightServiceUnitStateWaitingTimeInMillis and the delete fails.
-            boolean checkAgainIfNotOwned = !ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar);
+            // loaded, and so from being fenced again, in between.
             ownsBundle = namespaceService.checkTopicOwnership(topicName)
-                    .thenCompose(owned -> owned || !checkAgainIfNotOwned ? CompletableFuture.completedFuture(owned)
+                    .thenCompose(owned -> owned ? CompletableFuture.completedFuture(true)
                             : namespaceService.checkTopicOwnership(topicName));
         }
         return ownsBundle.thenCompose(owned -> {
