@@ -65,6 +65,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -89,6 +91,7 @@ import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -794,6 +797,55 @@ public class PulsarClientImplTest {
         ex = segFuture.handle((v, t) -> t).join();
         assertTrue(ex instanceof PulsarClientException.InvalidTopicNameException);
         assertTrue(ex.getMessage().contains("V5 client SDK"));
+    }
+
+    // Regression: a rejected retry schedule in getPartitionedTopicMetadata used to escape and leave the future pending.
+    @Test(timeOut = 30_000)
+    public void testGetPartitionedTopicMetadataFailsOnRejectedRetry() throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        conf.setLookupTimeoutMs(5_000);
+        initializeEventLoopGroup(conf);
+
+        // Lookup always fails with a retriable error so the retry path is exercised.
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(FutureUtil.failedFuture(
+                        new PulsarClientException.LookupException("retriable lookup failure")));
+
+        // Scheduler rejects the retry as it would during client shutdown.
+        ScheduledExecutorProvider scheduledProvider = mock(ScheduledExecutorProvider.class);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(scheduledProvider.getExecutor()).thenReturn(scheduler);
+        when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+                .thenThrow(new RejectedExecutionException("scheduler is shut down"));
+
+        @Cleanup("shutdownNow")
+        ExecutorProvider executorProvider = new ExecutorProvider(1, "test-executor");
+
+        ConnectionPool pool = mock(ConnectionPool.class);
+
+        @Cleanup
+        PulsarClientImpl client = PulsarClientImpl.builder()
+                .conf(conf)
+                .eventLoopGroup(eventLoopGroup)
+                .connectionPool(pool)
+                .internalExecutorProvider(executorProvider)
+                .externalExecutorProvider(executorProvider)
+                .scheduledExecutorProvider(scheduledProvider)
+                .build();
+        client.setLookup(lookup);
+
+        CompletableFuture<PartitionedTopicMetadata> metadata =
+                client.getPartitionedTopicMetadata("persistent://public/default/rejected-retry", true, true);
+
+        Throwable ex = metadata.handle((v, t) -> t).join();
+        assertTrue(ex instanceof PulsarClientException.AlreadyClosedException,
+                "Expected AlreadyClosedException but got: " + ex);
+        assertTrue(ex.getMessage().contains("rejected"),
+                "Expected 'rejected' in message but got: " + ex.getMessage());
+        assertTrue(ex.getCause() instanceof RejectedExecutionException,
+                "Expected RejectedExecutionException cause but got: " + ex.getCause());
     }
 
     private static class CloseCountingServiceUrlProvider implements ServiceUrlProvider {
