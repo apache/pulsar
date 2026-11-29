@@ -650,8 +650,28 @@ public class BrokerServiceTopicDeletionTest {
         holdManagedLedgerClose(topicName, holdNextClose, closeHeld, releaseClose);
         CompletableFuture<Void> ownershipChecked = new CompletableFuture<>();
         CompletableFuture<Void> releaseOwnershipCheck = new CompletableFuture<>();
+        // BrokerService.unloadServiceUnit is the step of a bundle unload that closes the bundle's topics. The unload
+        // releases the bundle only after that step, so that step is what has to wait for the delete.
+        CompletableFuture<CompletableFuture<Integer>> topicsUnloadStarted = new CompletableFuture<>();
+        AtomicReference<NamespaceBundle> unloadToCapture = new AtomicReference<>();
         // Resources close in reverse order, so a failing test lets the held check through before the broker stops.
-        try (InitializingTopicFixture fixture = new InitializingTopicFixture(releaseClose);
+        try (InitializingTopicFixture fixture = new InitializingTopicFixture(releaseClose) {
+                 @Override
+                 protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+                     BrokerService spied = super.customizeNewBrokerService(brokerService);
+                     // Stubbed before the broker starts: other threads call the broker service once it runs.
+                     doAnswer(invocation -> {
+                         CompletableFuture<Integer> topicsUnload =
+                                 (CompletableFuture<Integer>) invocation.callRealMethod();
+                         Object unloadedBundle = invocation.getArgument(0);
+                         if (unloadedBundle.equals(unloadToCapture.get())) {
+                             topicsUnloadStarted.complete(topicsUnload);
+                         }
+                         return topicsUnload;
+                     }).when(spied).unloadServiceUnit(any(), anyBoolean(), anyBoolean(), anyLong(), any(), any());
+                     return spied;
+                 }
+             };
              AutoCloseable letOwnershipCheckThrough = () -> releaseOwnershipCheck.complete(null)) {
             fixture.configure(conf -> {
                 BrokerTestInterceptor.INSTANCE.configure(conf);
@@ -693,15 +713,7 @@ public class BrokerServiceTopicDeletionTest {
                             + " makes a bundle unload that starts meanwhile wait for the delete")
                     .isNotNull()
                     .isNotDone();
-            // BrokerService.unloadServiceUnit is the step of a bundle unload that closes the bundle's topics. The
-            // unload releases the bundle only after that step, so that step is what has to wait for the delete.
-            BrokerService brokerService = service.getBrokerService();
-            CompletableFuture<CompletableFuture<Integer>> topicsUnloadStarted = new CompletableFuture<>();
-            doAnswer(invocation -> {
-                CompletableFuture<Integer> topicsUnload = (CompletableFuture<Integer>) invocation.callRealMethod();
-                topicsUnloadStarted.complete(topicsUnload);
-                return topicsUnload;
-            }).when(brokerService).unloadServiceUnit(eq(bundle), anyBoolean(), anyBoolean(), anyLong(), any(), any());
+            unloadToCapture.set(bundle);
             CompletableFuture<Void> unload = namespaceService.unloadNamespaceBundle(bundle);
             assertThat(topicsUnloadStarted.get(10, TimeUnit.SECONDS))
                     .as("the bundle unload's close of the bundle's topics, which waits for the delete")
