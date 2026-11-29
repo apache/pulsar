@@ -193,14 +193,24 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public T take() throws InterruptedException {
-        headLock.lockInterruptibly();
+        try {
+            headLock.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
 
         try {
             while (SIZE_UPDATER.get(this) == 0) {
                 if (terminated) {
                     throw new InterruptedException("Queue is terminated");
                 }
-                isNotEmpty.await();
+                try {
+                    isNotEmpty.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
             }
 
             T item = data[headIndex.value];

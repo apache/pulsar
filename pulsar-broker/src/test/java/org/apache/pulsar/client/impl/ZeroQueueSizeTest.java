@@ -1279,4 +1279,52 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
                 .as("queue termination (consumer close) must not set the interrupt flag")
                 .isFalse();
     }
+
+    @Test(timeOut = 30000)
+    public void testInterruptPreservedAcrossConcurrentClose() throws Exception {
+        final String topicName = newTopicName();
+
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName("test-sub")
+                .receiverQueueSize(0)
+                .subscribe();
+
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        Thread first = new Thread(() -> {
+            try {
+                firstEntered.countDown();
+                consumer.receive();
+            } catch (PulsarClientException ignored) {
+            }
+        }, "first-receiver");
+        first.start();
+        firstEntered.await();
+        Awaitility.await().until(() -> first.getState() == Thread.State.WAITING);
+
+        AtomicReference<PulsarClientException> caught = new AtomicReference<>();
+        AtomicBoolean flagAfter = new AtomicBoolean();
+        Thread second = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (PulsarClientException e) {
+                caught.set(e);
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            }
+        }, "second-receiver");
+        second.start();
+        Awaitility.await().until(() -> second.getState() == Thread.State.WAITING
+                || second.getState() == Thread.State.BLOCKED);
+
+        second.interrupt();
+        consumer.close();
+        first.join(5000);
+        second.join(5000);
+
+        assertThat(caught.get()).isNotNull();
+        assertThat(caught.get().getCause()).isInstanceOf(InterruptedException.class);
+        assertThat(flagAfter.get())
+                .as("a real Thread.interrupt() concurrent with close must still restore the flag")
+                .isTrue();
+    }
 }
