@@ -76,12 +76,6 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         pulsarTestContextBuilder.brokerInterceptor(new BrokerInterceptors(interceptors));
     }
 
-    @AfterClass(alwaysRun = true)
-    @Override
-    protected void cleanup() throws Exception {
-        super.internalCleanup();
-    }
-
     @BeforeMethod(alwaysRun = true)
     public void resetInterceptorCounters() {
         counterBrokerInterceptor.reset();
@@ -89,8 +83,10 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
     }
 
     @AfterClass(alwaysRun = true)
-    public void resetSelectiveFailingInterceptorStaticState() {
+    @Override
+    protected void cleanup() throws Exception {
         SelectiveFailingInterceptor.resetStaticState();
+        super.internalCleanup();
     }
 
     @Test(groups = CREATE_FAILURE)
