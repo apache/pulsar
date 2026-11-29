@@ -84,9 +84,6 @@ public class WorkerStatsManager implements AutoCloseable {
 
   private final OpenTelemetryWorkerStats openTelemetryWorkerStats;
 
-  // null unless the worker runs as standalone
-  private final NettyDirectMemoryGauges directMemoryGauges;
-
   @PulsarDeprecatedMetric(newMetricName = OpenTelemetryWorkerStats.STARTUP_DURATION)
   private final Summary statWorkerStartupTime;
   @PulsarDeprecatedMetric(newMetricName = OpenTelemetryWorkerStats.INSTANCE_COUNT)
@@ -173,7 +170,9 @@ public class WorkerStatsManager implements AutoCloseable {
         "Total execution time of a drain in milliseconds.");
     drainTotalExecutionTimeChild = drainTotalExecutionTime.labelValues(metricsLabels);
 
-    directMemoryGauges = runAsStandalone ? NettyDirectMemoryGauges.register() : null;
+    if (runAsStandalone) {
+      NettyDirectMemoryGauges.register();
+    }
   }
 
   /** Millisecond duration summary with the median, p90 and max over the quantile window. */
@@ -311,13 +310,7 @@ public class WorkerStatsManager implements AutoCloseable {
 
   @Override
   public void close() {
-    try {
-      openTelemetryWorkerStats.close();
-    } finally {
-      if (directMemoryGauges != null) {
-        directMemoryGauges.close();
-      }
-    }
+    openTelemetryWorkerStats.close();
   }
 
   public String getStatsAsString() throws IOException {

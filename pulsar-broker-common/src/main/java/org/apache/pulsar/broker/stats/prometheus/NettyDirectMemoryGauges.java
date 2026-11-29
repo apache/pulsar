@@ -18,9 +18,9 @@
  */
 package org.apache.pulsar.broker.stats.prometheus;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.metrics.core.metrics.GaugeWithCallback;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.LongSupplier;
 import lombok.CustomLog;
@@ -30,53 +30,55 @@ import org.apache.pulsar.common.util.DirectMemoryUtils;
 /**
  * The {@code jvm_memory_direct_bytes_used} and {@code jvm_memory_direct_bytes_max} gauges, which report the direct
  * memory that Netty counts. The broker, the proxy and the standalone functions worker register them through
- * {@link #register()} on {@link PrometheusRegistry#defaultRegistry}, which is per JVM. The gauges are in that registry
- * while at least one of the instances that {@link #register()} returned is open, except for a name that code outside
- * this class registered first: that name stays with that code.
+ * {@link #register()} on {@link PrometheusRegistry#defaultRegistry}, which is per JVM. The first call registers them
+ * for the life of the JVM, except for a name that code outside this class registered first: that name stays with
+ * that code.
  */
 @CustomLog
-public final class NettyDirectMemoryGauges implements AutoCloseable {
+public final class NettyDirectMemoryGauges {
 
-    // The only gauges of these names that this class puts on the default registry. Later calls of register() only
-    // count, and after the last instance has closed the same objects are registered again: unregister() has released
-    // their names by then, so the registry accepts them, and it rejects an object that it holds already before it
-    // adds it. PrometheusRegistry.register() adds a new collector before it checks the name and removes it again when
-    // the name is taken, so a scrape that runs meanwhile gets the name twice. That can still happen in register()
-    // when code outside this class has registered one of the names.
-    private static final List<NamedGauge> GAUGES = newGauges();
+    private static final NettyDirectMemoryGauges DEFAULT_REGISTRY_GAUGES =
+            new NettyDirectMemoryGauges(PrometheusRegistry.defaultRegistry);
 
-    // The first instance to open registers the gauges, and the last one to close unregisters the ones it registered.
-    // Guarded by the class lock.
-    private static int openInstances;
-    private static final List<GaugeWithCallback> REGISTERED_GAUGES = new ArrayList<>(GAUGES.size());
+    private final PrometheusRegistry registry;
 
-    // Guarded by the class lock
-    private boolean closed;
+    // Guarded by this
+    private boolean registered;
 
-    private NettyDirectMemoryGauges() {
+    @VisibleForTesting
+    NettyDirectMemoryGauges(PrometheusRegistry registry) {
+        this.registry = registry;
     }
 
     /**
-     * Registers the gauges on {@link PrometheusRegistry#defaultRegistry}, unless an instance that an earlier call
-     * returned is still open.
-     *
-     * @return an instance to close once the caller no longer exports the gauges; closing the last open instance
-     *     unregisters them
+     * Registers the gauges on {@link PrometheusRegistry#defaultRegistry} for the life of the JVM, unless an earlier
+     * call has registered them.
      */
-    public static synchronized NettyDirectMemoryGauges register() {
-        if (openInstances++ == 0) {
-            for (NamedGauge gauge : GAUGES) {
-                try {
-                    PrometheusRegistry.defaultRegistry.register(gauge.gauge());
-                    REGISTERED_GAUGES.add(gauge.gauge());
-                } catch (IllegalArgumentException nameIsTaken) {
-                    // Code that does not use this class has registered the name
-                    log.debug().attr("gauge", gauge.name()).exceptionMessage(nameIsTaken)
-                            .log("Prometheus gauge is already registered");
-                }
+    public static void register() {
+        DEFAULT_REGISTRY_GAUGES.registerOnce();
+    }
+
+    // Later calls do nothing, so they never hand the registry a taken name: PrometheusRegistry.register() adds a
+    // collector before it checks the name and removes it again when the name is taken, so a scrape that runs meanwhile
+    // gets the name twice. That can still happen on the first call when code outside this class has registered one of
+    // the names. The gauges are never unregistered, because registering them again later could also show them twice:
+    // a scrape iterates the registry's collectors while they change, and it may get a gauge that was removed and
+    // added again during the iteration both before and after that.
+    @VisibleForTesting
+    synchronized void registerOnce() {
+        if (registered) {
+            return;
+        }
+        registered = true;
+        for (NamedGauge gauge : newGauges()) {
+            try {
+                registry.register(gauge.gauge());
+            } catch (IllegalArgumentException nameIsTaken) {
+                // Code that does not use this class has registered the name
+                log.debug().attr("gauge", gauge.name()).exceptionMessage(nameIsTaken)
+                        .log("Prometheus gauge is already registered");
             }
         }
-        return new NettyDirectMemoryGauges();
     }
 
     /**
@@ -105,19 +107,5 @@ public final class NettyDirectMemoryGauges implements AutoCloseable {
                 .help("-")
                 .callback(callback -> callback.call(currentValue.getAsLong()))
                 .build());
-    }
-
-    @Override
-    public void close() {
-        synchronized (NettyDirectMemoryGauges.class) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            if (--openInstances == 0) {
-                REGISTERED_GAUGES.forEach(PrometheusRegistry.defaultRegistry::unregister);
-                REGISTERED_GAUGES.clear();
-            }
-        }
     }
 }
