@@ -52,8 +52,10 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -61,6 +63,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
 import org.apache.pulsar.client.api.Message;
@@ -791,6 +794,99 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testCloseAwaitsRunningBackedOffCustomizerWithRealScheduler() throws Exception {
+        ScheduledExecutorService realScheduler = Executors.newSingleThreadScheduledExecutor();
+        AtomicInteger customizations = new AtomicInteger();
+        CountDownLatch customizerEntered = new CountDownLatch(1);
+        CountDownLatch releaseCustomizer = new CountDownLatch(1);
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            if (customizations.incrementAndGet() == 1) {
+                throw new IllegalStateException("Controlled initial DLQ producer customization failure");
+            }
+            customizerEntered.countDown();
+            try {
+                assertThat(releaseCustomizer.await(5, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }, null, false, false, false, realScheduler)) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            // Second attempt is scheduled on the real JDK ScheduledExecutorService.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(customizerEntered.await(5, TimeUnit.SECONDS))
+                    .as("backed-off retry must enter customizer on the real scheduler")
+                    .isTrue();
+
+            // Close while the scheduled runnable is actively executing inside customizer.
+            // JDK FutureTask.cancel(false) still returns true here; close must NOT treat it as cancelled.
+            CompletableFuture<Void> closeFuture = fixture.consumer.closeAsync();
+            assertThat(closeFuture)
+                    .as("close must keep awaiting a backed-off retry already executing inside customizer")
+                    .isNotDone();
+
+            releaseCustomizer.countDown();
+            closeFuture.get(5, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+        } finally {
+            releaseCustomizer.countDown();
+            realScheduler.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDuringInitialDeadLetterProducerPublicationClosesCreatedProducer() throws Exception {
+        AtomicReference<Fixture> fixtureRef = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> closeFutureRef = new AtomicReference<>();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            // Overlap closeAsync() with initial producer creation before initDeadLetterProducerIfNeeded() returns.
+            closeFutureRef.set(fixtureRef.get().consumer.closeAsync());
+        })) {
+            fixtureRef.set(fixture);
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(closeFutureRef.get()).isNotNull();
+            closeFutureRef.get().get(1, TimeUnit.SECONDS);
+            verify(fixture.producer).closeAsync();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDuringBackoffRetrySchedulingSettlesFutureAndCancelsTimer() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        AtomicReference<CompletableFuture<Void>> closeFutureRef = new AtomicReference<>();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled DLQ producer customization failure");
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.onSchedule = () -> closeFutureRef.set(fixture.consumer.closeAsync());
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+
+            assertThat(closeFutureRef.get()).isNotNull();
+            assertThat(closeFutureRef.get())
+                    .as("close overlapping with backoff scheduling must complete cleanly without waiting")
+                    .isCompletedWithValue(null);
+            assertThat(fixture.scheduledFutures).hasSize(1);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("scheduled retry timer must be cancelled when close overlaps scheduling")
+                    .isTrue();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("overlapping close must settle the newly created producer future")
+                    .isInstanceOf(ExecutionException.class);
+
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+        }
+    }
+
     private static final class TransactionControl {
         private final TransactionImpl transaction;
         private CompletableFuture<Void> commitResult = new CompletableFuture<>();
@@ -824,6 +920,7 @@ public class ConsumerDeadLetterProcessingTest {
         private int notificationsBeforeRejection;
         private Throwable messageCreationFailure;
         private CompletableFuture<Producer<byte[]>> pendingProducerCreation;
+        private Runnable onSchedule;
         private int redeliveries;
         private long nextTransactionId;
 
@@ -849,10 +946,17 @@ public class ConsumerDeadLetterProcessingTest {
             this(batch, customizer, null, failProducerCreation, groupAcknowledgments, false);
         }
 
-        @SuppressWarnings("unchecked")
         private Fixture(boolean batch, DeadLetterProducerBuilderCustomizer customizer,
                         DeadLetterProducerBuilderCustomizer retryCustomizer, boolean failProducerCreation,
                         boolean groupAcknowledgments, boolean retryEnable) throws Exception {
+            this(batch, customizer, retryCustomizer, failProducerCreation, groupAcknowledgments, retryEnable, null);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Fixture(boolean batch, DeadLetterProducerBuilderCustomizer customizer,
+                        DeadLetterProducerBuilderCustomizer retryCustomizer, boolean failProducerCreation,
+                        boolean groupAcknowledgments, boolean retryEnable,
+                        ScheduledExecutorService customScheduledExecutor) throws Exception {
             this.batch = batch;
             ClientConfigurationData clientConf = new ClientConfigurationData();
             clientConf.setStatsIntervalSeconds(0);
@@ -887,22 +991,31 @@ public class ConsumerDeadLetterProcessingTest {
             when(client.getInternalExecutorService()).thenReturn(internalExecutor);
             when(client.getConnection(anyString(), anyInt())).thenReturn(new CompletableFuture<>());
             ScheduledExecutorProvider scheduled = mock(ScheduledExecutorProvider.class);
-            ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
             when(client.getScheduledExecutorProvider()).thenReturn(scheduled);
-            when(scheduled.getExecutor(any(Object.class))).thenReturn(scheduledExecutor);
-            when(scheduledExecutor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
-                    .thenAnswer(invocation -> {
-                        scheduledTasks.add(invocation.getArgument(0));
-                        AtomicBoolean started = new AtomicBoolean();
-                        scheduledTaskStarted.add(started);
-                        ScheduledFuture<?> future = mock(ScheduledFuture.class);
-                        AtomicBoolean cancelled = new AtomicBoolean();
-                        when(future.cancel(anyBoolean())).thenAnswer(cancelInvocation ->
-                                !started.get() && cancelled.compareAndSet(false, true));
-                        when(future.isCancelled()).thenAnswer(isCancelledInvocation -> cancelled.get());
-                        scheduledFutures.add(future);
-                        return future;
-                    });
+            if (customScheduledExecutor != null) {
+                when(scheduled.getExecutor(any(Object.class))).thenReturn(customScheduledExecutor);
+            } else {
+                ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+                when(scheduled.getExecutor(any(Object.class))).thenReturn(scheduledExecutor);
+                when(scheduledExecutor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+                        .thenAnswer(invocation -> {
+                            scheduledTasks.add(invocation.getArgument(0));
+                            AtomicBoolean started = new AtomicBoolean();
+                            scheduledTaskStarted.add(started);
+                            ScheduledFuture<?> future = mock(ScheduledFuture.class);
+                            AtomicBoolean cancelled = new AtomicBoolean();
+                            when(future.cancel(anyBoolean())).thenAnswer(cancelInvocation ->
+                                    !started.get() && cancelled.compareAndSet(false, true));
+                            when(future.isCancelled()).thenAnswer(isCancelledInvocation -> cancelled.get());
+                            scheduledFutures.add(future);
+                            if (onSchedule != null) {
+                                Runnable callback = onSchedule;
+                                onSchedule = null;
+                                callback.run();
+                            }
+                            return future;
+                        });
+            }
             AtomicLong requests = new AtomicLong();
             when(client.newRequestId()).thenAnswer(invocation -> requests.incrementAndGet());
             ExecutorProvider external = mock(ExecutorProvider.class);
