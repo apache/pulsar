@@ -434,6 +434,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * created asynchronously and hence there is no ready ledger to write into.
      */
     final ConcurrentLinkedQueue<OpAddEntry> pendingAddEntries = new ConcurrentLinkedQueue<>();
+    // Guarded by this. These stored adds have left the queue and their callbacks still wait for the rollover close.
+    private int pendingRolloverAddReceipts;
+    private ManagedLedgerTerminatedException deferredTerminationFailure;
 
     @Getter
     private final ManagedLedgerAttributes managedLedgerAttributes;
@@ -1152,7 +1155,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             addOperation.failed(new ManagedLedgerFencedException());
             return;
         } else if (state == State.Terminated) {
-            if (!pendingAddEntries.isEmpty()) {
+            if (pendingRolloverAddReceipts != 0 || !pendingAddEntries.isEmpty()) {
                 // Adds still in flight to the ledger being closed may yet succeed: fail this one after them, so that
                 // a writer never sees an add rejected before the earlier ones are confirmed. A producer drops the
                 // receipts that arrive after a rejection, and fails the messages they are for.
@@ -2939,7 +2942,34 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return managedLedgerInterceptor;
     }
 
+    synchronized OpAddEntry removeAddAwaitingRolloverClose(OpAddEntry add) {
+        OpAddEntry first = pendingAddEntries.poll();
+        if (first == add) {
+            pendingRolloverAddReceipts++;
+        }
+        return first;
+    }
+
+    void rolloverAddReceiptDelivered() {
+        synchronized (this) {
+            if (--pendingRolloverAddReceipts != 0) {
+                return;
+            }
+            if (deferredTerminationFailure != null) {
+                clearPendingAddEntries(deferredTerminationFailure);
+                return;
+            }
+        }
+        failAddsQueuedAfterTermination();
+    }
+
     synchronized void clearPendingAddEntries(ManagedLedgerException e) {
+        if (e instanceof ManagedLedgerTerminatedException terminated && pendingRolloverAddReceipts != 0) {
+            // A later ledger can already have failed writes. Drain those too once the stored add is confirmed.
+            deferredTerminationFailure = terminated;
+            return;
+        }
+        deferredTerminationFailure = null;
         OpAddEntry op;
         while ((op = pendingAddEntries.poll()) != null) {
             op.failed(e);
@@ -2949,8 +2979,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     /**
      * Fails the adds that arrived after the managed ledger was terminated, once the adds that were in flight ahead of
      * them have completed (see {@link #internalAsyncAddEntry}). Those are the adds at the head of the queue that were
-     * never initiated. Runs on the managed ledger executor, after an add completed. A managed ledger fenced since then
-     * fails them as fenced instead; closing it fails them along with the other pending adds.
+     * never initiated. Called after an add's success callback, including one held until a rollover close. A managed
+     * ledger fenced since then fails them as fenced instead; closing it fails them along with the other pending adds.
      */
     void failAddsQueuedAfterTermination() {
         State state = STATE_UPDATER.get(this);
@@ -2958,6 +2988,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
         synchronized (this) {
+            if (pendingRolloverAddReceipts != 0) {
+                return;
+            }
             OpAddEntry op;
             while ((op = pendingAddEntries.peek()) != null && op.state == OpAddEntry.State.OPEN) {
                 pendingAddEntries.poll();
