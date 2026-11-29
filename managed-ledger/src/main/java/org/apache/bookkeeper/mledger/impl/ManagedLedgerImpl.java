@@ -5074,6 +5074,63 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return;
             }
 
+            // A ledger fenced for deletion is being torn down: no cursor will ever read again, so cursor
+            // positions no longer decide retention, and the ledgers this trim selects are the ones the
+            // final delete sweep used to remove and report on.
+            boolean deleteTrim = isTruncate && currentState == State.FencedForDeletion;
+            if (deleteTrim) {
+                // Remove the BookKeeper copies before the metadata update drops their references, so a
+                // failed delete is reported by the delete and the ledgers stay listed for a retry instead
+                // of being orphaned. Ordinary retention trim keeps the asynchronous deletes below.
+                deleteBookKeeperLedgersForDeleteTrim(ledgersToDelete, offloadedLedgersToDelete)
+                        .whenComplete((ignored, ex) -> {
+                            if (ex != null) {
+                                log.error().exception(ex).log("Failed to delete ledgers for whole-ledger delete");
+                                metadataMutex.unlock();
+                                trimmerMutex.unlock();
+                                promise.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
+                            } else {
+                                synchronized (ManagedLedgerImpl.this) {
+                                    persistTrimmedLedgers(ledgersToDelete, offloadedLedgersToDelete,
+                                            promise, currentState, true);
+                                }
+                            }
+                        });
+                return;
+            }
+
+            persistTrimmedLedgers(ledgersToDelete, offloadedLedgersToDelete,
+                    promise, currentState, false);
+        }
+    }
+
+    /**
+     * Deletes the BookKeeper copies of the ledgers a deletion-fenced trim selected, before their references
+     * are dropped from the ledger metadata. A failure fails the returned future, leaving the ledgers listed
+     * so a later delete can retry the cleanup.
+     */
+    private CompletableFuture<Void> deleteBookKeeperLedgersForDeleteTrim(
+            List<LedgerInfo> ledgersToDelete, List<LedgerInfo> offloadedLedgersToDelete) {
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        for (LedgerInfo ls : ledgersToDelete) {
+            if (!ls.getOffloadContext().isBookkeeperDeleted()) {
+                futures.add(asyncDeleteLedger(ls.getLedgerId(), DEFAULT_LEDGER_DELETE_RETRIES));
+            }
+        }
+        for (LedgerInfo ls : offloadedLedgersToDelete) {
+            futures.add(asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()));
+        }
+        return FutureUtil.waitForAll(futures);
+    }
+
+    private void persistTrimmedLedgers(List<LedgerInfo> ledgersToDelete,
+                                       List<LedgerInfo> offloadedLedgersToDelete,
+                                       CompletableFuture<?> promise, State currentState,
+                                       boolean bookKeeperLedgersAlreadyDeleted) {
+        if (currentState != State.FencedForDeletion) {
+            // While the ledger is being deleted no cursor will ever read again, so there is nothing to
+            // advance: a mark-delete through a late cursor would create a new cursor ledger and a
+            // checkpoint write for a cursor that is about to be deleted.
             try {
                 advanceCursorsIfNecessary(ledgersToDelete);
             } catch (LedgerNotExistException e) {
@@ -5082,42 +5139,53 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 trimmerMutex.unlock();
                 return;
             }
+        }
 
-            doDeleteLedgers(ledgersToDelete);
+        doDeleteLedgers(ledgersToDelete);
 
-            for (LedgerInfo ls : offloadedLedgersToDelete) {
-                LedgerInfo newInfo = new LedgerInfo();
-                newInfo.copyFrom(ls);
-                newInfo.setOffloadContext().setBookkeeperDeleted(true);
-                String driverName = OffloadUtils.getOffloadDriverName(ls,
-                        config.getLedgerOffloader().getOffloadDriverName());
-                Map<String, String> driverMetadata = OffloadUtils.getOffloadDriverMetadata(ls,
-                        config.getLedgerOffloader().getOffloadDriverMetadata());
-                OffloadUtils.setOffloadDriverMetadata(newInfo, driverName, driverMetadata);
-                ledgers.put(ls.getLedgerId(), newInfo);
-            }
+        for (LedgerInfo ls : offloadedLedgersToDelete) {
+            LedgerInfo newInfo = new LedgerInfo();
+            newInfo.copyFrom(ls);
+            newInfo.setOffloadContext().setBookkeeperDeleted(true);
+            String driverName = OffloadUtils.getOffloadDriverName(ls,
+                    config.getLedgerOffloader().getOffloadDriverName());
+            Map<String, String> driverMetadata = OffloadUtils.getOffloadDriverMetadata(ls,
+                    config.getLedgerOffloader().getOffloadDriverMetadata());
+            OffloadUtils.setOffloadDriverMetadata(newInfo, driverName, driverMetadata);
+            ledgers.put(ls.getLedgerId(), newInfo);
+        }
 
-            log.debug("Updating of ledgers list after trimming");
+        log.debug("Updating of ledgers list after trimming");
 
-            store.asyncUpdateLedgerIds(name, getManagedLedgerInfo(), ledgersStat, new MetaStoreCallback<Void>() {
-                @Override
-                public void operationComplete(Void result, Stat stat) {
-                    log.info().attr("ledgerCount", ledgers.size())
-                            .attr("totalSize", TOTAL_SIZE_UPDATER.get(ManagedLedgerImpl.this))
-                            .log("End TrimConsumedLedgers");
-                    ledgersStat = stat;
-                    metadataMutex.unlock();
-                    trimmerMutex.unlock();
+        store.asyncUpdateLedgerIds(name, getManagedLedgerInfo(), ledgersStat, new MetaStoreCallback<Void>() {
+            @Override
+            public void operationComplete(Void result, Stat stat) {
+                log.info().attr("ledgerCount", ledgers.size())
+                        .attr("totalSize", TOTAL_SIZE_UPDATER.get(ManagedLedgerImpl.this))
+                        .log("End TrimConsumedLedgers");
+                ledgersStat = stat;
+                metadataMutex.unlock();
+                trimmerMutex.unlock();
 
-                    for (LedgerInfo ls : ledgersToDelete) {
-                        log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize()).log("Removing ledger");
+                for (LedgerInfo ls : ledgersToDelete) {
+                    log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize()).log("Removing ledger");
+                    if (bookKeeperLedgersAlreadyDeleted) {
+                        // The BookKeeper copy is already gone; only the offloaded cleanup still applies.
+                        cleanupOffloadedLedgerData(ls.getLedgerId(), ls);
+                    } else {
                         asyncDeleteLedger(ls.getLedgerId(), ls);
                     }
-                    for (LedgerInfo ls : offloadedLedgersToDelete) {
+                }
+                for (LedgerInfo ls : offloadedLedgersToDelete) {
+                    log.info().attr("ledgerId", ls.getLedgerId())
+                            .attr("size", ls.getSize())
+                            .log("Deleting offloaded ledger from bookkeeper");
+                    invalidateReadHandle(ls.getLedgerId());
+                    if (bookKeeperLedgersAlreadyDeleted) {
                         log.info().attr("ledgerId", ls.getLedgerId())
                                 .attr("size", ls.getSize())
-                                .log("Deleting offloaded ledger from bookkeeper");
-                        invalidateReadHandle(ls.getLedgerId());
+                                .log("Deleted and invalidated offloaded ledger from bookkeeper");
+                    } else {
                         asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()).thenAccept(__ -> {
                             log.info().attr("ledgerId", ls.getLedgerId())
                                     .attr("size", ls.getSize())
@@ -5129,20 +5197,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             return null;
                         });
                     }
-                    promise.complete(null);
                 }
+                promise.complete(null);
+            }
 
-                @Override
-                public void operationFailed(MetaStoreException e) {
-                    log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
-                    metadataMutex.unlock();
-                    trimmerMutex.unlock();
-                    handleBadVersion(e);
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
+                metadataMutex.unlock();
+                trimmerMutex.unlock();
+                handleBadVersion(e);
 
-                    promise.completeExceptionally(e);
-                }
-            });
-        }
+                promise.completeExceptionally(e);
+            }
+        });
     }
 
     @Override
@@ -5377,6 +5445,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             asyncDeleteLedger(ledgerId, DEFAULT_LEDGER_DELETE_RETRIES);
         }
 
+        cleanupOffloadedLedgerData(ledgerId, info);
+    }
+
+    private void cleanupOffloadedLedgerData(long ledgerId, LedgerInfo info) {
         if (info.getOffloadContext().hasUidMsb()) {
             UUID uuid = new UUID(info.getOffloadContext().getUidMsb(), info.getOffloadContext().getUidLsb());
             OffloadUtils.cleanupOffloaded(ledgerId, uuid, config,
