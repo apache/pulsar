@@ -1632,7 +1632,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 // Mark the topic before taking the child snapshot: a re-subscribe or a partition
                 // refresh that lands while the child RPCs are still in flight must not resurrect it.
                 // The reservation is kept until cleanup finishes.
-                unsubscribingTopics.add(topicPartName);
+                if (!unsubscribingTopics.add(topicPartName)) {
+                    // A second unsubscribe for the same topic queued behind the first: the first
+                    // call's cleanup has not run yet, so its snapshot would still include children
+                    // whose unsubscribe already succeeded and fail the whole parent. Reject the
+                    // duplicate without touching parent state or the first call's marker.
+                    unsubscribeFuture.completeExceptionally(new IllegalStateException(
+                            "Topic " + topicName + " is already being unsubscribed"));
+                    return;
+                }
 
                 List<ConsumerImpl<T>> consumersToUnsub = consumers.values().stream()
                     .filter(consumer -> {
