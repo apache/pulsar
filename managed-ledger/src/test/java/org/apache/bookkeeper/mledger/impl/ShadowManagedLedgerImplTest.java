@@ -301,6 +301,53 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testOpenShadowDeletionKeepsSourceOffloadedData() throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        ManagedLedgerImpl sourceML = (ManagedLedgerImpl) factory.open("source_ML_open_delete", defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1)
+                .setLedgerOffloader(offloader));
+        byte[] data = new byte[10];
+        for (int i = 0; i < 5; i++) {
+            sourceML.addEntry(data);
+        }
+        Set<Long> sourceLedgerIds = ledgerIds(sourceML);
+        sourceML.offloadPrefix(sourceML.getLastConfirmedEntry());
+        Set<Long> offloadedLedgerIds = Set.copyOf(offloader.offloadedLedgers());
+        assertEquals(offloadedLedgerIds.size(), 2);
+
+        ManagedLedgerConfig shadowConfig = defaultConfig().setLedgerOffloader(offloader);
+        ShadowManagedLedgerImpl shadowML =
+                openShadowManagedLedger("shadow_ML_open_delete", "source_ML_open_delete", shadowConfig);
+        assertEquals(ledgerIds(shadowML), sourceLedgerIds);
+
+        // Delete the open shadow through the factory, as a topic delete does: the delete's truncate
+        // must not clean up the source's offloaded data, which the shadow does not own.
+        CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
+        factory.asyncDelete("shadow_ML_open_delete", new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                deleteFuture.complete(null);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                deleteFuture.completeExceptionally(exception);
+            }
+        }, null);
+        deleteFuture.get(10, TimeUnit.SECONDS);
+
+        // The offloaded cleanup is fire-and-forget: give a stray delete a chance to land
+        // before asserting the source copies survived.
+        Thread.sleep(2000);
+        assertTrue(offloader.deletedOffloads().isEmpty(), "Deleted offloads: " + offloader.deletedOffloads());
+        assertEquals(offloader.offloadedLedgers(), offloadedLedgerIds);
+        assertLedgersRemainInBookKeeper(sourceLedgerIds);
+        assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    @Test
     public void testShadowReopenedWithoutSourceKeepsSourceLedgers() throws Exception {
         ManagedLedgerImpl sourceML = openSourceManagedLedgerWithClosedLedgers("source_ML_reopen");
         Set<Long> sourceLedgerIds = ledgerIds(sourceML);
