@@ -24,6 +24,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -692,8 +693,19 @@ public class BrokerServiceTopicDeletionTest {
                             + " makes a bundle unload that starts meanwhile wait for the delete")
                     .isNotNull()
                     .isNotDone();
+            // BrokerService.unloadServiceUnit is the step of a bundle unload that closes the bundle's topics. The
+            // unload releases the bundle only after that step, so that step is what has to wait for the delete.
+            BrokerService brokerService = service.getBrokerService();
+            CompletableFuture<CompletableFuture<Integer>> topicsUnloadStarted = new CompletableFuture<>();
+            doAnswer(invocation -> {
+                CompletableFuture<Integer> topicsUnload = (CompletableFuture<Integer>) invocation.callRealMethod();
+                topicsUnloadStarted.complete(topicsUnload);
+                return topicsUnload;
+            }).when(brokerService).unloadServiceUnit(eq(bundle), anyBoolean(), anyBoolean(), anyLong(), any(), any());
             CompletableFuture<Void> unload = namespaceService.unloadNamespaceBundle(bundle);
-            assertThat(unload).as("the bundle unload waits for the delete").isNotDone();
+            assertThat(topicsUnloadStarted.get(10, TimeUnit.SECONDS))
+                    .as("the bundle unload's close of the bundle's topics, which waits for the delete")
+                    .isNotDone();
             String ownershipBeforeDeleteGoesOn = describeOwnership(service, bundle);
             releaseOwnershipCheck.complete(null);
             Throwable deletionError = deletion.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS);
