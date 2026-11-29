@@ -31,6 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.broker.service.Producer;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.Topic;
@@ -104,6 +105,15 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
         assertEquals(events.size(), 2);
     }
 
+    @Test(timeOut = 30_000)
+    public void testGracefulCloseWhenMessageProducedThrows() throws Exception {
+        ProducerCloseOrderingBrokerInterceptor.setFailMessageProduced(true);
+        String topic = "persistent://public/default/producer-close-msg-fail-" + UUID.randomUUID();
+        var clientProducer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+        clientProducer.send("payload");
+        clientProducer.closeAsync().get(10, TimeUnit.SECONDS);
+    }
+
     /**
      * Records {@code messageProduced} / {@code producerClosed} order. Can pause the first {@code messageProduced}
      * while a graceful client close is pending so the publish-ack path runs with {@code isClosed} set.
@@ -116,11 +126,17 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
         static final List<String> LIFECYCLE_EVENTS = new CopyOnWriteArrayList<>();
         static CountDownLatch messageProducedEntered = new CountDownLatch(1);
         static CountDownLatch unblockMessageProduced = new CountDownLatch(1);
+        static final AtomicBoolean FAIL_MESSAGE_PRODUCED = new AtomicBoolean(false);
 
         static void reset() {
             LIFECYCLE_EVENTS.clear();
             messageProducedEntered = new CountDownLatch(1);
             unblockMessageProduced = new CountDownLatch(1);
+            FAIL_MESSAGE_PRODUCED.set(false);
+        }
+
+        static void setFailMessageProduced(boolean fail) {
+            FAIL_MESSAGE_PRODUCED.set(fail);
         }
 
         static void prepareBlockOnFirstMessageProduced() {
@@ -135,6 +151,9 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
         @Override
         public void messageProduced(ServerCnx cnx, Producer producer, long startTimeNs, long ledgerId, long entryId,
                                     Topic.PublishContext publishContext) {
+            if (FAIL_MESSAGE_PRODUCED.get()) {
+                throw new RuntimeException("fail messageProduced");
+            }
             messageProducedEntered.countDown();
             try {
                 if (!unblockMessageProduced.await(30, TimeUnit.SECONDS)) {

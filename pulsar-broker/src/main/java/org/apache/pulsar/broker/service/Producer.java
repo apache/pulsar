@@ -647,14 +647,17 @@ public class Producer {
             if (this.chunked) {
                 producer.stats.recordChunkedMsgIn();
             }
-            if (producer.brokerInterceptor != null) {
-                producer.brokerInterceptor.messageProduced(
-                        (ServerCnx) producer.cnx, producer, startTimeNs, ledgerId, entryId, this);
+            try {
+                if (producer.brokerInterceptor != null) {
+                    producer.brokerInterceptor.messageProduced(
+                            (ServerCnx) producer.cnx, producer, startTimeNs, ledgerId, entryId, this);
+                }
+            } finally {
+                // After the last ack, closeNow schedules producerClosed on the connection executor; run it only after
+                // messageProduced for this publish. Always decrement pending acks even when the plugin throws.
+                producer.publishOperationCompleted();
+                recycle();
             }
-            // After the last ack, closeNow schedules producerClosed on the connection executor; run it only after
-            // messageProduced for this publish.
-            producer.publishOperationCompleted();
-            recycle();
         }
 
         private void sendSendReceiptResponseRepl() {
