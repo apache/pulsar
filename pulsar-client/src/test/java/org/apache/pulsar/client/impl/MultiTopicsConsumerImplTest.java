@@ -681,8 +681,14 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Collections.singletonList(topicPartition0)));
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
 
         PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
         listener.onTopicsExtended(Collections.singleton(topicName)).join();
@@ -692,9 +698,6 @@ public class MultiTopicsConsumerImplTest {
         impl.redeliverUnacknowledgedMessages();
         Awaitility.await().untilAsserted(() ->
                 assertEquals(impl.consumers.get(topicPartition0).getConsumerEpoch(), 1));
-
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Arrays.asList(topicPartition0, topicPartition1)));
 
         listener.onTopicsExtended(Collections.singleton(topicName)).join();
 
@@ -734,8 +737,14 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Collections.singletonList(topicPartition0)));
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
 
         PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
         listener.onTopicsExtended(Collections.singleton(topicName)).join();
@@ -756,11 +765,6 @@ public class MultiTopicsConsumerImplTest {
             }
         });
         assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
-
-        // The second refresh must see the new partition: the stub above still returns only
-        // partition 0, so re-stub it before triggering growth.
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Arrays.asList(topicPartition0, topicPartition1)));
 
         CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
 
@@ -876,15 +880,18 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Collections.singletonList(topicPartition0)));
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
 
         PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
         listener.onTopicsExtended(Collections.singleton(topicName)).join();
         assertTrue(impl.consumers.containsKey(topicPartition0));
-
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Arrays.asList(topicPartition0, topicPartition1)));
 
         // Occupy the pinned executor, then trigger growth: the creation task is queued but has
         // not started when the parent closes, so it must fail instead of subscribing a child
@@ -940,15 +947,18 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Collections.singletonList(topicPartition0)));
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
 
         PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
         listener.onTopicsExtended(Collections.singleton(topicName)).join();
         assertTrue(impl.consumers.containsKey(topicPartition0));
-
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Arrays.asList(topicPartition0, topicPartition1)));
 
         // Occupy the pinned executor, then trigger growth and unsubscribe while it is
         // occupied: the creation task is queued ahead of the unsubscribe task, so it
@@ -1009,20 +1019,10 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicName);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                Arrays.asList(topicPartition0, topicPartition1)));
-
-        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
-        listener.onTopicsExtended(Collections.singleton(topicName)).join();
-        assertTrue(impl.consumers.containsKey(topicPartition0));
-        assertTrue(impl.consumers.containsKey(topicPartition1));
-
         // Hold the next lookup's metadata processing on a latch: the refresh stalls
         // after passing its eligibility check, while the unsubscribe below runs to
         // completion and clears its marker.
         CompletableFuture<List<String>> lookupFuture = new CompletableFuture<>();
-        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(lookupFuture);
-
         CountDownLatch callbackStalled = new CountDownLatch(1);
         CountDownLatch releaseCallback = new CountDownLatch(1);
         AtomicBoolean firstStream = new AtomicBoolean(true);
@@ -1052,6 +1052,19 @@ public class MultiTopicsConsumerImplTest {
                 return delegate.stream();
             }
         };
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the children's receive loops call methods on the shared client mock, so
+        // re-stubbing after they start can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)))
+                .thenReturn(lookupFuture);
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+        assertTrue(impl.consumers.containsKey(topicPartition1));
 
         CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
         CompletableFuture.runAsync(() -> lookupFuture.complete(blockingPartitions));
@@ -1112,15 +1125,11 @@ public class MultiTopicsConsumerImplTest {
         impl.topicsForPartitionUpdate.add(topicA);
         impl.allTopicPartitionsNumber.set(0);
 
-        when(clientMock.getPartitionsForTopic(topicA, false)).thenReturn(CompletableFuture.completedFuture(
-                Collections.singletonList(partitionA0)));
-
-        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
-        listener.onTopicsExtended(Collections.singleton(topicA)).join();
-        assertTrue(impl.consumers.containsKey(partitionA0));
-
         // Stall the new topic's connection: its creation task passes the pre-check
         // and then blocks inside the child constructor, before publication.
+        // Installed before the first refresh starts receiving: the topic-A child's
+        // receive loop calls methods on the shared client mock, so re-stubbing after
+        // it starts can fail inside Mockito.
         CountDownLatch creationStalled = new CountDownLatch(1);
         CountDownLatch releaseCreation = new CountDownLatch(1);
         AtomicBoolean firstConnection = new AtomicBoolean(true);
@@ -1135,6 +1144,13 @@ public class MultiTopicsConsumerImplTest {
             }
             return CompletableFuture.completedFuture(Pair.of(clientCnxMock, false));
         });
+
+        when(clientMock.getPartitionsForTopic(topicA, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(partitionA0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicA)).join();
+        assertTrue(impl.consumers.containsKey(partitionA0));
 
         CompletableFuture<Void> subscribeB = impl.subscribeAsync(topicB, PartitionedTopicMetadata.NON_PARTITIONED);
         assertTrue(creationStalled.await(15, TimeUnit.SECONDS));
@@ -1184,15 +1200,18 @@ public class MultiTopicsConsumerImplTest {
             impl.topicsForPartitionUpdate.add(topicName);
             impl.allTopicPartitionsNumber.set(0);
 
-            when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                    Collections.singletonList(topicPartition0)));
+            // Install both lookup answers before the first refresh starts receiving:
+            // the child's receive loop calls methods on the shared client mock, so
+            // re-stubbing after it starts can fail inside Mockito.
+            when(clientMock.getPartitionsForTopic(topicName, false))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            Collections.singletonList(topicPartition0)))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            Arrays.asList(topicPartition0, topicPartition1)));
 
             PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
             listener.onTopicsExtended(Collections.singleton(topicName)).join();
             assertTrue(impl.consumers.containsKey(topicPartition0));
-
-            when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
-                    Arrays.asList(topicPartition0, topicPartition1)));
 
             // Occupy the pinned executor, then trigger growth: the creation task is queued but has
             // not started when the parent closes.

@@ -1643,33 +1643,53 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 List<CompletableFuture<Void>> futureList = consumersToUnsub.stream()
                     .map(ConsumerImpl::unsubscribeAsync).collect(Collectors.toList());
 
+                // Run the membership cleanup on the pinned executor, not on the RPC
+                // completion thread: the refresh admission re-check runs there, so the
+                // removal and the marker clear are ordered against it. Doing the cleanup
+                // on the RPC thread let a refresh read the membership checks before the
+                // cleanup and the marker after it, then write the topic back and create
+                // a child for a topic whose unsubscribe had already reported success.
                 FutureUtil.waitForAll(futureList)
                     .whenComplete((r, ex) -> {
-                        if (ex == null) {
-                            consumersToUnsub.forEach(consumer1 -> {
-                                consumers.remove(consumer1.getTopic());
-                                pausedConsumers.remove(consumer1);
-                                allTopicPartitionsNumber.decrementAndGet();
-                            });
+                        // Submitted as a CleanupTask: if this is still queued when the client
+                        // shuts the internal executor down, shutdownNow() runs it on the
+                        // shutdown thread instead of discarding it, so the future below settles
+                        // instead of hanging the caller.
+                        CleanupTask unsubscribeCleanup = () -> {
+                            if (ex == null) {
+                                consumersToUnsub.forEach(consumer1 -> {
+                                    consumers.remove(consumer1.getTopic());
+                                    pausedConsumers.remove(consumer1);
+                                    allTopicPartitionsNumber.decrementAndGet();
+                                });
 
-                            removeTopic(topicName);
-                            removeTopicMessagesFromUnackedTracker(topicName);
-                            // Cleanup is finished: only now may the topic be subscribed again.
-                            unsubscribingTopics.remove(topicPartName);
+                                removeTopic(topicName);
+                                removeTopicMessagesFromUnackedTracker(topicName);
+                                // Cleanup is finished: only now may the topic be subscribed again.
+                                unsubscribingTopics.remove(topicPartName);
 
-                            unsubscribeFuture.complete(null);
-                            log.info().attr("topic", topicName)
-                                    .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
-                                    .log("Unsubscribed Topics Consumer");
-                        } else {
-                            // The topic stays subscribed, so drop the marker; the failure already puts
-                            // the consumer into Failed state.
-                            unsubscribingTopics.remove(topicPartName);
-                            unsubscribeFuture.completeExceptionally(ex);
-                            setState(State.Failed);
-                            log.error().attr("topic", topicName)
-                                    .exception(ex.getCause())
-                                    .log("Could not unsubscribe Topics Consumer");
+                                unsubscribeFuture.complete(null);
+                                log.info().attr("topic", topicName)
+                                        .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
+                                        .log("Unsubscribed Topics Consumer");
+                            } else {
+                                // The topic stays subscribed, so drop the marker; the failure already
+                                // puts the consumer into Failed state.
+                                unsubscribingTopics.remove(topicPartName);
+                                unsubscribeFuture.completeExceptionally(ex);
+                                setState(State.Failed);
+                                log.error().attr("topic", topicName)
+                                        .exception(ex.getCause())
+                                        .log("Could not unsubscribe Topics Consumer");
+                            }
+                        };
+                        try {
+                            internalPinnedExecutor.execute(unsubscribeCleanup);
+                        } catch (RejectedExecutionException e) {
+                            // The client stopped the internal executor before the cleanup could be
+                            // dispatched: no refresh admission can run anymore either, so run the
+                            // cleanup on this thread instead of leaving the caller hanging.
+                            unsubscribeCleanup.run();
                         }
                     });
             });
