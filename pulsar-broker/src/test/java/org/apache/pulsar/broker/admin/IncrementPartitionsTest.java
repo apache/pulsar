@@ -19,36 +19,57 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.expectThrows;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper.Op;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
 public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
+
+    @Override
+    protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+        return BrokerTestUtil.spyWithoutRecordingInvocations(brokerService);
+    }
 
     // The test methods use topics of their own, so they share one broker
     @BeforeClass
@@ -81,6 +102,118 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
 
         admin.topics().updatePartitionedTopic(partitionedTopicName, 20);
         assertEquals(admin.topics().getPartitionedTopicMetadata(partitionedTopicName).partitions, 20);
+    }
+
+    @Test
+    public void testExpansionRevalidatesAfterMetadataVersionConflict() throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/stale-expansion"));
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        byte[] largerExpansion = ObjectMapperFactory.getMapper().writer()
+                .writeValueAsBytes(new PartitionedTopicMetadata(8));
+        CompletableFuture<Void> largerExpansionCommitted = new CompletableFuture<>();
+        AtomicBoolean interceptFirstWrite = new AtomicBoolean(true);
+        // Commit a newer value after the smaller update has chosen its version. A null error lets ZooKeeper
+        // perform its real version check. The nested synchronous setData runs on the same mock executor.
+        mockZooKeeperGlobal.failConditional(null, (op, path) -> {
+            if (op != Op.SET || PartitionedTopicResources.topicNameFromPath(path).filter(topic::equals).isEmpty()
+                    || !interceptFirstWrite.compareAndSet(true, false)) {
+                return false;
+            }
+            try {
+                mockZooKeeperGlobal.setData(path, largerExpansion, -1);
+                largerExpansionCommitted.complete(null);
+            } catch (KeeperException | InterruptedException e) {
+                largerExpansionCommitted.completeExceptionally(e);
+            }
+            return true;
+        });
+
+        var smallerExpansion = admin.topics().updatePartitionedTopicAsync(topic.toString(), 4, true, true);
+        largerExpansionCommitted.get(10, TimeUnit.SECONDS);
+        var failure = expectThrows(ExecutionException.class, () -> smallerExpansion.get(10, TimeUnit.SECONDS));
+        assertThat(failure.getCause()).isInstanceOfSatisfying(PulsarAdminException.class,
+                error -> assertEquals(error.getStatusCode(), 422));
+        var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        assertEquals(resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
+                .orElseThrow().partitions, 8);
+    }
+
+    @DataProvider
+    public Object[][] partitionCountsDuringDeletion() {
+        return new Object[][]{{2}, {4}};
+    }
+
+    @Test(dataProvider = "partitionCountsDuringDeletion")
+    public void testExpansionRejectedAfterDeletionMark(int requestedPartitions) throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/deleting-expansion"));
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        BrokerService brokerService = pulsar.getBrokerService();
+        var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        CompletableFuture<Void> resumeRead = new CompletableFuture<>();
+        var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
+        try {
+            var expansion = admin.topics().updatePartitionedTopicAsync(topic.toString(), requestedPartitions,
+                    true, true);
+            assertFalse(initialMetadata.get(10, TimeUnit.SECONDS).deleted);
+            resources.markPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
+            resumeRead.complete(null);
+
+            var failure = expectThrows(ExecutionException.class, () -> expansion.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOfSatisfying(PulsarAdminException.class,
+                    error -> assertEquals(error.getStatusCode(), 409));
+            var metadata = resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
+                    .orElseThrow();
+            assertThat(metadata.deleted).isTrue();
+            assertEquals(metadata.partitions, 2);
+            assertFalse(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topic.getPartition(2))
+                    .get(10, TimeUnit.SECONDS));
+        } finally {
+            resumeRead.complete(null);
+            doCallRealMethod().when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
+            resources.unmarkPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static CompletableFuture<PartitionedTopicMetadata> pauseFirstPartitionMetadataRead(
+            BrokerService brokerService, TopicName topic, CompletableFuture<Void> resumeRead) {
+        CompletableFuture<PartitionedTopicMetadata> initialMetadata = new CompletableFuture<>();
+        AtomicBoolean firstRead = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (!firstRead.getAndSet(false)) {
+                return invocation.callRealMethod();
+            }
+            @SuppressWarnings("unchecked")
+            var snapshot = (CompletableFuture<PartitionedTopicMetadata>) invocation.callRealMethod();
+            return snapshot.thenCompose(metadata -> {
+                initialMetadata.complete(metadata);
+                return resumeRead.thenApply(__ -> metadata);
+            });
+        }).when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
+        return initialMetadata;
+    }
+
+    @Test
+    public void testSamePartitionCountRepairsMissingPartition() throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/repair-partition"));
+        Map<String, String> properties = Map.of("key", "value");
+        var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        resources.createPartitionedTopicAsync(topic, new PartitionedTopicMetadata(2, properties))
+                .get(10, TimeUnit.SECONDS);
+        String firstPartition = topic.getPartition(0).toString();
+        TopicName missingPartition = topic.getPartition(1);
+        admin.topics().createNonPartitionedTopic(firstPartition);
+        admin.topics().createSubscription(firstPartition, "subscription", MessageId.earliest);
+        var topicResources = pulsar.getPulsarResources().getTopicResources();
+        assertThat(topicResources.persistentTopicExists(missingPartition).get(10, TimeUnit.SECONDS)).isFalse();
+
+        admin.topics().updatePartitionedTopic(topic.toString(), 2);
+
+        assertThat(topicResources.persistentTopicExists(missingPartition).get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(admin.topics().getSubscriptions(missingPartition.toString())).containsExactly("subscription");
+        var metadata = resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
+                .orElseThrow();
+        assertThat(metadata.partitions).isEqualTo(2);
+        assertThat(metadata.properties).isEqualTo(properties);
     }
 
     @Test

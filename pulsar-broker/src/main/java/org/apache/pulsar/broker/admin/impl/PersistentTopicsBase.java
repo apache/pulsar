@@ -420,10 +420,10 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     /**
-     * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to
-     * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
-     * number of partitions requires deletion of topic which is not supported.
+     * Updates the partition count of an existing partitioned topic. The requested count must be at least the current
+     * count. Repeating the current count repairs missing partitions and subscriptions.
      *
+     * @exception RestException Conflict, status code: 409, when the topic is being deleted.
      * @exception RestException Unprocessable entity, status code: 422. throw it when some pre-check failed.
      * @exception RestException Internal Server Error, status code: 500. throw it when get unknown Exception
      */
@@ -434,15 +434,7 @@ public class PersistentTopicsBase extends AdminResource {
         return pulsarService.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
             .thenCompose(partitionedTopicMetadata -> {
                 int currentMetadataPartitions = partitionedTopicMetadata.partitions;
-                if (currentMetadataPartitions <= 0) {
-                    throw new RestException(Status.CONFLICT /* Unprocessable entity*/,
-                            String.format("Topic %s is not the partitioned topic.", topicName));
-                }
-                if (expectPartitions < currentMetadataPartitions) {
-                    throw new RestException(422 /* Unprocessable entity*/,
-                            String.format("Desired partitions %s can't be less than the current partitions %s.",
-                                    expectPartitions, currentMetadataPartitions));
-                }
+                validatePartitionedTopicUpdate(partitionedTopicMetadata, expectPartitions);
                 int brokerMaximumPartitionsPerTopic = pulsarService.getConfiguration()
                         .getMaxNumPartitionsPerPartitionedTopic();
                 if (brokerMaximumPartitionsPerTopic > 0 && expectPartitions > brokerMaximumPartitionsPerTopic) {
@@ -489,21 +481,18 @@ public class PersistentTopicsBase extends AdminResource {
                 } else {
                     checkFuture = CompletableFuture.completedFuture(null);
                 }
-                return checkFuture.thenCompose(topics -> {
-                    final CompletableFuture<Void> updateMetadataFuture = (expectPartitions == currentMetadataPartitions)
-                            // current metadata partitions is equals to expect partitions
-                            ? CompletableFuture.completedFuture(null)
-                            // update current cluster topic metadata
-                            : namespaceResources().getPartitionedTopicResources()
-                            .updatePartitionedTopicAsync(topicName, m ->
-                                    new PartitionedTopicMetadata(expectPartitions, m.properties));
-                return updateMetadataFuture
-                    // create missing partitions
-                    .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
-                    // because we should consider the compatibility.
-                    // Copy subscriptions from partition 0 instead of being created by the customer
-                    .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
-                            IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
+                return checkFuture.thenCompose(ignored -> {
+                    CompletableFuture<Void> updateMetadataFuture = namespaceResources().getPartitionedTopicResources()
+                            .updatePartitionedTopicAsync(topicName, metadata -> {
+                                // Revalidate on every CAS attempt, including a same-count repair.
+                                validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                metadata.partitions = expectPartitions;
+                                return metadata;
+                            });
+                    return updateMetadataFuture
+                            .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
+                            .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
+                                    IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
                 }).thenCompose(__ -> {
                     if (updateLocal) {
                         return CompletableFuture.completedFuture(null);
@@ -548,6 +537,21 @@ public class PersistentTopicsBase extends AdminResource {
                             });
                 });
             });
+    }
+
+    private void validatePartitionedTopicUpdate(PartitionedTopicMetadata metadata, int expectPartitions) {
+        if (metadata.partitions <= 0) {
+            throw new RestException(Status.CONFLICT,
+                    String.format("Topic %s is not the partitioned topic.", topicName));
+        }
+        if (metadata.deleted) {
+            throw new RestException(Status.CONFLICT, String.format("Topic %s is being deleted.", topicName));
+        }
+        if (expectPartitions < metadata.partitions) {
+            throw new RestException(422 /* Unprocessable entity*/,
+                    String.format("Desired partitions %s can't be less than the current partitions %s.",
+                            expectPartitions, metadata.partitions));
+        }
     }
 
     /**
