@@ -3146,6 +3146,8 @@ public class ServerCnxTest {
             assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
             Consumer consumer = serverCnx.getConsumers().get(consumerId).getNow(null);
 
+            // Cache the flow-control fields before setting different live values below.
+            ConsumerStatsImpl consumerStats = consumer.getStats();
             ConsumerStatsImpl initialStats = new ConsumerStatsImpl();
             initialStats.msgOutCounter = 2;
             initialStats.bytesOutCounter = 128;
@@ -3154,7 +3156,6 @@ public class ServerCnxTest {
             initialStats.blockedConsumerOnUnackedMsgs = true;
             consumer.updateStats(initialStats);
             consumer.updateRates();
-            ConsumerStatsImpl consumerStats = consumer.getStats();
             doReturn(12L).when(cursorMock).getNumberOfEntriesInBacklog(false);
 
             var drainingHashesUpdater = consumer.getDrainingHashesConsumerStatsUpdater();
