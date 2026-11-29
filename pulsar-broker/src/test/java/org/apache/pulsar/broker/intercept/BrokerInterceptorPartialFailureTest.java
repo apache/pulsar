@@ -28,6 +28,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Producer;
@@ -38,7 +40,7 @@ import org.apache.pulsar.common.nar.NarClassLoader;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
-import org.testng.annotations.BeforeGroups;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -80,72 +82,84 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         super.internalCleanup();
     }
 
-    @BeforeGroups(CREATE_FAILURE)
-    public void configureCreateFailure() {
-        SelectiveFailingInterceptor.FAIL_CREATE.set(true);
-        SelectiveFailingInterceptor.FAIL_CLOSE.set(false);
+    @BeforeMethod(alwaysRun = true)
+    public void resetInterceptorCounters() {
         counterBrokerInterceptor.reset();
-    }
-
-    @BeforeGroups(CLOSE_FAILURE)
-    public void configureCloseFailure() {
-        SelectiveFailingInterceptor.FAIL_CREATE.set(false);
-        SelectiveFailingInterceptor.FAIL_CLOSE.set(true);
-        counterBrokerInterceptor.reset();
+        SelectiveFailingInterceptor.resetCloseInvocations();
     }
 
     @Test(groups = CREATE_FAILURE)
     public void testProducerClosedWhenPeerFailsOnCreate() throws PulsarClientException {
+        SelectiveFailingInterceptor.FAIL_CREATE.set(true);
+        SelectiveFailingInterceptor.FAIL_CLOSE.set(false);
         String topic = "persistent://public/default/partial-failure-producer-" + UUID.randomUUID();
         @Cleanup
         Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic(topic).create();
         Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+        long brokerProducerId = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
+                .orElseThrow()).getProducers().values().iterator().next().getProducerId();
         producer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getProducerClosedInvocations().get(), 1));
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
     }
 
     @Test(groups = CREATE_FAILURE)
     public void testConsumerClosedWhenPeerFailsOnCreate() throws PulsarClientException {
+        SelectiveFailingInterceptor.FAIL_CREATE.set(true);
+        SelectiveFailingInterceptor.FAIL_CLOSE.set(false);
+        String subName = "sub";
         String topic = "persistent://public/default/partial-failure-" + UUID.randomUUID();
         @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
                 .topic(topic)
-                .subscriptionName("sub")
+                .subscriptionName(subName)
                 .subscribe();
         Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+        long brokerConsumerId = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topic, false).join().orElseThrow()).getSubscription(subName))
+                .getConsumers().get(0).consumerId();
         consumer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedInvocations().get(), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
     }
 
     @Test(groups = CLOSE_FAILURE)
     public void testProducerClosedWhenPeerFailsOnClose() throws PulsarClientException {
+        SelectiveFailingInterceptor.FAIL_CREATE.set(false);
+        SelectiveFailingInterceptor.FAIL_CLOSE.set(true);
         String topic = "persistent://public/default/partial-close-failure-producer-" + UUID.randomUUID();
         @Cleanup
         Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic(topic).create();
         Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
+        long brokerProducerId = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
+                .orElseThrow()).getProducers().values().iterator().next().getProducerId();
         producer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getProducerClosedInvocations().get(), 1));
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
     }
 
     @Test(groups = CLOSE_FAILURE)
     public void testConsumerClosedWhenPeerFailsOnClose() throws PulsarClientException {
+        SelectiveFailingInterceptor.FAIL_CREATE.set(false);
+        SelectiveFailingInterceptor.FAIL_CLOSE.set(true);
+        String subName = "sub";
         String topic = "persistent://public/default/partial-close-failure-" + UUID.randomUUID();
         @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
                 .topic(topic)
-                .subscriptionName("sub")
+                .subscriptionName(subName)
                 .subscribe();
         Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
+        long brokerConsumerId = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topic, false).join().orElseThrow()).getSubscription(subName))
+                .getConsumers().get(0).consumerId();
         consumer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedInvocations().get(), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
     }
 
     /**
-     * Second interceptor in the chain; behavior toggled per {@link BeforeGroups} for create vs close failure cases.
+     * Second interceptor in the chain; {@link #FAIL_CREATE} / {@link #FAIL_CLOSE} set at the start of each test method.
      */
     static final class SelectiveFailingInterceptor implements BrokerInterceptor {
 
