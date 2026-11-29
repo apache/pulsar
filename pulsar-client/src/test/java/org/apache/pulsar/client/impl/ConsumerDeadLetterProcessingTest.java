@@ -887,6 +887,79 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testUnsubscribeCancelsQueuedDeadLetterProducerRetry() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled DLQ producer customization failure");
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.unsubscribeAsync(false).get(1, TimeUnit.SECONDS);
+            assertThat(fixture.scheduledFutures.get(0).isCancelled())
+                    .as("queued DLQ retry timer must be cancelled on successful unsubscribe")
+                    .isTrue();
+            assertThatThrownBy(() -> fixture.consumer.getDeadLetterProducer())
+                    .as("successful unsubscribe must settle the queued DLQ producer future")
+                    .isInstanceOf(ExecutionException.class);
+
+            // Even if the timer runnable fires after unsubscribe, it must not invoke the customizer.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get())
+                    .as("customizer must not be called again after unsubscribe")
+                    .isEqualTo(1);
+            assertThat(fixture.sends).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRejectedUnsubscribeAllowsSubsequentDeadLetterProducerCreation() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, (context, builder) -> {
+            if (customizations.incrementAndGet() == 1) {
+                throw new IllegalStateException("Controlled initial DLQ producer customization failure");
+            }
+        })) {
+            ByteBuf frame = fixture.deliver();
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(1);
+
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+
+            // Timer fires while unsubscribe is still in flight (State.Closing): must not start creation.
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+
+            // Broker rejects unsubscribe -> consumer reverts to Ready and producer creation stays enabled.
+            unsubscribeResponse.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThatThrownBy(() -> unsubscribeFuture.get(1, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.class);
+
+            // Subsequent retry creates the DLQ producer and forwards the message normally.
+            fixture.consumer.redeliverUnacknowledgedMessages(Set.of(ORIGINAL_ID));
+            assertThat(fixture.scheduledTasks).hasSize(2);
+            fixture.runScheduledTask(1);
+            assertThat(customizations.get()).isEqualTo(2);
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
     private static final class TransactionControl {
         private final TransactionImpl transaction;
         private CompletableFuture<Void> commitResult = new CompletableFuture<>();
@@ -920,6 +993,7 @@ public class ConsumerDeadLetterProcessingTest {
         private int notificationsBeforeRejection;
         private Throwable messageCreationFailure;
         private CompletableFuture<Producer<byte[]>> pendingProducerCreation;
+        private CompletableFuture<ProducerResponse> unsubscribeResponse;
         private Runnable onSchedule;
         private int redeliveries;
         private long nextTransactionId;
@@ -1265,7 +1339,11 @@ public class ConsumerDeadLetterProcessingTest {
                     .when(context).write(any(ByteBuf.class));
             when(connection.sendRequestWithId(any(ByteBuf.class), anyLong())).thenAnswer(invocation -> {
                 BaseCommand command = decodeAndRelease(invocation.getArgument(0));
-                assertThat(command.getType()).isIn(BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER);
+                assertThat(command.getType()).isIn(
+                        BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER, BaseCommand.Type.UNSUBSCRIBE);
+                if (command.getType() == BaseCommand.Type.UNSUBSCRIBE && unsubscribeResponse != null) {
+                    return unsubscribeResponse;
+                }
                 return CompletableFuture.<ProducerResponse>completedFuture(null);
             });
             when(connection.newAckForReceipt(any(ByteBuf.class), anyLong())).thenAnswer(invocation -> {

@@ -544,7 +544,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
-            unsubscribeFuture.complete(null);
+            closeDeadLetterAndRetryProducers().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
@@ -1357,26 +1357,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // A parent retaining another child with this schema owns its eventual close.
     synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
-        ProducerAttempt rltAttempt;
-        ProducerAttempt dlqAttempt;
-        createProducerLock.writeLock().lock();
-        try {
-            producerCreationClosed = true;
-            rltAttempt = retryLetterProducer;
-            dlqAttempt = deadLetterProducer;
-        } finally {
-            createProducerLock.writeLock().unlock();
-        }
 
-        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);
         closeFutures.add(closeFuture);
-        if (rltAttempt != null) {
-            closeFutures.add(closeProducerAttempt(rltAttempt, "Exception ignored in closing retryLetterProducer"));
-        }
-        if (dlqAttempt != null) {
-            closeFutures.add(closeProducerAttempt(
-                    dlqAttempt, "Exception ignored in closing deadLetterProducer of consumer"));
-        }
+        closeFutures.add(closeDeadLetterAndRetryProducers());
         if (closeSchema && schema != null) {
             closeFutures.add(schema.closeAsync().whenComplete((ignore, ex) -> {
                 if (ex != null) {
@@ -2865,6 +2849,28 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    private CompletableFuture<Void> closeDeadLetterAndRetryProducers() {
+        ProducerAttempt rltAttempt;
+        ProducerAttempt dlqAttempt;
+        createProducerLock.writeLock().lock();
+        try {
+            producerCreationClosed = true;
+            rltAttempt = retryLetterProducer;
+            dlqAttempt = deadLetterProducer;
+        } finally {
+            createProducerLock.writeLock().unlock();
+        }
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
+        if (rltAttempt != null) {
+            closeFutures.add(closeProducerAttempt(rltAttempt, "Exception ignored in closing retryLetterProducer"));
+        }
+        if (dlqAttempt != null) {
+            closeFutures.add(closeProducerAttempt(
+                    dlqAttempt, "Exception ignored in closing deadLetterProducer of consumer"));
+        }
+        return FutureUtil.waitForAll(closeFutures);
+    }
+
     private CompletableFuture<Void> closeProducerAttempt(ProducerAttempt attempt, String errorLogMessage) {
         attempt.cancelIfQueued();
         return attempt.future.thenCompose(p -> p.closeAsync()).handle((ignore, ex) -> {
@@ -2971,7 +2977,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         boolean queued;
         createProducerLock.writeLock().lock();
         try {
-            if (producerCreationClosed) {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
                 return FutureUtil.failedFuture(
                         new PulsarClientException.AlreadyClosedException("Consumer already closed"));
             }
@@ -3009,6 +3015,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ProducerAttempt scheduledAttempt = attempt;
             try {
                 ScheduledFuture<?> retryTask = executor.schedule(() -> {
+                    if (getState() == State.Closing || getState() == State.Closed) {
+                        scheduledAttempt.cancelIfQueued();
+                        return;
+                    }
                     if (!scheduledAttempt.tryStart()) {
                         return;
                     }
