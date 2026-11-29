@@ -297,9 +297,14 @@ public class MessageListenerExecutorTest extends SharedPulsarBaseTest {
                     }
                 }).subscribe();
              Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
-                     .topic(topic).enableBatching(false).create()) {
+                     .topic(partitioned ? topic + "-partition-0" : topic).enableBatching(false).create()) {
             producer.newMessage().key("same-key").value(1).send();
             Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> rejections.get() >= 2);
+            if (partitioned) {
+                consumer.seek(partition -> partition.equals(topic + "-partition-1") ? MessageId.latest : null);
+                assertThat(rejectedPayload.get().refCnt()).as("partition 0 still owns its rejected message")
+                        .isPositive();
+            }
             consumer.seek(MessageId.latest);
             Awaitility.await().atMost(Duration.ofSeconds(5))
                     .untilAsserted(() -> assertThat(rejectedPayload.get().refCnt()).isZero());

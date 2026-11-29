@@ -292,11 +292,11 @@ public class ConsumerListenerSchedulingTest {
                     executorProvider, -1, false, false, new CompletableFuture<>(), null, 0, Schema.BYTES,
                     null, true) {
                 @Override
-                protected void clearIncomingMessages() {
+                protected int clearIncomingMessages() {
                     if (beforeClear != null) {
                         beforeClear.run();
                     }
-                    super.clearIncomingMessages();
+                    return super.clearIncomingMessages();
                 }
 
                 @Override

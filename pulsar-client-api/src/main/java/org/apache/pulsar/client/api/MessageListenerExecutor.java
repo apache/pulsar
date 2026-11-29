@@ -26,7 +26,7 @@ import java.util.concurrent.RejectedExecutionException;
 public interface MessageListenerExecutor {
 
     /**
-     * select a thread by message to execute the runnable!
+     * select a thread by message to execute the runnable.
      * <p>
      * Suggestions:
      * <p>
