@@ -485,7 +485,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         producers.forEach((producerId, producerFuture) -> {
             // prevent race conditions in completing producers
             if (!producerFuture.isDone()) {
-                // Remove before completing: producerFuture.whenComplete drops producersUnderCreation on the same thread.
+                // Remove before completing: whenComplete drops producersUnderCreation on the same thread.
                 Producer pending = producersUnderCreation.remove(producerId);
                 if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
                     if (pending != null) {
