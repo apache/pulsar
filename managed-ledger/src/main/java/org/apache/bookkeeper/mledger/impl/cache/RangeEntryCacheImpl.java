@@ -75,6 +75,7 @@ public class RangeEntryCacheImpl implements EntryCache {
     private final Logger log;
     private ManagedLedgerInterceptor interceptor;
     private final RangeCache entries;
+    private final boolean cacheEntries;
     // inserts the managed ledger's added entries, which come in order on the managed ledger's executor
     private final RangeCache.Inserter addedEntriesInserter;
     private final PendingReadsManager pendingReadsManager;
@@ -93,6 +94,20 @@ public class RangeEntryCacheImpl implements EntryCache {
     RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
                         RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction,
                         PendingReadsManager pendingReadsManager) {
+        this(manager, ml, rangeCacheRemovalQueue, entryLengthFunction, pendingReadsManager, true);
+    }
+
+    static RangeEntryCacheImpl forReadOnlyLedger(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
+                                                RangeCacheRemovalQueue rangeCacheRemovalQueue,
+                                                EntryLengthFunction entryLengthFunction) {
+        // Keep storage retry and limiting for the reader. Pending reads may finish after close, so this
+        // unregistered cache does not retain entries or contribute to the factory's entry cache size.
+        return new RangeEntryCacheImpl(manager, ml, rangeCacheRemovalQueue, entryLengthFunction, null, false);
+    }
+
+    private RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
+                                RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction,
+                                PendingReadsManager pendingReadsManager, boolean cacheEntries) {
         this.manager = manager;
         this.ml = ml;
         Logger mlLogger = ml.getLogger();
@@ -102,6 +117,7 @@ public class RangeEntryCacheImpl implements EntryCache {
         this.pendingReadsManager = pendingReadsManager == null ? new PendingReadsManager(this) : pendingReadsManager;
         this.entryLengthFunction = entryLengthFunction;
         this.interceptor = ml.getManagedLedgerInterceptor();
+        this.cacheEntries = cacheEntries;
         this.entries = new RangeCache(rangeCacheRemovalQueue);
         this.addedEntriesInserter = entries.newInserter();
 
@@ -174,6 +190,9 @@ public class RangeEntryCacheImpl implements EntryCache {
      * @return whether the entry was inserted
      */
     private boolean insert(Entry entry, boolean copy, RangeCache.Inserter inserter) {
+        if (!cacheEntries) {
+            return false;
+        }
         int entryLength = entryLengthFunction.getEntryLength(ml, entry);
 
         log.debug().attr("position", entry.getPosition())
@@ -341,6 +360,51 @@ public class RangeEntryCacheImpl implements EntryCache {
             // the bookie)
             invalidateAllEntries(lh.getId());
             callback.readEntriesFailed(createManagedLedgerException(t), ctx);
+        }
+    }
+
+    @Override
+    public void asyncReadEntry(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
+                               IntSupplier expectedReadCount, final ReadEntriesCallback callback, Object ctx,
+                               boolean failFastWhenThrottled) {
+        if (!failFastWhenThrottled) {
+            asyncReadEntry(lh, firstEntry, lastEntry, maxSizeBytes, expectedReadCount, callback, ctx);
+            return;
+        }
+        final long ledgerId = lh.getId();
+        final int numberOfEntries = (int) (lastEntry - firstEntry) + 1;
+        InflightReadsLimiter pendingReadsLimiter = getPendingReadsLimiter();
+        if (pendingReadsLimiter.isDisabled()) {
+            asyncReadEntry0(lh, firstEntry, lastEntry, maxSizeBytes, expectedReadCount, callback, ctx, false);
+            return;
+        }
+        long estimatedReadSize = numberOfEntries * getEstimatedEntrySize(lh);
+        Optional<InflightReadsLimiter.Handle> handle = pendingReadsLimiter.tryAcquire(estimatedReadSize);
+        if (handle.isEmpty()) {
+            log.debug().attr("ledgerId", ledgerId)
+                    .attr("firstEntry", firstEntry)
+                    .attr("lastEntry", lastEntry)
+                    .attr("estimatedReadSize", estimatedReadSize)
+                    .log("Failing batched range read fast: inflight reads limiter permits"
+                            + " are not immediately available");
+            callback.readEntriesFailed(InflightReadsLimiter.permitsNotAcquiredException(
+                    ledgerId, getName(), estimatedReadSize, numberOfEntries), ctx);
+            return;
+        }
+        try {
+            doAsyncReadEntriesWithAcquiredPermits(lh, PositionFactory.create(ledgerId, firstEntry),
+                    PositionFactory.create(ledgerId, lastEntry), numberOfEntries, maxSizeBytes,
+                    expectedReadCount, callback, ctx, handle.get(), estimatedReadSize);
+        } catch (Throwable t) {
+            log.error().attr("ledgerId", ledgerId)
+                    .exception(t)
+                    .log("Failed to read entries after acquiring the inflight reads limiter permits");
+            // invalidate all entries related to ledger from the cache (it might happen if entry gets corrupt
+            // (entry.data is already deallocate due to any race-condition) so, invalidate cache and next time read from
+            // the bookie)
+            invalidateAllEntries(ledgerId);
+            pendingReadsLimiter.release(handle.get());
+            callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(t), ctx);
         }
     }
 
@@ -620,7 +684,7 @@ public class RangeEntryCacheImpl implements EntryCache {
     @Override
     public boolean readAhead(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
                              BooleanSupplier cacheKeepsEntries, IntSupplier expectedReadCount, Runnable onComplete) {
-        if (entries.exists(lh.getId(), firstEntry) || manager.isAtEvictionWatermark()) {
+        if (!cacheEntries || entries.exists(lh.getId(), firstEntry) || manager.isAtEvictionWatermark()) {
             return false;
         }
         long estimatedEntrySize = Math.max(1, getEstimatedEntrySize(lh));
@@ -878,7 +942,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                                     entriesToReturn.add(entry);
                                     totalSize += entry.getLength();
                                 }
-                                if (expectedReadCountVal >= 0) {
+                                if (cacheEntries && expectedReadCountVal >= 0) {
                                     insert(entriesToReturn, batchRead);
                                 }
 
