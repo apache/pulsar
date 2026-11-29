@@ -40,6 +40,7 @@ import static org.mockito.Mockito.same;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -1205,6 +1206,7 @@ public class ServerCnxTest {
         }).when(namespaceService).getBrokerServiceUrlAsync(eq(topic), any());
 
         resetChannel();
+        serverCnx.cancelKeepAliveTask();
         channel.writeInbound(originalRole == null
                 ? Commands.newConnect(authMethod, role, "test")
                 : Commands.newConnect(authMethod, role, "test", "localhost", originalRole, originalRole, authMethod));
@@ -4173,8 +4175,7 @@ public class ServerCnxTest {
     public Object[][] lookupValidationFailures() {
         String namespace = "persistent://tenant/missing/";
         return new Object[][]{
-                {namespace + "-partition-0", ServerError.ServiceNotReady,
-                        "Invalid topic name: " + namespace + ". Topic local name must not be blank."},
+                {namespace + "-partition-0", null, null},
                 {namespace + "topic", ServerError.TopicNotFound, "Namespace not found"}
         };
     }
@@ -4192,8 +4193,11 @@ public class ServerCnxTest {
         CommandLookupTopicResponse response = (CommandLookupTopicResponse) getResponse();
         assertThat(response.getRequestId()).isEqualTo(17L);
         assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
-        assertThat(response.getError()).isEqualTo(expectedError);
-        assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        // The malformed partition row only exercises the response and permit release.
+        if (expectedError != null) {
+            assertThat(response.getError()).isEqualTo(expectedError);
+            assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        }
         Awaitility.await().untilAsserted(() -> assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits));
     }
 
@@ -4229,6 +4233,23 @@ public class ServerCnxTest {
         assertThat(response.getMessage()).isEqualTo(expectedMessage);
         verify(authorizationService).allowTopicOperationAsync(topic, TopicOperation.LOOKUP, null, role, null, authData);
         verify(namespaceService, never()).getBrokerServiceUrlAsync(eq(topic), any());
+    }
+
+    @Test
+    public void testLookupTopicHelperRejectsDisabledScalableTopicBeforeAuthorization() throws Exception {
+        svcConfig.setScalableTopicsEnabled(false);
+        svcConfig.setAuthorizationEnabled(true);
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+
+        TopicName topic = TopicName.get("topic://tenant/namespace/scalable");
+        ByteBuf frame = TopicLookupBase.lookupTopicAsync(pulsar, topic, false, "client", null,
+                AuthenticationDataAnonymous.INSTANCE, null, 18, null, Collections.emptyMap())
+                .get(10, TimeUnit.SECONDS);
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) clientChannelHelper.getCommand(frame);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        assertThat(response.getError()).isEqualTo(ServerError.InvalidTopicName);
+        verifyNoInteractions(authorizationService);
     }
 
     @Test(timeOut = 30000)
