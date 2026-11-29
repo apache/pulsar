@@ -121,9 +121,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     // Topics whose per-topic unsubscribe is in flight. While a topic is marked, a queued
     // creation task for it fails instead of publishing a child the unsubscribe already
-    // snapshotted. Only the creation tasks read this marker: a re-subscribe or a partition
-    // refresh is not blocked by it, so a subscribe landing mid-unsubscribe is left to the
-    // creation task's pre-check. The entry is cleared once cleanup finishes.
+    // snapshotted, and a partition refresh admission for it is refused: the marker is
+    // read by the creation-task pre-checks and by the refresh admission, so neither path
+    // can resurrect a topic whose unsubscribe already reported success. The entry is
+    // cleared once cleanup finishes.
     private final Set<String> unsubscribingTopics = ConcurrentHashMap.newKeySet();
 
     // Queue of partition consumers on which we have stopped calling receiveAsync() because the
@@ -1359,7 +1360,11 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             // leaves createdFuture uncompleted, so it completes the publication explicitly.
             final CompletableFuture<Void> initialPublication = new CompletableFuture<>();
             synchronized (partitionPublications) {
-                if (getState() == State.Ready) {
+                // Register unless the parent is already closing or closed: the creation
+                // task's pre-check only rejects those states, so a Failed parent can
+                // still publish a child, and a whole-consumer close or unsubscribe must
+                // wait for it before snapshotting.
+                if (getState() != State.Closing && getState() != State.Closed) {
                     partitionPublications.add(initialPublication);
                 }
             }
@@ -1676,16 +1681,25 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                 // Cleanup is finished: only now may the topic be subscribed again.
                                 unsubscribingTopics.remove(topicPartName);
 
-                                unsubscribeFuture.complete(null);
+                                completeUnsubscribeFuture(unsubscribeFuture, null);
                                 log.info().attr("topic", topicName)
                                         .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
                                         .log("Unsubscribed Topics Consumer");
                             } else {
-                                // The topic stays subscribed, so drop the marker; the failure already
-                                // puts the consumer into Failed state.
+                                // The topic stays subscribed, so drop the marker.
                                 unsubscribingTopics.remove(topicPartName);
-                                unsubscribeFuture.completeExceptionally(ex);
-                                setState(State.Failed);
+                                if (getState() == State.Closing || getState() == State.Closed) {
+                                    // The parent already closed (or is closing) while this
+                                    // unsubscribe was in flight: its close already reported
+                                    // success, so do not overwrite it with Failed.
+                                    completeUnsubscribeFuture(unsubscribeFuture,
+                                            new PulsarClientException.AlreadyClosedException(
+                                                    "Topics Consumer was already closed"));
+                                } else {
+                                    // The failure puts the consumer into Failed state.
+                                    setState(State.Failed);
+                                    completeUnsubscribeFuture(unsubscribeFuture, ex);
+                                }
                                 log.error().attr("topic", topicName)
                                         .exception(ex.getCause())
                                         .log("Could not unsubscribe Topics Consumer");
@@ -1707,6 +1721,20 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         }
 
         return unsubscribeFuture;
+    }
+
+    // Complete the outward per-topic unsubscribe future off the pinned executor: a
+    // non-async callback attached to it (for example .thenRun(consumer::close)) can block
+    // waiting for the close finalizer, which is queued on this same thread.
+    private void completeUnsubscribeFuture(CompletableFuture<Void> future, Throwable ex) {
+        Runnable completion = ex == null ? () -> future.complete(null) : () -> future.completeExceptionally(ex);
+        try {
+            client.externalExecutorProvider().getExecutor().execute(completion);
+        } catch (RejectedExecutionException e) {
+            // The client stopped the external executor: complete inline instead of
+            // leaving the caller hanging.
+            completion.run();
+        }
     }
 
 
@@ -1938,9 +1966,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             String partitionName, Supplier<ConsumerImpl<T>> newConsumerSupplier) {
         CompletableFuture<Void> publication = new CompletableFuture<>();
         synchronized (partitionPublications) {
-            if (getState() != State.Ready) {
-                // The parent is already closing: the creation task's pre-check fails it,
-                // so there is nothing for a close to wait for.
+            if (getState() == State.Closing || getState() == State.Closed) {
+                // The parent is already closing or closed: the creation task's pre-check
+                // fails it, so there is nothing for a close to wait for.
                 return addNewConsumerIfNotExists(partitionName, newConsumerSupplier);
             }
             partitionPublications.add(publication);
