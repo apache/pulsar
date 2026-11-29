@@ -48,6 +48,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -2031,14 +2032,23 @@ public class PulsarClientImpl implements PulsarClient {
             }
             previousExceptionCount.getAndIncrement();
 
-            ((ScheduledExecutorService) scheduledExecutorProvider.getExecutor()).schedule(() -> {
-                log.warn().attr("topic", topicName)
-                        .attr("nextDelayMs", nextDelay)
-                        .log("Could not get connection while getting partitioned topic metadata, will retry");
-                remainingTime.addAndGet(-nextDelay);
-                getPartitionedTopicMetadata(topicName, backoff, remainingTime, future, previousExceptionCount,
-                        metadataAutoCreationEnabled, useFallbackForNonPIP344Brokers);
-            }, nextDelay, TimeUnit.MILLISECONDS);
+            try {
+                ((ScheduledExecutorService) scheduledExecutorProvider.getExecutor()).schedule(() -> {
+                    log.warn().attr("topic", topicName)
+                            .attr("nextDelayMs", nextDelay)
+                            .log("Could not get connection while getting partitioned topic metadata, will retry");
+                    remainingTime.addAndGet(-nextDelay);
+                    getPartitionedTopicMetadata(topicName, backoff, remainingTime, future, previousExceptionCount,
+                            metadataAutoCreationEnabled, useFallbackForNonPIP344Brokers);
+                }, nextDelay, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ree) {
+                PulsarClientException.AlreadyClosedException closed =
+                        new PulsarClientException.AlreadyClosedException(String.format(
+                                "getPartitionedTopicMetadata retry for topic %s was rejected: "
+                                        + "client is shutting down", topicName.toString()));
+                closed.initCause(ree);
+                future.completeExceptionally(closed);
+            }
             return null;
         });
     }
