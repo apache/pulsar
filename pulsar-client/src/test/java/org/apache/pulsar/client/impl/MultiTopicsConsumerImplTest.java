@@ -835,7 +835,11 @@ public class MultiTopicsConsumerImplTest {
     }
 
     private static MessageImpl<byte[]> newMessage(String topic, long ledgerId, long entryId, int partitionIndex) {
-        return MessageImpl.create(topic, new MessageIdImpl(ledgerId, entryId, partitionIndex), new MessageMetadata(),
+        return newMessage(topic, new MessageIdImpl(ledgerId, entryId, partitionIndex));
+    }
+
+    private static MessageImpl<byte[]> newMessage(String topic, MessageIdImpl messageId) {
+        return MessageImpl.create(topic, messageId, new MessageMetadata(),
                 Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null, Schema.BYTES, 0, false, 0);
     }
 
@@ -896,6 +900,40 @@ public class MultiTopicsConsumerImplTest {
         verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
         assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
                 .containsExactly(expiredId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfSameBatch() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The ack timeout expired for the first two messages in the queue. The message behind them is in the same
+        // entry as the second one, at another batch index
+        MessageIdImpl expired = new MessageIdImpl(1, 1, 0);
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        MessageIdImpl last = new MessageIdImpl(1, 3, 0);
+        for (MessageIdImpl messageId : List.of(expired, expiredInBatch, nextInBatch, last)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        TopicMessageIdImpl expiredId = new TopicMessageIdImpl(topic, expired);
+        TopicMessageIdImpl expiredInBatchId = new TopicMessageIdImpl(topic, expiredInBatch);
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(List.of(expiredId, expiredInBatchId)));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("messages that did not expire stay queued, in their order")
+                .containsExactly(new TopicMessageIdImpl(topic, nextInBatch), new TopicMessageIdImpl(topic, last));
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(expiredId, expiredInBatchId);
     }
 
     @Test
