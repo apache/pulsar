@@ -207,6 +207,21 @@ class OpReadEntry implements ReadEntriesCallback {
         readEntriesFailedGuarded(Collections.emptyList(), exception, ctx);
     }
 
+    /**
+     * Fails a read that was registered as a wait-only operation and never submitted to the ledger:
+     * invokes the callback and recycles the op without settling the pending-read accounting,
+     * which only tracks submitted reads.
+     */
+    void failWaitingRead(ManagedLedgerException exception, Object ctx) {
+        try {
+            callback.readEntriesFailed(exception, ctx);
+        } catch (Throwable throwable) {
+            log.error().attr("op", this).exception(throwable).log("readEntriesFailed failed");
+        } finally {
+            recycle();
+        }
+    }
+
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {
         if (CollectionUtils.isNotEmpty(ret)) {
             entries.addAll(ret);

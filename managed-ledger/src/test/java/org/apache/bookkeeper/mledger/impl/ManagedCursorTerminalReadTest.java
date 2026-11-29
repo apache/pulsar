@@ -271,12 +271,40 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void closedWaitingReadFailsOnceAndKeepsPendingReadOpsAtZero() throws Exception {
+        try (Fixture fixture = fixture("close-waiting-read-once", true, false)) {
+            Probe probe = new Probe();
+            read(fixture.cursor, probe);
+            assertTrue(fixture.cursor.hasPendingReadRequest());
+            assertEquals(fixture.checks.size(), 1);
+            fixture.cursor.close();
+            ManagedLedgerException firstError = probe.failure.get(5, TimeUnit.SECONDS);
+            assertTrue(firstError instanceof ManagedLedgerException.CursorAlreadyClosedException,
+                    "Close must fail the waiting read once: " + firstError);
+            assertEquals(probe.failed.get(), 1);
+            assertEquals(fixture.cursor.getPendingReadOpsCount(), 0);
+            // The delayed check registered before the close must not fail the read again.
+            fixture.checks.get(0).run();
+            assertEquals(probe.failed.get(), 1, "A stale delayed check cannot fail a closed read twice");
+            assertEquals(fixture.cursor.getPendingReadOpsCount(), 0,
+                    "A wait-only read never incremented pendingReadOps, it must stay at zero");
+            assertFalse(fixture.cursor.hasPendingReadRequest());
+        }
+    }
+
     private Fixture fixture(String name, boolean delayed) throws Exception {
+        return fixture(name, delayed, true);
+    }
+
+    private Fixture fixture(String name, boolean delayed, boolean terminated) throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         config.setNewEntriesCheckDelayInMillis(delayed ? 1 : 0);
         ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, config));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor", InitialPosition.Earliest);
-        ledger.terminate();
+        if (terminated) {
+            ledger.terminate();
+        }
         List<Runnable> checks = new ArrayList<>();
         if (delayed) {
             OrderedScheduler scheduler = mock(OrderedScheduler.class);

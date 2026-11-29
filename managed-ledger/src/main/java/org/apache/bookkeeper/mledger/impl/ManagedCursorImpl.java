@@ -1349,7 +1349,20 @@ public class ManagedCursorImpl implements ManagedCursor {
             log.debug().attr("opReadId", opReadId).log("Re-trying the read for op id");
 
             if (isClosed()) {
-                callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
+                // The close path may already have claimed and failed this registration: only fail
+                // the callback if this check still owns it.
+                if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
+                    // This wait-only read never incremented pendingReadOps. Release it directly,
+                    // before a callback can reenter and reuse this OpReadEntry for a new registration.
+                    waitingRead.op.recycle();
+                    try {
+                        callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"),
+                                ctx);
+                    } catch (Throwable error) {
+                        // An observer failure is not a second completion of the closed read.
+                        log.debug().exception(error).log("Closed read callback failed");
+                    }
+                }
                 return;
             }
 
@@ -3925,7 +3938,9 @@ public class ManagedCursorImpl implements ManagedCursor {
         WaitingRead waitingRead = WAITING_READ_OP_UPDATER.getAndSet(this, WAITING_READ_FOR_CLOSED_CURSOR);
         if (waitingRead != null && waitingRead != WAITING_READ_FOR_CLOSED_CURSOR) {
             OpReadEntry opReadEntry = waitingRead.op;
-            opReadEntry.readEntriesFailed(new CursorAlreadyClosedException("Cursor is closing"), opReadEntry.ctx);
+            // The waiting read was never submitted to the ledger, so it never incremented
+            // pendingReadOps: fail it without touching the pending-read accounting.
+            opReadEntry.failWaitingRead(new CursorAlreadyClosedException("Cursor is closing"), opReadEntry.ctx);
         }
     }
 
@@ -4657,9 +4672,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .attr("readPosition", readPosition)
                     .log("Cursor notification counters");
             if (isClosed()) {
-                // If the cursor is closed, we should not read any more entries
+                // If the cursor is closed, we should not read any more entries. The claimed read
+                // was never submitted, so fail it without touching the pending-read accounting.
                 log.debug("Cursor is already closed, ignoring notification");
-                opReadEntry.readEntriesFailed(new ManagedLedgerException.CursorAlreadyClosedException(
+                opReadEntry.failWaitingRead(new ManagedLedgerException.CursorAlreadyClosedException(
                         "Cursor was already closed"), opReadEntry.ctx);
                 return;
             }
