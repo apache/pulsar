@@ -2444,7 +2444,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     void asyncReadEntries(OpReadEntry opReadEntry) {
-        opReadEntry.notifyReadStarted();
         final State state = STATE_UPDATER.get(this);
         if (state.isFenced() || state == State.Closed) {
             opReadEntry.readEntriesFailed(new ManagedLedgerFencedException(), opReadEntry.ctx);
