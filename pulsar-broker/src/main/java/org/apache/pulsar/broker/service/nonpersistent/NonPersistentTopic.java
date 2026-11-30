@@ -1347,6 +1347,12 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
     }
 
     @Override
+    protected boolean isMigrationStarted() {
+        // A non-persistent topic has no ledger to stop: it is migrated as soon as the check sees the cluster policy
+        return false;
+    }
+
+    @Override
     public boolean isPersistent() {
         return false;
     }

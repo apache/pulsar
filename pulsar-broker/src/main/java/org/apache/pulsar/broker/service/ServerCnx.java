@@ -2712,6 +2712,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
+            // The producer was never added to the topic, so its creation ends here without an error response. Settle
+            // the future and drop the map entry: safelyRemoveProducer() waits for that future, and the duplicate-ID
+            // guard in handleProducer() rejects a retry with the same producer ID while the entry is still there.
+            producerFuture.completeExceptionally(ex);
+            producers.remove(producerId, producerFuture);
             closeProducer(producer);
         } else {
             if (clusterURL.isPresent()) {
@@ -3118,10 +3123,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             producers.remove(producerId, producerFuture);
         }, ctx.executor()).exceptionallyAsync(ex -> {
             Throwable cause = ex.getCause();
-            if (cause instanceof BrokerServiceException.TopicMigratedException
-                    || cause instanceof BrokerServiceException.TopicTerminatedException) {
-                // The ledger is terminated before the migration marker is stored, so a topic that is mid-migration
-                // fails with TopicTerminatedException; redirect it like a migrated one.
+            if (cause instanceof BrokerServiceException.TopicMigratedException) {
                 getMigratedClusterUrlAsync(service.getPulsar(), topic.getName())
                         .handleAsync((clusterUrl, lookupError) -> {
                             if (lookupError != null) {

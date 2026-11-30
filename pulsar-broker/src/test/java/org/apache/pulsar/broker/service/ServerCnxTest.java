@@ -3223,35 +3223,43 @@ public class ServerCnxTest {
     }
 
     @Test(timeOut = 30000)
-    public void testAddProducerRedirectsTerminatedTopicWhenClusterIsMigrating() throws Exception {
+    public void testAddProducerRedirectReleasesTheProducerIdForARetry() throws Exception {
         resetChannel();
         try {
+            // The retry comes after the redirect has been answered, which the keep-alive task must not pre-empt
+            serverCnx.cancelKeepAliveTask();
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
-            // the ledger is already terminated but the migration marker is not stored yet
             Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
             doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
                     .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
-            doReturn(CompletableFuture.failedFuture(new TopicTerminatedException("Topic was already terminated")))
+            doReturn(CompletableFuture.failedFuture(new TopicMigratedException("Topic was already migrated")))
                     .when(topic).addProducer(any(), any());
             doReturn(true).when(topic).shouldProducerMigrate();
-            var clusterPolicies = migrationUrlLookup(true);
+            var clusterPolicies = migrationUrlLookup();
 
-            long requestId = 17;
-            channel.writeInbound(Commands.newProducer(successTopicName, 1, requestId, "producer", Map.of(), false));
+            long producerId = 1;
+            channel.writeInbound(Commands.newProducer(successTopicName, producerId, 17, "producer", Map.of(), false));
             CommandTopicMigrated migrated = (CommandTopicMigrated) getResponse();
             verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
             assertThat(migrated.getResourceType()).isEqualTo(CommandTopicMigrated.ResourceType.Producer);
             assertThat(migrated.getBrokerServiceUrl()).isEqualTo("pulsar://green-proxy:6650");
+            assertThat(getResponse()).as("the redirect closes the producer on this connection")
+                    .isInstanceOf(CommandCloseProducer.class);
 
-            verify(topic).addProducer(any(), any());
+            // The client retries with the same producer ID on the same connection. The first attempt never reached
+            // the topic, so nothing of it may stay registered on the connection and reject the retry.
+            channel.writeInbound(Commands.newProducer(successTopicName, producerId, 18, "producer", Map.of(), false));
+            assertThat(getResponse()).isInstanceOf(CommandTopicMigrated.class);
+            assertThat(getResponse()).isInstanceOf(CommandCloseProducer.class);
+            verify(topic, times(2)).addProducer(any(), any());
         } finally {
             channel.finishAndReleaseAll();
         }
     }
 
     @Test(timeOut = 30000)
-    public void testAddProducerReturnsTerminatedErrorWhenClusterIsNotMigrating() throws Exception {
+    public void testAddProducerReturnsTerminatedErrorOutsideMigration() throws Exception {
         resetChannel();
         try {
             channel.writeInbound(Commands.newConnect("none", "", null));
@@ -3261,14 +3269,12 @@ public class ServerCnxTest {
                     .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
             var terminatedError = new TopicTerminatedException("Topic was already terminated");
             doReturn(CompletableFuture.failedFuture(terminatedError)).when(topic).addProducer(any(), any());
-            var clusterPolicies = migrationUrlLookup(false);
 
             long requestId = 17;
             channel.writeInbound(Commands.newProducer(successTopicName, 1, requestId, "producer", Map.of(), false));
             CommandError error = (CommandError) getResponse();
-            verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
             assertThat(error.getRequestId()).isEqualTo(requestId);
-            assertThat(error.getError()).as("a terminated topic outside a migration keeps its error code")
+            assertThat(error.getError()).as("a topic terminated outside a migration keeps its terminal error")
                     .isEqualTo(ServerError.TopicTerminatedError);
             assertThat(error.getMessage()).as("original terminated error").isEqualTo(terminatedError.toString());
 
@@ -3280,7 +3286,7 @@ public class ServerCnxTest {
         }
     }
 
-    private ClusterPoliciesResources migrationUrlLookup(boolean migrated) {
+    private ClusterPoliciesResources migrationUrlLookup() {
         var clusterResources = mock(ClusterResources.class);
         var clusterPolicies = mock(ClusterPoliciesResources.class);
         var localPolicies = mock(LocalPoliciesResources.class);
@@ -3291,9 +3297,8 @@ public class ServerCnxTest {
         var policies = ClusterPoliciesImpl.builder().migrated(true)
                 .migratedClusterUrl(new ClusterPolicies.ClusterUrl(null, null, "pulsar://green-proxy:6650", null))
                 .build();
-        Optional<ClusterPoliciesImpl> clusterData = migrated ? Optional.of(policies) : Optional.empty();
         when(clusterPolicies.getClusterPoliciesAsync(svcConfig.getClusterName()))
-                .thenReturn(CompletableFuture.completedFuture(clusterData));
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
         when(localPolicies.getLocalPoliciesAsync(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         return clusterPolicies;
