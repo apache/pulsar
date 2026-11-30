@@ -811,12 +811,14 @@ public class MessageDeduplication {
         if (position == null) {
             return;
         }
-        // Don't snapshot while a write is still in flight: the last confirmed entry can already cover an entry
-        // whose sequence id recordMessagePersisted has not run for yet. Snapshotting at it would store a map
-        // that misses that sequence id, so a resend of it would not be recognised as a duplicate after
-        // recovery. The entry-count snapshot path is unaffected, so the cursor still advances on busy topics.
-        if (topic.getPendingWriteOps().get() > 0) {
-            log.debug("Skipping deduplication snapshot while writes are pending");
+        // Don't snapshot while a non-marker write is still in flight: the last confirmed entry can already cover
+        // an entry whose sequence id recordMessagePersisted has not run for yet. Snapshotting at it would store a
+        // map that misses that sequence id, so a resend of it would not be recognised as a duplicate after
+        // recovery. Marker writes are excluded: they never record a sequence id, so a pending marker cannot
+        // create this window, and waiting for it would only delay cursor progress. The entry-count snapshot
+        // path is unaffected, so the cursor still advances on busy topics.
+        if (topic.getPendingNonMarkerWriteOps().get() > 0) {
+            log.debug("Skipping deduplication snapshot while non-marker writes are pending");
             return;
         }
         Position markDeletedPosition = managedCursor.getMarkDeletedPosition();
