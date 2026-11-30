@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +44,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
@@ -289,6 +292,102 @@ public class MetaStoreImplCursorPublicationTest extends MockedBookKeeperTestCase
                     }
                 }
             }
+        }
+    }
+
+    @DataProvider
+    public Object[][] firstSwitchOwnership() {
+        return new Object[][]{{null}, {false}, {true}};
+    }
+
+    @Test(dataProvider = "firstSwitchOwnership", timeOut = 45_000)
+    public void firstLedgerSwitchAfterConcurrentPropertyUpdate(Boolean ownership) throws Exception {
+        boolean confirmedOwner = Boolean.TRUE.equals(ownership);
+        var cluster = new ZooKeeperUtil("/ledgers");
+        try {
+            cluster.startCluster();
+            var zk = cluster.getZooKeeperClient();
+            ZooKeeper client = mock(ZooKeeper.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client)) {
+                var writer = new ManagedLedgerFactoryImpl(store, bkc);
+                try {
+                    var opened = new CompletableFuture<ManagedLedger>();
+                    writer.asyncOpen("ledger", new ManagedLedgerConfig(), new OpenLedgerCallback() {
+                        @Override
+                        public void openLedgerComplete(ManagedLedger ledger, Object ctx) {
+                            opened.complete(ledger);
+                        }
+
+                        @Override
+                        public void openLedgerFailed(ManagedLedgerException error, Object ctx) {
+                            opened.completeExceptionally(error);
+                        }
+                    }, ownership == null ? null : () -> CompletableFuture.completedFuture(ownership), null);
+                    var ledger = opened.get(5, TimeUnit.SECONDS);
+                    var cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+                    var first = ledger.addEntry(new byte[]{1});
+                    var second = ledger.addEntry(new byte[]{2});
+                    var before = Set.copyOf(bkc.getLedgers());
+                    var preflight = new CompletableFuture<Runnable>();
+                    doAnswer(inv -> {
+                        DataCallback cb = inv.getArgument(2);
+                        Object ctx = inv.getArgument(3);
+                        preflight.complete(() -> zk.getData(PATH, false, cb, ctx));
+                        return null;
+                    }).doAnswer(delegatesTo(zk)).when(client).getData(eq(PATH), eq(false), any(DataCallback.class),
+                            any());
+                    var firstAck = CompletableFuture.runAsync(() -> {
+                        try {
+                            cursor.markDelete(first);
+                        } catch (Exception e) {
+                            throw new CompletionException(e);
+                        }
+                    });
+                    var resume = preflight.get(5, TimeUnit.SECONDS);
+                    var candidate = new HashSet<>(bkc.getLedgers());
+                    candidate.removeAll(before);
+                    assertThat(candidate).hasSize(1);
+                    if (confirmedOwner) {
+                        // An external update exercises the ownership-checked refresh of both version and properties.
+                        var info = parse(zk.getData(PATH, false, null));
+                        info.setPublication(UUID.randomUUID().toString());
+                        info.addCursorProperty().setName("key").setValue("updated");
+                        zk.setData(PATH, info.toByteArray(), 0);
+                    } else {
+                        cursor.setCursorProperties(Map.of("key", "updated")).get(5, TimeUnit.SECONDS);
+                    }
+                    var requests = new LinkedBlockingQueue<SetDataRequest>();
+                    doAnswer(inv -> {
+                        Iterable<Op> ops = inv.getArgument(0);
+                        for (Op op : ops) {
+                            if (PATH.equals(op.getPath()) && op.toRequestRecord() instanceof SetDataRequest request) {
+                                requests.add(request);
+                            }
+                        }
+                        return delegatesTo(zk).answer(inv);
+                    }).when(client).multi(any(), any(MultiCallback.class), any());
+                    resume.run();
+                    if (confirmedOwner) {
+                        firstAck.get(5, TimeUnit.SECONDS);
+                        assertThat(candidate).containsExactly(cursor.getCursorLedger());
+                    } else {
+                        assertThatThrownBy(() -> firstAck.get(5, TimeUnit.SECONDS))
+                                .hasCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+                        assertThat(requests).isEmpty();
+                        assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(before);
+                    }
+                    cursor.markDelete(second);
+                    assertThat(requests).extracting(SetDataRequest::getVersion).containsExactly(1);
+                    var published = parse(zk.getData(PATH, false, null));
+                    assertThat(published.getCursorsLedgerId()).isEqualTo(cursor.getCursorLedger());
+                    assertThat(published.getCursorPropertyAt(0).getValue()).isEqualTo("updated");
+                    assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(second);
+                } finally {
+                    writer.shutdown();
+                }
+            }
+        } finally {
+            cluster.killCluster();
         }
     }
 
