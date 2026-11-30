@@ -21,6 +21,7 @@ package org.apache.pulsar.tests.integration.metrics;
 import static org.apache.pulsar.tests.integration.containers.PulsarContainer.BROKER_HTTP_PORT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.waitAtMost;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -74,8 +75,8 @@ public class BrokerPendingRequestGaugesTest {
         });
 
         // Creating producers on new topics makes the brokers run lookups and topic loads. The brokers are scraped
-        // once the creation has started, until the producers are created. A scrape does not have to overlap a
-        // pending lookup or topic load.
+        // once the creation has started, until it has finished or 60 seconds have passed. A scrape does not have
+        // to overlap a pending lookup or topic load.
         @Cleanup
         var client = PulsarClient.builder().serviceUrl(pulsarCluster.getPlainTextServiceUrl()).build();
         List<CompletableFuture<Producer<byte[]>>> producers = new ArrayList<>();
@@ -85,7 +86,7 @@ public class BrokerPendingRequestGaugesTest {
                     .createAsync());
         }
         CompletableFuture<Void> producersCreated = FutureUtil.waitForAll(producers);
-        do {
+        waitAtMost(60, TimeUnit.SECONDS).pollDelay(Duration.ZERO).pollInterval(100, TimeUnit.MILLISECONDS).until(() -> {
             for (BrokerContainer broker : brokers) {
                 var metrics = scrape(broker);
                 for (String gauge : PENDING_REQUEST_GAUGES) {
@@ -97,8 +98,9 @@ public class BrokerPendingRequestGaugesTest {
                             .isNotNegative();
                 }
             }
-        } while (!producersCreated.isDone());
-        producersCreated.get(60, TimeUnit.SECONDS);
+            return producersCreated.isDone();
+        });
+        assertThat(producersCreated).as("creation of the producers").isCompleted();
     }
 
     private static PrometheusMetricsClient.Metrics scrape(BrokerContainer broker) {
