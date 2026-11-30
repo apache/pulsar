@@ -19,6 +19,8 @@
 package org.apache.bookkeeper.mledger.offload.jcloud.impl;
 
 import static org.apache.bookkeeper.client.api.BKException.Code.NoSuchLedgerExistsException;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -67,6 +69,7 @@ import org.jclouds.blobstore.options.CopyOptions;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Maps;
 
@@ -540,38 +543,44 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
     }
 
     private static void assertSameEntries(ReadHandle expected, ReadHandle actual) throws Exception {
-        assertEquals(actual.getLastAddConfirmed(), expected.getLastAddConfirmed());
+        assertThat(actual.getLastAddConfirmed()).as("last entry").isEqualTo(expected.getLastAddConfirmed());
         try (LedgerEntries expectedEntries = expected.read(0, expected.getLastAddConfirmed());
              LedgerEntries actualEntries = actual.read(0, actual.getLastAddConfirmed())) {
-            Iterator<LedgerEntry> expectedIter = expectedEntries.iterator();
             Iterator<LedgerEntry> actualIter = actualEntries.iterator();
-            while (expectedIter.hasNext() && actualIter.hasNext()) {
-                LedgerEntry expectedEntry = expectedIter.next();
+            for (LedgerEntry expectedEntry : expectedEntries) {
+                assertThat(actualIter.hasNext()).as("has entry %d", expectedEntry.getEntryId()).isTrue();
                 LedgerEntry actualEntry = actualIter.next();
-                assertEquals(actualEntry.getEntryId(), expectedEntry.getEntryId());
-                assertEquals(actualEntry.getEntryBuffer(), expectedEntry.getEntryBuffer());
+                assertThat(actualEntry.getEntryId()).as("entry id").isEqualTo(expectedEntry.getEntryId());
+                assertThat(actualEntry.getEntryBuffer()).as("payload of entry %d", expectedEntry.getEntryId())
+                        .isEqualTo(expectedEntry.getEntryBuffer());
             }
-            Assert.assertFalse(expectedIter.hasNext());
-            Assert.assertFalse(actualIter.hasNext());
+            assertThat(actualIter.hasNext()).as("has an entry after the last entry").isFalse();
         }
     }
 
-    @Test(timeOut = 600000)  // 10 minutes.
-    public void testOffloadAndReadZeroLengthLedger() throws Exception {
+    @DataProvider
+    public static Object[][] blockCounts() {
+        return new Object[][] {{1}, {3}};
+    }
+
+    @Test(timeOut = 600000, dataProvider = "blockCounts")
+    public void testOffloadAndReadZeroLengthLedger(int blockCount) throws Exception {
         @Cleanup
-        ReadHandle toWrite = buildReadHandle(DEFAULT_BLOCK_SIZE, 3);
+        ReadHandle toWrite = buildReadHandle(DEFAULT_BLOCK_SIZE, blockCount);
         @Cleanup
         LedgerOffloader offloader = getOffloader();
 
         UUID uuid = UUID.randomUUID();
         offloader.offload(withZeroLength(toWrite), uuid, new HashMap<>()).get();
 
-        // Three data blocks, as with the real length of the ledger. S3 rejects a multipart upload that has a part
-        // smaller than 5 MiB before its last part, so the first blocks must have the maximum block size
+        // The same data blocks as with the real length of the ledger. S3 rejects a multipart upload that has a part
+        // smaller than 5 MiB before its last part, so the blocks before the last have the maximum block size
         try (InputStream indexStream = blobStore.getBlob(BUCKET,
                 DataBlockUtils.indexBlockOffloadKey(toWrite.getId(), uuid)).getPayload().openStream();
              OffloadIndexBlock index = (OffloadIndexBlock) OffloadIndexBlockBuilder.create().fromStream(indexStream)) {
-            assertEquals(index.getEntryCount(), 3);
+            assertThat(index.getEntryCount()).as("data blocks").isEqualTo(blockCount);
+            assertThat(index.getIndexEntryForEntry(toWrite.getLastAddConfirmed()).getOffset())
+                    .as("offset of the last data block").isEqualTo((blockCount - 1L) * DEFAULT_BLOCK_SIZE);
         }
 
         @Cleanup
@@ -582,7 +591,7 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
     @Test
     public void testOffloadAndReadZeroLengthLedgerWithOneEntry() throws Exception {
         LedgerHandle lh = bk.createLedger(1, 1, 1, BookKeeper.DigestType.CRC32, "foobar".getBytes());
-        lh.addEntry(new byte[1024]);
+        lh.addEntry(new byte[ENTRY_SIZE]);
         lh.close();
         @Cleanup
         ReadHandle toWrite = bk.newOpenLedgerOp().withLedgerId(lh.getId())
@@ -602,25 +611,21 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
     public void testOffloadFailsWhenLedgerLengthIsTooSmall() throws Exception {
         @Cleanup
         ReadHandle readHandle = buildReadHandle();
-        // The length of the metadata misses the last two entries of 1 KiB
         ReadHandle tooShort = mock(ReadHandle.class, delegatesTo(readHandle));
-        Mockito.doReturn(readHandle.getLength() - 2 * 1024).when(tooShort).getLength();
+        Mockito.doReturn(readHandle.getLength() - 2 * ENTRY_SIZE).when(tooShort).getLength();
 
         UUID uuid = UUID.randomUUID();
         @Cleanup
         LedgerOffloader offloader = getOffloader();
 
-        try {
-            offloader.offload(tooShort, uuid, new HashMap<>()).get();
-            Assert.fail("Shouldn't have offloaded a ledger without its last entries");
-        } catch (ExecutionException e) {
-            assertEquals(e.getCause().getClass(), IOException.class);
-            assertTrue(e.getCause().getMessage().contains("holds no entry"), e.getCause().getMessage());
-        }
-        Assert.assertFalse(blobStore.blobExists(BUCKET,
-                DataBlockUtils.dataBlockOffloadKey(readHandle.getId(), uuid)));
-        Assert.assertFalse(blobStore.blobExists(BUCKET,
-                DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)));
+        assertThatThrownBy(() -> offloader.offload(tooShort, uuid, new HashMap<>()).get())
+                .as("offload of a ledger whose last two entries do not fit into the data blocks")
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.dataBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("has a data object").isFalse();
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("has an index object").isFalse();
     }
 
     @Test

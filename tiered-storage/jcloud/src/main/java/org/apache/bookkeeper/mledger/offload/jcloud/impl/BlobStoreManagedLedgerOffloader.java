@@ -308,7 +308,6 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                         indexBuilder.addBlock(startEntry, partId, blockSize);
 
                         if (blockStream.getEndEntryId() == -1) {
-                            // Completing the upload here would offload the ledger without its remaining entries
                             throw new IOException(String.format("The data block of %d bytes that starts at entry %d"
                                     + " of ledger %d holds no entry, and the last entry of the ledger is %d."
                                     + " The ledger length %d is smaller than the entries of the ledger, or the"

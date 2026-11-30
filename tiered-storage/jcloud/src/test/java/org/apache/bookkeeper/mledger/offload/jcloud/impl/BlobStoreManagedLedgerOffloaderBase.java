@@ -46,7 +46,7 @@ public abstract class BlobStoreManagedLedgerOffloaderBase {
     // The offload and the reads allocate buffers for each entry, which the paranoid leak detector of the test JVMs
     // tracks, so a ledger of a few data blocks is made of thousands of 1 KiB entries rather than of hundreds of
     // thousands of 10 bytes
-    private static final int ENTRY_SIZE = 1024;
+    protected static final int ENTRY_SIZE = 1024;
 
     protected final OrderedScheduler scheduler;
     protected final OrderedExecutor bkExecutor;
