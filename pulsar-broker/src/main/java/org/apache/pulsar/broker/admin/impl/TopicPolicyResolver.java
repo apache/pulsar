@@ -90,7 +90,8 @@ public class TopicPolicyResolver {
     /**
      * Resolves the policies in effect for a topic of the given domain.
      *
-     * @param persistent {@code false} for a non-persistent topic, which never deduplicates messages
+     * @param persistent {@code false} for a non-persistent topic, which neither deduplicates messages nor checks the
+     *                   subscription types
      * @see #resolve(TopicPolicies, TopicPolicies, Policies)
      */
     @SuppressWarnings("deprecation")
@@ -194,9 +195,11 @@ public class TopicPolicyResolver {
                 TopicPolicies::getAutoSubscriptionCreationOverride, toImpl(ns.autoSubscriptionCreationOverride),
                 () -> AutoSubscriptionCreationOverrideImpl.builder()
                         .allowAutoSubscriptionCreation(config.isAllowAutoSubscriptionCreation()).build()));
-        applied.setSubscriptionTypesEnabled(withBrokerKeySharedGate(l.get(
-                t -> emptyToNull(t.getSubscriptionTypesEnabled()), subTypes(ns.subscription_types_enabled),
-                () -> subTypes(config.getSubscriptionTypesEnabled()))));
+        // Only a persistent topic checks the subscription types, so a non-persistent topic has no value in effect.
+        applied.setSubscriptionTypesEnabled(persistent
+                ? withBrokerKeySharedGate(l.get(t -> emptyToNull(t.getSubscriptionTypesEnabled()),
+                        subTypes(ns.subscription_types_enabled), () -> subTypes(config.getSubscriptionTypesEnabled())))
+                : new AppliedValue<>(null, PolicySource.BROKER));
         applied.setReplicationClusters(l.get(t -> emptyToNull(t.getReplicationClusters()),
                 emptyToNull(ns.replication_clusters == null ? null : new ArrayList<>(ns.replication_clusters)),
                 Collections::emptyList));

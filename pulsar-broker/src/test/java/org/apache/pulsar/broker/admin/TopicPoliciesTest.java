@@ -5026,6 +5026,26 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testAppliedSubscriptionTypesAreNotReportedForNonPersistentTopics() throws Exception {
+        // only a persistent topic checks the subscription types, so none is in effect for a non-persistent topic
+        final String topic = TopicName.get(TopicDomain.non_persistent.value(), NamespaceName.get(myNamespace),
+                "test-np-subtypes-" + UUID.randomUUID()).toString();
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topicPolicies().setSubscriptionTypesEnabled(topic,
+                java.util.Set.of(org.apache.pulsar.client.api.SubscriptionType.Exclusive));
+        Awaitility.await().untilAsserted(() -> assertNotNull(
+                admin.topicPolicies().getTopicPolicies(topic).get("subscriptionTypesEnabled")));
+
+        assertNull(appliedValue(admin.topicPolicies().getTopicPolicies(topic, true), "subscriptionTypesEnabled"));
+        // the topic accepts a type that the stored list excludes
+        try (org.apache.pulsar.client.api.Consumer<byte[]> c = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("np-sub")
+                .subscriptionType(org.apache.pulsar.client.api.SubscriptionType.Shared).subscribe()) {
+            assertNotNull(c);
+        }
+    }
+
+    @Test
     public void testGetAllPoliciesOfNonPersistentTopic() throws Exception {
         // the handler is inherited by the non-persistent path, and non-persistent topics apply topic policies
         final String topic = TopicName.get(TopicDomain.non_persistent.value(), NamespaceName.get(myNamespace),

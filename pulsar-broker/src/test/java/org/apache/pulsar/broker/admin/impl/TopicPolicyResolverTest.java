@@ -178,4 +178,16 @@ public class TopicPolicyResolverTest {
         assertEquals(resolver.resolve(new TopicPolicies(), new TopicPolicies(), ns, false)
                 .getDeduplicationEnabled().getValue(), Boolean.FALSE);
     }
+
+    @Test
+    public void testNonPersistentTopicHasNoSubscriptionTypesInEffect() {
+        TopicPolicies local = new TopicPolicies();
+        local.setSubscriptionTypesEnabled(List.of(SubType.Exclusive));
+        assertEquals(resolver().resolve(local, new TopicPolicies(), new Policies(), true)
+                .getSubscriptionTypesEnabled().getValue(), List.of(SubType.Exclusive));
+        AppliedValue<List<SubType>> value = resolver().resolve(local, new TopicPolicies(), new Policies(), false)
+                .getSubscriptionTypesEnabled();
+        assertNull(value.getValue());
+        assertEquals(value.getSource(), PolicySource.BROKER);
+    }
 }
