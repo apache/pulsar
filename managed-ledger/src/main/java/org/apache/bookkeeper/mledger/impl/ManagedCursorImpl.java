@@ -469,12 +469,15 @@ public class ManagedCursorImpl implements ManagedCursor {
      * moved the cache past its version. The version check and the publication run in one critical
      * section: with them split, a conflict refresh waiting on its asynchronous ownership check
      * could complete on another thread in between and install a newer snapshot that this update
-     * would then roll back.
+     * would then roll back. A refresh that began from {@code expectedStat} may adopt a record from
+     * a different node, as happens when a metadata store migration changes the creation timestamp.
+     * Once the cache has moved past {@code expectedStat}, a different node is adopted only when its
+     * creation timestamp proves that it is newer; an unknown creation timestamp is not enough.
      *
      * @return whether the record was adopted; retained-ledger cleanup and the completion of the
      *         caller's future stay with the caller, outside the lock
      */
-    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat) {
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
         // is written last: a lock-free reader that observes the new stat then also observes the
@@ -486,10 +489,22 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         synchronized (cursorPropertiesLock) {
             Stat localStat = this.cursorLedgerStat;
-            // Don't go back from a version a concurrent write or refresh has moved past.
-            boolean notOlder = localStat == null
-                    || localStat.getCreationTimestamp() != stat.getCreationTimestamp()
-                    || localStat.getVersion() <= stat.getVersion();
+            boolean notOlder;
+            if (localStat == null || localStat == expectedStat) {
+                // No concurrent write or refresh moved the cache while this operation was in flight.
+                // The different creation timestamp may be from a metadata store migration.
+                notOlder = true;
+            } else if (localStat.getCreationTimestamp() == stat.getCreationTimestamp()) {
+                notOlder = localStat.getVersion() <= stat.getVersion();
+            } else {
+                // A different creation timestamp can also be an old node whose delayed read arrived
+                // after the cursor node was recreated. Adopt it only when it proves it is the newer
+                // node; otherwise the stale read would move the cache back and a later CAS whose
+                // version happens to match could persist the stale properties.
+                notOlder = localStat.getCreationTimestamp() > 0
+                        && stat.getCreationTimestamp() > 0
+                        && stat.getCreationTimestamp() > localStat.getCreationTimestamp();
+            }
             if (notOlder) {
                 this.managedCursorInfo = cursorInfo;
                 this.cursorProperties = Collections.unmodifiableMap(rebuiltProperties);
@@ -624,7 +639,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // and the publication are atomic, so a concurrent refresh cannot install
                         // a newer snapshot in between; a committed reply too old to adopt still
                         // reports success.
-                        if (adoptCursorInfoIfNotOlder(copy, stat)) {
+                        if (adoptCursorInfoIfNotOlder(copy, stat, lastCursorLedgerStat)) {
                             deleteUnreferencedRetainedCursorLedgers(copy, stat);
                         }
                         updateCursorPropertiesResult.complete(result);
@@ -651,7 +666,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     // Without a checker, adopt only this cursor's own write, never
                                     // another writer's version, and not once the cursor is closed.
                                     if (ownWrite) {
-                                        if (!state.isClosed() && adoptCursorInfoIfNotOlder(current, stat)) {
+                                        if (!state.isClosed()
+                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
                                             deleteUnreferencedRetainedCursorLedgers(current, stat);
                                         }
                                         updateCursorPropertiesResult.complete(null);
@@ -662,7 +678,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 }
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
                                     if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
-                                        if (adoptCursorInfoIfNotOlder(current, stat)) {
+                                        if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
                                             deleteUnreferencedRetainedCursorLedgers(current, stat);
                                         }
                                         if (ownWrite) {

@@ -704,6 +704,76 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
     }
 
     @Test
+    public void testDelayedReadOfPreviousCursorNodeDoesNotRollBackAfterRecreation() throws Exception {
+        String ledgerName = "delayed-read-after-cursor-node-recreation-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean delayNextRead = new AtomicBoolean();
+        AtomicInteger delayedReads = new AtomicInteger();
+        AtomicReference<GetResult> delayedSnapshot = new AtomicReference<>();
+        CompletableFuture<Void> releaseDelayedRead = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (delayNextRead.compareAndSet(true, false)) {
+                delayedReads.incrementAndGet();
+                return real.thenCompose(value -> {
+                    value.ifPresent(delayedSnapshot::set);
+                    return releaseDelayedRead.thenApply(__ -> value);
+                });
+            }
+            return real;
+        }).when(spyStore).get(eq(path), any());
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursor isolatedCursor = isolatedLedger.openCursor(cursorName);
+        assertThat(isolatedCursor.putCursorProperty("k", "old")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
+        assertThat(externalCursor.putCursorProperty("k", "external")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        // The conflict refresh captures the old cursor node and is held.
+        delayNextRead.set(true);
+        CompletableFuture<Void> firstWrite = isolatedCursor.putCursorProperty("k", "local");
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> delayedReads.get() == 1);
+
+        assertThat(externalCursor.putCursorProperty("k", "external2")).succeedsWithin(5, TimeUnit.SECONDS);
+        GetResult newerNode = metadataStore.get(path, Set.of()).join().orElseThrow();
+        metadataStore.delete(path, Optional.of(newerNode.getStat().getVersion())).join();
+        Thread.sleep(10);
+        Stat recreated = metadataStore.put(path, newerNode.getValue(), Optional.of(-1L)).join();
+        assertThat(recreated.getCreationTimestamp())
+                .isGreaterThan(delayedSnapshot.get().getStat().getCreationTimestamp());
+        // Move the recreated node to the delayed read's version. A stale adoption would then make
+        // the cached version match the recreated node, allowing the next CAS to persist stale data.
+        for (long version = recreated.getVersion();
+                version < delayedSnapshot.get().getStat().getVersion(); version++) {
+            metadataStore.put(path, newerNode.getValue(), Optional.of(version)).join();
+        }
+
+        assertThat(isolatedCursor.putCursorProperty("k", "second")).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties()).containsEntry("k", "external2");
+        releaseDelayedRead.complete(null);
+        assertThat(firstWrite).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties())
+                .as("the previous node's delayed read must not replace the recreated node")
+                .containsEntry("k", "external2");
+
+        assertThat(isolatedCursor.putCursorProperty("hijack", "1")).succeedsWithin(5, TimeUnit.SECONDS);
+        CompletableFuture<Map<String, String>> durableRead =
+                isolatedFactory.getCursorPropertiesAsync(ledgerName, cursorName);
+        assertThat(durableRead).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(durableRead.join()).containsEntry("k", "external2").containsEntry("hijack", "1");
+    }
+
+    @Test
     public void testCursorPropertiesSkipAdoptionWithoutCheckerAfterClose() throws Exception {
         // Without a checker the refresh recognizes the cursor's own committed write, but the
         // cursor has closed by the time the re-read is served: the cache is left as it was,
