@@ -400,6 +400,9 @@ public class FunctionActionerTest {
                         .doesNotThrowAnyException();
                 legacyPackageFiles.add(legacyPackageFile);
             }
+            assertThat(legacyInstanceDirectory)
+                    .as("files in the instance directory of an older worker")
+                    .isDirectoryNotContaining(path -> !legacyPackageFiles.contains(path));
 
             // Another instance of the same sink has its own downloads.
             Instance otherInstance = new Instance();
