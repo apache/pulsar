@@ -30,13 +30,13 @@ import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherM
 
 @CustomLog
 public class InMemoryDelayedDeliveryTrackerFactory implements DelayedDeliveryTrackerFactory {
-    private Timer timer;
+    protected Timer timer;
 
-    private long tickTimeMillis;
+    protected long tickTimeMillis;
 
-    private boolean isDelayedDeliveryDeliverAtTimeStrict;
+    protected boolean isDelayedDeliveryDeliverAtTimeStrict;
 
-    private long fixedDelayDetectionLookahead;
+    protected long fixedDelayDetectionLookahead;
 
     @Override
     public void initialize(PulsarService pulsarService) {
@@ -69,7 +69,7 @@ public class InMemoryDelayedDeliveryTrackerFactory implements DelayedDeliveryTra
     }
 
     @VisibleForTesting
-    InMemoryDelayedDeliveryTracker newTracker0(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+    protected DelayedDeliveryTracker newTracker0(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
         return new InMemoryDelayedDeliveryTracker(dispatcher, timer, tickTimeMillis,
                 isDelayedDeliveryDeliverAtTimeStrict, fixedDelayDetectionLookahead);
     }

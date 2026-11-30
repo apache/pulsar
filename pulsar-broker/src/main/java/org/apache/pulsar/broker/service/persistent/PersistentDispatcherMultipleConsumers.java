@@ -57,8 +57,6 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTracker;
-import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.service.AbstractDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.BrokerServiceException;
@@ -120,8 +118,6 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected volatile Position minReplayedPosition = null;
     protected boolean shouldRewindBeforeReadingOrReplaying = false;
 
-    // Until the cursor catches up, bypass fixed-delay lookahead and retain replayed positions in the skip index.
-    private Position delayedDeliveryRewindPosition;
     protected final String name;
     private boolean sendInProgress = false;
     // Normal and replay reads can both complete while the subscription thread is busy. Guarded by this.
@@ -536,20 +532,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     protected synchronized Predicate<Position> createReadEntriesSkipConditionForNormalRead() {
-        Predicate<Position> skipCondition = null;
-        // Filter out and skip read delayed messages exist in DelayedDeliveryTracker
-        if (delayedDeliveryTracker.isPresent()) {
-            final DelayedDeliveryTracker deliveryTracker = delayedDeliveryTracker.get();
-            if (deliveryTracker instanceof BucketDelayedDeliveryTracker bucketTracker) {
-                skipCondition = position -> bucketTracker
-                        .containsMessage(position.getLedgerId(), position.getEntryId());
-            } else if (deliveryTracker instanceof InMemoryDelayedDeliveryTracker inMemoryTracker
-                    && (inMemoryTracker.getNumberOfDelayedMessages() > 0 || delayedDeliveryRewindPosition != null)) {
-                skipCondition = position -> inMemoryTracker
-                        .containsMessage(position.getLedgerId(), position.getEntryId());
-            }
-        }
-        return skipCondition;
+        return delayedDeliveryTracker.map(DelayedDeliveryTracker::getReadSkipCondition).orElse(null);
     }
 
     /**
@@ -1673,9 +1656,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected synchronized NavigableSet<Position> getMessagesToReplayNow(int maxMessagesToRead, long bytesToRead) {
         DelayedDeliveryTracker tracker = delayedDeliveryTracker.orElse(null);
-        boolean drainAll = tracker instanceof InMemoryDelayedDeliveryTracker && !topic.isDelayedDeliveryEnabled();
-        boolean delayedMessagesAvailable = tracker != null
-                && (drainAll ? tracker.getNumberOfDelayedMessages() > 0 : tracker.hasMessageAvailable());
+        if (tracker != null) {
+            tracker.onDelayedDeliveryPolicyChanged(topic.isDelayedDeliveryEnabled());
+        }
+        boolean delayedMessagesAvailable = tracker != null && tracker.hasMessageAvailable();
         if (!delayedMessagesAvailable && redeliveryMessages.isEmpty()) {
             // nothing to replay, the common case: skip the size cap's estimate, which the normal read computes again
             return Collections.emptyNavigableSet();
@@ -1689,9 +1673,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
         if (delayedMessagesAvailable) {
             tracker.resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
-            NavigableSet<Position> messagesAvailableNow = drainAll
-                    ? ((InMemoryDelayedDeliveryTracker) tracker).drainAllMessages(cappedMaxMessagesToRead)
-                    : tracker.getScheduledMessages(cappedMaxMessagesToRead);
+            NavigableSet<Position> messagesAvailableNow = tracker.getScheduledMessages(cappedMaxMessagesToRead);
             messagesAvailableNow.forEach(p -> redeliveryMessages.add(p.getLedgerId(), p.getEntryId()));
         }
         if (!redeliveryMessages.isEmpty()) {
@@ -1729,15 +1711,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
 
     protected void rewindCursor() {
-        if (delayedDeliveryTracker.orElse(null) instanceof InMemoryDelayedDeliveryTracker tracker) {
-            Position readPosition = cursor.getReadPosition();
-            if (delayedDeliveryRewindPosition == null
-                    || readPosition.compareTo(delayedDeliveryRewindPosition) > 0) {
-                delayedDeliveryRewindPosition = readPosition;
-            }
-            tracker.startRewind();
-            tracker.removeMessagesUpTo(cursor.getMarkDeletedPosition());
-        }
+        delayedDeliveryTracker.ifPresent(tracker ->
+                tracker.onRewind(cursor.getReadPosition(), cursor.getMarkDeletedPosition()));
         cursor.rewind();
     }
 
@@ -1745,22 +1720,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         if (delayedDeliveryTrackerCreateFuture != null) {
             return true;
         }
-        if (delayedDeliveryRewindPosition != null) {
-            // Replay can advance the shared cursor while a normal read still holds an earlier continuation.
-            // Keep its skip markers until that read completes, even if the shared position has caught up.
-            if (havePendingRead || cursor.getReadPosition().compareTo(delayedDeliveryRewindPosition) < 0) {
-                return false;
-            }
-            delayedDeliveryRewindPosition = null;
-            if (delayedDeliveryTracker.orElse(null) instanceof InMemoryDelayedDeliveryTracker tracker) {
-                tracker.endRewind();
-            }
-        }
-        if (delayedDeliveryTracker.orElse(null) instanceof InMemoryDelayedDeliveryTracker
-                && !topic.isDelayedDeliveryEnabled()) {
-            return false;
-        }
-        return delayedDeliveryTracker.map(DelayedDeliveryTracker::shouldPauseAllDeliveries).orElse(false);
+        return delayedDeliveryTracker.map(tracker -> {
+            tracker.onReadPositionChanged(cursor.getReadPosition(), havePendingRead);
+            tracker.onDelayedDeliveryPolicyChanged(topic.isDelayedDeliveryEnabled());
+            return tracker.shouldPauseAllDeliveries();
+        }).orElse(false);
     }
 
     @Override
@@ -1826,10 +1790,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public synchronized void cursorIsReset() {
-        delayedDeliveryRewindPosition = null;
         // A seek changes the set of entries the subscription can read; reconnect alone does not.
-        delayedDeliveryTracker.filter(InMemoryDelayedDeliveryTracker.class::isInstance)
-                .ifPresent(DelayedDeliveryTracker::clear);
+        delayedDeliveryTracker.ifPresent(DelayedDeliveryTracker::onCursorReset);
         if (this.lastIndividualDeletedRangeFromCursorRecovery != null) {
             this.lastIndividualDeletedRangeFromCursorRecovery = null;
         }
@@ -1897,8 +1859,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     public Map<String, TopicMetricBean> getBucketDelayedIndexStats() {
         return delayedDeliveryTracker
-                .filter(BucketDelayedDeliveryTracker.class::isInstance)
-                .map(tracker -> ((BucketDelayedDeliveryTracker) tracker).genTopicMetricMap())
+                .map(DelayedDeliveryTracker::getDelayedIndexStats)
                 .orElse(Collections.emptyMap());
     }
 

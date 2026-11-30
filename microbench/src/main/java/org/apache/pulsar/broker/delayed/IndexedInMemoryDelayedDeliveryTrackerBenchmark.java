@@ -50,7 +50,7 @@ import org.openjdk.jmh.annotations.Warmup;
 @Warmup(iterations = 2, time = 1)
 @Measurement(iterations = 3, time = 1)
 @Fork(1)
-public class InMemoryDelayedDeliveryTrackerBenchmark {
+public class IndexedInMemoryDelayedDeliveryTrackerBenchmark {
     private static final long DELIVERY_TIME = 1_000_000_000_000L;
     private static final int ENTRIES_PER_LEDGER = 1000;
 
@@ -62,14 +62,14 @@ public class InMemoryDelayedDeliveryTrackerBenchmark {
 
     private Timer timer;
     private MutableClock clock;
-    private InMemoryDelayedDeliveryTracker tracker;
+    private IndexedInMemoryDelayedDeliveryTracker tracker;
     private int lookupIndex;
 
     @Setup
     public void setup() {
         timer = new HashedWheelTimer();
         clock = new MutableClock();
-        tracker = new InMemoryDelayedDeliveryTracker(mock(AbstractPersistentDispatcherMultipleConsumers.class),
+        tracker = new IndexedInMemoryDelayedDeliveryTracker(mock(AbstractPersistentDispatcherMultipleConsumers.class),
                 timer, 1000, clock, true, 0);
         addMessages();
         if (replayDuringRewind) {

@@ -88,7 +88,7 @@ java -jar microbench/build/libs/microbench-*-benchmarks.jar ManagedLedgerTrimSca
   -p ledgerCount=10000 -p ordinaryDeletionPercent=0,50 -p policy=ABSENT,POSITIVE_LAG -prof gc
 ```
 
-`InMemoryDelayedDeliveryTrackerBenchmark` measures position lookups (half hits, half misses) across
+`IndexedInMemoryDelayedDeliveryTrackerBenchmark` measures position lookups (half hits, half misses) across
 1,000 or 100,000 delayed messages, plus adding and draining the same workload across multiple ledgers
 and delivery-time buckets. The `replayDuringRewind` parameter also covers positions already handed
 to replay but still hidden from a rewound normal read. These are index costs, excluding storage reads
@@ -96,7 +96,7 @@ and broker dispatch.
 For a focused run with allocation measurements:
 
 ```shell
-java -jar microbench/build/libs/microbench-*-benchmarks.jar InMemoryDelayedDeliveryTrackerBenchmark -prof gc
+java -jar microbench/build/libs/microbench-*-benchmarks.jar IndexedInMemoryDelayedDeliveryTrackerBenchmark -prof gc
 ```
 
 Running specific benchmarks with machine-readable output and saving the output to a file:
@@ -174,3 +174,54 @@ Each recording gets a directory beside it named after the file without its exten
 The `.jfr` can also be opened in [Eclipse Mission Control](https://adoptium.net/jmc) or IntelliJ
 IDEA, or analyzed by an AI agent.
 [The Pulsar Performance Testing Framework](../tests/performance/README.md) leads to the analysis workflow and its tools.
+
+### Retained heap of the in-memory delayed trackers
+
+The default `InMemoryDelayedDeliveryTrackerFactory` keeps only the delivery-time map and rebuilds it
+when the cursor rewinds. Set `delayedDeliveryTrackerFactoryClassName` to
+`org.apache.pulsar.broker.delayed.IndexedInMemoryDelayedDeliveryTrackerFactory` to retain a separate
+position index and skip those storage reads. This optional implementation uses more heap, especially
+when positions are sparse or spread across many ledgers.
+
+`tools/DelayedDeliveryTrackerMemoryUsage.java` measures the tracker instance and the reachable
+objects in its owned message maps and counters. It includes bitmap/container, map, lock and array
+objects, unlike the bitmap serialized-size estimate exposed by `getBufferMemoryUsage()`. Shared
+broker infrastructure (dispatcher, clock, timer and logging) and temporary returned replay batches
+are excluded. Results describe retained tracking state, not total broker heap or allocation rate.
+
+Build the benchmarks jar, supply a separate JOL Core 0.17 jar, and run on Linux x86_64:
+
+```shell
+./gradlew :microbench:shadowJar
+# Set BENCHMARK_JAR and JOL_JAR to the corresponding local jar paths.
+mkdir -p /tmp/pulsar-delayed-heap
+javac -cp "$BENCHMARK_JAR:$JOL_JAR" -d /tmp/pulsar-delayed-heap \
+  microbench/tools/DelayedDeliveryTrackerMemoryUsage.java
+java -Xmx2g -XX:+UseCompressedOops -XX:+UseCompressedClassPointers -XX:ObjectAlignmentInBytes=8 \
+  -Djdk.attach.allowAttachSelf=true -XX:+EnableDynamicAgentLoading \
+  -cp "/tmp/pulsar-delayed-heap:$BENCHMARK_JAR:$JOL_JAR" \
+  org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerMemoryUsage 100000
+```
+
+JOL is an external analysis tool; it is not added to the broker or benchmark runtime dependencies.
+The CSV compares dense entry IDs, IDs spaced 65,536 apart, and one message per ledger. The sparse
+case uses at most 50,000 messages per ledger (two ledgers for 100,000 messages), since the 32-bit
+Roaring bitmap cannot hold 100,000 distinct containers in a single ledger. It samples
+rewind state before replay and after 25%, 50%, 75% and 100% have been handed to replay, followed by
+cursor catch-up. The largest sample is a retained-state high-water mark; it does not include
+transient allocations between samples. Use JMH `-prof gc` separately to measure allocation rate.
+
+For 100,000 messages in one delivery-time bucket, an example run with JOL 0.17 and Temurin
+21.0.13.1 on Linux x86_64 (compressed references, 8-byte object alignment, flags above) produced:
+
+| Layout | Default pending bytes | Indexed pending bytes | Indexed max sampled rewind bytes | Indexed caught-up bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Dense, one ledger | 17,424 | 35,072 | 43,600 | 1,360 |
+| Sparse, two ledgers | 5,456,184 | 10,912,552 | 10,912,688 | 1,360 |
+| One message per ledger | 26,400,744 | 51,947,096 | 51,947,232 | 3,146,704 |
+
+The sparse and many-ledger cases report only 1,000,000 serialized bitmap bytes for the default
+tracker and 2,000,000 for the indexed tracker while pending, illustrating the overhead that the
+metric omits. After catch-up, the replay positions are gone but the replay hash map retains its
+allocated table; this accounts for most of the remaining many-ledger footprint. The default
+tracker has no membership or replay hash maps.

@@ -40,9 +40,11 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTracker;
+import org.apache.pulsar.broker.delayed.IndexedInMemoryDelayedDeliveryTracker;
+import org.apache.pulsar.broker.delayed.IndexedInMemoryDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
+import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -233,7 +235,7 @@ public class InMemoryDelayedDeliveryReadTest extends SharedPulsarBaseTest {
         DelayedDeliveryTrackerFactory factory = mock(DelayedDeliveryTrackerFactory.class);
         when(factory.newTrackerAsync(any())).thenAnswer(invocation -> {
             AbstractPersistentDispatcherMultipleConsumers dispatcher = invocation.getArgument(0);
-            return CompletableFuture.completedFuture(new InMemoryDelayedDeliveryTracker(
+            return CompletableFuture.completedFuture(new IndexedInMemoryDelayedDeliveryTracker(
                     dispatcher, timer, 1, clock, true, 0) {
                 @Override
                 public boolean containsMessage(long ledgerId, long entryId) {
@@ -308,52 +310,58 @@ public class InMemoryDelayedDeliveryReadTest extends SharedPulsarBaseTest {
 
     @Test(dataProvider = "subscriptionTypes")
     public void testReconnectSkipsIndexedDelayedMessages(SubscriptionType subscriptionType) throws Exception {
-        String topic = newTopicName();
-        int delayedMessages = 8;
-        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                .topic(topic).enableBatching(false).create()) {
-            PersistentTopic persistentTopic;
-            PersistentDispatcherMultipleConsumers dispatcher;
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                producer.send("unacked");
-                for (int i = 0; i < delayedMessages; i++) {
-                    producer.newMessage().value("delayed-" + i).deliverAfter(1, TimeUnit.HOURS).send();
+        try (PulsarTestContext context = newIndexedContext()) {
+            PulsarService broker = context.getPulsarService();
+            PulsarClient pulsarClient = broker.getClient();
+            PulsarAdmin admin = broker.getAdminClient();
+            String topic = newTopicName();
+            int delayedMessages = 8;
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create()) {
+                PersistentTopic persistentTopic;
+                PersistentDispatcherMultipleConsumers dispatcher;
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    producer.send("unacked");
+                    for (int i = 0; i < delayedMessages; i++) {
+                        producer.newMessage().value("delayed-" + i).deliverAfter(1, TimeUnit.HOURS).send();
+                    }
+                    producer.send("initial-marker");
+                    assertThat(receive(consumer).getValue()).isEqualTo("unacked");
+                    Message<String> marker = receive(consumer);
+                    assertThat(marker.getValue()).isEqualTo("initial-marker");
+                    consumer.acknowledge(marker);
+                    persistentTopic = (PersistentTopic) broker.getBrokerService()
+                            .getTopicReference(topic).orElseThrow();
+                    dispatcher = (PersistentDispatcherMultipleConsumers)
+                            persistentTopic.getSubscription("sub").getDispatcher();
+                    await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages())
+                            .isEqualTo(delayedMessages));
                 }
-                producer.send("initial-marker");
-                assertThat(receive(consumer).getValue()).isEqualTo("unacked");
-                Message<String> marker = receive(consumer);
-                assertThat(marker.getValue()).isEqualTo("initial-marker");
-                consumer.acknowledge(marker);
-                persistentTopic = (PersistentTopic) getTopicReference(topic).orElseThrow();
-                dispatcher = (PersistentDispatcherMultipleConsumers)
-                        persistentTopic.getSubscription("sub").getDispatcher();
-                await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages())
-                        .isEqualTo(delayedMessages));
-            }
-            await().untilAsserted(() -> assertThat(dispatcher.getConsumers()).isEmpty());
-            ManagedLedgerImpl ledger = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
-            // Evict payloads so repeated reads reach BookKeeper; keep the broker's delayed-message index intact.
-            ledger.getConfig().setReadAheadEnabled(false);
-            ledger.getFactory().getEntryCacheManager().getEntryCache(ledger).clear();
-            long readsBeforeReconnect = ledger.getStats().getReadEntriesSucceededTotal();
+                await().untilAsserted(() -> assertThat(dispatcher.getConsumers()).isEmpty());
+                ManagedLedgerImpl ledger = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+                // Evict payloads so repeated reads reach BookKeeper; keep the broker's delayed-message index intact.
+                ledger.getConfig().setReadAheadEnabled(false);
+                ledger.getFactory().getEntryCacheManager().getEntryCache(ledger).clear();
+                long readsBeforeReconnect = ledger.getStats().getReadEntriesSucceededTotal();
 
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                producer.send("reconnect-marker");
-                Message<String> unacked = receive(consumer);
-                assertThat(unacked.getValue()).isEqualTo("unacked");
-                consumer.acknowledge(unacked);
-                Message<String> marker = receive(consumer);
-                assertThat(marker.getValue()).isEqualTo("reconnect-marker");
-                consumer.acknowledge(marker);
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    producer.send("reconnect-marker");
+                    Message<String> unacked = receive(consumer);
+                    assertThat(unacked.getValue()).isEqualTo("unacked");
+                    consumer.acknowledge(unacked);
+                    Message<String> marker = receive(consumer);
+                    assertThat(marker.getValue()).isEqualTo("reconnect-marker");
+                    consumer.acknowledge(marker);
 
-                assertThat(ledger.getStats().getReadEntriesSucceededTotal() - readsBeforeReconnect)
-                        .as("only the unacked immediate message needs a storage read; the new marker is cached")
-                        .isEqualTo(1);
-                assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(delayedMessages);
+                    assertThat(ledger.getStats().getReadEntriesSucceededTotal() - readsBeforeReconnect)
+                            .as("only the unacked immediate message needs a storage read; the new marker is cached")
+                            .isEqualTo(1);
+                    assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(delayedMessages);
 
-                admin.topics().skipAllMessages(topic, "sub");
-                assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-                assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+                    admin.topics().skipAllMessages(topic, "sub");
+                    assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
+                    assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+                }
             }
         }
     }
@@ -364,6 +372,8 @@ public class InMemoryDelayedDeliveryReadTest extends SharedPulsarBaseTest {
         String topic = newTopicName();
         // The factory captures lookahead at broker startup; isolate the opt-in ordered-delivery configuration.
         try (PulsarTestContext context = PulsarTestContext.builder().configCustomizer(config -> {
+            config.setDelayedDeliveryTrackerFactoryClassName(
+                    IndexedInMemoryDelayedDeliveryTrackerFactory.class.getName());
             config.setDelayedDeliveryAssumeOrderedDeliveryTimes(true);
             config.setDelayedDeliveryFixedDelayDetectionLookahead(4);
         }).build()) {
@@ -405,94 +415,119 @@ public class InMemoryDelayedDeliveryReadTest extends SharedPulsarBaseTest {
 
     @Test(dataProvider = "subscriptionTypes")
     public void testSeekAndUnloadReleaseRetainedIndex(SubscriptionType subscriptionType) throws Exception {
-        String topic = newTopicName();
-        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                .topic(topic).enableBatching(false).create()) {
-            PersistentDispatcherMultipleConsumers dispatcher;
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                producer.newMessage().value("before-seek").deliverAfter(1, TimeUnit.HOURS).send();
-                producer.send("marker");
-                consumer.acknowledge(receive(consumer));
-                dispatcher = dispatcher(topic);
-                await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
-            }
-            admin.topics().resetCursor(topic, "sub", MessageId.latest);
-            assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-            assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+        try (PulsarTestContext context = newIndexedContext()) {
+            PulsarService broker = context.getPulsarService();
+            PulsarClient pulsarClient = broker.getClient();
+            PulsarAdmin admin = broker.getAdminClient();
+            String topic = newTopicName();
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create()) {
+                PersistentDispatcherMultipleConsumers dispatcher;
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    producer.newMessage().value("before-seek").deliverAfter(1, TimeUnit.HOURS).send();
+                    producer.send("marker");
+                    consumer.acknowledge(receive(consumer));
+                    dispatcher = dispatcher(broker, topic);
+                    await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
+                }
+                admin.topics().resetCursor(topic, "sub", MessageId.latest);
+                assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
+                assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
 
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                producer.newMessage().value("after-seek").deliverAfter(1, TimeUnit.HOURS).send();
-                producer.send("after-seek-marker");
-                Message<String> marker = receive(consumer);
-                assertThat(marker.getValue()).isEqualTo("after-seek-marker");
-                consumer.acknowledge(marker);
-                await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    producer.newMessage().value("after-seek").deliverAfter(1, TimeUnit.HOURS).send();
+                    producer.send("after-seek-marker");
+                    Message<String> marker = receive(consumer);
+                    assertThat(marker.getValue()).isEqualTo("after-seek-marker");
+                    consumer.acknowledge(marker);
+                    await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
+                }
+                admin.topics().unload(topic);
+                assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
+                assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
             }
-            admin.topics().unload(topic);
-            assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-            assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
         }
     }
 
     @Test(dataProvider = "subscriptionTypes")
     public void testDisableDelayedDeliveryBeforeReconnect(SubscriptionType subscriptionType) throws Exception {
-        String topic = newTopicName();
-        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                .topic(topic).enableBatching(false).create()) {
-            PersistentDispatcherMultipleConsumers dispatcher;
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                producer.newMessage().value("delayed").deliverAfter(1, TimeUnit.HOURS).send();
-                producer.send("marker");
-                consumer.acknowledge(receive(consumer));
-                dispatcher = dispatcher(topic);
-                await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
-            }
-            admin.namespaces().setDelayedDeliveryMessages(getNamespace(),
-                    DelayedDeliveryPolicies.builder().active(false).tickTime(1000).build());
-            await().untilAsserted(() -> assertThat(dispatcher.getTopic().isDelayedDeliveryEnabled()).isFalse());
-            try (Consumer<String> consumer = subscribe(topic, subscriptionType)) {
-                Message<String> message = receive(consumer);
-                assertThat(message.getValue()).isEqualTo("delayed");
-                consumer.acknowledge(message);
-                assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-                assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+        try (PulsarTestContext context = newIndexedContext()) {
+            PulsarService broker = context.getPulsarService();
+            PulsarClient pulsarClient = broker.getClient();
+            PulsarAdmin admin = broker.getAdminClient();
+            String topic = newTopicName();
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create()) {
+                PersistentDispatcherMultipleConsumers dispatcher;
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    producer.newMessage().value("delayed").deliverAfter(1, TimeUnit.HOURS).send();
+                    producer.send("marker");
+                    consumer.acknowledge(receive(consumer));
+                    dispatcher = dispatcher(broker, topic);
+                    await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
+                }
+                admin.namespaces().setDelayedDeliveryMessages(getNamespace(),
+                        DelayedDeliveryPolicies.builder().active(false).tickTime(1000).build());
+                await().untilAsserted(() -> assertThat(dispatcher.getTopic().isDelayedDeliveryEnabled()).isFalse());
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, subscriptionType)) {
+                    Message<String> message = receive(consumer);
+                    assertThat(message.getValue()).isEqualTo("delayed");
+                    consumer.acknowledge(message);
+                    assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
+                    assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+                }
             }
         }
     }
 
     @Test
     public void testReconnectDropsExpiredPositions() throws Exception {
-        String topic = newTopicName();
-        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                .topic(topic).enableBatching(false).create()) {
-            PersistentDispatcherMultipleConsumers dispatcher;
-            try (Consumer<String> consumer = subscribe(topic, SubscriptionType.Shared)) {
-                producer.newMessage().value("expired").deliverAfter(1, TimeUnit.HOURS).send();
-                producer.send("marker");
-                consumer.acknowledge(receive(consumer));
-                dispatcher = dispatcher(topic);
-                await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
-            }
-            admin.topics().expireMessages(topic, "sub", 0);
-            await().untilAsserted(() -> assertThat(dispatcher.getCursor().getNumberOfEntriesInBacklog(false)).isZero());
-            try (Consumer<String> consumer = subscribe(topic, SubscriptionType.Shared)) {
-                producer.send("after-expiry");
-                Message<String> message = receive(consumer);
-                assertThat(message.getValue()).isEqualTo("after-expiry");
-                consumer.acknowledge(message);
-                assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-                assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+        try (PulsarTestContext context = newIndexedContext()) {
+            PulsarService broker = context.getPulsarService();
+            PulsarClient pulsarClient = broker.getClient();
+            PulsarAdmin admin = broker.getAdminClient();
+            String topic = newTopicName();
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create()) {
+                PersistentDispatcherMultipleConsumers dispatcher;
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, SubscriptionType.Shared)) {
+                    producer.newMessage().value("expired").deliverAfter(1, TimeUnit.HOURS).send();
+                    producer.send("marker");
+                    consumer.acknowledge(receive(consumer));
+                    dispatcher = dispatcher(broker, topic);
+                    await().untilAsserted(() -> assertThat(dispatcher.getNumberOfDelayedMessages()).isEqualTo(1));
+                }
+                admin.topics().expireMessages(topic, "sub", 0);
+                await().untilAsserted(() ->
+                        assertThat(dispatcher.getCursor().getNumberOfEntriesInBacklog(false)).isZero());
+                try (Consumer<String> consumer = subscribe(pulsarClient, topic, SubscriptionType.Shared)) {
+                    producer.send("after-expiry");
+                    Message<String> message = receive(consumer);
+                    assertThat(message.getValue()).isEqualTo("after-expiry");
+                    consumer.acknowledge(message);
+                    assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
+                    assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+                }
             }
         }
     }
 
-    private PersistentDispatcherMultipleConsumers dispatcher(String topic) {
-        PersistentTopic persistentTopic = (PersistentTopic) getTopicReference(topic).orElseThrow();
-        return (PersistentDispatcherMultipleConsumers) persistentTopic.getSubscription("sub").getDispatcher();
-    }
-
-    private Consumer<String> subscribe(String topic, SubscriptionType subscriptionType) throws Exception {
-        return subscribe(pulsarClient, topic, subscriptionType);
+    private PulsarTestContext newIndexedContext() throws Exception {
+        PulsarTestContext context = PulsarTestContext.builder().configCustomizer(config ->
+                config.setDelayedDeliveryTrackerFactoryClassName(
+                        IndexedInMemoryDelayedDeliveryTrackerFactory.class.getName())).build();
+        try {
+            PulsarService broker = context.getPulsarService();
+            String cluster = broker.getConfiguration().getClusterName();
+            broker.getAdminClient().clusters().createCluster(cluster, ClusterData.builder().build());
+            broker.getAdminClient().tenants().createTenant(NamespaceName.get(getNamespace()).getTenant(),
+                    new TenantInfoImpl(Set.of(), Set.of(cluster)));
+            broker.getAdminClient().namespaces().createNamespace(getNamespace(), 1);
+            return context;
+        } catch (Exception e) {
+            context.close();
+            throw e;
+        }
     }
 
     private static Consumer<String> subscribe(PulsarClient client, String topic, SubscriptionType subscriptionType)

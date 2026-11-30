@@ -92,7 +92,7 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTracker;
+import org.apache.pulsar.broker.delayed.IndexedInMemoryDelayedDeliveryTracker;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.ConsistentHashingStickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Consumer;
@@ -829,7 +829,7 @@ public class PersistentStickyKeyDispatcherMultipleConsumersTest {
         }).when(cursorMock).rewind();
         doReturn(true).when(topicMock).isDelayedDeliveryEnabled();
         doReturn(1L).when(topicMock).getDelayedDeliveryTickTimeMillis();
-        InMemoryDelayedDeliveryTracker tracker = new InMemoryDelayedDeliveryTracker(persistentDispatcher,
+        IndexedInMemoryDelayedDeliveryTracker tracker = new IndexedInMemoryDelayedDeliveryTracker(persistentDispatcher,
                 mock(Timer.class), 1, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), true, 4);
         DelayedDeliveryTrackerFactory factory = mock(DelayedDeliveryTrackerFactory.class);
         doReturn(CompletableFuture.completedFuture(tracker)).when(factory).newTrackerAsync(any());
