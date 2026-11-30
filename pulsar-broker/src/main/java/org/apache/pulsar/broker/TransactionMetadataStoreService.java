@@ -38,11 +38,14 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
-import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.namespace.NamespaceBundleOwnershipListener;
 import org.apache.pulsar.broker.transaction.exception.coordinator.TransactionCoordinatorException;
 import org.apache.pulsar.broker.transaction.recover.TransactionRecoverTrackerImpl;
 import org.apache.pulsar.broker.transaction.timeout.TransactionTimeoutTrackerFactoryImpl;
@@ -57,6 +60,8 @@ import org.apache.pulsar.client.impl.LookupTopicResult;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.TxnAction;
+import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -89,6 +94,8 @@ public class TransactionMetadataStoreService {
     // one connect request opens the transactionMetaStore the other request will add to the queue, when the open op
     // finishes the request will be polled and will complete the future
     private final ConcurrentLongHashMap<ConcurrentLinkedDeque<CompletableFuture<Void>>> pendingConnectRequests;
+    // serializes the load and unload operations of the same transaction coordinator
+    private final Map<TransactionCoordinatorID, CompletableFuture<Void>> tcOperationBarriers;
     private final ExecutorService internalPinnedExecutor;
 
     private static final long HANDLE_PENDING_CONNECT_TIME_OUT = 30000L;
@@ -107,6 +114,7 @@ public class TransactionMetadataStoreService {
         this.tcLoadSemaphores = ConcurrentLongHashMap.<Semaphore>newBuilder().build();
         this.pendingConnectRequests =
                 ConcurrentLongHashMap.<ConcurrentLinkedDeque<CompletableFuture<Void>>>newBuilder().build();
+        this.tcOperationBarriers = new ConcurrentHashMap<>();
         ThreadFactory threadFactory =
                 new ExecutorProvider.ExtendedThreadFactory("transaction-coordinator-thread-factory");
         this.internalPinnedExecutor = Executors.newSingleThreadScheduledExecutor(threadFactory);
@@ -124,7 +132,67 @@ public class TransactionMetadataStoreService {
      * restores both the coordinators and their timeout trackers without waiting for a client.
      */
     public void start() {
+        pulsarService.getNamespaceService().addNamespaceBundleOwnershipListener(
+                new NamespaceBundleOwnershipListener() {
+                    @Override
+                    public void onLoad(NamespaceBundle bundle) {
+                        recoverTransactionCoordinatorsInBundle(bundle);
+                    }
+
+                    @Override
+                    public void unLoad(NamespaceBundle bundle) {
+                        removeTransactionCoordinatorsInBundle(bundle);
+                    }
+
+                    @Override
+                    public boolean test(NamespaceBundle bundle) {
+                        return NamespaceName.SYSTEM_NAMESPACE.equals(bundle.getNamespaceObject());
+                    }
+                });
         pulsarService.runWhenReadyForIncomingRequests(this::recoverAssignedTransactionCoordinators);
+    }
+
+    private void recoverTransactionCoordinatorsInBundle(NamespaceBundle bundle) {
+        forEachCoordinatorInBundle(bundle, tcId -> recoverTransactionCoordinator(tcId, 0));
+    }
+
+    private void removeTransactionCoordinatorsInBundle(NamespaceBundle bundle) {
+        forEachCoordinatorInBundle(bundle, tcId -> {
+            final TopicName assignTopic =
+                    SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+            // The bundle may have been acquired again after this unload event was emitted. Only remove the store
+            // when this broker no longer serves the coordinator's assignment.
+            pulsarService.getNamespaceService().isServiceUnitOwnedAsync(assignTopic)
+                    .thenAccept(owned -> {
+                        if (!owned) {
+                            removeTransactionMetadataStore(tcId);
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        log.debug().attr("tcId", tcId).exception(ex)
+                                .log("Failed to check transaction coordinator ownership before removal");
+                        removeTransactionMetadataStore(tcId);
+                        return null;
+                    });
+        });
+    }
+
+    private void forEachCoordinatorInBundle(NamespaceBundle bundle,
+                                            Consumer<TransactionCoordinatorID> consumer) {
+        pulsarService.getBrokerService()
+                .fetchPartitionedTopicMetadataAsync(SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN)
+                .thenAccept(metadata -> {
+                    for (int i = 0; i < metadata.partitions; i++) {
+                        if (bundle.includes(SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition(i))) {
+                            consumer.accept(TransactionCoordinatorID.get(i));
+                        }
+                    }
+                })
+                .exceptionally(ex -> {
+                    log.warn().attr("bundle", bundle).exception(ex)
+                            .log("Failed to resolve transaction coordinators in namespace bundle");
+                    return null;
+                });
     }
 
     private void recoverAssignedTransactionCoordinators() {
@@ -164,7 +232,11 @@ public class TransactionMetadataStoreService {
                         }
                         return CompletableFuture.completedFuture(null);
                     }
-                    return handleTcClientConnect(tcId);
+                    // A coordinator without a transaction log has no transaction to recover. Loading it would
+                    // only open an empty store, so leave it to the first transaction client that needs it.
+                    return transactionLogExists(tcId).thenCompose(exists -> exists
+                            ? handleTcClientConnect(tcId)
+                            : CompletableFuture.completedFuture(null));
                 })
                 .exceptionallyCompose(ex -> {
                     if (attempt + 1 < COORDINATOR_RECOVERY_MAX_ATTEMPTS) {
@@ -196,109 +268,154 @@ public class TransactionMetadataStoreService {
         }
     }
 
+    private CompletableFuture<Boolean> transactionLogExists(TransactionCoordinatorID tcId) {
+        return pulsarService.getPulsarResources().getTopicResources()
+                .persistentTopicExists(getMLTransactionLogName(tcId));
+    }
+
     public CompletableFuture<Void> handleTcClientConnect(TransactionCoordinatorID tcId) {
+        return loadTransactionMetadataStore(tcId);
+    }
+
+    private CompletableFuture<Void> loadTransactionMetadataStore(TransactionCoordinatorID tcId) {
+        return serialize(tcId, () -> checkTransactionCoordinatorOwnership(tcId)
+                .thenCompose(__ -> doLoadTransactionMetadataStore(tcId)));
+    }
+
+    private CompletableFuture<Void> checkTransactionCoordinatorOwnership(TransactionCoordinatorID tcId) {
+        return pulsarService.getBrokerService().checkTopicNsOwnership(SystemTopicNames
+                .TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId()).toString());
+    }
+
+    private CompletableFuture<Void> doLoadTransactionMetadataStore(TransactionCoordinatorID tcId) {
         CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         internalPinnedExecutor.execute(() -> {
             if (stores.get(tcId) != null) {
                 completableFuture.complete(null);
-            } else {
-                pulsarService.getBrokerService().checkTopicNsOwnership(SystemTopicNames
-                        .TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId()).toString())
-                        .thenRun(() -> internalPinnedExecutor.execute(() -> {
-                    final Semaphore tcLoadSemaphore = this.tcLoadSemaphores
-                            .computeIfAbsent(tcId.getId(), (id) -> new Semaphore(1));
-                    Deque<CompletableFuture<Void>> deque = pendingConnectRequests
-                            .computeIfAbsent(tcId.getId(), (id) -> new ConcurrentLinkedDeque<>());
-                    if (tcLoadSemaphore.tryAcquire()) {
-                        // when tcLoadSemaphore.release(), this command will acquire semaphore,
-                        // so we should jude the store exist again.
-                        if (stores.get(tcId) != null) {
-                            completableFuture.complete(null);
-                            tcLoadSemaphore.release();
-                            return;
-                        }
+                return;
+            }
+            final Semaphore tcLoadSemaphore = this.tcLoadSemaphores
+                    .computeIfAbsent(tcId.getId(), (id) -> new Semaphore(1));
+            Deque<CompletableFuture<Void>> deque = pendingConnectRequests
+                    .computeIfAbsent(tcId.getId(), (id) -> new ConcurrentLinkedDeque<>());
+            if (tcLoadSemaphore.tryAcquire()) {
+                // when tcLoadSemaphore.release(), this command will acquire semaphore,
+                // so we should jude the store exist again.
+                if (stores.get(tcId) != null) {
+                    completableFuture.complete(null);
+                    tcLoadSemaphore.release();
+                    return;
+                }
 
-                        TransactionTimeoutTracker timeoutTracker = timeoutTrackerFactory.newTracker(tcId);
-                        TransactionRecoverTracker recoverTracker =
-                                new TransactionRecoverTrackerImpl(TransactionMetadataStoreService.this,
-                                        timeoutTracker, tcId.getId());
-                        openTransactionMetadataStore(tcId, timeoutTracker, recoverTracker).thenAccept(
-                                store -> internalPinnedExecutor.execute(() -> {
-                                    // TransactionMetadataStore initialization
-                                    // need to use TransactionMetadataStore itself.
-                                    // we need to put store into stores map before
-                                    // handle committing and aborting transaction.
-                                    stores.put(tcId, store);
-                                    log.info().attr("tcId", tcId).log("Added new transaction meta store");
-                                    recoverTracker.handleCommittingAndAbortingTransaction();
-                                    timeoutTracker.start();
+                TransactionTimeoutTracker timeoutTracker = timeoutTrackerFactory.newTracker(tcId);
+                TransactionRecoverTracker recoverTracker =
+                        new TransactionRecoverTrackerImpl(TransactionMetadataStoreService.this,
+                                timeoutTracker, tcId.getId());
+                openTransactionMetadataStore(tcId, timeoutTracker, recoverTracker).thenAccept(
+                        store -> internalPinnedExecutor.execute(() -> {
+                            // TransactionMetadataStore initialization
+                            // need to use TransactionMetadataStore itself.
+                            // we need to put store into stores map before
+                            // handle committing and aborting transaction.
+                            stores.put(tcId, store);
+                            log.info().attr("tcId", tcId).log("Added new transaction meta store");
+                            recoverTracker.handleCommittingAndAbortingTransaction();
+                            timeoutTracker.start();
 
-                                    long endTime = System.currentTimeMillis() + HANDLE_PENDING_CONNECT_TIME_OUT;
-                                    while (true) {
-                                        // prevent thread in a busy loop.
-                                        if (System.currentTimeMillis() < endTime) {
-                                            CompletableFuture<Void> future = deque.poll();
-                                            if (future != null) {
-                                                // complete queue request future
-                                                future.complete(null);
-                                            } else {
-                                                break;
-                                            }
-                                        } else {
-                                            deque.clear();
-                                            break;
-                                        }
-                                    }
-
-                                    completableFuture.complete(null);
-                                    tcLoadSemaphore.release();
-                                })).exceptionally(e -> {
-                            internalPinnedExecutor.execute(() -> {
-                                Throwable realCause = FutureUtil.unwrapCompletionException(e);
-                                completableFuture.completeExceptionally(realCause);
-                                // release before handle request queue,
-                                //in order to client reconnect infinite loop
-                                tcLoadSemaphore.release();
-                                long endTime = System.currentTimeMillis() + HANDLE_PENDING_CONNECT_TIME_OUT;
-                                while (true) {
-                                    // prevent thread in a busy loop.
-                                    if (System.currentTimeMillis() < endTime) {
-                                        CompletableFuture<Void> future = deque.poll();
-                                        if (future != null) {
-                                            // this means that this tc client connection connect fail
-                                            future.completeExceptionally(realCause);
-                                        } else {
-                                            break;
-                                        }
+                            long endTime = System.currentTimeMillis() + HANDLE_PENDING_CONNECT_TIME_OUT;
+                            while (true) {
+                                // prevent thread in a busy loop.
+                                if (System.currentTimeMillis() < endTime) {
+                                    CompletableFuture<Void> future = deque.poll();
+                                    if (future != null) {
+                                        // complete queue request future
+                                        future.complete(null);
                                     } else {
-                                        deque.clear();
                                         break;
                                     }
+                                } else {
+                                    deque.clear();
+                                    break;
                                 }
-                                log.error()
-                                        .attr("tcId", tcId.getId())
-                                        .exception(e)
-                                        .log("Add transaction metadata store error");
-                            });
-                            return null;
-                        });
-                    } else {
-                        // only one command can open transaction metadata store,
-                        // other will be added to the deque, when the op of openTransactionMetadataStore finished
-                        // then handle the requests witch in the queue
-                        deque.add(completableFuture);
-                            log.debug()
-                                    .attr("tcId", tcId)
-                                    .log("Handle tc client connect added into pending queue");
-                                            }
-                })).exceptionally(ex -> {
-                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    completableFuture.completeExceptionally(realCause);
+                            }
+
+                            completableFuture.complete(null);
+                            tcLoadSemaphore.release();
+                        })).exceptionally(e -> {
+                    internalPinnedExecutor.execute(() -> {
+                        Throwable realCause = FutureUtil.unwrapCompletionException(e);
+                        completableFuture.completeExceptionally(realCause);
+                        // release before handle request queue,
+                        //in order to client reconnect infinite loop
+                        tcLoadSemaphore.release();
+                        long endTime = System.currentTimeMillis() + HANDLE_PENDING_CONNECT_TIME_OUT;
+                        while (true) {
+                            // prevent thread in a busy loop.
+                            if (System.currentTimeMillis() < endTime) {
+                                CompletableFuture<Void> future = deque.poll();
+                                if (future != null) {
+                                    // this means that this tc client connection connect fail
+                                    future.completeExceptionally(realCause);
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                deque.clear();
+                                break;
+                            }
+                        }
+                        log.error()
+                                .attr("tcId", tcId.getId())
+                                .exception(e)
+                                .log("Add transaction metadata store error");
+                    });
                     return null;
                 });
+            } else {
+                // only one command can open transaction metadata store,
+                // other will be added to the deque, when the op of openTransactionMetadataStore finished
+                // then handle the requests witch in the queue
+                deque.add(completableFuture);
+                log.debug()
+                        .attr("tcId", tcId)
+                        .log("Handle tc client connect added into pending queue");
             }
         });
         return completableFuture;
+    }
+
+    /**
+     * Serializes the load and unload operations of the same transaction coordinator. The next operation starts
+     * after the previous one has completed, so a coordinator that is being unloaded cannot be re-opened by an
+     * in-flight recovery, and an unload cannot run while its store is still being recovered.
+     */
+    private CompletableFuture<Void> serialize(TransactionCoordinatorID tcId,
+                                              Supplier<CompletableFuture<Void>> operation) {
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        CompletableFuture<Void> operationDone = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Void>> precedingOperation = new AtomicReference<>();
+        tcOperationBarriers.compute(tcId, (id, previous) -> {
+            precedingOperation.set(previous != null ? previous : CompletableFuture.completedFuture(null));
+            return operationDone;
+        });
+        precedingOperation.get().handle((r, e) -> null)
+                .thenCompose(ignore -> operation.get())
+                .whenComplete((r, e) -> {
+                    if (e != null) {
+                        result.completeExceptionally(e);
+                    } else {
+                        result.complete(r);
+                    }
+                    // Release the barrier on the broker executor: the next operation runs as a dependent of
+                    // operationDone and could otherwise run nested in this stack frame.
+                    try {
+                        operationDone.completeAsync(() -> null, pulsarService.getExecutor());
+                    } catch (RejectedExecutionException ree) {
+                        operationDone.complete(null);
+                    }
+                });
+        operationDone.whenComplete((r, e) -> tcOperationBarriers.remove(tcId, operationDone));
+        return result;
     }
 
     public CompletableFuture<TransactionMetadataStore>
@@ -325,26 +442,22 @@ public class TransactionMetadataStoreService {
     }
 
     public CompletableFuture<Void> removeTransactionMetadataStore(TransactionCoordinatorID tcId) {
-        final Semaphore tcLoadSemaphore = this.tcLoadSemaphores
-                .computeIfAbsent(tcId.getId(), (id) -> new Semaphore(1));
-        if (tcLoadSemaphore.tryAcquire()) {
-            TransactionMetadataStore metadataStore = stores.remove(tcId);
-            if (metadataStore != null) {
-                metadataStore.closeAsync().whenComplete((v, ex) -> {
-                    if (ex != null) {
-                        log.error().attr("tcId", tcId).exception(ex).log("Close transaction metadata store");
-                    } else {
-                        log.info().attr("tcId", tcId).log("Removed and closed transaction meta store");
-                    }
-                });
-            }
-            tcLoadSemaphore.release();
+        return serialize(tcId, () -> doRemoveTransactionMetadataStore(tcId));
+    }
+
+    private CompletableFuture<Void> doRemoveTransactionMetadataStore(TransactionCoordinatorID tcId) {
+        TransactionMetadataStore metadataStore = stores.remove(tcId);
+        if (metadataStore == null) {
             return CompletableFuture.completedFuture(null);
-        } else {
-            return FutureUtil.failedFuture(
-                    new ServiceUnitNotReadyException("Could not remove "
-                            + "TransactionMetadataStore, it is doing other operations!"));
         }
+        return metadataStore.closeAsync().handle((v, ex) -> {
+            if (ex != null) {
+                log.error().attr("tcId", tcId).exception(ex).log("Close transaction metadata store");
+            } else {
+                log.info().attr("tcId", tcId).log("Removed and closed transaction meta store");
+            }
+            return null;
+        });
     }
 
     public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMills,
