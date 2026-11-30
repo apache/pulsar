@@ -3090,13 +3090,16 @@ public class BrokerService implements Closeable {
                 return future;
             });
         } catch (RuntimeException e) {
-            // The caller must still close the fenced topic. Without the gate, a reload uses the cached ownership.
+            // The caller still removes the failed topic or load. Without the gate, a reload uses the cached ownership.
             log.warn().attr("topic", topic).exception(e)
-                    .log("Failed to require fresh namespace ownership before reloading the fenced topic");
+                    .log("Failed to require fresh namespace ownership before reloading the topic after an ownership"
+                            + " conflict");
         }
     }
 
-    // A fence, or a version conflict on the managed-ledger metadata, shows that another broker opened the ledger.
+    // A fence, or a version conflict anywhere in the cause chain, shows that another broker opened the ledger. This
+    // includes a cursor-metadata conflict during initialization: the cursor lets it escape only after its own
+    // ownership check fails, so gating that case is intended.
     private static boolean isOwnershipConflict(Throwable error) {
         return ExceptionUtils.indexOfType(error, ManagedLedgerFencedException.class) >= 0
                 || ExceptionUtils.indexOfType(error, ManagedLedgerException.BadVersionException.class) >= 0;

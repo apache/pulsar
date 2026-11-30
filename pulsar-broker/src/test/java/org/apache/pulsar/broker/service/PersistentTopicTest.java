@@ -928,6 +928,35 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
     }
 
+    @Test
+    public void testReplicatorCursorFenceHiddenByAnotherReplicatorRequiresFreshOwnership() throws Exception {
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName).get();
+        String localCluster = pulsarTestContext.getConfig().getClusterName();
+        ManagedLedgerException unavailable = new ManagedLedgerException("first replicator cursor is unavailable");
+        ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("second replicator cursor is fenced");
+        failReplicatorCursorOpen(topic, "remote-1", unavailable);
+        failReplicatorCursorOpen(topic, "remote-2", fenced);
+        topic.topicPolicies.getReplicationClusters()
+                .updateNamespaceValue(Arrays.asList(localCluster, "remote-1", "remote-2"));
+
+        // The replication check reports only the first replicator's failure, which hides the fence.
+        assertThatThrownBy(() -> topic.checkReplication().get(30, TimeUnit.SECONDS))
+                .hasRootCause(unavailable);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    private void failReplicatorCursorOpen(PersistentTopic topic, String remoteCluster,
+                                          ManagedLedgerException failure) {
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(2);
+            callback.openCursorFailed(failure, invocation.getArgument(3));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(
+                eq(PersistentReplicator.getReplicatorName(topic.getReplicatorPrefix(), remoteCluster)),
+                any(InitialPosition.class), any(OpenCursorCallback.class), any());
+    }
+
     @SuppressWarnings("unchecked")
     private void failManagedLedgerOpen(String topic, ManagedLedgerException failure) {
         doAnswer(invocation -> {
