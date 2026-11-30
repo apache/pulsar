@@ -36,7 +36,6 @@ import jakarta.ws.rs.core.StreamingOutput;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,17 +50,11 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-/**
- * The standalone worker /metrics must expose both Prometheus Java client registries when standard metrics are
- * enabled, because shared collectors such as the Caffeine cache metrics register on the 1.x registry.
- */
 public class FunctionsMetricsResourceTest {
 
-    private static final String LEGACY_NAME = "functions_metrics_resource_test_legacy";
     private static final String MODERN_NAME = "functions_metrics_resource_test_modern";
     private static final String FUNCTIONS_MARKER = "functions_metrics_resource_test_marker 1.0\n";
 
-    private Gauge legacyGauge;
     private Collector modernCollector;
     private WorkerStatsManager standaloneWorkerStats;
 
@@ -85,8 +78,6 @@ public class FunctionsMetricsResourceTest {
 
     @BeforeMethod
     public void setup() {
-        legacyGauge = Gauge.build(LEGACY_NAME, "legacy registry gauge").register(CollectorRegistry.defaultRegistry);
-        legacyGauge.set(1);
         modernCollector = new Collector() {
             @Override
             public MetricSnapshot collect() {
@@ -102,24 +93,36 @@ public class FunctionsMetricsResourceTest {
 
     @AfterMethod(alwaysRun = true)
     public void cleanup() {
-        CollectorRegistry.defaultRegistry.unregister(legacyGauge);
         PrometheusRegistry.defaultRegistry.unregister(modernCollector);
     }
 
     @Test
-    public void testStandardMetricsEnabledExportsBothRegistries() throws Exception {
+    public void testStandardMetricsEnabledExportsTheDefaultRegistry() throws Exception {
         String body = scrape(true);
-        assertTrue(body.contains("# TYPE " + LEGACY_NAME + " gauge\n"), body);
-        assertTrue(body.contains(LEGACY_NAME + " 1.0\n"), body);
         assertTrue(body.contains("# TYPE " + MODERN_NAME + " gauge\n"), body);
         assertTrue(body.contains(MODERN_NAME + " 1.0\n"), body);
         assertTrue(body.contains(FUNCTIONS_MARKER), body);
     }
 
     @Test
+    public void testStandardMetricsEnabledDoesNotExportTheSimpleclientRegistry() throws Exception {
+        String legacyName = "functions_metrics_resource_test_legacy";
+        Gauge legacyGauge = Gauge.build(legacyName, "simpleclient registry gauge")
+                .register(CollectorRegistry.defaultRegistry);
+        try {
+            legacyGauge.set(1);
+            assertThat(scrape(true))
+                    .as("the worker /metrics with one gauge on each default registry")
+                    .contains(MODERN_NAME + " 1.0\n")
+                    .doesNotContain(legacyName);
+        } finally {
+            CollectorRegistry.defaultRegistry.unregister(legacyGauge);
+        }
+    }
+
+    @Test
     public void testStandardMetricsDisabledExportsOnlyFunctionsStats() throws Exception {
         String body = scrape(false);
-        assertFalse(body.contains(LEGACY_NAME), body);
         assertFalse(body.contains(MODERN_NAME), body);
         assertTrue(body.contains(FUNCTIONS_MARKER), body);
     }
@@ -135,17 +138,6 @@ public class FunctionsMetricsResourceTest {
                 .singleElement()
                 .satisfies(used -> assertThat(used).as("-1 means the JVM cannot estimate it")
                         .isGreaterThanOrEqualTo(-1.0));
-        // The worker /metrics writes the simpleclient registry and the 1.x registry, so the scrape alone does not
-        // tell in which of them the gauges are registered
-        for (String gauge : List.of("jvm_memory_direct_bytes_max", "jvm_memory_direct_bytes_used")) {
-            assertThat(PrometheusRegistry.defaultRegistry.scrape(gauge::equals))
-                    .as("%s in the 1.x registry", gauge)
-                    .hasSize(1);
-            assertThat(Collections.list(CollectorRegistry.defaultRegistry.metricFamilySamples()))
-                    .as("families in the simpleclient registry")
-                    .extracting(family -> family.name)
-                    .doesNotContain(gauge);
-        }
     }
 
     private static String scrape(boolean includeStandardPrometheusMetrics) throws Exception {

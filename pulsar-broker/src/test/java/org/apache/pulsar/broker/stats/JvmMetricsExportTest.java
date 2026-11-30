@@ -87,8 +87,8 @@ public class JvmMetricsExportTest extends SharedPulsarBaseTest {
     }
 
     /**
-     * The broker /metrics writes the simpleclient registry and the 1.x registry, so the scrape alone does not tell
-     * in which of them a family is registered.
+     * Looks at the two default registries themselves. The broker /metrics does not write the simpleclient one, so
+     * a scrape cannot tell whether a family it exports is also registered there.
      */
     private static void assertRegisteredInThe1xRegistryOnly(String family) {
         assertThat(PrometheusRegistry.defaultRegistry.scrape(family::equals))
