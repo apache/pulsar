@@ -293,7 +293,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
             // whole attempt; callers retrying across callbacks must supply their own stable publication ID.
             ManagedCursorInfo publication = info.getPublication().isEmpty()
                     ? info.toBuilder().setPublication(UUID.randomUUID().toString()).build() : info;
-            return prepareCursorWrite(ledgerName, path, compressCursorInfo(publication), stat, verificationTimeout,
+            return putCursorInfo(ledgerName, path, compressCursorInfo(publication), stat, verificationTimeout,
                     write == CursorWrite.SWITCH_LEDGER ? info.getCursorsLedgerId() : -1);
         })
                 .whenComplete((written, error) -> dispatchCursorCallback(ledgerName, () -> {
@@ -330,19 +330,18 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         }
     }
 
-    private CompletableFuture<Stat> prepareCursorWrite(String ledgerName, String path, byte[] content, Stat expected,
-                                                       Duration timeout, long candidate) {
-        // ZooKeeper create responses omit ctime. Pin the node incarnation before submitting a retryable switch.
-        if (candidate >= 0 && expected != null && expected.getCreationTimestamp() == 0
-                && store instanceof ZKMetadataStore zkStore) {
-            return readCursorPublication(ledgerName, path, zkStore.getZkClient(), timeout).thenCompose(value -> {
-                Stat pinned = value.map(GetResult::getStat)
-                        .filter(stat -> !stat.isEphemeral() && stat.getVersion() == expected.getVersion())
-                        .orElse(expected);
-                return putCursorInfo(ledgerName, path, content, pinned, timeout, candidate);
-            });
+    @Override
+    public void resolveCursorInfoForLedgerSwitch(String ledgerName, String cursorName, ManagedCursorInfo localInfo,
+            Stat localStat, MetaStoreCallback<ManagedCursorInfo> callback) {
+        if (!(store instanceof ZKMetadataStore zkStore)) {
+            callback.operationComplete(localInfo, localStat);
+            return;
         }
-        return putCursorInfo(ledgerName, path, content, expected, timeout, candidate);
+        String path = PREFIX + ledgerName + "/" + cursorName;
+        var read = readCursorPublication(ledgerName, path, zkStore.getZkClient(), null).thenApply(value -> value
+                .filter(stored -> !stored.getStat().isEphemeral() && stored.getStat().getCreationTimestamp() > 0)
+                .orElseThrow(() -> new CompletionException(new MetadataStoreException.BadVersionException(path))));
+        completeCursorRead(ledgerName, read, callback);
     }
 
     private CursorPublicationOutcomeUnknownException unknownPublication(Throwable cause, ZKMetadataStore zkStore,
@@ -356,7 +355,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     private void retryCursorPublication(ZKMetadataStore zkStore, String ledgerName, String path, byte[] content,
             Stat expected, Duration timeout, Supplier<CompletableFuture<Boolean>> stillOwner,
             MetaStoreCallback<ManagedCursorInfo> callback) {
-        readCursorPublication(ledgerName, path, zkStore.getZkClient(), timeout).thenCompose(value -> {
+        var read = readCursorPublication(ledgerName, path, zkStore.getZkClient(), timeout).thenCompose(value -> {
             GetResult stored = value.orElse(null);
             if (expected == null || expected.getCreationTimestamp() <= 0 || stored == null
                     || stored.getStat().isEphemeral()
@@ -377,27 +376,37 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 return putCursorInfo(ledgerName, path, content, expected, timeout, -1)
                         .thenApply(stat -> new GetResult(content, stat));
             });
-        }).orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
-                .whenComplete((stored, error) -> dispatchCursorCallback(ledgerName, () -> {
-                    if (error != null) {
-                        callback.operationFailed(getException(error));
-                        return;
-                    }
-                    ManagedCursorInfo info;
-                    try {
-                        info = parseManagedCursorInfo(stored.getValue());
-                    } catch (Exception e) {
-                        callback.operationFailed(getException(e));
-                        return;
-                    }
-                    callback.operationComplete(info, stored.getStat());
-                }));
+        }).orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        completeCursorRead(ledgerName, read, callback);
+    }
+
+    private void completeCursorRead(String ledgerName, CompletableFuture<GetResult> read,
+                                    MetaStoreCallback<ManagedCursorInfo> callback) {
+        read.whenComplete((stored, error) -> dispatchCursorCallback(ledgerName, () -> {
+            if (error != null) {
+                callback.operationFailed(getException(error));
+                return;
+            }
+            ManagedCursorInfo info;
+            try {
+                info = parseManagedCursorInfo(stored.getValue());
+            } catch (Exception e) {
+                callback.operationFailed(getException(e));
+                return;
+            }
+            callback.operationComplete(info, stored.getStat());
+        }));
     }
 
     private CompletableFuture<Stat> putCursorInfo(String ledgerName, String path, byte[] content, Stat expected,
                                                  Duration verificationTimeout, long candidateLedgerId) {
         if (closed.get() || executor.isShutdown()) {
             return CompletableFuture.failedFuture(new MetadataStoreException.AlreadyClosedException());
+        }
+        // A switch needs the identity of the persistent node so a lost write response can be reconciled.
+        if (candidateLedgerId >= 0 && store instanceof ZKMetadataStore && (expected == null
+                || expected.isEphemeral() || expected.getCreationTimestamp() <= 0)) {
+            return CompletableFuture.failedFuture(new MetadataStoreException.BadVersionException(path));
         }
         long expectedVersion = expected == null ? -1 : expected.getVersion();
         return FutureUtil.supplySafely(() -> store.put(path, content, Optional.of(expectedVersion)))

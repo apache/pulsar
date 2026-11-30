@@ -155,6 +155,15 @@ public interface MetaStore {
     void asyncGetCursorInfo(String ledgerName, String cursorName, MetaStoreCallback<ManagedCursorInfo> callback);
 
     /**
+     * Resolve a missing creation timestamp before building the first ledger-switch write.
+     * Stores that do not verify node identity can publish using the supplied cursor state.
+     */
+    default void resolveCursorInfoForLedgerSwitch(String ledgerName, String cursorName, ManagedCursorInfo localInfo,
+            Stat localStat, MetaStoreCallback<ManagedCursorInfo> callback) {
+        callback.operationComplete(localInfo, localStat);
+    }
+
+    /**
      * Update the persisted position of a cursor.
      *
      * <p>Each logical write needs a new publication ID in {@code info}. Caller-initiated retries must reuse
@@ -179,6 +188,7 @@ public interface MetaStore {
      * During close, {@code verificationTimeout} bounds verification, including an outstanding read.
      * A store that verifies ledger switches reports {@link CursorPublicationOutcomeUnknownException}
      * when the newly allocated ledger might still be referenced after a failed write.
+     * For a ZooKeeper ledger switch, resolve the node identity before passing the expected stat.
      */
     default void asyncUpdateCursorInfo(String ledgerName, String cursorName, ManagedCursorInfo info, Stat stat,
             Duration verificationTimeout, CursorWrite write, MetaStoreCallback<Void> callback) {

@@ -37,6 +37,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
@@ -452,6 +453,17 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private synchronized void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
+        // Refresh properties with the stat so a subsequent switch preserves changes made by the owner.
+        Map<String, String> properties = Collections.emptyMap();
+        if (cursorInfo.getCursorPropertiesCount() > 0) {
+            properties = new HashMap<>();
+            for (int i = 0; i < cursorInfo.getCursorPropertiesCount(); i++) {
+                StringProperty property = cursorInfo.getCursorProperties(i);
+                properties.put(property.getName(), property.getValue());
+            }
+            properties = Collections.unmodifiableMap(properties);
+        }
+        this.cursorProperties = properties;
         this.managedCursorInfo = cursorInfo;
         this.cursorLedgerStat = stat;
         if (pendingLedgerSwitch != null && pendingLedgerSwitch.supersededBy(cursorInfo, stat)) {
@@ -487,6 +499,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             final Function<Map<String, String>, Map<String, String>> updateFunction) {
         CompletableFuture<Void> updateCursorPropertiesResult = new CompletableFuture<>();
 
+        final Stat lastCursorLedgerStat = cursorLedgerStat;
         Map<String, String> newProperties = updateFunction.apply(ManagedCursorImpl.this.cursorProperties);
         if (!isDurable()) {
             this.cursorProperties = Collections.unmodifiableMap(newProperties);
@@ -501,13 +514,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                 .clearCursorProperties()
                 .addAllCursorProperties(buildStringPropertiesMap(newProperties))
                 .build();
-        final Stat lastCursorLedgerStat = ManagedCursorImpl.this.cursorLedgerStat;
         ledger.getStore().asyncUpdateCursorInfo(ledger.getName(),
                 name, copy, lastCursorLedgerStat, new MetaStoreCallback<>() {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
                         log.info("[{}] Updated ledger cursor: {}", ledger.getName(), name);
-                        ManagedCursorImpl.this.cursorProperties = Collections.unmodifiableMap(newProperties);
                         updateCursorLedgerStat(copy, stat);
                         updateCursorPropertiesResult.complete(result);
                     }
@@ -625,16 +636,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     log.debug("[{}] [{}] Recover cursor last active to [{}]", ledger.getName(), name, lastActive);
                 }
 
-                Map<String, String> recoveredCursorProperties = Collections.emptyMap();
-                if (info.getCursorPropertiesCount() > 0) {
-                    // Recover properties map
-                    recoveredCursorProperties = new HashMap<>();
-                    for (int i = 0; i < info.getCursorPropertiesCount(); i++) {
-                        StringProperty property = info.getCursorProperties(i);
-                        recoveredCursorProperties.put(property.getName(), property.getValue());
-                    }
-                }
-                cursorProperties = recoveredCursorProperties;
+                Map<String, String> recoveredCursorProperties = cursorProperties;
 
                 if (info.getCursorsLedgerId() == -1L) {
                     // There is no cursor ledger to read the last position from. It means the cursor has been properly
@@ -3893,8 +3895,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (log.isDebugEnabled()) {
             log.debug("[{}] Switching cursor {} to ledger {}", ledger.getName(), name, lh.getId());
         }
-        persistPositionMetaStore(lh.getId(), lastMarkDeleteEntry.newPosition, lastMarkDeleteEntry.properties,
-                new MetaStoreCallback<Void>() {
+        MetaStoreCallback<Void> publishCallback = new MetaStoreCallback<>() {
             @Override
             public void operationComplete(Void result, Stat stat) {
                 completeLedgerSwitch(lh, installCursorLedger(lh), callback);
@@ -3922,7 +3923,63 @@ public class ManagedCursorImpl implements ManagedCursor {
                     deleteLedgerAsync(lh).thenRun(() -> callback.operationFailed(e));
                 }
             }
-        }, false, CursorWrite.SWITCH_LEDGER);
+        };
+        Runnable publish = () -> persistPositionMetaStore(lh.getId(), lastMarkDeleteEntry.newPosition,
+                lastMarkDeleteEntry.properties, publishCallback, false, CursorWrite.SWITCH_LEDGER);
+        resolveCursorNodeIdentity(publish, publishCallback);
+    }
+
+    private void resolveCursorNodeIdentity(Runnable publish, MetaStoreCallback<Void> callback) {
+        final Stat localStat;
+        final ManagedCursorInfo localInfo;
+        synchronized (this) {
+            localStat = cursorLedgerStat;
+            localInfo = managedCursorInfo;
+        }
+        if (localStat == null || localStat.getCreationTimestamp() > 0) {
+            publish.run();
+            return;
+        }
+        // ZooKeeper's create response omits the creation timestamp. Resolve it before building the write.
+        ledger.getStore().resolveCursorInfoForLedgerSwitch(ledger.getName(), name, localInfo, localStat,
+                new MetaStoreCallback<>() {
+                    @Override
+                    public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                        if (info == localInfo && stat == localStat) {
+                            publish.run();
+                            return;
+                        }
+                        boolean matches = stat.getVersion() == localStat.getVersion()
+                                && Arrays.equals(info.toByteArray(), localInfo.toByteArray());
+                        var ownership = matches || ledger.mlOwnershipChecker == null
+                                ? CompletableFuture.completedFuture(matches)
+                                : FutureUtil.supplySafely(ledger.mlOwnershipChecker);
+                        ownership.whenComplete((usable, error) -> {
+                            if (error != null || !Boolean.TRUE.equals(usable)) {
+                                callback.operationFailed(new MetaStoreException.BadVersionException(
+                                        "Cursor metadata changed before switching ledgers: " + name));
+                                return;
+                            }
+                            synchronized (ManagedCursorImpl.this) {
+                                // A local property write may have installed an even newer stat during the read.
+                                if (cursorLedgerStat == localStat && !state.isClosed()) {
+                                    updateCursorLedgerStat(info, stat);
+                                }
+                            }
+                            if (state.isClosed()) {
+                                callback.operationFailed(new MetaStoreException(
+                                        new CursorAlreadyClosedException(name)));
+                            } else {
+                                publish.run();
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void operationFailed(MetaStoreException e) {
+                        callback.operationFailed(e);
+                    }
+                });
     }
 
     /**
