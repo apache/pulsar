@@ -1771,8 +1771,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                             new PulsarClientException.AlreadyClosedException(
                                                     "Topics Consumer was already closed"));
                                 } else {
-                                    completeUnsubscribeFuture(unsubscribeFuture, ex);
+                                    // Settle the internal unsubscribe before publishing the
+                                    // outward failure: with the external executor stopped,
+                                    // the completion runs the callback inline, and a blocking
+                                    // close in that callback joins this settlement. Publishing
+                                    // the failure first would leave the close waiting for a
+                                    // settlement that only completes after the callback returns.
                                     completeUnsubscribeSettlement(topicPartName);
+                                    completeUnsubscribeFuture(unsubscribeFuture, ex);
                                 }
                                 log.error().attr("topic", topicName)
                                         .exception(ex.getCause())
