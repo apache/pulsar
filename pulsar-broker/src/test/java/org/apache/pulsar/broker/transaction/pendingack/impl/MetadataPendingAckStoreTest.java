@@ -843,6 +843,74 @@ public class MetadataPendingAckStoreTest {
     }
 
     @Test
+    public void commitDecidedBeforeACursorResetIsAppliedBeforeTheResetLands() throws Exception {
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, replayExecutor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                MutablePair.of(PositionFactory.create(200, 1), 1))).get();
+        // The commit returned to the client, but its subscription event is still in flight.
+        commitHeader(txnId);
+
+        ackStore.beforeCursorReset().get(5, TimeUnit.SECONDS);
+        // The reset read the transaction as COMMITTED and marked its record: the ACK must reach the cursor before the
+        // cursor write, which discards it. Applied after the write, it would skip the message the seek made
+        // available again.
+        verify(handle).commitTxn(eq(txnId), eq(Map.of()), eq(0L));
+        assertThat(ackOps()).singleElement().satisfies(op -> assertThat(op.getResetPending()).isTrue());
+
+        publishDecision(txnId);
+        ackStore.afterCursorReset(true).get(5, TimeUnit.SECONDS);
+        verify(handle, after(300).times(1)).commitTxn(eq(txnId), any(), anyLong());
+        Awaitility.await().untilAsserted(() -> assertThat(ackOps()).as("the persisted reset discarded it").isEmpty());
+    }
+
+    @Test
+    public void cursorResetWaitsForAnOutcomeBeingApplied() throws Exception {
+        CompletableFuture<Void> commitApplied = new CompletableFuture<>();
+        when(handle.commitTxn(any(), any(), anyLong())).thenReturn(commitApplied);
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, replayExecutor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                MutablePair.of(PositionFactory.create(200, 1), 1))).get();
+        commitHeader(txnId);
+        publishDecision(txnId);
+        Awaitility.await().untilAsserted(() -> verify(handle).commitTxn(eq(txnId), eq(Map.of()), eq(0L)));
+
+        CompletableFuture<Void> reset = ackStore.beforeCursorReset();
+        // The ACK of the commit being applied could otherwise land after the cursor write.
+        Awaitility.await().during(300, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS)
+                .until(() -> !reset.isDone());
+        commitApplied.complete(null);
+        reset.get(5, TimeUnit.SECONDS);
+        verify(handle, times(1)).commitTxn(eq(txnId), any(), anyLong());
+    }
+
+    @Test
+    public void outcomeThatFailsToApplyBeforeACursorResetFailsTheReset() throws Exception {
+        IllegalStateException injected = new IllegalStateException("injected commit failure");
+        when(handle.commitTxn(any(), any(), anyLong())).thenReturn(CompletableFuture.failedFuture(injected));
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, replayExecutor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                MutablePair.of(PositionFactory.create(200, 1), 1))).get();
+        commitHeader(txnId);
+
+        // Retried after the reset, the commit would apply its ACK after the cursor write.
+        assertThatThrownBy(() -> ackStore.beforeCursorReset().get(5, TimeUnit.SECONDS)).hasRootCause(injected);
+        ackStore.afterCursorReset(false).get(5, TimeUnit.SECONDS);
+        assertThat(ackOps()).singleElement().satisfies(op -> assertThat(op.getResetPending()).isNull());
+    }
+
+    @Test
     public void rejectedIndividualAckLeavesNoRecordToRecover() throws Exception {
         PendingAckHandleImpl liveHandle = newLiveHandle();
         try {

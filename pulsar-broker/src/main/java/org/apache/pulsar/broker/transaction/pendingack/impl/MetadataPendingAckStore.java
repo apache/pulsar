@@ -113,6 +113,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
      */
     private final TreeMap<Position, Set<String>> retainedCommits = new TreeMap<>();
     private final Map<String, Position> retainedCommitPositions = new HashMap<>();
+    /** The handle calls applying terminal outcomes, which a cursor reset waits for. Guarded by {@link #lock}. */
+    private final Set<CompletableFuture<Void>> appliesInProgress = new HashSet<>();
     /**
      * The ack appends in progress, which {@link #closeAsync()} waits for: the ack records of a deleted subscription
      * are deleted once it is closed, and none must land after that. Guarded by {@link #lock}, like the
@@ -529,18 +531,29 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
      */
     private void applyTerminal(String txnIdKey, TxnState state) {
-        boolean removed;
         synchronized (lock) {
             if (resetInProgress) {
                 // The reset left the records of the transactions that were OPEN when it read them unmarked. An outcome
                 // applied to the cursor before the reset lands would be discarded by it while its record survives,
-                // and recovery would reapply it: the message would be skipped. afterCursorReset reconciles again.
+                // and recovery would reapply it: the message would be skipped. The reset applies the outcomes it
+                // read as terminal itself, before the cursor write; afterCursorReset applies the others.
                 return;
             }
+        }
+        applyTerminalNow(txnIdKey, state);
+    }
+
+    /**
+     * Applies a terminal state unless it is applied already or being applied. The returned future completes once the
+     * handle has applied it, and fails if the handle failed to; the transaction is then tracked again for a retry.
+     */
+    private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState state) {
+        boolean removed;
+        synchronized (lock) {
             removed = openTxns.remove(txnIdKey);
         }
         if (!removed) {
-            return;
+            return CompletableFuture.completedFuture(null);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);
         PendingAckHandleImpl h = handle;
@@ -552,7 +565,13 @@ public class MetadataPendingAckStore implements PendingAckStore {
         } else {
             handleCall = h.abortTxn(txnID, null, 0L);
         }
+        synchronized (lock) {
+            appliesInProgress.add(handleCall);
+        }
         handleCall.whenComplete((__, err) -> {
+            synchronized (lock) {
+                appliesInProgress.remove(handleCall);
+            }
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("sub", subscriptionName).attr("txn", txnID)
                         .exception(err).log("Handle terminal-callback failed; will retry on next reconcile");
@@ -579,6 +598,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         return null;
                     });
         });
+        return handleCall;
     }
 
     /** Cleans up the applied committed transactions whose records the persisted mark-delete position now covers. */
@@ -699,9 +719,9 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * record, and recovery would reapply the ACK and undo the reset; recovery never reapplies a marked record. The
      * records of OPEN transactions stay unmarked: their ACKs apply when they commit, after the reset, as on the live
      * handle. Outcomes that arrive while the reset is in progress are held back until {@link #afterCursorReset}, so a
-     * transaction that commits after its records were read cannot apply its ACK before the reset discards it. A
-     * terminal transaction whose outcome is not applied yet loses only the durability of its ACK, which at worst
-     * redelivers the message.
+     * transaction that commits after its records were read cannot apply its ACK before the reset discards it. The
+     * outcomes of the transactions read as terminal are applied before the cursor write instead, which discards
+     * their ACKs along with their marked records.
      *
      * <p>The records are marked in place rather than deleted, so the TC never sees a terminal transaction without op
      * records, and keeps its header, while the outcome of the reset is unknown. Each mark that lands is tracked, so
@@ -735,16 +755,19 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         }
                     }
                     ConcurrentLinkedQueue<OpImage> marks = new ConcurrentLinkedQueue<>();
+                    Map<String, TxnState> terminal = new ConcurrentHashMap<>();
                     List<CompletableFuture<Void>> reads = new ArrayList<>(imagesByTxn.size());
                     imagesByTxn.forEach((txnIdKey, txnImages) -> reads.add(txnStore.getHeader(txnIdKey)
                             .thenAccept(header -> {
                                 TxnState state = header.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
                                 if (state.isTerminal()) {
+                                    terminal.put(txnIdKey, state);
                                     txnImages.forEach(image -> marks.add(withResetPending(image, true)));
                                 }
                             })));
-                    return FutureUtil.waitForAll(reads).thenCompose(__ -> txnStore.replaceOps(List.copyOf(marks),
-                            true, marked -> {
+                    return FutureUtil.waitForAll(reads)
+                            .thenCompose(__ -> applyOutcomesBeforeReset(terminal))
+                            .thenCompose(__ -> txnStore.replaceOps(List.copyOf(marks), true, marked -> {
                                 synchronized (lock) {
                                     markedForReset.add(marked);
                                     // This reset now owns a record an earlier reset left to unmark.
@@ -752,6 +775,21 @@ public class MetadataPendingAckStore implements PendingAckStore {
                                 }
                             }));
                 });
+    }
+
+    /**
+     * Applies the outcomes of the transactions the reset read as terminal, and waits for those already being applied,
+     * so that their ACKs reach the cursor before the cursor write discards them. Applied after it, an ACK would skip
+     * a message the seek made available again. Fails if an outcome fails to apply, since a retry would apply it after
+     * the cursor write.
+     */
+    private CompletableFuture<Void> applyOutcomesBeforeReset(Map<String, TxnState> terminal) {
+        List<CompletableFuture<Void>> applies = new ArrayList<>();
+        terminal.forEach((txnIdKey, state) -> applies.add(applyTerminalNow(txnIdKey, state)));
+        synchronized (lock) {
+            applies.addAll(appliesInProgress);
+        }
+        return FutureUtil.waitForAll(applies);
     }
 
     /**
