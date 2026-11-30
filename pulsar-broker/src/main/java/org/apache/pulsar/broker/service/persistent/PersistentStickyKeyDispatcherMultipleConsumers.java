@@ -467,7 +467,7 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
             // remove positions first from replay list first : sendMessages recycles entries
             if (readType == ReadType.Replay) {
                 for (Entry entry : entriesForConsumer) {
-                    redeliveryMessages.remove(entry.getLedgerId(), entry.getEntryId());
+                    removeFromReplayQueue(entry.getLedgerId(), entry.getEntryId());
                 }
             }
 

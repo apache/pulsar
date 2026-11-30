@@ -24,12 +24,14 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -38,9 +40,11 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -313,6 +317,172 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
     }
 
     @Test
+    public void testFallbackUsesOnlyTheCappedSelection() {
+        // When a normal-read guard refuses after the yield decision, the fallback runs the
+        // replays the round gave up — and those must be the capped selection, not every position
+        // in the replay queue.
+        doReturn(true).when(topic).isDispatcherPauseOnAckStatePersistentEnabled();
+        doReturn(false).when(cursor).isCursorDataFullyPersistable();
+        doReturn(2).when(cursor).applyMaxSizeCap(anyInt(), anyLong());
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        for (int i = 1; i <= 5; i++) {
+            dispatcher.addMessageToReplay(1, i);
+        }
+        runPassAt(dispatcher, 0);
+
+        // The pause flag flips between the yield decision and the normal-read guards: the second
+        // guard check of the round sees the dispatcher paused on ack-state persistence.
+        AtomicInteger guardChecks = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (guardChecks.incrementAndGet() == 2) {
+                dispatcher.afterAckMessages(null, null);
+            }
+            return invocation.callRealMethod();
+        }).when(dispatcher).doesntHavePendingRead();
+
+        runPassAt(dispatcher, 150 * MS);
+
+        assertThat(dispatcher.havePendingReplayRead).as("the fallback runs the yielded replays").isTrue();
+        verify(cursor, times(2)).asyncReplayEntries(argThat(positions -> positions.size() == 2), any(), any());
+    }
+
+    @Test
+    public void testFallbackUsesTheFilteredCappedSelection() {
+        // The fallback must also keep the replay filter of the selection: the full ownership
+        // snapshot bypasses the filter, and a Key_Shared-style filter that drops positions for
+        // the order guarantee must not see them come back through the fallback.
+        doReturn(true).when(topic).isDispatcherPauseOnAckStatePersistentEnabled();
+        doReturn(false).when(cursor).isCursorDataFullyPersistable();
+        doReturn(2).when(cursor).applyMaxSizeCap(anyInt(), anyLong());
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        // The filter keeps only even entry ids; positions 1:2 and 1:4 are the filtered selection.
+        doReturn((Predicate<Position>) position -> position.getEntryId() % 2 == 0)
+                .when(dispatcher).createFilterForReplay();
+        for (int i = 1; i <= 5; i++) {
+            dispatcher.addMessageToReplay(1, i);
+        }
+        runPassAt(dispatcher, 0);
+        verify(cursor).asyncReplayEntries(
+                argThat(positions -> positions.size() == 2 && positions.contains(PositionFactory.create(1, 2))
+                        && positions.contains(PositionFactory.create(1, 4))), any(), any());
+
+        AtomicInteger guardChecks = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (guardChecks.incrementAndGet() == 2) {
+                dispatcher.afterAckMessages(null, null);
+            }
+            return invocation.callRealMethod();
+        }).when(dispatcher).doesntHavePendingRead();
+
+        runPassAt(dispatcher, 150 * MS);
+
+        assertThat(dispatcher.havePendingReplayRead).as("the fallback runs the yielded replays").isTrue();
+        verify(cursor, times(2)).asyncReplayEntries(
+                argThat(positions -> positions.size() == 2 && positions.contains(PositionFactory.create(1, 2))
+                        && positions.contains(PositionFactory.create(1, 4))), any(), any());
+    }
+
+    @Test
+    public void testYieldedReadKeepsSkippingPositionsRemovedAfterTheReadStarted() {
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        dispatcher.addMessageToReplay(1, 1);
+        dispatcher.addMessageToReplay(1, 2);
+        runPassAt(dispatcher, 0);
+
+        ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
+        runPassAt(dispatcher, 150 * MS);
+        assertThat(dispatcher.havePendingRead).as("the bound yields to the normal read").isTrue();
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                skipCondition.capture());
+        Predicate<Position> skip = skipCondition.getValue();
+        assertThat(skip.test(PositionFactory.create(1, 1))).as("queued replay stays protected").isTrue();
+        assertThat(skip.test(PositionFactory.create(1, 2))).as("queued replay stays protected").isTrue();
+        assertThat(skip.test(PositionFactory.create(1, 3))).as("an unowned position is not skipped").isFalse();
+
+        // A replay dispatch drains position 1:1 while the normal read is still in flight. The live
+        // queue no longer owns it, but the read must keep skipping it: the replay already delivered
+        // it, so dispatching it from the normal read would duplicate it.
+        dispatcher.removeFromReplayQueue(1, 1);
+        assertThat(dispatcher.redeliveryMessages.contains(1, 1)).isFalse();
+        assertThat(skip.test(PositionFactory.create(1, 1)))
+                .as("a position drained after the read started stays protected").isTrue();
+        assertThat(skip.test(PositionFactory.create(1, 2))).as("the other queued replay is still protected").isTrue();
+    }
+
+    @Test
+    public void testYieldedReadAlsoProtectsPositionsQueuedAfterTheYield() {
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        dispatcher.addMessageToReplay(1, 1);
+        runPassAt(dispatcher, 0);
+
+        ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
+        runPassAt(dispatcher, 150 * MS);
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                skipCondition.capture());
+        Predicate<Position> skip = skipCondition.getValue();
+        assertThat(skip.test(PositionFactory.create(1, 2))).as("not queued yet").isFalse();
+
+        dispatcher.addMessageToReplay(1, 2);
+        assertThat(skip.test(PositionFactory.create(1, 2)))
+                .as("a position queued while the read is in flight is still protected").isTrue();
+    }
+
+    @Test(timeOut = 10000)
+    public void testConcurrentReplayRemovalKeepsTheYieldedReadProtected() throws Exception {
+        int positions = 64;
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        for (int i = 1; i <= positions; i++) {
+            dispatcher.addMessageToReplay(1, i);
+        }
+        runPassAt(dispatcher, 0);
+
+        ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
+        runPassAt(dispatcher, 150 * MS);
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                skipCondition.capture());
+        Predicate<Position> skip = skipCondition.getValue();
+
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 1; i <= positions; i++) {
+                    dispatcher.removeFromReplayQueue(1, i);
+                }
+            } catch (Throwable failure) {
+                writerFailure.set(failure);
+            }
+        }, "replay-remover");
+        writer.start();
+        start.countDown();
+        while (writer.isAlive()) {
+            for (int i = 1; i <= positions; i++) {
+                if (!dispatcher.redeliveryMessages.contains(1, i)) {
+                    // The remover records the position before taking it out of the queue, so as soon
+                    // as the queue stops owning it the normal read must still skip it.
+                    assertThat(skip.test(PositionFactory.create(1, i)))
+                            .as("position %d removed concurrently stays protected", i).isTrue();
+                }
+            }
+        }
+        writer.join();
+        if (writerFailure.get() != null) {
+            throw new AssertionError("replay remover failed", writerFailure.get());
+        }
+        for (int i = 1; i <= positions; i++) {
+            assertThat(dispatcher.redeliveryMessages.contains(1, i)).isFalse();
+            assertThat(skip.test(PositionFactory.create(1, i)))
+                    .as("position %d drained after the read started stays protected", i).isTrue();
+        }
+    }
+
+    @Test
     public void testYieldedNormalReadSkipsPositionsOwnedByReplay() {
         // A delayed entry drained from the tracker into the replay queue is no longer in the
         // tracker, so the normal read's skip predicate alone would deliver it while it stays
@@ -430,8 +600,8 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
     @Test
     public void testYieldedNormalReadSkipsDrainedEntriesOutsideTheCappedSelection() {
         // An already-queued replay can displace a drained entry out of the capped selection: the
-        // displaced entry has left the delayed tracker, so only a full snapshot of the replay
-        // queue keeps the yielded read from dispatching it while it stays queued for replay.
+        // displaced entry has left the delayed tracker but is still in the replay queue, so the
+        // yielded read's live queue check must keep it from being dispatched again.
         doReturn(true).when(topic).isDelayedDeliveryEnabled();
         doReturn(PositionFactory.create(1, 5)).when(topic).getMaxReadPosition();
         doReturn(2).when(cursor).applyMaxSizeCap(anyInt(), anyLong());

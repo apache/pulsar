@@ -80,6 +80,7 @@ import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.collections.ConcurrentLongPairSet;
 
 /**
  *
@@ -120,6 +121,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected volatile boolean havePendingRead = false;
     protected volatile boolean havePendingReplayRead = false;
+    // Positions removed from the replay queue while a yielded normal read is in flight, recorded so
+    // that the read's skip predicate still excludes a position that a concurrent replay dispatch
+    // drained after the read started. Null unless a yielded read is pending. Volatile so a replay
+    // dispatch thread observes the tracker even when it does not hold the dispatcher monitor.
+    private volatile ConcurrentLongPairSet replayRemovedDuringYieldedRead;
     // The bound on how long replay priority may postpone the normal read, 0 when disabled.
     private volatile long maxReplayPriorityDurationNanos;
     // Whether the normal read is currently being postponed by replays, and since when (System.nanoTime
@@ -465,12 +471,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 log.debug()
                         .attr("messagesToReplay", messagesToReplayNow.size())
                         .log("Yield to the normal read postponed by replays");
-                // Every position the replay queue owns stays replay-owned for this read, not only
-                // the ones the capped selection picked: an entry the drain transferred out of the
-                // bucket but that the size cap left queued behind an already-queued replay has
-                // left the tracker too, so the normal read's own skip predicate no longer holds
-                // it and it would be dispatched while queued for the replay that follows.
-                yieldedReplays = redeliveryMessages.getMessagesToReplayNow(Integer.MAX_VALUE, position -> true);
+                // Keep the capped selection for the fallback that runs when a normal-read guard
+                // refuses after the yield decision. Running all replay positions there would bypass
+                // the read batch/size caps and the Key_Shared replay filter.
+                yieldedReplays = messagesToReplayNow;
                 messagesToReplayNow = Collections.emptySet();
             } else if (messagesToReplayNow.isEmpty()) {
                 // A round without replays ends the postponement by replays, whether or not the
@@ -514,10 +518,19 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                     Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
                     if (!yieldedReplays.isEmpty()) {
                         // The replays this round gave up keep ownership of their positions for this
-                        // read: a due delayed entry drained from the tracker into the replay queue is
-                        // no longer in the tracker, so without this set the normal read would deliver
-                        // it while it stays queued for the replay that follows.
-                        Predicate<Position> replayOwned = yieldedReplays::contains;
+                        // read. A due delayed entry drained from the tracker into the replay queue is
+                        // no longer in the tracker, and a concurrent replay dispatch can remove it
+                        // from the queue before the read's skip predicate sees it: checking the live
+                        // queue and the positions removed since the read started covers both, while
+                        // avoiding a snapshot of the whole replay queue at yield time.
+                        ConcurrentLongPairSet replayRemoved = ConcurrentLongPairSet.newBuilder()
+                                .expectedItems(Math.max(yieldedReplays.size(), 16))
+                                .concurrencyLevel(2)
+                                .build();
+                        replayRemovedDuringYieldedRead = replayRemoved;
+                        Predicate<Position> replayOwned = position ->
+                                redeliveryMessages.contains(position.getLedgerId(), position.getEntryId())
+                                || replayRemoved.contains(position.getLedgerId(), position.getEntryId());
                         skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
                     }
                     updateMinReplayedPosition();
@@ -561,8 +574,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             return;
         }
         // clear already acked positions from replay bucket
-        deletedMessages.forEach(position -> redeliveryMessages.remove(position.getLedgerId(),
-                position.getEntryId()));
+        deletedMessages.forEach(position -> removeFromReplayQueue(position.getLedgerId(), position.getEntryId()));
         if ((messagesToReplayNow.size() - deletedMessages.size()) == 0) {
             // The completion of an empty replay goes through the backoff path, because no entry
             // was processed; the next read is scheduled here instead, without a delay
@@ -596,6 +608,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     private void handleReadSchedulingFailure(Throwable failure, ReadType readType, boolean readStarted) {
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
             // The failure may have happened after the read was already registered inside the
             // managed cursor to wait for new entries: cancel it so the cleared flag cannot leave
             // the cursor waiting.
@@ -929,6 +942,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected synchronized void cancelPendingRead() {
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
             onReadEnded(ReadType.Normal);
         }
     }
@@ -959,6 +973,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         ReadType readType = (ReadType) ctx;
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
         } else {
             havePendingReplayRead = false;
         }
@@ -1156,7 +1171,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             // remove positions first from replay list first : sendMessages recycles entries
             if (readType == ReadType.Replay) {
                 entriesForThisConsumer.forEach(entry -> {
-                    redeliveryMessages.remove(entry.getLedgerId(), entry.getEntryId());
+                    removeFromReplayQueue(entry.getLedgerId(), entry.getEntryId());
                 });
             }
 
@@ -1273,7 +1288,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             }
             if (readType == ReadType.Replay) {
                 entryAndMetadataList.stream().limit(messagesForC)
-                        .forEach(e -> redeliveryMessages.remove(e.getLedgerId(), e.getEntryId()));
+                        .forEach(e -> removeFromReplayQueue(e.getLedgerId(), e.getEntryId()));
             }
             final SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             final EntryBatchSizes batchSizes = EntryBatchSizes.get(messagesForC);
@@ -1314,6 +1329,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // would stall until the topic is unloaded (issue #26454).
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
         } else {
             havePendingReplayRead = false;
         }
@@ -2052,6 +2068,20 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      */
     private void notifyRedeliveryMessageAdded() {
         readMoreEntriesAsync();
+    }
+
+    /**
+     * Removes a position from the replay queue. All replay-dispatch removals must go through this
+     * method rather than {@link MessageRedeliveryController#remove(long, long)} directly: while a
+     * yielded normal read is in flight it records the position first, so that the read's skip
+     * predicate keeps excluding it after the removal.
+     */
+    protected void removeFromReplayQueue(long ledgerId, long entryId) {
+        ConcurrentLongPairSet removed = replayRemovedDuringYieldedRead;
+        if (removed != null) {
+            removed.add(ledgerId, entryId);
+        }
+        redeliveryMessages.remove(ledgerId, entryId);
     }
 
     protected boolean addMessageToReplay(long ledgerId, long entryId) {
