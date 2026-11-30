@@ -48,10 +48,10 @@ public class NettyDirectMemoryGaugesTest {
 
     @Test
     public void testRegisterPutsEachGaugeOnTheDefaultRegistryOnce() {
-        NettyDirectMemoryGauges.register();
-        NettyDirectMemoryGauges.register();
+        NettyDirectMemoryGauges.register(PrometheusRegistry.defaultRegistry);
+        NettyDirectMemoryGauges.register(PrometheusRegistry.defaultRegistry);
         assertThat(scrapeGauges(PrometheusRegistry.defaultRegistry))
-                .as("Netty direct memory gauges in a scrape of the default registry after two calls of register()")
+                .as("Netty direct memory gauges in a scrape of the default registry after registering on it twice")
                 .containsExactlyInAnyOrder(USED, MAX);
     }
 
@@ -88,20 +88,20 @@ public class NettyDirectMemoryGaugesTest {
     @Test
     public void testRegisterOnAnotherRegistryThrowsForATakenName() {
         PrometheusRegistry registry = new PrometheusRegistry();
-        NettyDirectMemoryGauges.registerOn(registry);
+        NettyDirectMemoryGauges.register(registry);
         assertThat(scrapeGauges(registry))
                 .as("gauges in a scrape of the registry that the gauges were registered on")
                 .containsExactlyInAnyOrder(USED, MAX);
-        assertThatThrownBy(() -> NettyDirectMemoryGauges.registerOn(registry))
+        assertThatThrownBy(() -> NettyDirectMemoryGauges.register(registry))
                 .as("registering the gauges a second time on the same registry")
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    public void testRegisterOnRegistersUsedBeforeItThrowsForATakenMax() {
+    public void testRegisterOnAnotherRegistryRegistersUsedBeforeItThrowsForATakenMax() {
         PrometheusRegistry registry = new PrometheusRegistry();
         registerOtherGauge(registry, MAX);
-        assertThatThrownBy(() -> NettyDirectMemoryGauges.registerOn(registry))
+        assertThatThrownBy(() -> NettyDirectMemoryGauges.register(registry))
                 .as("registering the gauges on a registry where other code has %s", MAX)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(MAX);
@@ -111,10 +111,10 @@ public class NettyDirectMemoryGaugesTest {
     }
 
     @Test
-    public void testRegisterOnThrowsForATakenUsedBeforeItRegistersMax() {
+    public void testRegisterOnAnotherRegistryThrowsForATakenUsedBeforeItRegistersMax() {
         PrometheusRegistry registry = new PrometheusRegistry();
         registerOtherGauge(registry, USED);
-        assertThatThrownBy(() -> NettyDirectMemoryGauges.registerOn(registry))
+        assertThatThrownBy(() -> NettyDirectMemoryGauges.register(registry))
                 .as("registering the gauges on a registry where other code has %s", USED)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(USED);

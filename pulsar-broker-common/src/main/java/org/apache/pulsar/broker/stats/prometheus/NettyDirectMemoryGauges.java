@@ -30,9 +30,9 @@ import org.apache.pulsar.common.util.DirectMemoryUtils;
 /**
  * The {@code jvm_memory_direct_bytes_used} and {@code jvm_memory_direct_bytes_max} gauges, which report the direct
  * memory that Netty counts. The broker, the proxy and the standalone functions worker register them through
- * {@link #register()} on {@link PrometheusRegistry#defaultRegistry}, which is per JVM. The first call registers them
- * for the life of the JVM, except for a name that code outside this class registered first: that name stays with
- * that code.
+ * {@link #register(PrometheusRegistry)} on {@link PrometheusRegistry#defaultRegistry}, which is per JVM. The first
+ * call for that registry registers them for the life of the JVM, except for a name that code outside this class
+ * registered first: that name stays with that code.
  */
 @CustomLog
 public final class NettyDirectMemoryGauges {
@@ -51,11 +51,21 @@ public final class NettyDirectMemoryGauges {
     }
 
     /**
-     * Registers the gauges on {@link PrometheusRegistry#defaultRegistry} for the life of the JVM, unless an earlier
-     * call has registered them.
+     * Registers the gauges on {@code registry}.
+     *
+     * <p>On {@link PrometheusRegistry#defaultRegistry} this registers them for the life of the JVM, unless an earlier
+     * call has registered them. On any other registry it registers new gauges, for as long as that registry exists,
+     * {@code jvm_memory_direct_bytes_used} first.
+     *
+     * @throws IllegalArgumentException if {@code registry} is not the default registry and one of the names is
+     *     registered on it already; a gauge that this call registered before stays registered
      */
-    public static void register() {
-        DEFAULT_REGISTRY_GAUGES.registerOnce();
+    public static void register(PrometheusRegistry registry) {
+        if (registry == PrometheusRegistry.defaultRegistry) {
+            DEFAULT_REGISTRY_GAUGES.registerOnce();
+        } else {
+            newGauges().forEach(gauge -> registry.register(gauge.gauge()));
+        }
     }
 
     // Later calls do nothing, so they never hand the registry a taken name: PrometheusRegistry.register() adds a
@@ -79,17 +89,6 @@ public final class NettyDirectMemoryGauges {
                         .log("Prometheus gauge is already registered");
             }
         }
-    }
-
-    /**
-     * Registers new gauges on a registry other than {@link PrometheusRegistry#defaultRegistry}, for as long as that
-     * registry exists, {@code jvm_memory_direct_bytes_used} first. Use {@link #register()} for the default registry.
-     *
-     * @throws IllegalArgumentException if one of the names is registered on {@code registry} already; a gauge that
-     *     this call registered before stays registered
-     */
-    public static void registerOn(PrometheusRegistry registry) {
-        newGauges().forEach(gauge -> registry.register(gauge.gauge()));
     }
 
     private record NamedGauge(String name, GaugeWithCallback gauge) {

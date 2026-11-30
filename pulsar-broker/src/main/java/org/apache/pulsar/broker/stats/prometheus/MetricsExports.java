@@ -38,11 +38,7 @@ public class MetricsExports {
     }
 
     public static void register(PrometheusRegistry registry) {
-        if (registry == PrometheusRegistry.defaultRegistry) {
-            NettyDirectMemoryGauges.register();
-        } else {
-            NettyDirectMemoryGauges.registerOn(registry);
-        }
+        NettyDirectMemoryGauges.register(registry);
 
         // metric to export pulsar version info. Nothing exports exemplars, so the gauge skips the sampling that
         // 1.x gauges do by default.

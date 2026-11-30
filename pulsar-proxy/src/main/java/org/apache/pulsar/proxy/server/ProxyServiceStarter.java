@@ -24,6 +24,7 @@ import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.metrics.instrumentation.jvm.JvmMetrics;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import jakarta.servlet.Servlet;
 import java.io.IOException;
 import java.text.DateFormat;
@@ -288,7 +289,7 @@ public class ProxyServiceStarter {
             JvmMetrics.builder().register();
 
             // Report direct memory from Netty counters
-            NettyDirectMemoryGauges.register();
+            NettyDirectMemoryGauges.register(PrometheusRegistry.defaultRegistry);
 
             metricsInitialized = true;
         }

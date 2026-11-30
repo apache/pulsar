@@ -171,7 +171,7 @@ public class WorkerStatsManager implements AutoCloseable {
     drainTotalExecutionTimeChild = drainTotalExecutionTime.labelValues(metricsLabels);
 
     if (runAsStandalone) {
-      NettyDirectMemoryGauges.register();
+      NettyDirectMemoryGauges.register(PrometheusRegistry.defaultRegistry);
     }
   }
 
