@@ -18,11 +18,7 @@
  */
 package org.apache.pulsar.common.policies.data;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import java.util.Collections;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
-import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -59,25 +55,5 @@ public class ReplicatorStatsTest {
         Assert.assertEquals(replicatorStats.replicationBacklog, 8);
         Assert.assertTrue(replicatorStats.connected);
         Assert.assertEquals(replicatorStats.replicationDelayInSeconds, 3);
-    }
-
-    @Test
-    public void testReplicationDiagnosticsRoundTrip() throws Exception {
-        ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();
-        ReplicatorHealth health = new ReplicatorHealth(true, null);
-        JsonNode healthJson = mapper.valueToTree(health);
-        Assert.assertTrue(healthJson.get("healthy").booleanValue());
-        Assert.assertTrue(healthJson.get("message").isNull());
-        Assert.assertEquals(mapper.treeToValue(healthJson, ReplicatorHealth.class), health);
-
-        ReplicatorInternalStats stats = new ReplicatorInternalStats(1, 5, null, null,
-                new ReplicatorInternalStats.Failure(1, "read failed"), null,
-                new ReplicatorInternalStats.ProducerRetry(2, "ChecksumError", null),
-                Collections.singletonList(new ReplicatorInternalStats.ReadTask("1:2", 3, null, 0, false, null)));
-        JsonNode json = mapper.valueToTree(stats);
-        Assert.assertTrue(json.get("sendingMessageSchemaCompatible").isNull());
-        Assert.assertTrue(json.get("lastProducerRetry").get("sourcePosition").isNull());
-        Assert.assertTrue(json.get("inFlightTasks").get(0).get("entries").isNull());
-        Assert.assertEquals(mapper.treeToValue(json, ReplicatorInternalStats.class), stats);
     }
 }

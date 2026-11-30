@@ -197,7 +197,7 @@ public class PulsarCluster {
         // create bookies
         bookieContainers.putAll(
                 runNumContainers("bookie", spec.numBookies(), (name) -> {
-                    BKContainer bookieContainer = new BKContainer(clusterName, appendClusterName(name))
+                    BKContainer bookieContainer = new BKContainer(clusterName, name)
                             .withNetwork(network)
                             .withNetworkAliases(appendClusterName(name))
                             .withEnv("metadataServiceUri", "metadata-store:" + metadataStoreUrl)

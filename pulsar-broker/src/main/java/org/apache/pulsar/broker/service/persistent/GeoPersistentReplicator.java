@@ -65,22 +65,15 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     if (metadata.partitions == 0) {
                         topicCheckFuture.complete(null);
                     } else {
-                        String action = "Partition count mismatch (expected=0, target=" + metadata.partitions
-                                + "). Check partitioned topic metadata on both clusters.";
-                        log.error("[{}] {}", replicatorId, action);
-                        topicCheckFuture.completeExceptionally(new TargetMetadataFailure(action,
-                                new PulsarClientException.NotAllowedException(action)));
+                        String errorMsg = String.format("%s Can not create the replicator due to the partitions in the"
+                                        + " remote cluster is not 0, but is %s",
+                                replicatorId, metadata.partitions);
+                        log.error(errorMsg);
+                        topicCheckFuture.completeExceptionally(
+                                new PulsarClientException.NotAllowedException(errorMsg));
                     }
                 } else {
-                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                    if (cause instanceof PulsarClientException.TopicDoesNotExistException
-                            || cause instanceof PulsarClientException.NotFoundException) {
-                        topicCheckFuture.completeExceptionally(new TargetMetadataFailure(
-                                "Target topic does not exist. Create the topic on the target or enable "
-                                        + "createTopicToRemoteClusterForReplication on the source.", cause));
-                    } else {
-                        topicCheckFuture.completeExceptionally(cause);
-                    }
+                    topicCheckFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
                 }
             });
             return topicCheckFuture;
@@ -240,13 +233,7 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Publishing {}:{}", replicatorId, entry.getLedgerId(), entry.getEntryId());
                     }
-                    recordSendStarted();
-                    try {
-                        producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
-                    } catch (Throwable error) {
-                        recordPublishFailure(error);
-                        throw error;
-                    }
+                    producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
                     atLeastOneMessageSentForReplication = true;
                 }
             }

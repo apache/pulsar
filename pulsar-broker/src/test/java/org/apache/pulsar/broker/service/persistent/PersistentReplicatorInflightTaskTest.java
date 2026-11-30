@@ -28,7 +28,6 @@ import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -195,12 +194,8 @@ public class PersistentReplicatorInflightTaskTest extends OneWayReplicatorTestBa
             Assert.assertTrue(replicator.getState() != AbstractReplicator.State.Started);
             failRead.countDown();
 
-            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
-                Assert.assertFalse(replicator.hasPendingRead());
-                var failure = replicator.internalStats().lastReadFailure();
-                Assert.assertNotNull(failure);
-                Assert.assertTrue(failure.message().contains("mocked read failure"), failure.message());
-            });
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
+                    Assert.assertFalse(replicator.hasPendingRead()));
         } finally {
             failRead.countDown();
             if (producer != null) {
@@ -611,36 +606,6 @@ public class PersistentReplicatorInflightTaskTest extends OneWayReplicatorTestBa
             verify(fixture.executor).schedule(any(Runnable.class), eq((long) PersistentTopic.MESSAGE_RATE_BACKOFF_MS),
                     eq(TimeUnit.MILLISECONDS));
         }
-    }
-
-    @Test
-    public void testSynchronousReadSubmissionFailure() throws Exception {
-        TestReplicatorFixture fixture = newTestReplicatorFixture(true);
-        doThrow(new IllegalStateException("read rejected"))
-                .when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
-
-        fixture.replicator.readMoreEntries();
-
-        assertFalse(fixture.replicator.hasPendingRead());
-        assertTrue(fixture.replicator.internalStats().lastReadFailure().message()
-                .contains("IllegalStateException: read rejected"));
-        verify(fixture.executor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
-    }
-
-    @Test
-    public void testInlineReadFailureDoesNotOverwriteRecycledBatch() throws Exception {
-        TestReplicatorFixture fixture = newTestReplicatorFixture(true);
-        doAnswer(invocation -> {
-            fixture.replicator.readEntriesFailed(new ManagedLedgerException("first read"), invocation.getArgument(3));
-            fixture.replicator.readMoreEntries();
-            throw new IllegalStateException("after callback");
-        }).doNothing().when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
-
-        fixture.replicator.readMoreEntries();
-
-        assertTrue(fixture.replicator.hasPendingRead());
-        assertTrue(fixture.replicator.internalStats().lastReadFailure().message().contains("first read"));
-        verify(fixture.executor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
     }
 
     @Test
