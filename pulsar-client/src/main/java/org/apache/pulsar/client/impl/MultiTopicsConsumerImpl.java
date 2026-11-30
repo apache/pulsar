@@ -1640,8 +1640,11 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             internalPinnedExecutor.execute((CleanupTask) () -> {
                 if (getState() == State.Closing || getState() == State.Closed) {
                     // The parent started closing after this unsubscribe was queued: the close
-                    // owns the children now, so fail without marking the topic.
-                    unsubscribeFuture.completeExceptionally(
+                    // owns the children now, so fail without marking the topic. Complete off
+                    // the pinned executor: a non-async callback on the future (for example a
+                    // blocking close) would deadlock against the close finalizer queued on
+                    // this same thread.
+                    completeUnsubscribeFuture(unsubscribeFuture,
                             new PulsarClientException.AlreadyClosedException(
                                     "Topics Consumer was already closed"));
                     return;
@@ -1655,7 +1658,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     // call's cleanup has not run yet, so its snapshot would still include children
                     // whose unsubscribe already succeeded and fail the whole parent. Reject the
                     // duplicate without touching parent state or the first call's marker.
-                    unsubscribeFuture.completeExceptionally(new IllegalStateException(
+                    // Complete off the pinned executor, like the RPC cleanup below: a blocking
+                    // callback on the future must not run on the thread the close finalizer
+                    // is queued on.
+                    completeUnsubscribeFuture(unsubscribeFuture, new IllegalStateException(
                             "Topic " + topicName + " is already being unsubscribed"));
                     return;
                 }
@@ -1701,16 +1707,34 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                             } else {
                                 // The topic stays subscribed, so drop the marker.
                                 unsubscribingTopics.remove(topicPartName);
-                                if (getState() == State.Closing || getState() == State.Closed) {
+                                // Decide atomically with respect to beginClosing(): the check
+                                // and the Failed transition share the partitionPublications
+                                // monitor the close takes when it enters Closing, so a
+                                // concurrent close cannot slip in between the check and the
+                                // write and leave the parent Failed while a close is in flight.
+                                final boolean parentClosing;
+                                synchronized (partitionPublications) {
+                                    parentClosing = getState() == State.Closing || getState() == State.Closed;
+                                    if (!parentClosing) {
+                                        // The failure puts the consumer into Failed state.
+                                        setState(State.Failed);
+                                    }
+                                }
+                                if (parentClosing) {
                                     // The parent already closed (or is closing) while this
                                     // unsubscribe was in flight: its close already reported
-                                    // success, so do not overwrite it with Failed.
+                                    // success, so do not overwrite it with Failed. The broker
+                                    // rejection put each child back to Ready, and the parent's
+                                    // close snapshotted them while they were Closing, so no
+                                    // close is waiting on them anymore: close the rejected
+                                    // children here, or one stays connected and blocks a
+                                    // replacement Exclusive consumer from subscribing.
+                                    consumersToUnsub.forEach(child ->
+                                            child.closeAsync().exceptionally(t -> null));
                                     completeUnsubscribeFuture(unsubscribeFuture,
                                             new PulsarClientException.AlreadyClosedException(
                                                     "Topics Consumer was already closed"));
                                 } else {
-                                    // The failure puts the consumer into Failed state.
-                                    setState(State.Failed);
                                     completeUnsubscribeFuture(unsubscribeFuture, ex);
                                 }
                                 log.error().attr("topic", topicName)
@@ -1738,9 +1762,13 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     // Complete the outward per-topic unsubscribe future off the pinned executor: a
     // non-async callback attached to it (for example .thenRun(consumer::close)) can block
-    // waiting for the close finalizer, which is queued on this same thread.
+    // waiting for the close finalizer, which is queued on this same thread. Submitted as a
+    // CleanupTask: if the completion is still queued when the client shuts the external
+    // executor down, shutdownNow() runs it on the shutdown thread instead of discarding
+    // it, so the future settles instead of hanging the caller.
     private void completeUnsubscribeFuture(CompletableFuture<Void> future, Throwable ex) {
-        Runnable completion = ex == null ? () -> future.complete(null) : () -> future.completeExceptionally(ex);
+        CleanupTask completion = ex == null ? () -> future.complete(null)
+                : () -> future.completeExceptionally(ex);
         try {
             client.externalExecutorProvider().getExecutor().execute(completion);
         } catch (RejectedExecutionException e) {
