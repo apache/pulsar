@@ -127,6 +127,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // cleared once cleanup finishes.
     private final Set<String> unsubscribingTopics = ConcurrentHashMap.newKeySet();
 
+    // One settlement future per in-flight per-topic unsubscribe, keyed by the same
+    // partitioned topic name as unsubscribingTopics. Parent close joins it, so a close
+    // that snapshots a child whose unsubscribe RPC is still in flight does not report
+    // success while the child is still registered at the broker. It settles only once
+    // the unsubscribe handling is fully done: on success when the children are removed,
+    // on a broker rejection while the parent is closing only after the fallback child
+    // close finishes. It never carries a result, only completion.
+    private final Map<String, CompletableFuture<Void>> unsubscribingFutures = new ConcurrentHashMap<>();
+
     // Queue of partition consumers on which we have stopped calling receiveAsync() because the
     // shared incoming queue was full
     protected final ConcurrentLinkedQueue<ConsumerImpl<T>> pausedConsumers;
@@ -750,16 +759,29 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             // Mark the snapshot before taking it: a creation task publishing after this point
             // must remove its child instead of letting it escape the close.
             closeChildrenSnapshotTaken = true;
-            return FutureUtil.waitForAll(consumers.values().stream()
-                    .map(consumer -> consumer.closeAsync().exceptionally(t -> {
-                        Throwable cause = FutureUtil.unwrapCompletionException(t);
-                        if (!(cause instanceof PulsarClientException.AlreadyClosedException)) {
-                            log.warn().attr("topic", consumer.getTopic())
-                                    .exception(cause)
-                                    .log("Error closing individual consumer");
-                        }
-                        return null;
-                    })).toList());
+            List<CompletableFuture<Void>> closeFutures = new ArrayList<>();
+            consumers.values().forEach(consumer -> {
+                closeFutures.add(consumer.closeAsync().exceptionally(t -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(t);
+                    if (!(cause instanceof PulsarClientException.AlreadyClosedException)) {
+                        log.warn().attr("topic", consumer.getTopic())
+                                .exception(cause)
+                                .log("Error closing individual consumer");
+                    }
+                    return null;
+                }));
+                // A child whose per-topic unsubscribe is still in flight reports its own
+                // close at once: its closeAsync() only cleans up locally while it is
+                // Closing and never awaits the broker. Join the unsubscribe settlement
+                // instead, so this close stays pending until the child is detached and
+                // a replacement subscription cannot be rejected as busy.
+                CompletableFuture<Void> pendingUnsubscribe = unsubscribingFutures.get(
+                        TopicName.get(consumer.getTopic()).getPartitionedTopicName());
+                if (pendingUnsubscribe != null) {
+                    closeFutures.add(pendingUnsubscribe.exceptionally(t -> null));
+                }
+            });
+            return FutureUtil.waitForAll(closeFutures);
         })
             .thenComposeAsync((r) -> {
                 setState(State.Closed);
@@ -1666,6 +1688,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     return;
                 }
 
+                // Register the settlement before starting the child RPCs: a parent close
+                // snapshotting from here on finds it and waits for the unsubscribe to
+                // settle instead of reporting success while a child is still registered.
+                CompletableFuture<Void> unsubscribeSettlement = new CompletableFuture<>();
+                unsubscribingFutures.put(topicPartName, unsubscribeSettlement);
+
                 List<ConsumerImpl<T>> consumersToUnsub = consumers.values().stream()
                     .filter(consumer -> {
                         String consumerTopicName = consumer.getTopic();
@@ -1701,6 +1729,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                 unsubscribingTopics.remove(topicPartName);
 
                                 completeUnsubscribeFuture(unsubscribeFuture, null);
+                                completeUnsubscribeSettlement(topicPartName);
                                 log.info().attr("topic", topicName)
                                         .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
                                         .log("Unsubscribed Topics Consumer");
@@ -1721,21 +1750,29 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                     }
                                 }
                                 if (parentClosing) {
-                                    // The parent already closed (or is closing) while this
-                                    // unsubscribe was in flight: its close already reported
-                                    // success, so do not overwrite it with Failed. The broker
+                                    // The parent is closing while this unsubscribe was in flight:
+                                    // do not overwrite its close with Failed. The broker
                                     // rejection put each child back to Ready, and the parent's
-                                    // close snapshotted them while they were Closing, so no
-                                    // close is waiting on them anymore: close the rejected
-                                    // children here, or one stays connected and blocks a
-                                    // replacement Exclusive consumer from subscribing.
-                                    consumersToUnsub.forEach(child ->
-                                            child.closeAsync().exceptionally(t -> null));
+                                    // close snapshotted them while they were Closing, so close
+                                    // the rejected children here, or one stays connected and
+                                    // blocks a replacement Exclusive consumer from subscribing.
+                                    // Join those closes to the unsubscribe settlement the
+                                    // parent close waits on, so it stays pending until the
+                                    // children are detached instead of reporting success early.
+                                    // The outward future still fails at once: the caller is
+                                    // told the parent already closed, only the parent's own
+                                    // close waits for the broker-side cleanup.
+                                    FutureUtil.waitForAll(consumersToUnsub.stream()
+                                            .map(child -> child.closeAsync().exceptionally(t -> null))
+                                            .toList())
+                                            .whenComplete((r2, ex2) ->
+                                                    completeUnsubscribeSettlement(topicPartName));
                                     completeUnsubscribeFuture(unsubscribeFuture,
                                             new PulsarClientException.AlreadyClosedException(
                                                     "Topics Consumer was already closed"));
                                 } else {
                                     completeUnsubscribeFuture(unsubscribeFuture, ex);
+                                    completeUnsubscribeSettlement(topicPartName);
                                 }
                                 log.error().attr("topic", topicName)
                                         .exception(ex.getCause())
@@ -1775,6 +1812,19 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             // The client stopped the external executor: complete inline instead of
             // leaving the caller hanging.
             completion.run();
+        }
+    }
+
+    // Settle the per-topic unsubscribe a parent close may be waiting on. Complete
+    // before removing the entry: a close snapshotting in between then finds an
+    // already-completed future instead of missing the settlement while the child is
+    // still in the snapshot. The remove is conditional so a newer unsubscribe for the
+    // same topic, started after this one settled, is never dropped.
+    private void completeUnsubscribeSettlement(String topicPartName) {
+        CompletableFuture<Void> settlement = unsubscribingFutures.get(topicPartName);
+        if (settlement != null) {
+            settlement.complete(null);
+            unsubscribingFutures.remove(topicPartName, settlement);
         }
     }
 

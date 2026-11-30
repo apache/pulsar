@@ -1254,16 +1254,22 @@ public class MultiTopicsConsumerImplTest {
         Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 1);
 
         // Close the parent while the unsubscribe RPC is still in flight: the parent's
-        // close snapshots the child while it is Closing and finishes without waiting
-        // for the unsubscribe RPC.
+        // close snapshots the child while it is Closing and must stay pending until the
+        // child is detached from the broker.
         CompletableFuture<Void> closeFuture = impl.closeAsync();
+        assertFalse(closeFuture.isDone());
+
+        // The broker now rejects the unsubscribe. The child goes back to Ready and the
+        // fallback child close starts, but the parent's close still must not report
+        // success while that close is waiting on its broker reply.
+        recordedRpcs.forEach(rpc -> rpc.completeExceptionally(new RuntimeException("broker rejected unsubscribe")));
+        Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 2);
+        assertFalse(closeFuture.isDone());
+
+        // Release the fallback child close: only now may the parent close succeed.
+        recordedRpcs.get(1).complete(mock(ProducerResponse.class));
         closeFuture.get(15, TimeUnit.SECONDS);
         assertEquals(impl.getState(), HandlerState.State.Closed);
-
-        // The broker now rejects the unsubscribe. The child must not come back to Ready
-        // and stay connected: the parent already reported a successful close.
-        controlRpcs.set(false);
-        recordedRpcs.forEach(rpc -> rpc.completeExceptionally(new RuntimeException("broker rejected unsubscribe")));
 
         ExecutionException thrown = expectThrows(ExecutionException.class,
                 () -> unsubscribeFuture.get(15, TimeUnit.SECONDS));
