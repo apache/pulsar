@@ -235,7 +235,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile int deadLetterProducerFailureCount;
     private volatile ProducerAttempt retryLetterProducer;
     private volatile int retryLetterProducerFailureCount;
-    private boolean producerCreationClosed;
+    private volatile boolean producerCreationClosed;
     private final ReadWriteLock createProducerLock = new ReentrantReadWriteLock();
 
     protected volatile boolean paused;
@@ -924,6 +924,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         MessageId finalMessageId = messageId;
         result.exceptionally(ex -> {
+            if (FutureUtil.unwrapCompletionException(ex) instanceof PulsarClientException.AlreadyClosedException
+                    || getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
             log.error().attr("retryLetterTopic", this.deadLetterPolicy.getRetryLetterTopic())
                     .attr("messageid", finalMessageId)
                     .exception(ex)
@@ -3015,7 +3019,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ProducerAttempt scheduledAttempt = attempt;
             try {
                 ScheduledFuture<?> retryTask = executor.schedule(() -> {
-                    if (getState() == State.Closing || getState() == State.Closed) {
+                    if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
                         scheduledAttempt.cancelIfQueued();
                         return;
                     }

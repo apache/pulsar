@@ -31,6 +31,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -832,6 +833,8 @@ public class ConsumerDeadLetterProcessingTest {
             releaseCustomizer.countDown();
             closeFuture.get(5, TimeUnit.SECONDS);
             verify(fixture.producer).closeAsync();
+            // Wait for any trailing DLQ forwarding continuation on the scheduler before Fixture.close().
+            realScheduler.submit(() -> { }).get(5, TimeUnit.SECONDS);
         } finally {
             releaseCustomizer.countDown();
             realScheduler.shutdownNow();
@@ -957,6 +960,46 @@ public class ConsumerDeadLetterProcessingTest {
             assertThat(fixture.sends).hasSize(1);
             fixture.completeSend(0, SendCompletion.SUCCESS);
             assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRetryLetterTimerFiringDuringUnsubscribeDoesNotCloseChannel() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, null, (context, builder) -> {
+            customizations.incrementAndGet();
+            throw new IllegalStateException("Controlled RLT producer customization failure");
+        }, false, false, true)) {
+            ByteBuf frame = fixture.deliver(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            CompletableFuture<Void> reconsumeFuture;
+            try {
+                reconsumeFuture = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+            } finally {
+                message.release();
+            }
+            assertThat(frame.refCnt()).isZero();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(fixture.scheduledTasks).hasSize(1);
+            assertThat(reconsumeFuture).isNotDone();
+
+            ClientCnx cnx = fixture.consumer.getClientCnx();
+            CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+            fixture.unsubscribeResponse = unsubscribeResponse;
+            CompletableFuture<Void> unsubscribeFuture = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribeFuture).isNotDone();
+
+            // RLT backoff timer fires while unsubscribe is still pending (State.Closing).
+            fixture.scheduledTasks.get(0).run();
+            assertThat(customizations.get()).isEqualTo(1);
+            assertThat(reconsumeFuture).isCompletedExceptionally();
+            verify(cnx.ctx(), never()).close();
+
+            // Unsubscribe completes cleanly over the still-open broker channel.
+            unsubscribeResponse.complete(null);
+            unsubscribeFuture.get(1, TimeUnit.SECONDS);
+            verify(cnx.ctx(), never()).close();
         }
     }
 
