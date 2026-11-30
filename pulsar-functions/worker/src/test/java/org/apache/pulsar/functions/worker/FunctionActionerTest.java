@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker;
 
 import static org.apache.pulsar.common.functions.Utils.FILE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -286,36 +287,27 @@ public class FunctionActionerTest {
     @DataProvider(name = "originalFileNames")
     public Object[][] originalFileNames() {
         return new Object[][]{
-                {"", "", ""},
-                {"package.jar", "package.jar", ""},
-                // Each original file name below is the name of the directory the other package is downloaded to.
-                // These rows pass without the fix too; they check that one package's file cannot take the
-                // directory of the other package.
-                {"transform-function-package", "transform-function.jar", ""},
-                {"sink.jar", "package", ""},
-                // An older worker downloaded packages into the instance directory itself, so a stale package file
-                // may sit where a download directory is created now.
-                {"", "", "package"},
-                {"", "", "transform-function-package"},
+                {"", ""},
+                {"package.jar", "package.jar"},
+                // An original file name can be the name of one of the two download directories. An older worker
+                // downloads a package to that name in the instance directory, so the download directories must
+                // not be created there.
+                {"package", "transform-function-package"},
+                {"transform-function-package", "package"},
         };
     }
 
     /**
      * A sink and its transform function, both given as package URLs, must be downloaded to different files,
      * otherwise the transform function package replaces the sink package before the runtime is created.
+     * The downloads must also stay out of the instance directory that an older worker downloads packages into.
      */
     @Test(dataProvider = "originalFileNames")
     public void testStartSinkWithTransformFunctionPackageUrl(String sinkOriginalFileName,
-                                                             String transformFunctionOriginalFileName,
-                                                             String stalePackageFileName)
+                                                             String transformFunctionOriginalFileName)
             throws Exception {
         File downloadDirectory = Files.createTempDirectory("function-actioner-test").toFile();
         try {
-            if (!stalePackageFileName.isEmpty()) {
-                Path instanceDirectory = Files.createDirectories(downloadDirectory.toPath()
-                        .resolve(Path.of("test-tenant", "test-namespace", "test-sink", "0")));
-                Files.writeString(instanceDirectory.resolve(stalePackageFileName), "stale package");
-            }
             WorkerConfig workerConfig = new WorkerConfig();
             workerConfig.setWorkerId("worker-1");
             workerConfig.setPulsarServiceUrl("pulsar://localhost:6650");
@@ -393,6 +385,21 @@ public class FunctionActionerTest {
                     .as("transform function package file")
                     .isNotEqualTo(sinkPackageFile.path());
 
+            // An older worker downloads packages into the instance directory itself. After a rollback it may
+            // find the download directories of this version still in place.
+            Path legacyInstanceDirectory = Files.createDirectories(downloadDirectory.toPath()
+                    .resolve(Path.of("test-tenant", "test-namespace", "test-sink", "0")));
+            List<Path> legacyPackageFiles = new ArrayList<>();
+            for (PackageFile packageFile : packageFilesAtContainerCreation) {
+                Path legacyPackageFile =
+                        legacyInstanceDirectory.resolve(Path.of(packageFile.path()).getFileName());
+                assertThatCode(() -> Files.writeString(legacyPackageFile, "package of an older worker"))
+                        .as("writing the package file %s of an older worker while the download directories exist",
+                                legacyPackageFile)
+                        .doesNotThrowAnyException();
+                legacyPackageFiles.add(legacyPackageFile);
+            }
+
             actioner.stopFunction(functionRuntimeInfo);
 
             assertThat(new File(sinkPackageFile.path()))
@@ -401,6 +408,9 @@ public class FunctionActionerTest {
             assertThat(new File(transformFunctionPackageFile.path()))
                     .as("transform function package file after the function is stopped")
                     .doesNotExist();
+            assertThat(legacyPackageFiles)
+                    .as("package files of an older worker after the function is stopped")
+                    .allSatisfy(legacyPackageFile -> assertThat(legacyPackageFile).isRegularFile());
         } finally {
             FileUtils.deleteDirectory(downloadDirectory);
         }

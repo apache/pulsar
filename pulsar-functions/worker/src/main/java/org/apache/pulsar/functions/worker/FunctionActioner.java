@@ -83,7 +83,10 @@ import org.apache.pulsar.functions.utils.io.Connector;
 public class FunctionActioner {
 
     // The function package and the transform function package can get the same file name, so each one is
-    // downloaded to its own directory under the instance directory.
+    // downloaded to its own directory. Older versions download packages into the directory named by the
+    // instance id, where one of these directories could take the path of a package file, so they are kept in
+    // a sibling of that directory.
+    private static final String INSTANCE_DOWNLOAD_DIRECTORY_SUFFIX = "-v2";
     private static final String PACKAGE_DOWNLOAD_DIRECTORY = "package";
     private static final String TRANSFORM_FUNCTION_PACKAGE_DOWNLOAD_DIRECTORY = "transform-function-package";
 
@@ -186,12 +189,6 @@ public class FunctionActioner {
         } else {
             File pkgDir = new File(new File(workerConfig.getDownloadDirectory(),
                     getDownloadPackagePath(functionMetaData, instanceId)), downloadDirectoryName);
-            if (pkgDir.isFile()) {
-                // Older versions downloaded packages directly into the instance directory.
-                log.warn().attr("pkgFile", pkgDir).log("Stale function package exists at the download directory, "
-                        + "deleting it");
-                pkgDir.delete();
-            }
             pkgDir.mkdirs();
             File pkgFile = new File(
                     pkgDir,
@@ -612,7 +609,7 @@ public class FunctionActioner {
                         functionMetaData.getFunctionDetails().getTenant(),
                         functionMetaData.getFunctionDetails().getNamespace(),
                         functionMetaData.getFunctionDetails().getName(),
-                        Integer.toString(instanceId),
+                        instanceId + INSTANCE_DOWNLOAD_DIRECTORY_SUFFIX,
                 },
                 File.separatorChar);
     }
