@@ -1728,8 +1728,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                                 // Cleanup is finished: only now may the topic be subscribed again.
                                 unsubscribingTopics.remove(topicPartName);
 
-                                completeUnsubscribeFuture(unsubscribeFuture, null);
+                                // Settle the internal unsubscribe before publishing the
+                                // outward success, same as the failure path: with the external
+                                // executor stopped, the completion runs the callback inline, and
+                                // a blocking close in that callback joins this settlement.
+                                // Publishing the success first would leave the close waiting
+                                // for a settlement that only completes after the callback returns.
                                 completeUnsubscribeSettlement(topicPartName);
+                                completeUnsubscribeFuture(unsubscribeFuture, null);
                                 log.info().attr("topic", topicName)
                                         .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
                                         .log("Unsubscribed Topics Consumer");

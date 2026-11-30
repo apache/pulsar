@@ -1394,6 +1394,126 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 30000)
+    public void testUnsubscribeSuccessCallbackDuringShutdownDoesNotDeadlock() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-success-callback-during-shutdown-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The pinned executor must be an ExecutorProvider: shutting it down replays the
+        // queued unsubscribe CleanupTask on the shutdown thread instead of discarding it.
+        // Daemon threads, so a stuck run cannot hold the test JVM open.
+        ExecutorProvider pinnedProvider = new ExecutorProvider(1, "test-unsubscribe-shutdown-pinned", true);
+        try {
+            ClientCnx clientCnxMock = mockClientCnx();
+            when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+            PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider,
+                    pinnedProvider.getExecutor(), clientCnxMock);
+            when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                    .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+            Schema<byte[]> schema = Schema.BYTES;
+
+            MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                    clientMock, consumerConfData, executorProvider,
+                    new CompletableFuture<>(), schema, null, true);
+
+            impl.partitionedTopics.put(topicName, 0);
+            impl.topicsForPartitionUpdate.add(topicName);
+            impl.allTopicPartitionsNumber.set(0);
+
+            when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                    Collections.singletonList(topicPartition0)));
+
+            PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+            listener.onTopicsExtended(Collections.singleton(topicName)).join();
+            assertTrue(impl.consumers.containsKey(topicPartition0));
+            ConsumerImpl<byte[]> child = impl.consumers.get(topicPartition0);
+
+            // Hold the child unsubscribe RPC on a test-controlled future: completing it
+            // from the test thread stands in for the broker accepting it after the child
+            // was disconnected.
+            AtomicBoolean controlRpcs = new AtomicBoolean(false);
+            List<CompletableFuture<ProducerResponse>> recordedRpcs = new CopyOnWriteArrayList<>();
+            doAnswer(invocation -> {
+                ByteBuf buf = invocation.getArgument(0);
+                buf.release();
+                if (controlRpcs.get()) {
+                    CompletableFuture<ProducerResponse> pending = new CompletableFuture<>();
+                    recordedRpcs.add(pending);
+                    return pending;
+                }
+                return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+            }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
+
+            // Occupy the pinned executor so the unsubscribe task stays queued, then queue
+            // the unsubscribe and attach a non-async success callback that closes the
+            // parent. The cleanup removes the child from `consumers` before completing
+            // the future, so a close started only by the callback would never join the
+            // settlement: the deadlock needs a parent close already in flight, which
+            // snapshotted the child and the pending settlement before the cleanup ran.
+            CountDownLatch occupierRunning = new CountDownLatch(1);
+            CountDownLatch releaseOccupier = new CountDownLatch(1);
+            pinnedProvider.getExecutor().execute(() -> {
+                occupierRunning.countDown();
+                try {
+                    releaseOccupier.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+            controlRpcs.set(true);
+            CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+            AtomicReference<String> closeOutcome = new AtomicReference<>();
+            CompletableFuture<Void> chained = unsubscribeFuture.whenComplete((r, ex) -> {
+                if (ex == null) {
+                    try {
+                        impl.close();
+                        closeOutcome.set("closed");
+                    } catch (PulsarClientException e) {
+                        // The close finalizer runs on the pinned executor, which is
+                        // stopped by now: a prompt failure is fine, a hang is not.
+                        closeOutcome.set("close threw: " + e);
+                    }
+                }
+            });
+
+            // Let the queued unsubscribe task run so it registers the settlement and
+            // issues the held child RPC, then start a parent close: it snapshots the
+            // child and joins the pending settlement. Only now force client shutdown.
+            releaseOccupier.countDown();
+            Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 1);
+            CompletableFuture<Void> closeFuture = impl.closeAsync();
+            assertFalse(closeFuture.isDone());
+
+            executorProvider.shutdownNow();
+            pinnedProvider.shutdownNow();
+
+            // The broker now accepts the unsubscribe. The cleanup runs inline on this
+            // thread and the success callback's close must not hang on the settlement
+            // the in-flight parent close is already waiting for.
+            controlRpcs.set(false);
+            recordedRpcs.forEach(rpc -> rpc.complete(mock(ProducerResponse.class)));
+
+            unsubscribeFuture.get(15, TimeUnit.SECONDS);
+            // whenComplete mirrors the unsubscribe outcome, so awaiting chained must
+            // return normally too: it proves the callback ran to completion (its
+            // blocking close returned instead of hanging on the settlement).
+            chained.get(15, TimeUnit.SECONDS);
+            assertTrue(closeOutcome.get() != null);
+            assertTrue(closeFuture.isDone());
+            Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                    .until(() -> child.getState() == HandlerState.State.Closed);
+        } finally {
+            pinnedProvider.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testUnsubscribeFutureSurvivesExternalExecutorShutdownNow() throws Exception {
         String topicName = "persistent://public/default/unsubscribe-external-shutdown-topic";
         String topicPartition0 = topicName + "-partition-0";
