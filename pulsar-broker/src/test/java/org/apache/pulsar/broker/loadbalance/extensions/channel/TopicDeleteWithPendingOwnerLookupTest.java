@@ -103,8 +103,9 @@ public class TopicDeleteWithPendingOwnerLookupTest extends MultiBrokerBaseTest {
             assertThat(lookupFromBeforeTransfer).as("the owner lookup, which the delete must not wait for")
                     .isNotDone();
 
-            // The lookup answers the former owner, as it does once it has read the registration of that broker.
-            // Until the channel handles the event of the transfer, a later lookup still finds this answer.
+            // The lookup answers the former owner, as it does once it has read the registration of that broker. The
+            // test leaves the answered lookup in the channel, so this delete meets an answer from before the transfer
+            // that the channel has not removed yet.
             lookupFromBeforeTransfer.complete(pulsar.getBrokerId());
             assertDeleteIsRefused(topic, "after the owner lookup from before the transfer answered this broker");
         } finally {

@@ -527,7 +527,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return state(data) == Owned && isTargetBroker(data.dstBroker());
         } catch (RuntimeException e) {
             if (channelState != Started) {
-                // close() changes the state before it closes the view: the view failed because it is being closed
+                // close() changes the state before it closes the view, and a view can fail while it is being closed
                 return false;
             }
             throw e;

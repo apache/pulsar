@@ -117,8 +117,9 @@ public interface ServiceUnitStateChannel extends Closeable {
      * of an owner lookup that is in flight, and {@link #getOwnerAsync(String)} also waits for an ownership change in
      * progress.
      *
-     * <p>It answers false whenever the ownership is not certain: the channel is not started, is disabled or is being
-     * closed, this broker is not registered, or the service unit is in any state other than Owned.
+     * <p>It answers false if it sees that the channel is not started, is disabled or is closed, that this broker is
+     * not registered, or that the service unit is in any state other than Owned. It reads these one after another
+     * and does not lock anything: any of them can change while it runs and after it answers.
      *
      * @param serviceUnit (e.g. bundle)
      * @return true if the service unit is Owned by the current broker in this broker's view

@@ -1869,9 +1869,9 @@ public class BrokerService implements Closeable {
         if (heartbeatBroker != null && heartbeatBroker.equals(pulsar.getBrokerId())) {
             ownsBundle = CompletableFuture.completedFuture(true);
         } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
-            // The owner lookup that checkTopicOwnership does on the extensible load manager shares a lookup that is in
-            // flight and waits for an ownership change in progress, so it can answer with the owner from before a
-            // transfer. Read the bundle's state as this broker has received it instead.
+            // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
+            // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
+            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
             ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
                     ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
         } else {

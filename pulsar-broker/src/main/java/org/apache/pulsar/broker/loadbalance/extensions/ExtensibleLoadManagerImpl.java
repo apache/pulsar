@@ -729,7 +729,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
      *
      * <p>The load manager's internal topics and the heartbeat and SLA monitor namespaces get the answer that
      * {@link #checkOwnershipAsync} gives: they belong to the channel owner, and to the broker that the namespace is
-     * named after.
+     * named after. An SLA monitor namespace whose broker is not active is checked like an ordinary bundle.
      */
     public CompletableFuture<Boolean> checkOwnershipForDeletionAsync(ServiceUnitId topic, ServiceUnitId bundleUnit) {
         return FutureUtil.supplySafely(() -> {
