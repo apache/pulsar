@@ -312,6 +312,10 @@ public class PulsarStats implements Closeable {
         brokerOperabilityMetrics.recordPartitionedMetadataRequestFailure(durationNanos, error);
     }
 
+    public void recordPartitionedMetadataRequestRejection(ServerError error) {
+        brokerOperabilityMetrics.recordPartitionedMetadataRequestRejection(error);
+    }
+
     public void recordPublishLatency(long latency, TimeUnit unit) {
         brokerOperabilityMetrics.recordPublishLatency(latency, unit);
     }

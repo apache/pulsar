@@ -4890,9 +4890,9 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     service.getPulsarStats().recordProducerCreateFailure(
                             error == null ? ServerError.UnknownError : error);
                 } else if (command.getType() == BaseCommand.Type.PARTITIONED_METADATA) {
-                    // The request was rejected before it was processed, so it has no duration.
+                    // The request was rejected before it was processed, so it has no duration to record.
                     ServerError error = ServerError.valueOf(e.getErrorCode());
-                    service.getPulsarStats().recordPartitionedMetadataRequestFailure(0,
+                    service.getPulsarStats().recordPartitionedMetadataRequestRejection(
                             error == null ? ServerError.UnknownError : error);
                 }
                 throw e;

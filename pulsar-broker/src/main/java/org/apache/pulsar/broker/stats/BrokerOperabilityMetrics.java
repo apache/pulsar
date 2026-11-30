@@ -205,15 +205,16 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
 
         partitionedMetadataRequestDuration = pulsar.getOpenTelemetry().getMeter()
                 .histogramBuilder(PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME)
-                .setDescription("The duration of partitioned topic metadata requests.")
+                .setDescription("The duration of partitioned topic metadata requests (binary protocol only).")
                 .setUnit("s")
                 .setExplicitBucketBoundariesAdvice(PARTITIONED_METADATA_REQUEST_DURATION_BUCKETS)
                 .build();
 
         partitionedMetadataRequestFailureCounter = pulsar.getOpenTelemetry().getMeter()
                 .counterBuilder(PARTITIONED_METADATA_REQUEST_FAILURE_COUNTER_METRIC_NAME)
-                .setDescription("The number of failed partitioned topic metadata requests, "
-                        + "by the error returned to the client.")
+                .setDescription("The number of failed partitioned topic metadata requests (binary protocol only), "
+                        + "by the error returned to the client. Requests that a broker interceptor rejects are "
+                        + "counted here but not in the duration metric, because they have no duration.")
                 .setUnit("{operation}")
                 .build();
 
@@ -389,6 +390,12 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
     public void recordPartitionedMetadataRequestFailure(long durationNanos, ServerError error) {
         partitionedMetadataRequestDuration.record(MetricsUtil.convertToSeconds(durationNanos, TimeUnit.NANOSECONDS),
                 PartitionedMetadataResponse.FAILURE.attributes);
+        partitionedMetadataRequestFailureCounter.add(1, partitionedMetadataFailureAttributes.get(error));
+    }
+
+    /** Counts a partitioned topic metadata request that a broker interceptor rejected before the request was
+     * processed, so that it has no duration. */
+    public void recordPartitionedMetadataRequestRejection(ServerError error) {
         partitionedMetadataRequestFailureCounter.add(1, partitionedMetadataFailureAttributes.get(error));
     }
 

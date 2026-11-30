@@ -157,19 +157,21 @@ public class BrokerOperabilityMetricsTest {
         OpenTelemetrySdk openTelemetry = OpenTelemetrySdk.builder()
                 .setMeterProvider(SdkMeterProvider.builder().registerMetricReader(reader).build())
                 .build();
-        BrokerOperabilityMetrics metrics =
-                new BrokerOperabilityMetrics(mockPulsar(openTelemetry.getMeter("test")), new PrometheusRegistry());
+        // Reported through PulsarStats, as the broker does, so that its forwarding is covered as well.
+        PulsarStats stats = new PulsarStats(mockPulsar(openTelemetry.getMeter("test")), new PrometheusRegistry());
         try {
-            metrics.recordPartitionedMetadataRequestDuration(TimeUnit.MILLISECONDS.toNanos(25));
-            metrics.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(50),
+            stats.recordPartitionedMetadataRequestDuration(TimeUnit.MILLISECONDS.toNanos(25));
+            stats.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(50),
                     ServerError.TopicNotFound);
-            metrics.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(75),
+            stats.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(75),
                     ServerError.TooManyRequests);
-            metrics.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(100),
+            stats.recordPartitionedMetadataRequestFailure(TimeUnit.MILLISECONDS.toNanos(100),
                     ServerError.TooManyRequests);
+            stats.recordPartitionedMetadataRequestRejection(ServerError.NotAllowedError);
 
-            // Every request is timed in seconds, with its outcome as the attribute.
+            // Every request that reaches the handler is timed in seconds, with its outcome as the attribute.
             String duration = BrokerOperabilityMetrics.PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME;
+            assertEquals(metric(reader.collectAllMetrics(), duration).getUnit(), "s");
             assertMetricHistogramValue(reader.collectAllMetrics(), duration,
                     PartitionedMetadataResponse.SUCCESS.attributes,
                     count -> assertEquals(count.longValue(), 1L),
@@ -190,22 +192,29 @@ public class BrokerOperabilityMetricsTest {
                     PartitionedMetadataResponse.FAILURE.attributes).getCounts(),
                     List.of(0L, 0L, 0L, 0L, 1L, 2L, 0L, 0L, 0L, 0L, 0L, 0L));
 
-            // Every failed request is counted with the error that was returned to the client.
+            // Every failed request is counted with the error that was returned to the client, including a request
+            // that a broker interceptor rejected, which adds no sample to the histogram.
             String failures = BrokerOperabilityMetrics.PARTITIONED_METADATA_REQUEST_FAILURE_COUNTER_METRIC_NAME;
+            assertEquals(metric(reader.collectAllMetrics(), failures).getUnit(), "{operation}");
             assertMetricLongSumValue(reader.collectAllMetrics(), failures,
                     Attributes.of(PULSAR_PARTITIONED_METADATA_ERROR, ServerError.TopicNotFound.name()), 1);
             assertMetricLongSumValue(reader.collectAllMetrics(), failures,
                     Attributes.of(PULSAR_PARTITIONED_METADATA_ERROR, ServerError.TooManyRequests.name()), 2);
+            assertMetricLongSumValue(reader.collectAllMetrics(), failures,
+                    Attributes.of(PULSAR_PARTITIONED_METADATA_ERROR, ServerError.NotAllowedError.name()), 1);
         } finally {
-            metrics.close();
+            stats.close();
             openTelemetry.close();
         }
     }
 
+    private static MetricData metric(Collection<MetricData> metrics, String metricName) {
+        return metrics.stream().filter(metric -> metric.getName().equals(metricName)).findFirst().orElseThrow();
+    }
+
     private static HistogramPointData histogramPoint(Collection<MetricData> metrics, String metricName,
                                                      Attributes attributes) {
-        return metrics.stream().filter(metric -> metric.getName().equals(metricName))
-                .flatMap(metric -> metric.getHistogramData().getPoints().stream())
+        return metric(metrics, metricName).getHistogramData().getPoints().stream()
                 .filter(point -> point.getAttributes().equals(attributes))
                 .findFirst().orElseThrow();
     }

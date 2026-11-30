@@ -42,6 +42,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
@@ -63,6 +64,7 @@ import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -118,12 +120,23 @@ public class PartitionedMetadataRequestMetricsTest {
 
     @AfterMethod(alwaysRun = true)
     public void cleanup() throws Exception {
-        if (channel != null) {
-            channel.finishAndReleaseAll();
+        // A task of the channel that failed must not keep the broker and its mocks alive for the following tests.
+        try {
+            if (channel != null) {
+                channel.finishAndReleaseAll();
+            }
+        } finally {
+            try {
+                if (context != null) {
+                    context.close();
+                }
+            } finally {
+                clearTestState();
+            }
         }
-        if (context != null) {
-            context.close();
-        }
+    }
+
+    private void clearTestState() {
         ownedMocks.forEach(mock -> Mockito.framework().clearInlineMock(mock));
         ownedMocks.clear();
         // TestNG keeps this test instance until the run ends.
@@ -134,12 +147,15 @@ public class PartitionedMetadataRequestMetricsTest {
         pulsarStats = null;
         interceptor = null;
         channel = null;
+        config = null;
+        topicName = null;
+        topic = null;
         lastExistingTopicInfo = null;
     }
 
     @Test
     public void invalidTopicNameIsCounted() {
-        request("xx://xx/xx/invalid", 1);
+        request("xx://xx/xx/invalid", 1, true);
         assertError(1, ServerError.InvalidTopicName);
         assertFailureRecorded(ServerError.InvalidTopicName);
     }
@@ -220,6 +236,18 @@ public class PartitionedMetadataRequestMetricsTest {
     }
 
     @Test
+    public void existingTopicWithoutAutoCreationIsCounted() {
+        stubExistingTopic(true, TopicType.PARTITIONED, 3);
+        // The request does not allow auto-creation, so the auto-creation setting of the broker is not consulted.
+        // Were it consulted, this failed answer would fail the request.
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("Not consulted")))
+                .when(brokerService).isAllowAutoTopicCreationAsync(topic);
+        request(1, false);
+        assertPartitions(1, 3);
+        assertSuccessRecorded();
+    }
+
+    @Test
     public void existingTopicLookupFailureIsCounted() {
         disallowAutoCreation();
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("Metadata read failed")))
@@ -297,6 +325,25 @@ public class PartitionedMetadataRequestMetricsTest {
         assertSuccessRecorded();
     }
 
+    @Test
+    public void recordedDurationIncludesTheWaitForTheLookup() throws Exception {
+        disallowAutoCreation();
+        var lookup = new CompletableFuture<TopicExistsInfo>();
+        doReturn(lookup).when(namespaceService).checkTopicExistsAsync(topic);
+        request(1);
+        verify(namespaceService).checkTopicExistsAsync(topic);
+        // The lookup is only answered after a while, so that a duration that leaves the wait out is too short.
+        Thread.sleep(200);
+        lookup.complete(existingTopicInfo(true, TopicType.PARTITIONED, 3));
+        assertPartitions(1, 3);
+
+        var duration = ArgumentCaptor.forClass(Long.class);
+        verify(pulsarStats).recordPartitionedMetadataRequestDuration(duration.capture());
+        assertThat(duration.getValue()).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(100));
+        verify(pulsarStats, never()).recordPartitionedMetadataRequestFailure(anyLong(), any());
+        verify(pulsarStats, never()).recordPartitionedMetadataRequestRejection(any());
+    }
+
     @DataProvider
     public Object[][] interceptorErrorCodes() {
         return new Object[][] {
@@ -312,16 +359,24 @@ public class PartitionedMetadataRequestMetricsTest {
                 .onPulsarCommand(any(), any());
         request(1);
         assertError(1, error);
-        verify(pulsarStats).recordPartitionedMetadataRequestFailure(eq(0L), eq(error));
+        // The rejection is a failure of the request, but the handler never ran, so it has no duration.
+        var recordedError = ArgumentCaptor.forClass(ServerError.class);
+        verify(pulsarStats).recordPartitionedMetadataRequestRejection(recordedError.capture());
+        assertThat(recordedError.getValue()).isEqualTo(error);
+        verify(pulsarStats, never()).recordPartitionedMetadataRequestFailure(anyLong(), any());
         verify(pulsarStats, never()).recordPartitionedMetadataRequestDuration(anyLong());
     }
 
     private void request(long requestId) {
-        request(topicName, requestId);
+        request(topicName, requestId, true);
     }
 
-    private void request(String topic, long requestId) {
-        channel.writeInbound(Commands.newPartitionMetadataRequest(topic, requestId, true));
+    private void request(long requestId, boolean metadataAutoCreationEnabled) {
+        request(topicName, requestId, metadataAutoCreationEnabled);
+    }
+
+    private void request(String topic, long requestId, boolean metadataAutoCreationEnabled) {
+        channel.writeInbound(Commands.newPartitionMetadataRequest(topic, requestId, metadataAutoCreationEnabled));
     }
 
     private CommandPartitionedTopicMetadataResponse response() {
@@ -349,14 +404,19 @@ public class PartitionedMetadataRequestMetricsTest {
 
     /** The request is reported as one failure with the error, and as nothing else. */
     private void assertFailureRecorded(ServerError error) {
-        verify(pulsarStats).recordPartitionedMetadataRequestFailure(anyLong(), eq(error));
+        var recordedError = ArgumentCaptor.forClass(ServerError.class);
+        // Any error matches, so the same failure reported a second time with another error is caught as well.
+        verify(pulsarStats).recordPartitionedMetadataRequestFailure(anyLong(), recordedError.capture());
+        assertThat(recordedError.getValue()).isEqualTo(error);
         verify(pulsarStats, never()).recordPartitionedMetadataRequestDuration(anyLong());
+        verify(pulsarStats, never()).recordPartitionedMetadataRequestRejection(any());
     }
 
     /** The request is reported as one duration sample, and as no failure. */
     private void assertSuccessRecorded() {
         verify(pulsarStats).recordPartitionedMetadataRequestDuration(anyLong());
         verify(pulsarStats, never()).recordPartitionedMetadataRequestFailure(anyLong(), any());
+        verify(pulsarStats, never()).recordPartitionedMetadataRequestRejection(any());
     }
 
     private BaseCommand readResponse() {
@@ -398,13 +458,18 @@ public class PartitionedMetadataRequestMetricsTest {
     }
 
     private void stubExistingTopic(boolean exists, TopicType type, int partitions) {
+        var info = existingTopicInfo(exists, type, partitions);
+        doReturn(CompletableFuture.completedFuture(info)).when(namespaceService).checkTopicExistsAsync(topic);
+    }
+
+    private TopicExistsInfo existingTopicInfo(boolean exists, TopicType type, int partitions) {
         var info = mock(TopicExistsInfo.class);
         ownedMocks.add(info);
         when(info.isExists()).thenReturn(exists);
         when(info.getTopicType()).thenReturn(type);
         when(info.getPartitions()).thenReturn(partitions);
         lastExistingTopicInfo = info;
-        doReturn(CompletableFuture.completedFuture(info)).when(namespaceService).checkTopicExistsAsync(topic);
+        return info;
     }
 
     /**

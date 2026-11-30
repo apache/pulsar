@@ -187,22 +187,38 @@ public class OpenTelemetryBrokerOperabilityStatsTest extends BrokerTestBase {
     public void testPartitionedMetadataRequestMetrics() throws Exception {
         var topicName = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/partitioned-metadata-metrics");
         admin.topics().createPartitionedTopic(topicName, 3);
+        long successesBefore = getPartitionedMetadataSuccessCount();
+        // The pulsarClient of the test looks topics up over HTTP, which does not reach the binary protocol handler,
+        // so the producer uses a client on the broker service URL. The broker's own client uses that URL as well,
+        // so the count is compared with what it was before.
         @Cleanup
-        var producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
+        var binaryClient = PulsarClient.builder().serviceUrl(brokerServiceUrl(true)).build();
+        @Cleanup
+        var producer = binaryClient.newProducer(Schema.STRING).topic(topicName).create();
 
         var metrics = pulsarTestContext.getOpenTelemetryMetricReader().collectAllMetrics();
         // The client resolves the partitions of the topic before it connects to any of them.
         assertMetricHistogramValue(metrics,
                 BrokerOperabilityMetrics.PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME,
                 PartitionedMetadataResponse.SUCCESS.attributes,
-                count -> assertThat(count).isGreaterThanOrEqualTo(1),
-                sum -> assertThat(sum).isGreaterThanOrEqualTo(0.0));
+                count -> assertThat(count).isGreaterThan(successesBefore),
+                sum -> assertThat(sum).isGreaterThan(0.0));
         // The cluster is a resource attribute of the metric, not an attribute of the requests.
         Assertions.assertThat(metrics).filteredOn(metric -> metric.getName().equals(
                         BrokerOperabilityMetrics.PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME))
                 .singleElement().satisfies(metric -> Assertions.assertThat(metric.getResource()
                         .getAttribute(OpenTelemetryAttributes.PULSAR_CLUSTER))
                         .isEqualTo(pulsar.getConfiguration().getClusterName()));
+    }
+
+    private long getPartitionedMetadataSuccessCount() {
+        return pulsarTestContext.getOpenTelemetryMetricReader().collectAllMetrics().stream()
+                .filter(metric -> metric.getName().equals(
+                        BrokerOperabilityMetrics.PARTITIONED_METADATA_REQUEST_DURATION_METRIC_NAME))
+                .flatMap(metric -> metric.getHistogramData().getPoints().stream())
+                .filter(point -> point.getAttributes().equals(PartitionedMetadataResponse.SUCCESS.attributes))
+                .mapToLong(point -> point.getCount())
+                .sum();
     }
 
     @DataProvider
