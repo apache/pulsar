@@ -253,6 +253,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private OrderedScheduler offloaderReadExecutor;
     private OffloadersCache offloadersCache = new OffloadersCache();
     private LedgerOffloader defaultOffloader;
+    private CompletableFuture<Void> offloadStorageCheck;
     private LedgerOffloaderStats offloaderStats;
     private Map<NamespaceName, LedgerOffloader> ledgerOffloaderMap = new ConcurrentHashMap<>();
     private ScheduledFuture<?> loadReportTask = null;
@@ -535,6 +536,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      */
     public CompletableFuture<Void> closeAsync(boolean waitForWebServiceToStop) {
         mutex.lock();
+        boolean loadManagerStopAttempted = false;
         try {
             // Close protocol handler before unloading namespace bundles because protocol handlers might maintain
             // Pulsar clients that could send lookup requests that affect unloading.
@@ -555,9 +557,14 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             // It only tells the Pulsar clients that this service is not ready to serve for the lookup requests
             state = State.Closing;
 
-            if (healthChecker != null) {
-                healthChecker.close();
-                healthChecker = null;
+            HealthChecker healthCheckerToClose;
+            // Under the lock of getHealthChecker(), to also close a checker that is still being created
+            synchronized (this) {
+                healthCheckerToClose = this.healthChecker;
+                this.healthChecker = null;
+            }
+            if (healthCheckerToClose != null) {
+                healthCheckerToClose.close();
             }
 
             // close the service in reverse order v.s. in which they are started
@@ -581,10 +588,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             // Close the broker's own admin client before stopping the web service: the graceful stop waits for every
             // open connection to close, so the admin client's idle connections to this broker would hold it up until
             // Jetty's shutdown idle timeout (1 s) expires.
-            if (adminClient != null) {
-                adminClient.close();
-                adminClient = null;
-            }
+            closeAdminClient();
 
             if (this.webService != null) {
                 try {
@@ -684,6 +688,9 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
 
             executorServicesShutdown.shutdown(compactorExecutor);
+            if (offloadStorageCheck != null) {
+                offloadStorageCheck.cancel(false);
+            }
             executorServicesShutdown.shutdown(offloaderScheduler);
             executorServicesShutdown.shutdown(offloaderReadExecutor);
             executorServicesShutdown.shutdown(executor);
@@ -691,6 +698,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
             LoadManager loadManager = this.loadManager.get();
             if (loadManager != null) {
+                loadManagerStopAttempted = true;
                 loadManager.stop();
             }
 
@@ -810,6 +818,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 pse = new PulsarServerException(MetadataStoreException.unwrap(e.getCause()));
             } else {
                 pse = new PulsarServerException(e);
+            }
+            // Unloading keeps the load manager alive when another broker is available. Stop it before
+            // shutting down the shared client resources, without replacing the original shutdown failure.
+            if (state == State.Closing && !loadManagerStopAttempted) {
+                LoadManager loadManager = this.loadManager.get();
+                if (loadManager != null) {
+                    try {
+                        loadManager.stop();
+                    } catch (Exception stopException) {
+                        pse.addSuppressed(stopException);
+                    }
+                }
             }
             // A failed shutdown step must not leave this service registered with the metadata stores
             unregisterMetadataStoreListeners();
@@ -937,6 +957,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                         + "authenticationEnabled=true when authorization is enabled with authorizationEnabled=true.");
             }
 
+            if (!BindAddressValidator.validateBindAddresses(config, Arrays.asList("pulsar+ssl", "https")).isEmpty()) {
+                config.logTlsClientAuthMode("broker");
+            }
+
             if (config.getDefaultRetentionSizeInMB() > 0
                     && config.getBacklogQuotaDefaultLimitBytes() > 0
                     && config.getBacklogQuotaDefaultLimitBytes()
@@ -1037,6 +1061,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             offloaderStats = LedgerOffloaderStats.create(config.isExposeManagedLedgerMetricsInPrometheus(),
                     exposeTopicMetrics, offloaderScheduler, interval);
             this.defaultOffloader = createManagedLedgerOffloader(defaultOffloadPolicies);
+            checkOffloadStorage(defaultOffloadPolicies);
 
             setBrokerInterceptor(newBrokerInterceptor());
             // use getter to support mocking getBrokerInterceptor method in tests
@@ -1778,6 +1803,26 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         });
     }
 
+    private void checkOffloadStorage(OffloadPoliciesImpl offloadPolicies) {
+        int timeoutSeconds = config.getManagedLedgerOffloadStorageCheckTimeoutSeconds();
+        if (timeoutSeconds <= 0 || defaultOffloader == NullLedgerOffloader.INSTANCE) {
+            return;
+        }
+        Duration timeout = Duration.ofSeconds(timeoutSeconds);
+        // Invoke plugins off the startup thread, including implementations that throw or block before returning.
+        offloadStorageCheck = FutureUtil.supplySafely(() -> CompletableFuture.supplyAsync(
+                () -> defaultOffloader.checkStorageAsync(timeout),
+                getOffloaderScheduler(offloadPolicies)).thenCompose(future -> future))
+                .orTimeout(timeoutSeconds, TimeUnit.SECONDS);
+        offloadStorageCheck.whenComplete((ignored, error) -> {
+            if (error != null && !(FutureUtil.unwrapCompletionException(error) instanceof CancellationException)) {
+                log.error().attr("driver", offloadPolicies.getManagedLedgerOffloadDriver())
+                        .exception(FutureUtil.unwrapCompletionException(error))
+                        .log("Failed to validate offload storage at startup");
+            }
+        });
+    }
+
     public LedgerOffloader createManagedLedgerOffloader(OffloadPoliciesImpl offloadPolicies)
             throws PulsarServerException {
         try {
@@ -2112,6 +2157,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     public synchronized PulsarAdmin getAdminClient() throws PulsarServerException {
         if (this.adminClient == null) {
+            // The close closes the client once, so a client created once the service is closing could outlive it
+            if (!isRunning()) {
+                throw new PulsarServerException("Broker is not running");
+            }
             try {
                 this.adminClient = getCreateAdminClientBuilder().build();
                 log.info().attr("url", adminClient.getServiceUrl()).log("created admin with url");
@@ -2120,6 +2169,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
         }
         return this.adminClient;
+    }
+
+    private void closeAdminClient() {
+        PulsarAdmin adminClient;
+        // Under the lock of getAdminClient(), to also close a client that is still being created
+        synchronized (this) {
+            adminClient = this.adminClient;
+            this.adminClient = null;
+        }
+        if (adminClient != null) {
+            adminClient.close();
+        }
     }
 
     protected PulsarAdminBuilder getCreateAdminClientBuilder()

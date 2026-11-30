@@ -41,6 +41,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -79,6 +80,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
@@ -96,16 +98,23 @@ import org.apache.http.HttpResponse;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.PulsarMetadataEventSynchronizer.State;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentReplicator;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.BrokerOperabilityMetrics.TopicLoadFailureReason;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsServlet;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusRawMetricsProvider;
+import org.apache.pulsar.broker.testinterceptor.BrokerTestInterceptor;
 import org.apache.pulsar.client.admin.BrokerStats;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
@@ -147,6 +156,8 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.apache.pulsar.compaction.Compactor;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
@@ -156,11 +167,14 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
 @Test(groups = "broker")
 public class BrokerServiceTest extends BrokerTestBase {
+
+    private volatile PulsarResources migrationTestResources;
 
     @Test
     public void testTopicLoadTimeoutReason() {
@@ -282,39 +296,115 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testOwnershipValidationStartsAfterTopicCacheInsertion() throws Exception {
+        TopicName topicName = TopicName.get("persistent://prop/ns-abc/ownership-after-insertion-" + UUID.randomUUID());
+        BrokerService brokerService = pulsar.getBrokerService();
+        admin.lookups().lookupTopic(topicName.toString());
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            Supplier<CompletableFuture<Boolean>> captured =
+                    (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
+            return (Supplier<CompletableFuture<Boolean>>) () -> {
+                // The mapping function has returned before validation can enter the namespace resource lock.
+                assertThat(brokerService.getTopics().get(topicName.toString()))
+                        .as("the pending topic future is published before ownership validation")
+                        .isNotNull();
+                ownershipCheckStarted.complete(null);
+                return captured.get();
+            };
+        }).when(namespaceService).newTopicOwnershipChecker(topicName);
+        try {
+            assertThat(brokerService.getTopic(topicName, true, null).get(10, TimeUnit.SECONDS)).isPresent();
+            ownershipCheckStarted.get(10, TimeUnit.SECONDS);
+        } finally {
+            Mockito.doCallRealMethod().when(namespaceService).newTopicOwnershipChecker(topicName);
+            if (brokerService.getTopicReference(topicName.toString()).isPresent()) {
+                admin.topics().delete(topicName.toString(), true);
+            }
+        }
+    }
+
+    @Test
     public void testTopicLoadDoesNotOpenTheManagedLedgerOfABundleNoLongerServed() throws Exception {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/no-longer-served-" + UUID.randomUUID());
         BrokerService brokerService = spy(pulsar.getBrokerService());
-        // the bundle stopped being served while the load waited for the steps before opening the managed ledger
-        doReturn(CompletableFuture.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
-                "Namespace bundle is not served"))).when(brokerService).checkTopicNsOwnership(topicName.toString());
+        admin.lookups().lookupTopic(topicName.toString());
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(topicName);
+        var ownershipChecker = pulsar.getNamespaceService().newTopicOwnershipChecker(topicName);
+        CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
+        CompletableFuture<Void> continueOwnershipCheck = new CompletableFuture<>();
         TopicLoadingContext context = new TopicLoadingContext(topicName, true, new CompletableFuture<>(),
                 mock(PulsarStats.class));
+        context.setOwnershipChecker(() -> {
+            ownershipCheckStarted.complete(null);
+            return continueOwnershipCheck.thenCompose(__ -> ownershipChecker.get());
+        });
 
-        brokerService.createPersistentTopic0(context);
+        try {
+            brokerService.createPersistentTopic0(context);
+            ownershipCheckStarted.get(10, TimeUnit.SECONDS);
+            // The real captured generation stops being served before its pre-open ownership check completes.
+            pulsar.getNamespaceService().getOwnershipCache().updateBundleState(bundle, false).get();
+            continueOwnershipCheck.complete(null);
 
-        ExecutionException e = expectThrows(ExecutionException.class,
-                () -> context.getTopicFuture().get(10, TimeUnit.SECONDS));
-        assertTrue(e.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException, e.toString());
-        assertEquals(context.getTopicLoadFailureReason(), TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP);
-        assertFalse(pulsar.getDefaultManagedLedgerFactory().getManagedLedgers()
-                .containsKey(topicName.getPersistenceNamingEncoding()));
+            ExecutionException e = expectThrows(ExecutionException.class,
+                    () -> context.getTopicFuture().get(10, TimeUnit.SECONDS));
+            assertTrue(e.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException, e.toString());
+            assertEquals(context.getTopicLoadFailureReason(), TopicLoadFailureReason.FAILED_CHECK_OWNERSHIP);
+            assertFalse(pulsar.getDefaultManagedLedgerFactory().getManagedLedgers()
+                    .containsKey(topicName.getPersistenceNamingEncoding()));
+        } finally {
+            continueOwnershipCheck.complete(null);
+            pulsar.getNamespaceService().getOwnershipCache().updateBundleState(bundle, true).get();
+        }
+    }
+
+    @Test
+    public void testPersistentTopicReloadPropagatesMigrationPolicyFailure() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().unload(topicName);
+
+        var pulsarResources = spy(pulsar.getPulsarResources());
+        var clusterResources = spy(pulsarResources.getClusterResources());
+        var clusterPoliciesResources = spy(clusterResources.getClusterPoliciesResources());
+        doReturn(clusterResources).when(pulsarResources).getClusterResources();
+        doReturn(clusterPoliciesResources).when(clusterResources).getClusterPoliciesResources();
+        var policyReadFailure = new MetadataStoreException("Failed to read cluster migration policy");
+        doReturn(CompletableFuture.failedFuture(policyReadFailure))
+                .when(clusterPoliciesResources).getClusterPoliciesAsync(conf.getClusterName());
+
+        migrationTestResources = pulsarResources;
+        try {
+            var topicLoadFuture = pulsar.getBrokerService().getTopic(topicName, false);
+            long topicLoadTimeoutSeconds = pulsar.getConfiguration().getTopicLoadTimeoutSeconds();
+            ExecutionException topicLoadException = expectThrows(ExecutionException.class,
+                    () -> topicLoadFuture.get(topicLoadTimeoutSeconds + 5, TimeUnit.SECONDS));
+            assertThat(topicLoadException.getCause())
+                    .as("cause of persistent topic reload failure")
+                    .isSameAs(policyReadFailure);
+        } finally {
+            migrationTestResources = null;
+        }
     }
 
     @Test
     public void testTimedOutTopicLoadDoesNotOpenTheManagedLedger() throws Exception {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/timed-out-load-" + UUID.randomUUID());
         BrokerService brokerService = spy(pulsar.getBrokerService());
+        admin.lookups().lookupTopic(topicName.toString());
+        var ownershipChecker = pulsar.getNamespaceService().newTopicOwnershipChecker(topicName);
         CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
         CompletableFuture<Void> ownershipCheck = new CompletableFuture<>();
-        doAnswer(invocation -> {
-            ownershipCheckStarted.complete(null);
-            return ownershipCheck;
-        }).when(brokerService).checkTopicNsOwnership(topicName.toString());
         ManagedLedgerFactory managedLedgerFactory = mock(ManagedLedgerFactory.class);
         doReturn(managedLedgerFactory).when(brokerService).getManagedLedgerFactoryForTopic(eq(topicName), any());
         TopicLoadingContext context = new TopicLoadingContext(topicName, true, new CompletableFuture<>(),
                 mock(PulsarStats.class));
+        context.setOwnershipChecker(() -> {
+            ownershipCheckStarted.complete(null);
+            return ownershipCheck.thenCompose(__ -> ownershipChecker.get());
+        });
         CompletableFuture<Optional<Topic>> topicFuture = context.getTopicFuture();
         brokerService.getTopics().put(topicName.toString(), topicFuture);
 
@@ -342,9 +432,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         CompletableFuture<Optional<Topic>> queuedFuture = queuedContext.getTopicFuture();
         brokerService.getTopics().put(queuedTopicName.toString(), queuedFuture);
         brokerService.getTopics().put(otherTopicName.toString(), otherContext.getTopicFuture());
-        doReturn(CompletableFuture.completedFuture(null)).when(brokerService)
-                .checkTopicNsOwnership(queuedTopicName.toString());
-        // acquire the ownership of the bundle so that the other topic can be loaded
+        // Both loads bind to real owned generations before the permit queue is exercised.
+        admin.lookups().lookupTopic(queuedTopicName.toString());
         admin.lookups().lookupTopic(otherTopicName.toString());
         try {
             // no permits are left, so the load is queued
@@ -367,6 +456,85 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testPendingTopicLoadCanRetryAfterBundleSplit() throws Exception {
+        BrokerService brokerService = pulsar.getBrokerService();
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        String namespace = "prop/queued-split-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get("persistent://" + namespace + "/topic");
+        String followingTopic = "persistent://prop/ns-abc/following-load-" + UUID.randomUUID();
+        String triggeringTopic = "persistent://prop/ns-abc/triggering-load-" + UUID.randomUUID();
+        admin.namespaces().createNamespace(namespace, 1);
+        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"), false);
+        admin.lookups().lookupTopic(topicName.toString());
+        admin.lookups().lookupTopic(followingTopic);
+        admin.lookups().lookupTopic(triggeringTopic);
+        NamespaceBundle parentBundle = namespaceService.getBundle(topicName);
+        Semaphore semaphore = brokerService.topicLoadRequestSemaphore.get();
+        int permits = semaphore.availablePermits();
+        assertThat(permits).isPositive();
+        assertTrue(semaphore.tryAcquire(permits, 10, TimeUnit.SECONDS));
+        boolean permitsHeld = true;
+        Throwable testFailure = null;
+        try {
+            // Use the normal cache insertion and ownership checks, then wait until both loads really are queued.
+            CompletableFuture<Optional<Topic>> queuedFuture = brokerService.getTopic(topicName, true, null);
+            Awaitility.await().untilAsserted(() -> assertEquals(brokerService.getPendingTopicLoadCount(), 1));
+            CompletableFuture<Optional<Topic>> followingFuture = brokerService.getTopic(followingTopic, true);
+            Awaitility.await().untilAsserted(() -> assertEquals(brokerService.getPendingTopicLoadCount(), 2));
+
+            // Splitting without unload leaves the child on this broker, but invalidates the queued parent's check.
+            admin.namespaces().splitNamespaceBundle(namespace, parentBundle.getBundleRange(), false, null);
+            NamespaceBundle childBundle = namespaceService.getBundle(topicName);
+            assertThat(childBundle).isNotEqualTo(parentBundle);
+            assertTrue(namespaceService.newTopicOwnershipChecker(topicName).get().get(10, TimeUnit.SECONDS));
+            assertFalse(queuedFuture.isDone());
+
+            semaphore.release(permits);
+            permitsHeld = false;
+            // Completion of a normal load drains the pending queue.
+            brokerService.getTopic(triggeringTopic, true).get(10, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> queuedFuture.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+            assertTrue(followingFuture.get(10, TimeUnit.SECONDS).isPresent());
+            Awaitility.await().untilAsserted(() -> {
+                assertNull(brokerService.getTopics().get(topicName.toString()));
+                assertEquals(brokerService.getPendingTopicLoadCount(), 0);
+                assertEquals(semaphore.availablePermits(), permits);
+            });
+            assertFalse(pulsar.getDefaultManagedLedgerFactory().getManagedLedgers()
+                    .containsKey(topicName.getPersistenceNamingEncoding()));
+
+            CompletableFuture<Optional<Topic>> retryFuture = brokerService.getTopic(topicName, true, null);
+            assertNotSame(retryFuture, queuedFuture);
+            assertTrue(retryFuture.get(10, TimeUnit.SECONDS).isPresent());
+        } catch (Exception | AssertionError e) {
+            testFailure = e;
+            throw e;
+        } finally {
+            try {
+                if (permitsHeld) {
+                    semaphore.release(permits);
+                    brokerService.getTopic(triggeringTopic, true).get(10, TimeUnit.SECONDS);
+                }
+                for (String topic : List.of(topicName.toString(), followingTopic, triggeringTopic)) {
+                    if (brokerService.getTopicReference(topic).isPresent()
+                            || pulsar.getDefaultManagedLedgerFactory().getManagedLedgers()
+                            .containsKey(TopicName.get(topic).getPersistenceNamingEncoding())) {
+                        admin.topics().delete(topic, true);
+                    }
+                }
+                admin.namespaces().deleteNamespace(namespace);
+            } catch (Exception | AssertionError cleanupFailure) {
+                if (testFailure != null) {
+                    testFailure.addSuppressed(cleanupFailure);
+                } else {
+                    throw cleanupFailure;
+                }
+            }
+        }
+    }
+
+    @Test
     public void testPendingTopicLoadsFailWhenTheBrokerShutsDown() throws Exception {
         BrokerService brokerService = spy(pulsar.getBrokerService());
         Semaphore topicLoadSemaphore = brokerService.topicLoadRequestSemaphore.get();
@@ -376,8 +544,6 @@ public class BrokerServiceTest extends BrokerTestBase {
                 mock(PulsarStats.class));
         CompletableFuture<Optional<Topic>> topicFuture = context.getTopicFuture();
         brokerService.getTopics().put(topicName.toString(), topicFuture);
-        doReturn(CompletableFuture.completedFuture(null)).when(brokerService)
-                .checkTopicNsOwnership(topicName.toString());
         // acquire the ownership of the bundle so that the graceful unload unloads it
         admin.lookups().lookupTopic(topicName.toString());
         try {
@@ -400,6 +566,24 @@ public class BrokerServiceTest extends BrokerTestBase {
             brokerService.topicLoadRequestSemaphore.set(topicLoadSemaphore);
             conf.setNamespaceBundleUnloadingTimeoutMs(namespaceBundleUnloadingTimeoutMs);
             resetState();
+        }
+    }
+
+    @Test
+    public void testStaleFencedTopicCannotGateCurrentTopic() throws Exception {
+        TopicName topicName = TopicName.get("persistent://prop/ns-abc/stale-fence-" + UUID.randomUUID());
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName.toString()).create()) {
+            Topic current = pulsar.getBrokerService().getTopicReference(topicName.toString()).orElseThrow();
+            PersistentTopic stale = mock(PersistentTopic.class);
+            doReturn(topicName.toString()).when(stale).getName();
+
+            pulsar.getBrokerService().requireFreshOwnershipBeforeTopicReadmission(stale);
+
+            assertTrue(pulsar.getNamespaceService().newTopicOwnershipChecker(topicName)
+                    .get().get(10, TimeUnit.SECONDS));
+            assertSame(pulsar.getBrokerService().getTopicReference(topicName.toString()).orElseThrow(), current);
+        } finally {
+            admin.topics().delete(topicName.toString(), true);
         }
     }
 
@@ -445,6 +629,29 @@ public class BrokerServiceTest extends BrokerTestBase {
         conf.setTopicLevelPoliciesEnabled(true);
         conf.setTopicPoliciesServiceClassName(MockTopicPoliciesService.class.getName());
         super.baseSetup();
+    }
+
+    @Override
+    protected void beforePulsarStart(PulsarService pulsar) throws Exception {
+        super.beforePulsarStart(pulsar);
+        // Install the stubs before broker threads can call the shared PulsarService spy.
+        PolicyFailureTestServices overrides = policyFailureTestServices;
+        if (overrides != null) {
+            doAnswer(invocation -> {
+                SystemTopicBasedTopicPoliciesService policies = overrides.policies;
+                return policies != null ? policies : invocation.callRealMethod();
+            }).when(pulsar).getTopicPoliciesService();
+        }
+        doAnswer(invocation -> {
+            if (overrides != null) {
+                PulsarResources resources = overrides.initializingResources.get();
+                if (resources != null) {
+                    return resources;
+                }
+            }
+            PulsarResources pulsarResources = migrationTestResources;
+            return pulsarResources != null ? pulsarResources : invocation.callRealMethod();
+        }).when(pulsar).getPulsarResources();
     }
 
     @AfterClass(alwaysRun = true)
@@ -524,36 +731,19 @@ public class BrokerServiceTest extends BrokerTestBase {
 
     @Test
     public void testOwnedNsCheck() throws Exception {
-        final String topic = "persistent://prop/ns-abc/successTopic";
+        final String namespace = BrokerTestUtil.newUniqueName("prop/owned-ns-check");
+        admin.namespaces().createNamespace(namespace);
+        final String topic = "persistent://" + namespace + "/successTopic";
         BrokerService service = pulsar.getBrokerService();
 
-        final CountDownLatch latch1 = new CountDownLatch(1);
-        service.getOrCreateTopic(topic).thenAccept(t -> {
-            latch1.countDown();
-            fail("should fail as NS is not owned");
-        }).exceptionally(exception -> {
-            assertTrue(exception.getCause() instanceof IOException);
-            latch1.countDown();
-            return null;
-        });
-        latch1.await();
+        assertThatThrownBy(() -> service.getOrCreateTopic(topic).get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
 
         admin.lookups().lookupTopic(topic);
 
-        final CountDownLatch latch2 = new CountDownLatch(1);
-        service.getOrCreateTopic(topic).thenAccept(t -> {
-            try {
-                assertNotNull(service.getTopicReference(topic));
-            } catch (Exception e) {
-                fail("should not fail");
-            }
-            latch2.countDown();
-        }).exceptionally(exception -> {
-            latch2.countDown();
-            fail("should not fail");
-            return null;
-        });
-        latch2.await();
+        assertThat(service.getOrCreateTopic(topic).get(10, TimeUnit.SECONDS)).isNotNull();
+        assertThat(service.getTopicReference(topic)).isPresent();
     }
 
     @Test
@@ -586,6 +776,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         // storage stats
         assertEquals(stats.getOffloadedStorageSize(), 0);
 
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
         Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
 
@@ -673,6 +864,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         assertTrue(System.currentTimeMillis() - startTime < 20 * 1000);
         cleanClient(clients);
         clients.clear();
+
+        resetState();
     }
 
     @Test
@@ -770,6 +963,7 @@ public class BrokerServiceTest extends BrokerTestBase {
     @Test
     public void testStatsOfStorageSizeWithSubscription() throws Exception {
         final String topicName = "persistent://prop/ns-abc/no-subscription";
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
         PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).get();
 
@@ -810,6 +1004,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         assertEquals(subStats.getMsgBacklog(), 0);
         assertEquals(subStats.getConsumers().size(), 1);
 
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
         Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
 
@@ -884,6 +1079,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
         Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
 
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
         Thread.sleep(ASYNC_EVENT_COMPLETION_WAIT);
 
@@ -992,6 +1188,7 @@ public class BrokerServiceTest extends BrokerTestBase {
 
         conf.setAuthenticationEnabled(false);
         restartBroker();
+        assertNull(brokerUrlTls);
 
         // Case 1: Access without TLS
         try {
@@ -1008,7 +1205,7 @@ public class BrokerServiceTest extends BrokerTestBase {
 
         // Case 2: Access with TLS
         try {
-            pulsarClient = PulsarClient.builder().serviceUrl(brokerUrlTls.toString()).enableTls(true)
+            pulsarClient = PulsarClient.builder().serviceUrl("https://" + brokerUrl.getAuthority()).enableTls(true)
                     .statsInterval(0, TimeUnit.SECONDS)
                     .operationTimeout(1000, TimeUnit.MILLISECONDS).build();
 
@@ -1104,6 +1301,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             pulsarClient.close();
         }
+
+        resetState();
     }
     @SuppressWarnings("deprecation")
 
@@ -1203,6 +1402,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             pulsarClient.close();
         }
+
+        resetState();
     }
 
     @SuppressWarnings("deprecation")
@@ -1265,6 +1466,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             pulsarClient.close();
         }
+
+        resetState();
     }
 
     @SuppressWarnings("deprecation")
@@ -1326,6 +1529,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             pulsarClient.close();
         }
+
+        resetState();
     }
 
     /**
@@ -1632,6 +1837,8 @@ public class BrokerServiceTest extends BrokerTestBase {
                 }
             }
         }
+
+        resetState();
     }
 
     @Test
@@ -1694,6 +1901,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         // check if the subscription exist.
         assertNotNull(topic.getSubscription(Compactor.COMPACTION_SUBSCRIPTION));
 
+        resetState();
     }
 
     @Test
@@ -2069,7 +2277,6 @@ public class BrokerServiceTest extends BrokerTestBase {
      * @throws Exception
      */
     @Test
-    @SuppressWarnings("unchecked")
     public void testStuckTopicUnloading() throws Exception {
         final String namespace = "prop/ns-abc";
         final String topicName = "persistent://" + namespace + "/unoadTopic";
@@ -2081,53 +2288,63 @@ public class BrokerServiceTest extends BrokerTestBase {
         ProducerBuilder<byte[]> producerBuilder = pulsarClient.newProducer().topic(topicName).sendTimeout(5,
                 TimeUnit.SECONDS);
 
+        @Cleanup
         Producer<byte[]> producer = producerBuilder.create();
 
         PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).get();
 
-        ManagedLedgerFactoryImpl mlFactory = (ManagedLedgerFactoryImpl) pulsar.getDefaultManagedLedgerFactory();
-        Field ledgersField = ManagedLedgerFactoryImpl.class.getDeclaredField("ledgers");
-        ledgersField.setAccessible(true);
-        ConcurrentHashMap<String, CompletableFuture<ManagedLedgerImpl>> ledgers =
-                (ConcurrentHashMap<String, CompletableFuture<ManagedLedgerImpl>>) ledgersField.get(mlFactory);
-        assertNotNull(ledgers.get(topicMlName));
+        ManagedLedgerFactory mlFactory = pulsar.getDefaultManagedLedgerFactory();
+        assertNotNull(mlFactory.getManagedLedgers().get(topicMlName));
 
         org.apache.pulsar.broker.service.Producer prod =
                 (org.apache.pulsar.broker.service.Producer) spy(topic.producers.values().toArray()[0]);
         topic.producers.clear();
         topic.producers.put(prod.getProducerName(), prod);
-        CompletableFuture<Void> waitFuture = new CompletableFuture<Void>();
-        doReturn(waitFuture).when(prod).disconnect();
-        Set<NamespaceBundle> bundles = pulsar.getNamespaceService().getOwnedServiceUnits();
-        for (NamespaceBundle bundle : bundles) {
-            String ns = bundle.getNamespaceObject().toString();
-            System.out.println();
-            if (namespace.equals(ns)) {
-                pulsar.getNamespaceService().unloadNamespaceBundle(bundle, 2, TimeUnit.SECONDS);
-            }
+        CompletableFuture<Void> disconnectRequested = new CompletableFuture<>();
+        CompletableFuture<Void> waitFuture = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            disconnectRequested.complete(null);
+            return waitFuture;
+        }).when(prod).disconnect(any());
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(topicName));
+        try {
+            CompletableFuture<Void> unloadFuture =
+                    pulsar.getNamespaceService().unloadNamespaceBundle(bundle, 2, TimeUnit.SECONDS);
+            disconnectRequested.get(10, TimeUnit.SECONDS);
+            topic.getCloseFuture().get(10, TimeUnit.SECONDS);
+            unloadFuture.get(10, TimeUnit.SECONDS);
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertNull(mlFactory.getManagedLedgers().get(topicMlName));
+                assertTrue(pulsar.getBrokerService()
+                        .getTopicReference(topicName).isEmpty());
+            });
+        } finally {
+            waitFuture.complete(null);
         }
-        assertNull(ledgers.get(topicMlName));
     }
 
     @Test
-    public void testMetricsProvider() throws IOException {
+    public void testMetricsProvider() throws Exception {
         PrometheusRawMetricsProvider rawMetricsProvider = stream -> stream.write("test_metrics{label1=\"xyz\"} 10 \n");
         getPulsar().addPrometheusRawMetricsProvider(rawMetricsProvider);
-        @Cleanup
-        CloseableHttpClient httpClient = HttpClientBuilder.create().build();
-        final String metricsEndPoint = getPulsar().getWebServiceAddress() + "/metrics";
-        HttpResponse response = httpClient.execute(new HttpGet(metricsEndPoint));
-        assertEquals(response.getEntity().getContentType().getValue(),
-                PrometheusMetricsServlet.PROMETHEUS_CONTENT_TYPE_004);
-        InputStream inputStream = response.getEntity().getContent();
-        InputStreamReader isReader = new InputStreamReader(inputStream);
-        BufferedReader reader = new BufferedReader(isReader);
-        StringBuffer sb = new StringBuffer();
-        String str;
-        while ((str = reader.readLine()) != null){
-            sb.append(str);
+        try (CloseableHttpClient httpClient = HttpClientBuilder.create().build()) {
+            final String metricsEndPoint = getPulsar().getWebServiceAddress() + "/metrics";
+            HttpResponse response = httpClient.execute(new HttpGet(metricsEndPoint));
+            assertEquals(response.getEntity().getContentType().getValue(),
+                    PrometheusMetricsServlet.PROMETHEUS_CONTENT_TYPE_004);
+            InputStream inputStream = response.getEntity().getContent();
+            InputStreamReader isReader = new InputStreamReader(inputStream);
+            BufferedReader reader = new BufferedReader(isReader);
+            StringBuffer sb = new StringBuffer();
+            String str;
+            while ((str = reader.readLine()) != null) {
+                sb.append(str);
+            }
+            Assert.assertTrue(sb.toString().contains("test_metrics"));
         }
-        Assert.assertTrue(sb.toString().contains("test_metrics"));
+
+        resetState();
     }
 
     @Test
@@ -2221,6 +2438,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         Awaitility.await().untilAsserted(()->{
             assertTrue(conf.isForceDeleteNamespaceAllowed());
         });
+
+        resetState();
     }
 
     @Test
@@ -2233,6 +2452,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         Awaitility.await().untilAsserted(()->{
             assertTrue(conf.isForceDeleteTenantAllowed());
         });
+
+        resetState();
     }
 
     @Test
@@ -2743,6 +2964,9 @@ public class BrokerServiceTest extends BrokerTestBase {
         sync.client = (PulsarClientImpl) pulsarClient;
         retryStrategically((test) -> sync.getProducer() != null, 1000, 10);
         assertNotNull(sync.getProducer());
+
+        sync.closeAsync().get(10, TimeUnit.SECONDS);
+        resetState();
     }
 
     @Test
@@ -2751,6 +2975,228 @@ public class BrokerServiceTest extends BrokerTestBase {
         MockTopicPoliciesService.FAILED_TOPICS.add(topicName);
         @Cleanup final var producer = pulsarClient.newProducer().topic(topicName.toString()).create();
         assertFalse(MockTopicPoliciesService.FAILED_TOPICS.contains(topicName));
+    }
+
+    // beforePulsarStart() installs these getters before start(), while no broker thread can invoke the
+    // PulsarService spy.
+    private static class PolicyFailureTestServices {
+        volatile SystemTopicBasedTopicPoliciesService policies;
+        final ThreadLocal<PulsarResources> initializingResources = new ThreadLocal<>();
+    }
+
+    private PolicyFailureTestServices policyFailureTestServices;
+
+    @DataProvider
+    public Object[][] nonPersistentPolicyFailureTypes() {
+        return new Object[][] {{TopicPoliciesService.GetType.LOCAL_ONLY},
+                {TopicPoliciesService.GetType.GLOBAL_ONLY}};
+    }
+
+    @Test(dataProvider = "nonPersistentPolicyFailureTypes", timeOut = 60000)
+    public void testNonPersistentPolicyLoadFailureClosesTopicAndAllowsRetry(TopicPoliciesService.GetType failureType)
+            throws Exception {
+        PolicyFailureTestServices overrides = new PolicyFailureTestServices();
+        policyFailureTestServices = overrides;
+        restartBroker(configuration -> {
+            configuration.setSystemTopicEnabled(true);
+            configuration.setTopicPoliciesServiceClassName(SystemTopicBasedTopicPoliciesService.class.getName());
+        });
+        String topic = "non-persistent://prop/ns-abc/policy-load-failure-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(topic);
+        SystemTopicBasedTopicPoliciesService policiesService =
+                (SystemTopicBasedTopicPoliciesService) pulsar.getTopicPoliciesService();
+        CompletableFuture<Optional<TopicPolicies>> failedRead = new CompletableFuture<>();
+        try {
+            BrokerService brokerService = pulsar.getBrokerService();
+            admin.lookups().lookupTopic(topic);
+            Topic initialTopic = brokerService.getTopic(topic, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            admin.topicPolicies().setMaxProducers(topic, 1);
+            Awaitility.await().untilAsserted(() -> assertThat(policiesService
+                    .getTopicPoliciesAsync(topicName, TopicPoliciesService.GetType.LOCAL_ONLY)
+                    .get(10, TimeUnit.SECONDS))
+                    .hasValueSatisfying(policies -> assertThat(policies.getMaxProducerPerTopic()).isEqualTo(1)));
+            initialTopic.close(false).get(10, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> assertThat(brokerService.getTopics()).doesNotContainKey(topic));
+
+            SystemTopicBasedTopicPoliciesService failingPoliciesService = spy(policiesService);
+            // Fail the read after the real service has registered the listener for the new topic instance.
+            AtomicBoolean readStarted = new AtomicBoolean();
+            doAnswer(invocation -> {
+                readStarted.set(true);
+                return failedRead;
+            }).when(failingPoliciesService).getTopicPoliciesAsync(topicName, failureType);
+            overrides.policies = failingPoliciesService;
+
+            CompletableFuture<Optional<Topic>> load = brokerService.getTopic(topic, true);
+            Awaitility.await().untilTrue(readStarted);
+            assertThat(policiesService.getListeners().get(topicName)).hasSize(1);
+            TopicPolicyListener failedListener = policiesService.getListeners().get(topicName).get(0);
+            RuntimeException failure = new RuntimeException("Injected topic policy read failure");
+            failedRead.completeExceptionally(failure);
+            assertThatThrownBy(() -> load.get(10, TimeUnit.SECONDS)).hasRootCause(failure);
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(brokerService.getTopics()).doesNotContainKey(topic);
+                assertThat(policiesService.getListeners()).doesNotContainKey(topicName);
+            });
+
+            overrides.policies = null;
+            Topic recoveredTopic = brokerService.getTopic(topic, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            assertThat(policiesService.getListeners().get(topicName)).hasSize(1).doesNotContain(failedListener);
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+                assertThatThrownBy(() -> pulsarClient.newProducer().topic(topic).createAsync()
+                        .get(10, TimeUnit.SECONDS))
+                        .hasRootCauseInstanceOf(PulsarClientException.ProducerBusyException.class);
+            }
+            recoveredTopic.close(false).get(10, TimeUnit.SECONDS);
+            assertThat(policiesService.getListeners()).doesNotContainKey(topicName);
+        } finally {
+            failedRead.completeExceptionally(new RuntimeException("Test cleanup"));
+            policyFailureTestServices = null;
+            restartBroker(configuration -> {
+                configuration.setSystemTopicEnabled(false);
+                configuration.setTopicPoliciesServiceClassName(MockTopicPoliciesService.class.getName());
+            });
+        }
+    }
+
+    @DataProvider
+    public Object[][] nonPersistentCleanupFailures() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "nonPersistentCleanupFailures", timeOut = 60000)
+    public void testNonPersistentNamespacePolicyFailurePreservesOriginalException(boolean failCleanup)
+            throws Exception {
+        String originalTopicFactory = conf.getTopicFactoryClassName();
+        PolicyFailureTestServices overrides = new PolicyFailureTestServices();
+        policyFailureTestServices = overrides;
+        restartBroker(configuration -> {
+            configuration.setSystemTopicEnabled(true);
+            configuration.setTopicPoliciesServiceClassName(SystemTopicBasedTopicPoliciesService.class.getName());
+            configuration.setTopicFactoryClassName(BrokerTestInterceptor.TestTopicFactory.class.getName());
+        });
+        String topic = "non-persistent://prop/ns-abc/namespace-policy-load-failure-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(topic);
+        PulsarResources originalResources = pulsar.getPulsarResources();
+        SystemTopicBasedTopicPoliciesService originalPoliciesService =
+                (SystemTopicBasedTopicPoliciesService) pulsar.getTopicPoliciesService();
+        RuntimeException initializationFailure = new RuntimeException("Injected namespace policy read failure");
+        RuntimeException cleanupFailure = new RuntimeException("Injected topic cleanup failure");
+        AtomicReference<NonPersistentTopic> failedTopic = new AtomicReference<>();
+        try (TestLogAppender logAppender = TestLogAppender.create(BrokerService.class)) {
+            admin.lookups().lookupTopic(topic);
+            PulsarResources resources = spy(originalResources);
+            NamespaceResources namespaceResources = spy(originalResources.getNamespaceResources());
+            doReturn(namespaceResources).when(resources).getNamespaceResources();
+            doReturn(CompletableFuture.failedFuture(initializationFailure))
+                    .when(namespaceResources).getPoliciesAsync(topicName.getNamespaceObject());
+            SystemTopicBasedTopicPoliciesService policiesService = spy(originalPoliciesService);
+            overrides.policies = policiesService;
+            BrokerTestInterceptor.INSTANCE.setNonPersistentTopicDecorator(created -> {
+                NonPersistentTopic decorated = spy(created);
+                doAnswer(invocation -> {
+                    overrides.initializingResources.set(resources);
+                    try {
+                        return invocation.callRealMethod();
+                    } finally {
+                        overrides.initializingResources.remove();
+                    }
+                }).when(decorated).initialize();
+                if (failCleanup) {
+                    doAnswer(invocation -> {
+                        CompletableFuture<Void> closed = (CompletableFuture<Void>) invocation.callRealMethod();
+                        return closed.thenCompose(__ -> CompletableFuture.failedFuture(cleanupFailure));
+                    }).when(decorated).close(true, true);
+                }
+                failedTopic.set(decorated);
+                return decorated;
+            });
+            BrokerService brokerService = pulsar.getBrokerService();
+            assertThatThrownBy(() -> brokerService.getTopic(topic, true).get(10, TimeUnit.SECONDS))
+                    .hasRootCause(initializationFailure);
+            assertThat(failedTopic.get()).isNotNull();
+            Mockito.verify(policiesService, Mockito.never()).registerListenerAsync(Mockito.eq(topicName), any());
+            Mockito.verify(policiesService).unregisterListener(Mockito.eq(topicName), any());
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(brokerService.getTopics()).doesNotContainKey(topic);
+                assertThat(policiesService.getListeners()).doesNotContainKey(topicName);
+            });
+            assertThat(logAppender.getEvents()).filteredOn(event -> event.getMessage().getFormattedMessage()
+                    .contains("Failed to close partially initialized non-persistent topic"))
+                    .hasSize(failCleanup ? 1 : 0);
+
+            BrokerTestInterceptor.INSTANCE.reset();
+            Topic recoveredTopic = brokerService.getTopic(topic, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            assertThat(recoveredTopic).isNotSameAs(failedTopic.get());
+            assertThat(policiesService.getListeners().get(topicName)).hasSize(1);
+            try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+                producer.send(new byte[0]);
+            }
+            recoveredTopic.close(false).get(10, TimeUnit.SECONDS);
+        } finally {
+            BrokerTestInterceptor.INSTANCE.reset();
+            policyFailureTestServices = null;
+            restartBroker(configuration -> {
+                configuration.setSystemTopicEnabled(false);
+                configuration.setTopicPoliciesServiceClassName(MockTopicPoliciesService.class.getName());
+                configuration.setTopicFactoryClassName(originalTopicFactory);
+            });
+        }
+    }
+
+    @Test(dataProvider = "nonPersistentCleanupFailures", timeOut = 60000)
+    public void testFailedReplicationWaitsForTerminationBeforeRetry(boolean failTermination) throws Exception {
+        String originalTopicFactory = conf.getTopicFactoryClassName();
+        restartBroker(c -> c.setTopicFactoryClassName(BrokerTestInterceptor.TestTopicFactory.class.getName()));
+        String topic = "non-persistent://prop/ns-abc/replication-start-failure-" + UUID.randomUUID();
+        CompletableFuture<Void> terminating = new CompletableFuture<>();
+        CompletableFuture<Boolean> terminationSettledAtClose = new CompletableFuture<>();
+        CountDownLatch terminationStarted = new CountDownLatch(1);
+        try {
+            admin.lookups().lookupTopic(topic);
+            NonPersistentReplicator existing = mock(NonPersistentReplicator.class);
+            when(existing.terminate()).thenAnswer(invocation -> {
+                terminationStarted.countDown();
+                return terminating;
+            });
+            BrokerTestInterceptor.INSTANCE.setNonPersistentTopicDecorator(created -> {
+                NonPersistentTopic decorated = spy(created);
+                doAnswer(invocation -> {
+                    // A is already replicating. The real startup for B will fail its cluster lookup.
+                    decorated.getReplicators().put("cluster-a", existing);
+                    decorated.getHierarchyTopicPolicies().getReplicationClusters()
+                            .updateTopicValue(List.of("cluster-a", "missing-cluster-b"), false);
+                    return invocation.callRealMethod();
+                }).when(decorated).checkReplication();
+                doAnswer(invocation -> {
+                    terminationSettledAtClose.complete(terminating.isDone());
+                    return invocation.callRealMethod();
+                }).when(decorated).close(true, true);
+                return decorated;
+            });
+
+            BrokerService broker = pulsar.getBrokerService();
+            CompletableFuture<Optional<Topic>> load = broker.getTopic(topic, true);
+            assertTrue(terminationStarted.await(10, TimeUnit.SECONDS));
+            assertThat(load).isNotDone();
+            assertThat(broker.getTopic(topic, true)).isSameAs(load);
+            if (failTermination) {
+                terminating.completeExceptionally(new IOException("Injected termination failure"));
+            } else {
+                terminating.complete(null);
+            }
+            assertThat(terminationSettledAtClose.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> load.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(MetadataStoreException.NotFoundException.class);
+            Awaitility.await().untilAsserted(() -> assertThat(broker.getTopics()).doesNotContainKey(topic));
+            BrokerTestInterceptor.INSTANCE.reset();
+            Topic recovered = broker.getTopic(topic, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            recovered.close(false).get(10, TimeUnit.SECONDS);
+        } finally {
+            terminating.complete(null);
+            BrokerTestInterceptor.INSTANCE.reset();
+            restartBroker(c -> c.setTopicFactoryClassName(originalTopicFactory));
+        }
     }
 
     @Test
