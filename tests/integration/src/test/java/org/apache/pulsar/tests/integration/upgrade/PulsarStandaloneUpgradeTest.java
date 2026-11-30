@@ -36,6 +36,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.tests.ExtendedNettyLeakDetector;
 import org.apache.pulsar.tests.integration.containers.PulsarContainer;
 import org.apache.pulsar.tests.integration.containers.StandaloneContainer;
 import org.testcontainers.containers.Network;
@@ -49,7 +50,7 @@ public class PulsarStandaloneUpgradeTest {
     @Test(timeOut = 240_000)
     public void testReplicationStatsAcrossAdminVersions() throws Exception {
         try (Network network = Network.newNetwork();
-             StandaloneContainer old = peerBroker("old-broker", "apachepulsar/pulsar:4.0.13", network);
+             StandaloneContainer old = oldBroker(network);
              StandaloneContainer current = peerBroker("new-broker", PulsarContainer.UPGRADE_TEST_IMAGE_NAME, network)) {
             old.start();
             current.start();
@@ -114,7 +115,7 @@ public class PulsarStandaloneUpgradeTest {
     public void testDiagnosePartitionCountMismatchAcrossVersions() throws Exception {
         // Separate metadata stores let both clusters have the same topic with different partition counts.
         try (Network network = Network.newNetwork();
-             StandaloneContainer old = peerBroker("old-broker", "apachepulsar/pulsar:4.0.13", network);
+             StandaloneContainer old = oldBroker(network);
              StandaloneContainer current = peerBroker("new-broker", PulsarContainer.UPGRADE_TEST_IMAGE_NAME, network)) {
             old.start();
             current.start();
@@ -175,6 +176,15 @@ public class PulsarStandaloneUpgradeTest {
                         .isGreaterThanOrEqualTo(startup.path("timestamp").asLong());
             }
         }
+    }
+
+    private static StandaloneContainer oldBroker(Network network) {
+        // The release image does not bundle the leak detector that CI passes to the broker and CLI.
+        String classes = "/tmp/upgrade-test-classes";
+        String detector = ExtendedNettyLeakDetector.class.getName().replace('.', '/') + ".class";
+        return peerBroker("old-broker", "apachepulsar/pulsar:4.0.13", network)
+                .withCopyFileToContainer(MountableFile.forClasspathResource(detector), classes + "/" + detector)
+                .withEnv("PULSAR_EXTRA_CLASSPATH", classes);
     }
 
     private static StandaloneContainer peerBroker(String host, String image, Network network) {
