@@ -3123,10 +3123,11 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Position expectedMarkDelete = resetIndex == 0
                 ? PositionFactory.create(model.positions.get(0).getLedgerId(), -1)
                 : model.positions.get(resetIndex - 1);
-        assertThat(cursor.getMarkDeletedPosition()).as("%s: reset mark-delete position", context)
-                .isEqualTo(expectedMarkDelete);
-        assertThat(cursor.getPersistentMarkDeletedPosition()).as("%s: persisted reset position", context)
-                .isEqualTo(expectedMarkDelete);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) cursor.getManagedLedger();
+        assertThat(withoutLedgerStartSentinel(ledger, cursor.getMarkDeletedPosition()))
+                .as("%s: reset mark-delete position", context).isEqualTo(expectedMarkDelete);
+        assertThat(withoutLedgerStartSentinel(ledger, cursor.getPersistentMarkDeletedPosition()))
+                .as("%s: persisted reset position", context).isEqualTo(expectedMarkDelete);
         assertThat(cursor.getTotalNonContiguousDeletedMessagesRange()).as("%s: reset clears ACK ranges", context)
                 .isZero();
         if (target.equals(PositionFactory.EARLIEST)) {
@@ -3138,6 +3139,17 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         } else {
             assertThat(cursor.getReadPosition()).as("%s: reset read position", context).isEqualTo(target);
         }
+    }
+
+    /**
+     * A rollover that completes after a reset can move a mark-delete position at the end of a ledger to the next
+     * ledger's -1 sentinel. Map the sentinel of an existing data ledger back to the last entry before it, since both
+     * positions mark the same acknowledgment boundary.
+     */
+    private static Position withoutLedgerStartSentinel(ManagedLedgerImpl ledger, Position position) {
+        return position.getEntryId() == -1 && ledger.ledgerExists(position.getLedgerId())
+                ? ledger.getPreviousPosition(PositionFactory.create(position.getLedgerId(), 0))
+                : position;
     }
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
