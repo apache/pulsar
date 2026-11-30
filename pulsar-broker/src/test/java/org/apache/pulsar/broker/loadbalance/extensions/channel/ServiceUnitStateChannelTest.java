@@ -1831,6 +1831,37 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithViewFailingDuringClose() throws Exception {
+        // A channel of its own, because the test closes it
+        var channel = createChannel(pulsar);
+        try {
+            channel.start();
+            // The built-in view throws it when close() drops its table view between the view's check and its read
+            var failure = new NullPointerException("the table view is closed");
+            var closeBeforeFailing = new AtomicBoolean();
+            // Stubbed before the channel gets it: other threads call the channel's view
+            var view = spy(channel.getTableView());
+            doAnswer(invocation -> {
+                if (closeBeforeFailing.get()) {
+                    channel.close();
+                }
+                throw failure;
+            }).when(view).get(bundle);
+            channel.setTableView(view);
+            Assertions.assertThatThrownBy(() -> channel.isOwnedInLocalView(bundle))
+                    .as("the check on a started channel whose view fails").isSameAs(failure);
+
+            closeBeforeFailing.set(true);
+            Assertions.assertThat(channel.isOwnedInLocalView(bundle))
+                    .as("whether the broker owns the bundle, with a view that fails after close() has taken the"
+                            + " channel out of the started state")
+                    .isFalse();
+        } finally {
+            channel.close();
+        }
+    }
+
     @Test(priority = 16)
     public void testGetOwnerAsync() throws Exception {
         try {
