@@ -305,12 +305,16 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
                         indexBuilder.addBlock(startEntry, partId, blockSize);
 
-                        if (blockStream.getEndEntryId() != -1) {
-                            startEntry = blockStream.getEndEntryId() + 1;
-                        } else {
-                            // could not read entry from ledger.
-                            break;
+                        if (blockStream.getEndEntryId() == -1) {
+                            // Completing the upload here would offload the ledger without its remaining entries
+                            throw new IOException(String.format("The data block of %d bytes that starts at entry %d"
+                                    + " of ledger %d holds no entry, and the last entry of the ledger is %d."
+                                    + " The ledger length %d of the metadata is smaller than the entries of the"
+                                    + " ledger, or the entry does not fit into a data block of at most %d bytes",
+                                    blockSize, startEntry, readHandle.getId(), readHandle.getLastAddConfirmed(),
+                                    readHandle.getLength(), config.getMaxBlockSizeInBytes()));
                         }
+                        startEntry = blockStream.getEndEntryId() + 1;
                         entryBytesWritten += blockStream.getBlockEntryBytesCount();
                         partId++;
                         this.offloaderStats.recordOffloadBytes(topicName, blockStream.getBlockEntryBytesCount());
