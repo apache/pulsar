@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.stats.prometheus;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.prometheus.metrics.core.metrics.GaugeWithCallback;
+import io.prometheus.metrics.model.registry.Collector;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import io.prometheus.metrics.model.snapshots.GaugeSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
@@ -32,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Cleanup;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
@@ -119,6 +121,22 @@ public class NettyDirectMemoryGaugesTest {
         assertThat(scrapeGauges(registry))
                 .as("gauges in a scrape of the registry after registering them failed on %s", USED)
                 .containsExactly(USED);
+    }
+
+    @Test
+    public void testRegisteringAgainHandsNoCollectorToTheRegistry() {
+        AtomicInteger registrations = new AtomicInteger();
+        PrometheusRegistry registry = new PrometheusRegistry() {
+            @Override
+            public void register(Collector collector) {
+                registrations.incrementAndGet();
+                super.register(collector);
+            }
+        };
+        NettyDirectMemoryGauges gauges = new NettyDirectMemoryGauges(registry);
+        gauges.registerOnce();
+        gauges.registerOnce();
+        assertThat(registrations).as("collectors handed to the registry in two calls of registerOnce()").hasValue(2);
     }
 
     /**
