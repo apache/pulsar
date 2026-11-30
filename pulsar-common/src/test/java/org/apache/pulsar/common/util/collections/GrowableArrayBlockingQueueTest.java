@@ -478,4 +478,106 @@ public class GrowableArrayBlockingQueueTest {
         }));
         assertEquals(queue.toList(), List.of(1, 2, 3));
     }
+
+    @Test(timeOut = 10000)
+    public void takeWithTerminationSignalReturnsItemWhenAvailable() throws InterruptedException {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.offer(42);
+        assertEquals(queue.takeWithTerminationSignal(), Integer.valueOf(42));
+    }
+
+    @Test(timeOut = 10000)
+    public void takeWithTerminationSignalReturnsNullOnTermination() throws InterruptedException {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(2);
+        int threadCount = 5;
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+        AtomicInteger returnedNull = new AtomicInteger(0);
+        AtomicInteger threw = new AtomicInteger(0);
+        for (int i = 0; i < threadCount; i++) {
+            new Thread(() -> {
+                try {
+                    readyLatch.countDown();
+                    Integer v = queue.takeWithTerminationSignal();
+                    if (v == null) {
+                        returnedNull.incrementAndGet();
+                    }
+                } catch (InterruptedException e) {
+                    threw.incrementAndGet();
+                } finally {
+                    doneLatch.countDown();
+                }
+            }).start();
+        }
+        assertTrue(readyLatch.await(1, TimeUnit.SECONDS));
+        // Give threads a moment to actually block inside the queue wait, not just pass the latch.
+        Thread.sleep(50);
+        queue.terminate(null);
+        assertTrue(doneLatch.await(2, TimeUnit.SECONDS));
+        // On termination (not a real interrupt) every waiter must return null, not throw.
+        assertEquals(returnedNull.get(), threadCount);
+        assertEquals(threw.get(), 0);
+    }
+
+    @Test(timeOut = 10000)
+    public void takeWithTerminationSignalThrowsOnRealInterrupt() throws InterruptedException {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(2);
+        AtomicBoolean threw = new AtomicBoolean(false);
+        AtomicBoolean returnedNull = new AtomicBoolean(false);
+        CountDownLatch readyLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                readyLatch.countDown();
+                Integer v = queue.takeWithTerminationSignal();
+                if (v == null) {
+                    returnedNull.set(true);
+                }
+            } catch (InterruptedException e) {
+                threw.set(true);
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        assertTrue(readyLatch.await(1, TimeUnit.SECONDS));
+        // Make sure the thread is actually waiting inside the queue, not pre-interrupt.
+        Thread.sleep(50);
+        t.interrupt();
+        assertTrue(doneLatch.await(2, TimeUnit.SECONDS));
+        // A real interrupt must throw, not return null — the caller needs to tell these apart.
+        assertTrue(threw.get());
+        assertFalse(returnedNull.get());
+    }
+
+    /**
+     * Guards against a regression where take() leaves the worker interrupted after the queue
+     * termination signal. A JDK ThreadPoolExecutor wrapping this queue would then spin on its
+     * next take() instead of running newly submitted tasks.
+     */
+    @Test(timeOut = 10000)
+    public void takeDoesNotLeaveFlagSetAfterTermination() throws InterruptedException {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(2);
+        AtomicBoolean flagAfter = new AtomicBoolean(true);
+        CountDownLatch readyLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                readyLatch.countDown();
+                queue.take();
+            } catch (InterruptedException e) {
+                // Expected on termination; the flag at this point reflects queue behavior.
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        assertTrue(readyLatch.await(1, TimeUnit.SECONDS));
+        Thread.sleep(50);
+        queue.terminate(null);
+        assertTrue(doneLatch.await(2, TimeUnit.SECONDS));
+        assertFalse(flagAfter.get(), "take() must not leave the worker interrupted after termination; "
+                + "a wrapping executor would spin instead of running queued work");
+    }
 }
