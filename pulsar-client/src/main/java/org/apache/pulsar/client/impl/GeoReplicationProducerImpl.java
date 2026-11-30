@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import edu.umd.cs.findbugs.annotations.CheckForNull;
 import io.netty.channel.Channel;
 import io.netty.util.ReferenceCountUtil;
 import java.util.List;
@@ -104,6 +105,7 @@ public class GeoReplicationProducerImpl extends ProducerImpl{
         return false;
     }
 
+    @CheckForNull
     public synchronized Boolean getSendingMessageSchemaCompatible() {
         OpSendMsg head = pendingMessages.peek();
         if (head == null || head.msg == null) {
