@@ -179,8 +179,8 @@ import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
@@ -1384,6 +1384,142 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertNull(deleteFailure.get(), "Delete failed with " + deleteFailure.get());
         assertFalse(metadataStore.exists("/managed-ledgers/my_test_ledger_delete/test-cursor")
                 .get(5, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 20000)
+    public void asyncOpenCursorFencedDuringInitializeThenDeleteCleansUp() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl blockingFactory = new BlockingCursorOpenFactory(metadataStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) blockingFactory.open("my_test_ledger_fenced_delete",
+                initManagedLedgerConfig(defaultConfig()));
+        BlockingCursorMetaStore blockingStore = ((BlockingCursorOpenLedger) ledger).blockingStore();
+
+        final CountDownLatch openDone = new CountDownLatch(1);
+        final AtomicReference<ManagedCursor> openedCursor = new AtomicReference<>();
+        final AtomicReference<ManagedLedgerException> openFailure = new AtomicReference<>();
+        ledger.asyncOpenCursor("test-cursor", new OpenCursorCallback() {
+            @Override
+            public void openCursorComplete(ManagedCursor cursor, Object ctx) {
+                openedCursor.set(cursor);
+                openDone.countDown();
+            }
+
+            @Override
+            public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                openFailure.set(exception);
+                openDone.countDown();
+            }
+        }, null);
+
+        assertTrue(blockingStore.awaitIntercepted(5, TimeUnit.SECONDS));
+        ledger.setFenced();
+        blockingStore.release();
+        assertTrue(openDone.await(5, TimeUnit.SECONDS));
+        assertNull(openedCursor.get());
+        assertTrue(openFailure.get() instanceof ManagedLedgerFencedException,
+                "Expected a fenced failure but got " + openFailure.get());
+
+        // The cursor is kept for a later delete, not registered: the record is still persisted.
+        assertNull(ledger.getCursors().get("test-cursor"));
+        assertTrue(metadataStore.exists("/managed-ledgers/my_test_ledger_fenced_delete/test-cursor")
+                .get(5, TimeUnit.SECONDS));
+
+        final CountDownLatch deleteDone = new CountDownLatch(1);
+        final AtomicReference<ManagedLedgerException> deleteFailure = new AtomicReference<>();
+        ledger.asyncDelete(new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                deleteDone.countDown();
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                deleteFailure.set(exception);
+                deleteDone.countDown();
+            }
+        }, null);
+        assertTrue(deleteDone.await(5, TimeUnit.SECONDS));
+        assertNull(deleteFailure.get(), "Delete failed with " + deleteFailure.get());
+        assertFalse(metadataStore.exists("/managed-ledgers/my_test_ledger_fenced_delete/test-cursor")
+                .get(5, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 30000)
+    public void asyncOpenCursorDeletedDuringInitializeCleansUpOffloads() throws Exception {
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl blockingFactory = new BlockingCursorOpenFactory(metadataStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) blockingFactory.open("my_test_ledger_delete_offload",
+                initManagedLedgerConfig(config));
+        BlockingCursorMetaStore blockingStore = ((BlockingCursorOpenLedger) ledger).blockingStore();
+
+        // The open records the last position now; entries added afterwards move the ledger on,
+        // so a cursor that keeps its opening position lags behind the offloaded ledgers.
+        for (int i = 0; i < 3; i++) {
+            ledger.addEntry(("entry-" + i).getBytes(Encoding));
+        }
+
+        final CountDownLatch openDone = new CountDownLatch(1);
+        final AtomicReference<ManagedCursor> openedCursor = new AtomicReference<>();
+        final AtomicReference<ManagedLedgerException> openFailure = new AtomicReference<>();
+        ledger.asyncOpenCursor("test-cursor", new OpenCursorCallback() {
+            @Override
+            public void openCursorComplete(ManagedCursor cursor, Object ctx) {
+                openedCursor.set(cursor);
+                openDone.countDown();
+            }
+
+            @Override
+            public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                openFailure.set(exception);
+                openDone.countDown();
+            }
+        }, null);
+        assertTrue(blockingStore.awaitIntercepted(5, TimeUnit.SECONDS));
+
+        for (int i = 3; i < 25; i++) {
+            ledger.addEntry(("entry-" + i).getBytes(Encoding));
+        }
+        ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+        Set<Long> offloaded = new HashSet<>(offloader.offloadedLedgers());
+        assertEquals(offloaded.size(), 2, "Expected two offloaded ledgers, got " + offloaded);
+
+        // Delete while the cursor create is still held: the delete must wait for the pending open,
+        // then clean up the late cursor together with the offloaded data.
+        final CountDownLatch deleteDone = new CountDownLatch(1);
+        final AtomicReference<ManagedLedgerException> deleteFailure = new AtomicReference<>();
+        ledger.asyncDelete(new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                deleteDone.countDown();
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                deleteFailure.set(exception);
+                deleteDone.countDown();
+            }
+        }, null);
+        assertEquals(ledger.getState(), ManagedLedgerImpl.State.FencedForDeletion);
+
+        blockingStore.release();
+        assertTrue(openDone.await(5, TimeUnit.SECONDS));
+        assertNull(openedCursor.get());
+        assertTrue(openFailure.get() instanceof ManagedLedgerFencedException,
+                "Expected a fenced failure but got " + openFailure.get());
+        assertTrue(deleteDone.await(10, TimeUnit.SECONDS));
+        assertNull(deleteFailure.get(), "Delete failed with " + deleteFailure.get());
+        assertFalse(metadataStore.exists("/managed-ledgers/my_test_ledger_delete_offload/test-cursor")
+                .get(5, TimeUnit.SECONDS));
+        assertEquals(offloader.deletedOffloads(), offloaded,
+                "Delete left offloaded data behind: " + offloader.deletedOffloads());
     }
 
     /**
