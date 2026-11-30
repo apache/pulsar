@@ -33,11 +33,18 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
+import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.Subscription;
@@ -48,6 +55,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.policies.data.PolicyHierarchyValue;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -81,6 +89,7 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
         doReturn("sub").when(cursor).getName();
         doReturn(true).when(cursor).hasMoreEntries();
         doReturn(PositionFactory.create(1, 0)).when(cursor).getReadPosition();
+        doReturn(100).when(cursor).applyMaxSizeCap(anyInt(), anyLong());
         doReturn(Collections.emptySet()).when(cursor).asyncReplayEntries(anySet(), any(), any());
         doReturn(Collections.emptySet()).when(cursor).asyncReplayEntries(anySet(), any(), any(), anyBoolean());
 
@@ -297,29 +306,52 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
     }
 
     @Test
-    public void testKeepsDueDelayedMessagesQueuedAcrossTheYield() {
-        // getMessagesToReplayNow() moves a due delayed message into the replay set before selecting,
-        // and the yield only clears this round's selection: the position stays queued for the replay
-        // that follows the yielded normal read.
+    public void testYieldedNormalReadSkipsPositionsOwnedByReplay() {
+        // A delayed entry drained from the tracker into the replay queue is no longer in the
+        // tracker, so the normal read's skip predicate alone would deliver it while it stays
+        // queued for the replay that follows — a duplicate, since Shared dispatch does not remove
+        // normal-read positions from the replay queue. The yielded read must skip every position
+        // the round gave up.
         doReturn(true).when(topic).isDelayedDeliveryEnabled();
+        doReturn(PositionFactory.create(1, 0)).when(cursor).getReadPosition();
+        doReturn(100).when(cursor).applyMaxSizeCap(anyInt(), anyLong());
+        DelayedDeliveryTracker tracker = mock(DelayedDeliveryTracker.class);
+        doReturn(false).when(tracker).hasMessageAvailable();
+        doReturn(true).when(tracker).addMessage(anyLong(), anyLong(), anyLong());
+        DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+        doReturn(CompletableFuture.completedFuture(tracker)).when(trackerFactory).newTrackerAsync(any());
+        BrokerService brokerService = spy(getPulsar().getBrokerService());
+        doReturn(trackerFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+        doReturn(brokerService).when(topic).getBrokerService();
+
         PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
                 topic, cursor, subscription));
-        assertThat(dispatcher.trackDelayedDelivery(2, 1,
-                new MessageMetadata().setDeliverAtTime(System.currentTimeMillis()))).isTrue();
+        // The delayed entry sits in the tracker; a plain replay starts the clock at 0.
+        assertThat(dispatcher.trackDelayedDelivery(1, 0,
+                new MessageMetadata().setDeliverAtTime(System.currentTimeMillis() + 300))).isTrue();
+        Awaitility.await("the delayed delivery tracker is installed").atMost(Duration.ofSeconds(10))
+                .untilAsserted(() ->
+                        assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
+        dispatcher.addMessageToReplay(2, 1);
+        runPassAt(dispatcher, 0);
+        assertThat(dispatcher.havePendingReplayRead).isTrue();
 
-        // Drive passes until the tracker hands the due message to the replay set; that pass starts
-        // the clock at 0.
-        Awaitility.await("the due delayed message reaches the replay set").atMost(Duration.ofSeconds(10))
-                .untilAsserted(() -> {
-                    runPassAt(dispatcher, 0);
-                    assertThat(dispatcher.redeliveryMessages.size()).isEqualTo(1);
-                    assertThat(dispatcher.havePendingReplayRead).isTrue();
-                });
-
+        // The entry becomes due: the next pass drains it through getScheduledMessages, selects it
+        // with the plain replay, and — the bound having elapsed — yields.
+        doReturn(true).when(tracker).hasMessageAvailable();
+        doReturn(new java.util.TreeSet<>(Set.of(PositionFactory.create(1, 0))))
+                .when(tracker).getScheduledMessages(anyInt());
+        ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
         runPassAt(dispatcher, 150 * MS);
 
         assertThat(dispatcher.havePendingRead).as("the bound yields to the normal read").isTrue();
-        assertThat(dispatcher.redeliveryMessages.size()).as("the due delayed message stays queued").isEqualTo(1);
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                skipCondition.capture());
+        assertThat(skipCondition.getValue().test(PositionFactory.create(1, 0)))
+                .as("the drained delayed entry stays owned by replay").isTrue();
+        assertThat(skipCondition.getValue().test(PositionFactory.create(2, 1)))
+                .as("the selected replay stays owned by replay").isTrue();
+        assertThat(dispatcher.redeliveryMessages.size()).as("both positions stay queued for replay").isEqualTo(2);
     }
 
     private PersistentDispatcherMultipleConsumers newDispatcher(PersistentDispatcherMultipleConsumers dispatcher) {

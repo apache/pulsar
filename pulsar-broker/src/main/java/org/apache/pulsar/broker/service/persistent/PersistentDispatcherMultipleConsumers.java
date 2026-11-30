@@ -500,6 +500,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                         .log("Schedule read of messages");
                 havePendingRead = true;
                 normalReadStarved = false;
+                Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
+                if (!yieldedReplays.isEmpty()) {
+                    // The replays this round gave up keep ownership of their positions for this
+                    // read: a due delayed entry drained from the tracker into the replay queue is
+                    // no longer in the tracker, so without this set the normal read would deliver
+                    // it while it stays queued for the replay that follows.
+                    Predicate<Position> replayOwned = yieldedReplays::contains;
+                    skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
+                }
                 boolean readStarted = false;
                 try {
                     updateMinReplayedPosition();
@@ -508,7 +517,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
                     messagesToRead = Math.min(messagesToRead, getMaxEntriesReadLimit());
                     cursor.asyncReadEntriesWithSkipOrWait(messagesToRead, bytesToRead, this, ReadType.Normal,
-                            topic.getMaxReadPosition(), createReadEntriesSkipConditionForNormalRead());
+                            topic.getMaxReadPosition(), skipCondition);
                 } catch (Throwable failure) {
                     // Nothing else would ever clear the flag after this failure (issue #26454).
                     handleReadSchedulingFailure(failure, ReadType.Normal, readStarted);
