@@ -301,6 +301,7 @@ public class FunctionActionerTest {
      * A sink and its transform function, both given as package URLs, must be downloaded to different files,
      * otherwise the transform function package replaces the sink package before the runtime is created.
      * The downloads must also stay out of the instance directory that an older worker downloads packages into.
+     * Stopping an instance must delete the downloads of that instance only.
      */
     @Test(dataProvider = "originalFileNames")
     public void testStartSinkWithTransformFunctionPackageUrl(String sinkOriginalFileName,
@@ -400,6 +401,19 @@ public class FunctionActionerTest {
                 legacyPackageFiles.add(legacyPackageFile);
             }
 
+            // Another instance of the same sink has its own downloads.
+            Instance otherInstance = new Instance();
+            otherInstance.setFunctionMetaData().copyFrom(function);
+            otherInstance.setInstanceId(1);
+            FunctionRuntimeInfo otherFunctionRuntimeInfo = mock(FunctionRuntimeInfo.class);
+            doReturn(otherInstance).when(otherFunctionRuntimeInfo).getFunctionInstance();
+            actioner.startFunction(otherFunctionRuntimeInfo);
+            verify(otherFunctionRuntimeInfo, never()).setStartupException(any());
+            assertThat(packageFilesAtContainerCreation)
+                    .as("package files passed to the runtime factory for both instances")
+                    .hasSize(4);
+            List<PackageFile> otherInstancePackageFiles = packageFilesAtContainerCreation.subList(2, 4);
+
             actioner.stopFunction(functionRuntimeInfo);
 
             assertThat(new File(sinkPackageFile.path()))
@@ -411,6 +425,10 @@ public class FunctionActionerTest {
             assertThat(legacyPackageFiles)
                     .as("package files of an older worker after the function is stopped")
                     .allSatisfy(legacyPackageFile -> assertThat(legacyPackageFile).isRegularFile());
+            assertThat(otherInstancePackageFiles)
+                    .as("package files of the other instance after the function is stopped")
+                    .allSatisfy(packageFile ->
+                            assertThat(new File(packageFile.path())).hasContent(packageFile.content()));
         } finally {
             FileUtils.deleteDirectory(downloadDirectory);
         }
