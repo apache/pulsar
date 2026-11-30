@@ -102,6 +102,25 @@ public class TopicPolicyResolverTest {
     }
 
     @Test
+    public void testBacklogQuotaTypesResolveIndependently() {
+        TopicPolicies local = new TopicPolicies();
+        BacklogQuotaImpl storage = BacklogQuotaImpl.builder().limitSize(100).build();
+        local.getBackLogQuotaMap().put(BacklogQuota.BacklogQuotaType.destination_storage.name(), storage);
+        Policies ns = new Policies();
+        BacklogQuotaImpl age = BacklogQuotaImpl.builder().limitTime(60).build();
+        ns.backlog_quota_map = new java.util.HashMap<>();
+        ns.backlog_quota_map.put(BacklogQuota.BacklogQuotaType.message_age, age);
+
+        var quotas = resolver().resolve(local, new TopicPolicies(), ns).getBackLogQuotaMap();
+        assertEquals(quotas.get(BacklogQuota.BacklogQuotaType.destination_storage.name()).getSource(),
+                PolicySource.TOPIC);
+        assertEquals(quotas.get(BacklogQuota.BacklogQuotaType.destination_storage.name()).getValue(), storage);
+        assertEquals(quotas.get(BacklogQuota.BacklogQuotaType.message_age.name()).getSource(),
+                PolicySource.NAMESPACE);
+        assertEquals(quotas.get(BacklogQuota.BacklogQuotaType.message_age.name()).getValue(), age);
+    }
+
+    @Test
     public void testAutoSubscriptionCreationIgnoresGlobalPolicies() {
         TopicPolicies global = new TopicPolicies();
         global.setAutoSubscriptionCreationOverride(
