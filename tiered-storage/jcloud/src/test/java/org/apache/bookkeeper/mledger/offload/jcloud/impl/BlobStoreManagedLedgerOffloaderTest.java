@@ -529,6 +529,53 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
         }
     }
 
+    // BookKeeper can close a ledger with length 0 in the metadata although the ledger has entries
+    private static ReadHandle withZeroLength(ReadHandle readHandle) {
+        ReadHandle zeroLength = mock(ReadHandle.class, delegatesTo(readHandle));
+        Mockito.doReturn(0L).when(zeroLength).getLength();
+        return zeroLength;
+    }
+
+    private static void assertSameEntries(ReadHandle expected, ReadHandle actual) throws Exception {
+        assertEquals(actual.getLastAddConfirmed(), expected.getLastAddConfirmed());
+        try (LedgerEntries expectedEntries = expected.read(0, expected.getLastAddConfirmed());
+             LedgerEntries actualEntries = actual.read(0, actual.getLastAddConfirmed())) {
+            Iterator<LedgerEntry> expectedIter = expectedEntries.iterator();
+            Iterator<LedgerEntry> actualIter = actualEntries.iterator();
+            while (expectedIter.hasNext() && actualIter.hasNext()) {
+                LedgerEntry expectedEntry = expectedIter.next();
+                LedgerEntry actualEntry = actualIter.next();
+                assertEquals(actualEntry.getEntryId(), expectedEntry.getEntryId());
+                assertEquals(actualEntry.getEntryBuffer(), expectedEntry.getEntryBuffer());
+            }
+            Assert.assertFalse(expectedIter.hasNext());
+            Assert.assertFalse(actualIter.hasNext());
+        }
+    }
+
+    @Test(timeOut = 600000)  // 10 minutes.
+    public void testOffloadAndReadZeroLengthLedger() throws Exception {
+        @Cleanup
+        ReadHandle toWrite = buildReadHandle(DEFAULT_BLOCK_SIZE, 3);
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        UUID uuid = UUID.randomUUID();
+        offloader.offload(withZeroLength(toWrite), uuid, new HashMap<>()).get();
+
+        // Three data blocks, as with the real length of the ledger. S3 rejects a multipart upload that has a part
+        // smaller than 5 MiB before its last part, so the first blocks must have the maximum block size
+        try (InputStream indexStream = blobStore.getBlob(BUCKET,
+                DataBlockUtils.indexBlockOffloadKey(toWrite.getId(), uuid)).getPayload().openStream();
+             OffloadIndexBlock index = (OffloadIndexBlock) OffloadIndexBlockBuilder.create().fromStream(indexStream)) {
+            assertEquals(index.getEntryCount(), 3);
+        }
+
+        @Cleanup
+        ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();
+        assertSameEntries(toWrite, toTest);
+    }
+
     @Test
     public void testOffloadFailsWhenLedgerLengthIsTooSmall() throws Exception {
         @Cleanup
