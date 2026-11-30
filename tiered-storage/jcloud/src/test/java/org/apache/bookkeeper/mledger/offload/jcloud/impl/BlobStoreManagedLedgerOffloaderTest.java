@@ -530,6 +530,31 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
     }
 
     @Test
+    public void testOffloadFailsWhenLedgerLengthIsTooSmall() throws Exception {
+        @Cleanup
+        ReadHandle readHandle = buildReadHandle();
+        // The length of the metadata misses the last two entries of 1 KiB
+        ReadHandle tooShort = mock(ReadHandle.class, delegatesTo(readHandle));
+        Mockito.doReturn(readHandle.getLength() - 2 * 1024).when(tooShort).getLength();
+
+        UUID uuid = UUID.randomUUID();
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        try {
+            offloader.offload(tooShort, uuid, new HashMap<>()).get();
+            Assert.fail("Shouldn't have offloaded a ledger without its last entries");
+        } catch (ExecutionException e) {
+            assertEquals(e.getCause().getClass(), IOException.class);
+            assertTrue(e.getCause().getMessage().contains("holds no entry"), e.getCause().getMessage());
+        }
+        Assert.assertFalse(blobStore.blobExists(BUCKET,
+                DataBlockUtils.dataBlockOffloadKey(readHandle.getId(), uuid)));
+        Assert.assertFalse(blobStore.blobExists(BUCKET,
+                DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)));
+    }
+
+    @Test
     @SuppressWarnings("try")
     public void testReadUnknownDataVersion() throws Exception {
         @Cleanup
