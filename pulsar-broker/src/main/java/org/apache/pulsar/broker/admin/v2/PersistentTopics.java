@@ -1428,7 +1428,8 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Namespace or topic doesn't exist"),
             @ApiResponse(responseCode = "405",
-                    description = "Topic level policy is disabled, to enable the topic level policy and retry"),
+                    description = "Topic level policy is disabled, to enable the topic level policy and retry,"
+                            + " or the topic policies service in use is disabled"),
             @ApiResponse(responseCode = "409", description = "Concurrent modification"),
             @ApiResponse(responseCode = "412", description = "Topic name is a partition")})
     public void getTopicPolicies(
@@ -1449,6 +1450,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.ALL, PolicyOperation.READ)
+                .thenCompose(__ -> validateTopicPoliciesServiceEnabled())
                 .thenCompose(__ -> applied ? validateAppliedTopicPoliciesSupported()
                         : CompletableFuture.<Void>completedFuture(null))
                 .thenCompose(__ -> preValidation(authoritative))

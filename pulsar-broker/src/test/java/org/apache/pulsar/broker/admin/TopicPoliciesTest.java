@@ -5002,6 +5002,30 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testGetAllPoliciesIsRejectedWhenTheServiceIsDisabled() throws Exception {
+        // a working service with no policies for the topic returns an empty result
+        final String topic = TopicName.get(TopicDomain.persistent.value(), NamespaceName.get(myNamespace),
+                "test-disabled-get-all-" + UUID.randomUUID()).toString();
+        admin.topics().createNonPartitionedTopic(topic);
+        assertNull(admin.topicPolicies().getTopicPolicies(topic).get("retentionPolicies"));
+
+        TopicPoliciesService original = pulsar.getTopicPoliciesService();
+        pulsar.setTopicPoliciesService(TopicPoliciesService.DISABLED);
+        try {
+            for (boolean applied : new boolean[]{false, true}) {
+                try {
+                    admin.topicPolicies().getTopicPolicies(topic, applied);
+                    fail("expected 405 for applied=" + applied);
+                } catch (PulsarAdminException e) {
+                    assertEquals(e.getStatusCode(), 405);
+                }
+            }
+        } finally {
+            pulsar.setTopicPoliciesService(original);
+        }
+    }
+
+    @Test
     public void testGetAllPoliciesOfNonPersistentTopic() throws Exception {
         // the handler is inherited by the non-persistent path, and non-persistent topics apply topic policies
         final String topic = TopicName.get(TopicDomain.non_persistent.value(), NamespaceName.get(myNamespace),

@@ -3977,6 +3977,18 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     /**
+     * Rejects the read of all topic policies when the active topic policies service is disabled. Such a service returns
+     * no policies for every topic, which a caller could not tell from a topic that has none.
+     */
+    protected CompletableFuture<Void> validateTopicPoliciesServiceEnabled() {
+        if (pulsar().getTopicPoliciesService() == TopicPoliciesService.DISABLED) {
+            return FutureUtil.failedFuture(new RestException(Status.METHOD_NOT_ALLOWED,
+                    "The topic policies service is disabled"));
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
      * Rejects the applied view for a system topic, which the broker loads with its own special cases, including the
      * topics in the system service namespaces.
      */
