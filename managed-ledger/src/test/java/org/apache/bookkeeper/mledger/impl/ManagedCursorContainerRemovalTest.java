@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -99,17 +100,19 @@ public class ManagedCursorContainerRemovalTest extends MockedBookKeeperTestCase 
 
         ManagedCursor slowest = cursors.get("f");
         assertEquals(slowest.getMarkDeletedPosition(), p8);
-        assertEquals(ledger.getCursors().getSlowestCursorPosition(), p8,
-                "The slowest cursor position must be the minimum across all cursors");
         assertTrue(bkc.getLedgers().contains(p8.getLedgerId()));
 
         config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
         CompletableFuture<Void> trim = new CompletableFuture<>();
         ledger.trimConsumedLedgersInBackground(trim);
         trim.get(10, TimeUnit.SECONDS);
+        assertFalse(ledger.getLedgersInfo().containsKey(p6.getLedgerId()),
+                "Trimming must remove the fully acknowledged ledger");
         assertTrue(ledger.getLedgersInfo().containsKey(p8.getLedgerId()),
                 "Trimming must retain the ledger with two entries still unacknowledged by durable cursor f");
         assertTrue(bkc.getLedgers().contains(p8.getLedgerId()),
                 "Trimming must not delete the BookKeeper ledger with unacknowledged entries");
+        assertEquals(ledger.getCursors().getSlowestCursorPosition(), p8,
+                "The slowest cursor position must be the minimum across all cursors");
     }
 }
