@@ -31,12 +31,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -44,6 +48,9 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.MockBucketSnapshotStorage;
+import org.apache.pulsar.broker.delayed.MockManagedCursor;
+import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
@@ -352,6 +359,78 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
         assertThat(skipCondition.getValue().test(PositionFactory.create(2, 1)))
                 .as("the selected replay stays owned by replay").isTrue();
         assertThat(dispatcher.redeliveryMessages.size()).as("both positions stay queued for replay").isEqualTo(2);
+    }
+
+    @Test
+    public void testYieldedNormalReadSkipsADrainedBucketDelayedEntry() throws Exception {
+        // A real bucket tracker: a future-dated delayed entry sits in the bucket index while a
+        // plain replay starts the clock. When the entry becomes due on a later pass, the drain
+        // removes its index bit and queues it for replay, and the bound having elapsed, the round
+        // yields. The normal read must still skip the drained entry: the bucket no longer holds
+        // it, and Shared dispatch does not remove normal-read positions from the replay queue.
+        doReturn(true).when(topic).isDelayedDeliveryEnabled();
+        doReturn(100L).when(topic).getDelayedDeliveryTickTimeMillis();
+        doReturn(PositionFactory.create(1, 5)).when(topic).getMaxReadPosition();
+        AtomicLong trackerClockMillis = new AtomicLong(System.currentTimeMillis());
+        Clock trackerClock = mock(Clock.class);
+        doAnswer(invocation -> trackerClockMillis.get()).when(trackerClock).millis();
+        MockBucketSnapshotStorage bucketSnapshotStorage = new MockBucketSnapshotStorage();
+        bucketSnapshotStorage.start();
+        HashedWheelTimer timer = new HashedWheelTimer(
+                new DefaultThreadFactory("bucket-yield-delayed-delivery"));
+        AbstractPersistentDispatcherMultipleConsumers trackerDispatcher =
+                mock(AbstractPersistentDispatcherMultipleConsumers.class);
+        doReturn(new MockManagedCursor("bucket-yield-cursor")).when(trackerDispatcher).getCursor();
+        doReturn("persistent://public/default/bucket-yield").when(trackerDispatcher).getName();
+        BucketDelayedDeliveryTracker bucketTracker = new BucketDelayedDeliveryTracker(trackerDispatcher,
+                timer, 100, trackerClock, false, bucketSnapshotStorage, 5,
+                TimeUnit.MILLISECONDS.toMillis(10), -1, 50);
+        try {
+            DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+            doReturn(CompletableFuture.completedFuture(bucketTracker)).when(trackerFactory).newTrackerAsync(any());
+            BrokerService brokerService = spy(getPulsar().getBrokerService());
+            doReturn(trackerFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+            doReturn(brokerService).when(topic).getBrokerService();
+
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    newDispatcher(new PersistentDispatcherMultipleConsumers(topic, cursor, subscription));
+            // The future-dated delayed entry is accepted into the bucket index.
+            assertThat(dispatcher.trackDelayedDelivery(1, 0,
+                    new MessageMetadata().setDeliverAtTime(trackerClockMillis.get() + 300))).isTrue();
+            Awaitility.await("the delayed entry is tracked").atMost(Duration.ofSeconds(10))
+                    .untilAsserted(() -> assertThat(bucketTracker.getNumberOfDelayedMessages()).isEqualTo(1));
+            assertThat(bucketTracker.containsMessage(1, 0)).isTrue();
+            dispatcher.addMessageToReplay(2, 1);
+            runPassAt(dispatcher, 0);
+            assertThat(dispatcher.havePendingReplayRead).isTrue();
+
+            // The entry becomes due: the drain through getScheduledMessages removes its index bit
+            // and queues it for replay, and the bound having elapsed, the round yields.
+            trackerClockMillis.set(trackerClockMillis.get() + 500);
+            ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
+            runPassAt(dispatcher, 150 * MS);
+
+            System.out.println("DEBUG avail=" + bucketTracker.hasMessageAvailable()
+                    + " num=" + bucketTracker.getNumberOfDelayedMessages()
+                    + " replay=" + dispatcher.redeliveryMessages.size()
+                    + " pendingRead=" + dispatcher.havePendingRead
+                    + " pendingReplay=" + dispatcher.havePendingReplayRead
+                    + " replaySet=" + dispatcher.getNumberOfMessagesInReplay());
+            assertThat(bucketTracker.containsMessage(1, 0))
+                    .as("the drain removed the index bit: the bucket no longer owns the entry").isFalse();
+            assertThat(dispatcher.havePendingRead).as("the bound yields to the normal read").isTrue();
+            verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                    skipCondition.capture());
+            assertThat(skipCondition.getValue().test(PositionFactory.create(1, 0)))
+                    .as("the drained entry stays owned by replay").isTrue();
+            assertThat(skipCondition.getValue().test(PositionFactory.create(2, 1)))
+                    .as("the selected replay stays owned by replay").isTrue();
+            assertThat(dispatcher.redeliveryMessages.size()).isEqualTo(2);
+        } finally {
+            bucketTracker.close();
+            timer.stop();
+            bucketSnapshotStorage.close();
+        }
     }
 
     private PersistentDispatcherMultipleConsumers newDispatcher(PersistentDispatcherMultipleConsumers dispatcher) {
