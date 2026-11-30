@@ -1490,6 +1490,16 @@ public class MultiTopicsConsumerImplTest {
             CompletableFuture<Void> closeFuture = impl.closeAsync();
             assertFalse(closeFuture.isDone());
 
+            // Drain the child's local close task before stopping the test executor:
+            // the in-flight parent close made the already-Closing child queue
+            // failPendingReceive() as a plain task on the pinned executor, and
+            // shutdownNow() would discard it instead of replaying it, leaving the
+            // parent close waiting on a task that never runs. The barrier runs after
+            // that task, so only the held unsubscribe settlement can still hold the
+            // parent close pending.
+            pinnedProvider.getExecutor().submit(() -> {}).get(15, TimeUnit.SECONDS);
+            assertFalse(closeFuture.isDone());
+
             executorProvider.shutdownNow();
             pinnedProvider.shutdownNow();
 
