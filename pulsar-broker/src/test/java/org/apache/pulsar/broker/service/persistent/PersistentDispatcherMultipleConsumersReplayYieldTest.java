@@ -410,12 +410,6 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
             ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
             runPassAt(dispatcher, 150 * MS);
 
-            System.out.println("DEBUG avail=" + bucketTracker.hasMessageAvailable()
-                    + " num=" + bucketTracker.getNumberOfDelayedMessages()
-                    + " replay=" + dispatcher.redeliveryMessages.size()
-                    + " pendingRead=" + dispatcher.havePendingRead
-                    + " pendingReplay=" + dispatcher.havePendingReplayRead
-                    + " replaySet=" + dispatcher.getNumberOfMessagesInReplay());
             assertThat(bucketTracker.containsMessage(1, 0))
                     .as("the drain removed the index bit: the bucket no longer owns the entry").isFalse();
             assertThat(dispatcher.havePendingRead).as("the bound yields to the normal read").isTrue();
@@ -431,6 +425,58 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
             timer.stop();
             bucketSnapshotStorage.close();
         }
+    }
+
+    @Test
+    public void testYieldedNormalReadSkipsDrainedEntriesOutsideTheCappedSelection() {
+        // An already-queued replay can displace a drained entry out of the capped selection: the
+        // displaced entry has left the delayed tracker, so only a full snapshot of the replay
+        // queue keeps the yielded read from dispatching it while it stays queued for replay.
+        doReturn(true).when(topic).isDelayedDeliveryEnabled();
+        doReturn(PositionFactory.create(1, 5)).when(topic).getMaxReadPosition();
+        doReturn(2).when(cursor).applyMaxSizeCap(anyInt(), anyLong());
+        DelayedDeliveryTracker tracker = mock(DelayedDeliveryTracker.class);
+        doReturn(false).when(tracker).hasMessageAvailable();
+        doReturn(true).when(tracker).addMessage(anyLong(), anyLong(), anyLong());
+        DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+        doReturn(CompletableFuture.completedFuture(tracker)).when(trackerFactory).newTrackerAsync(any());
+        BrokerService brokerService = spy(getPulsar().getBrokerService());
+        doReturn(trackerFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+        doReturn(brokerService).when(topic).getBrokerService();
+
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        assertThat(dispatcher.trackDelayedDelivery(1, 0,
+                new MessageMetadata().setDeliverAtTime(System.currentTimeMillis() + 300))).isTrue();
+        assertThat(dispatcher.trackDelayedDelivery(1, 2,
+                new MessageMetadata().setDeliverAtTime(System.currentTimeMillis() + 300))).isTrue();
+        Awaitility.await("the delayed delivery tracker is installed").atMost(Duration.ofSeconds(10))
+                .untilAsserted(() ->
+                        assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
+        // Already queued, and sorting between the two delayed entries.
+        dispatcher.addMessageToReplay(1, 1);
+        runPassAt(dispatcher, 0);
+        assertThat(dispatcher.havePendingReplayRead).isTrue();
+
+        // Both delayed entries become due: the drain moves them out of the tracker, the capped
+        // selection keeps only {1:0, 1:1}, and the bound having elapsed, the round yields.
+        doReturn(true).when(tracker).hasMessageAvailable();
+        doReturn(new java.util.TreeSet<>(Set.of(
+                PositionFactory.create(1, 0), PositionFactory.create(1, 2))))
+                .when(tracker).getScheduledMessages(anyInt());
+        ArgumentCaptor<Predicate<Position>> skipCondition = ArgumentCaptor.forClass(Predicate.class);
+        runPassAt(dispatcher, 150 * MS);
+
+        assertThat(dispatcher.havePendingRead).as("the bound yields to the normal read").isTrue();
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(),
+                skipCondition.capture());
+        assertThat(skipCondition.getValue().test(PositionFactory.create(1, 0)))
+                .as("the selected replay stays protected").isTrue();
+        assertThat(skipCondition.getValue().test(PositionFactory.create(1, 1)))
+                .as("the already-queued replay stays protected").isTrue();
+        assertThat(skipCondition.getValue().test(PositionFactory.create(1, 2)))
+                .as("the drained entry displaced out of the capped selection stays protected").isTrue();
+        assertThat(dispatcher.redeliveryMessages.size()).isEqualTo(3);
     }
 
     private PersistentDispatcherMultipleConsumers newDispatcher(PersistentDispatcherMultipleConsumers dispatcher) {

@@ -465,7 +465,12 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 log.debug()
                         .attr("messagesToReplay", messagesToReplayNow.size())
                         .log("Yield to the normal read postponed by replays");
-                yieldedReplays = messagesToReplayNow;
+                // Every position the replay queue owns stays replay-owned for this read, not only
+                // the ones the capped selection picked: an entry the drain transferred out of the
+                // bucket but that the size cap left queued behind an already-queued replay has
+                // left the tracker too, so the normal read's own skip predicate no longer holds
+                // it and it would be dispatched while queued for the replay that follows.
+                yieldedReplays = redeliveryMessages.getMessagesToReplayNow(Integer.MAX_VALUE, position -> true);
                 messagesToReplayNow = Collections.emptySet();
             } else if (messagesToReplayNow.isEmpty()) {
                 // A round without replays ends the postponement by replays, whether or not the
@@ -500,17 +505,21 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                         .log("Schedule read of messages");
                 havePendingRead = true;
                 normalReadStarved = false;
-                Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
-                if (!yieldedReplays.isEmpty()) {
-                    // The replays this round gave up keep ownership of their positions for this
-                    // read: a due delayed entry drained from the tracker into the replay queue is
-                    // no longer in the tracker, so without this set the normal read would deliver
-                    // it while it stays queued for the replay that follows.
-                    Predicate<Position> replayOwned = yieldedReplays::contains;
-                    skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
-                }
                 boolean readStarted = false;
                 try {
+                    // Building and composing the skip predicate runs inside the guarded block:
+                    // it can throw (a subclass's predicate construction, for example), and a
+                    // failure after havePendingRead was set would otherwise leave the flag set
+                    // forever with no read submitted and no callback to clear it.
+                    Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
+                    if (!yieldedReplays.isEmpty()) {
+                        // The replays this round gave up keep ownership of their positions for this
+                        // read: a due delayed entry drained from the tracker into the replay queue is
+                        // no longer in the tracker, so without this set the normal read would deliver
+                        // it while it stays queued for the replay that follows.
+                        Predicate<Position> replayOwned = yieldedReplays::contains;
+                        skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
+                    }
                     updateMinReplayedPosition();
                     onReadStarted(ReadType.Normal);
                     readStarted = true;
