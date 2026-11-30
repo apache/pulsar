@@ -106,6 +106,42 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
     }
 
     @Test
+    public void testCoordinatorRecoveredAfterTargetedBundleTransfer() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final PulsarService destination = pulsarServiceList.stream()
+                .filter(broker -> broker != source)
+                .findFirst().orElseThrow();
+
+        // The assign topic is created after the brokers start, so their startup scans do not see it. Give any
+        // recovery attempt that is already in flight time to settle before moving the bundle.
+        Awaitility.await().pollDelay(5, TimeUnit.SECONDS).until(() -> true);
+
+        pulsarClient.close();
+        pulsarClient = null;
+
+        final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+        final String bundle = admin.lookups().getBundleRange(assignTopic.toString());
+        admin.namespaces().unloadNamespaceBundle(assignTopic.getNamespace(), bundle, destination.getBrokerId());
+
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(admin.lookups().lookupTopic(assignTopic.toString()))
+                    .isEqualTo(destination.getBrokerServiceUrl());
+            assertThat(destination.getNamespaceService().isServiceUnitOwned(assignTopic)).isTrue();
+            assertThat(source.getTransactionMetadataStoreService().getStores()).doesNotContainKey(tcId);
+        });
+
+        // No transaction client reconnects: the new owner has to recover the coordinator by itself.
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId));
+    }
+
+    @Test
     public void testScalableHandshakeRequiresElectedLeader() throws Exception {
         PulsarService leader = awaitTcZeroLeader();
         PulsarService bundleOwner = pulsarServiceList.stream().filter(broker -> broker != leader).findFirst()
