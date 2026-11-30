@@ -58,6 +58,7 @@ import java.net.Socket;
 import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -809,11 +810,12 @@ public class PulsarClientImplTest {
 
         // Lookup always fails with a retriable error so the retry path is exercised.
         LookupService lookup = mock(LookupService.class);
+        PulsarClientException.LookupException lookupCause =
+                new PulsarClientException.LookupException("retriable lookup failure");
         when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
-                .thenReturn(FutureUtil.failedFuture(
-                        new PulsarClientException.LookupException("retriable lookup failure")));
+                .thenReturn(FutureUtil.failedFuture(lookupCause));
 
-        // Scheduler rejects the retry as it would during client shutdown.
+        // Scheduler rejects the retry as it would after shutdownNow() ran but before this call returned.
         ScheduledExecutorProvider scheduledProvider = mock(ScheduledExecutorProvider.class);
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         when(scheduledProvider.getExecutor()).thenReturn(scheduler);
@@ -839,13 +841,65 @@ public class PulsarClientImplTest {
         CompletableFuture<PartitionedTopicMetadata> metadata =
                 client.getPartitionedTopicMetadata("persistent://public/default/rejected-retry", true, true);
 
+        // Use failsWithin so a regression leaves the test thread bounded instead of blocking on join().
+        assertThat(metadata).failsWithin(Duration.ofSeconds(10))
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class)
+                .withMessageContaining("rejected");
         Throwable ex = metadata.handle((v, t) -> t).join();
-        assertTrue(ex instanceof PulsarClientException.AlreadyClosedException,
-                "Expected AlreadyClosedException but got: " + ex);
-        assertTrue(ex.getMessage().contains("rejected"),
-                "Expected 'rejected' in message but got: " + ex.getMessage());
         assertTrue(ex.getCause() instanceof RejectedExecutionException,
                 "Expected RejectedExecutionException cause but got: " + ex.getCause());
+        assertTrue(Arrays.asList(ex.getSuppressed()).contains(lookupCause),
+                "Expected the original lookup failure in suppressed, but got: "
+                        + Arrays.toString(ex.getSuppressed()));
+    }
+
+    // Regression: a retry that the scheduler already accepted is silently discarded by shutdownNow(),
+    // so the caller used to wait forever. close() now fails pending metadata lookups.
+    @Test(timeOut = 30_000)
+    public void testGetPartitionedTopicMetadataFailsOnCloseAfterAcceptedRetry() throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        conf.setLookupTimeoutMs(60_000);
+        initializeEventLoopGroup(conf);
+
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(FutureUtil.failedFuture(
+                        new PulsarClientException.LookupException("retriable lookup failure")));
+
+        // Scheduler accepts the retry but holds it — this is what shutdownNow() would then discard.
+        ScheduledExecutorProvider scheduledProvider = mock(ScheduledExecutorProvider.class);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(scheduledProvider.getExecutor()).thenReturn(scheduler);
+        when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+                .thenAnswer(inv -> mock(java.util.concurrent.ScheduledFuture.class));
+
+        @Cleanup("shutdownNow")
+        ExecutorProvider executorProvider = new ExecutorProvider(1, "test-executor");
+
+        ConnectionPool pool = mock(ConnectionPool.class);
+
+        PulsarClientImpl client = PulsarClientImpl.builder()
+                .conf(conf)
+                .eventLoopGroup(eventLoopGroup)
+                .connectionPool(pool)
+                .internalExecutorProvider(executorProvider)
+                .externalExecutorProvider(executorProvider)
+                .scheduledExecutorProvider(scheduledProvider)
+                .build();
+        client.setLookup(lookup);
+
+        CompletableFuture<PartitionedTopicMetadata> metadata =
+                client.getPartitionedTopicMetadata("persistent://public/default/accepted-retry", true, true);
+
+        // The retry was accepted (scheduler returned a mock future); the lookup future should still be pending
+        // because no retry runnable ever runs on the mocked scheduler.
+        assertThat(metadata).isNotDone();
+        // Simulate the normal shutdown path.
+        client.close();
+        // Without the close-time fail, the lookup future would never complete and this would fail at timeOut.
+        assertFailsAsClosed(metadata);
     }
 
     private static class CloseCountingServiceUrlProvider implements ServiceUrlProvider {
