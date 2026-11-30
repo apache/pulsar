@@ -1940,7 +1940,7 @@ public class ConsumerImplTest {
     }
 
     @Test(timeOut = 5000)
-    public void testCloseFailsPendingLookupAfterExternalExecutorShutdown() throws Exception {
+    public void testCloseFailsPendingGetLastMessageIdAfterExecutorShutdown() throws Exception {
         ScheduledExecutorProvider provider = mock(ScheduledExecutorProvider.class);
         ScheduledExecutorService scheduledExecutorService = mock(ScheduledExecutorService.class);
         when(provider.getExecutor()).thenReturn(scheduledExecutorService);
