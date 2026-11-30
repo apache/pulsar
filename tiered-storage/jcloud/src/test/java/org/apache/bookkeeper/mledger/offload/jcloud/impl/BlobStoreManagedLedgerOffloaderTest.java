@@ -45,6 +45,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
@@ -570,6 +573,25 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
              OffloadIndexBlock index = (OffloadIndexBlock) OffloadIndexBlockBuilder.create().fromStream(indexStream)) {
             assertEquals(index.getEntryCount(), 3);
         }
+
+        @Cleanup
+        ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();
+        assertSameEntries(toWrite, toTest);
+    }
+
+    @Test
+    public void testOffloadAndReadZeroLengthLedgerWithOneEntry() throws Exception {
+        LedgerHandle lh = bk.createLedger(1, 1, 1, BookKeeper.DigestType.CRC32, "foobar".getBytes());
+        lh.addEntry(new byte[1024]);
+        lh.close();
+        @Cleanup
+        ReadHandle toWrite = bk.newOpenLedgerOp().withLedgerId(lh.getId())
+                .withPassword("foobar".getBytes()).withDigestType(DigestType.CRC32).execute().get();
+        @Cleanup
+        LedgerOffloader offloader = getOffloader();
+
+        UUID uuid = UUID.randomUUID();
+        offloader.offload(withZeroLength(toWrite), uuid, new HashMap<>()).get();
 
         @Cleanup
         ReadHandle toTest = offloader.readOffloaded(toWrite.getId(), uuid, Collections.emptyMap()).get();

@@ -249,7 +249,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             if (readHandle.getLength() <= 0) {
                 log.warn().attr("topic", topicName).attr("ledgerId", readHandle.getId())
                         .attr("entries", readHandle.getLastAddConfirmed() + 1)
-                        .log("Ledger has zero length but contains entries, attempting to offload");
+                        .log("Ledger has zero length but contains entries, reading the entries to get the length");
             }
             OffloadIndexBlockBuilder indexBuilder = OffloadIndexBlockBuilder.create()
                 .withLedgerMetadata(readHandle.getLedgerMetadata())
@@ -288,9 +288,11 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 int partId = 1;
                 long start = System.nanoTime();
                 long entryBytesWritten = 0;
+                long ledgerLength = readHandle.getLength() > 0 ? readHandle.getLength()
+                        : BlockAwareSegmentInputStreamImpl.readLedgerLength(readHandle);
                 while (startEntry <= readHandle.getLastAddConfirmed()) {
-                    int blockSize = BlockAwareSegmentInputStreamImpl
-                        .calculateBlockSize(config.getMaxBlockSizeInBytes(), readHandle, startEntry, entryBytesWritten);
+                    int blockSize = BlockAwareSegmentInputStreamImpl.calculateBlockSize(
+                            config.getMaxBlockSizeInBytes(), readHandle, ledgerLength, startEntry, entryBytesWritten);
 
                     try (BlockAwareSegmentInputStream blockStream = new BlockAwareSegmentInputStreamImpl(
                             readHandle, startEntry, blockSize, this.offloaderStats, managedLedgerName)) {
@@ -309,10 +311,10 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                             // Completing the upload here would offload the ledger without its remaining entries
                             throw new IOException(String.format("The data block of %d bytes that starts at entry %d"
                                     + " of ledger %d holds no entry, and the last entry of the ledger is %d."
-                                    + " The ledger length %d of the metadata is smaller than the entries of the"
-                                    + " ledger, or the entry does not fit into a data block of at most %d bytes",
+                                    + " The ledger length %d is smaller than the entries of the ledger, or the"
+                                    + " entry does not fit into a data block of at most %d bytes",
                                     blockSize, startEntry, readHandle.getId(), readHandle.getLastAddConfirmed(),
-                                    readHandle.getLength(), config.getMaxBlockSizeInBytes()));
+                                    ledgerLength, config.getMaxBlockSizeInBytes()));
                         }
                         startEntry = blockStream.getEndEntryId() + 1;
                         entryBytesWritten += blockStream.getBlockEntryBytesCount();
