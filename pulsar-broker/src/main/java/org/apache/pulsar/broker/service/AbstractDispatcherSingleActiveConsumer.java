@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service;
 import static com.google.common.base.Preconditions.checkArgument;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.collect.Ordering;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -98,7 +99,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         this.partitionIndex = partitionIndex;
         this.subscriptionType = subscriptionType;
         this.useSubscriptionOrder = subscriptionType == SubType.Failover && partitionIndex < 0
-                && serviceConfig.isNonPartitionedTopicFailoverUseSubscriptionOrder();
+                && serviceConfig.isActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics();
         this.cursor = cursor;
     }
 
@@ -122,8 +123,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
     /**
      * Select the active consumer and schedule a read when it changes.
      * For {@link SubType#Failover} on a non-partitioned topic, consistent hashing selects among the
-     * highest-priority consumers by default. When subscription order is enabled, the connected consumer
-     * that joined the subscription first is active, regardless of priority.
+     * highest-priority consumers by default. With subscription order enabled, the broker selects the one
+     * that subscribed first among the connected consumers at that priority.
      * On partitioned topics, each partition selects among the highest-priority consumers using its index
      * or the configured consistent-hashing assignment.
      *
@@ -143,7 +144,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     private Consumer selectActiveConsumer() {
         if (useSubscriptionOrder) {
-            return consumers.getFirst();
+            return Ordering.from(Comparator.comparingInt(Consumer::getPriorityLevel)).min(consumers);
         }
         AtomicBoolean hasPriorityConsumer = new AtomicBoolean(false);
         consumers.sort((c1, c2) -> {

@@ -109,14 +109,16 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
     public void saveConfiguration() {
         ttlDurationDefaultInSeconds = getConfig().getTtlDurationDefaultInSeconds();
         activeConsumerFailoverConsistentHashing = getConfig().isActiveConsumerFailoverConsistentHashing();
-        subscriptionOrderEnabledBeforeTest = getConfig().isNonPartitionedTopicFailoverUseSubscriptionOrder();
+        subscriptionOrderEnabledBeforeTest =
+                getConfig().isActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics();
     }
 
     @AfterMethod(alwaysRun = true)
     public void restoreConfiguration() {
         getConfig().setTtlDurationDefaultInSeconds(ttlDurationDefaultInSeconds);
         getConfig().setActiveConsumerFailoverConsistentHashing(activeConsumerFailoverConsistentHashing);
-        getConfig().setNonPartitionedTopicFailoverUseSubscriptionOrder(subscriptionOrderEnabledBeforeTest);
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(
+                subscriptionOrderEnabledBeforeTest);
     }
 
     // Verify subscribe topics from different namespace should return error.
@@ -1298,7 +1300,7 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
 
     @Test(dataProvider = "nonPartitionedTopicDomains", timeOut = testTimeout)
     public void testNonPartitionedFailoverUsesSubscriptionOrder(TopicDomain topicDomain) throws Exception {
-        getConfig().setNonPartitionedTopicFailoverUseSubscriptionOrder(true);
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(true);
         String topicName = topicDomain + "://" + getNamespace() + "/subscription-order";
         String subscriptionName = "sub";
         admin.topics().createNonPartitionedTopic(topicName);
@@ -1308,19 +1310,19 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
                 .consumerEventListener(consumerEventListener);
 
         @Cleanup Consumer<byte[]> initialActiveConsumer = failoverConsumerBuilder.clone()
-                .consumerName("A").priorityLevel(0).subscribe();
+                .consumerName("A").subscribe();
         verify(consumerEventListener, timeout(10000).atLeastOnce()).becameActive(initialActiveConsumer, -1);
         @Cleanup Consumer<byte[]> firstStandbyConsumer = failoverConsumerBuilder.clone()
-                .consumerName("Z").priorityLevel(1).subscribe();
+                .consumerName("Z").subscribe();
         verify(consumerEventListener, timeout(10000).atLeastOnce()).becameInactive(firstStandbyConsumer, -1);
         @Cleanup Consumer<byte[]> secondStandbyConsumer = failoverConsumerBuilder.clone()
-                .consumerName("B").priorityLevel(1).subscribe();
+                .consumerName("B").subscribe();
         verify(consumerEventListener, timeout(10000).atLeastOnce()).becameInactive(secondStandbyConsumer, -1);
 
         initialActiveConsumer.close();
         verify(consumerEventListener, timeout(10000).atLeastOnce()).becameActive(firstStandbyConsumer, -1);
         @Cleanup Consumer<byte[]> reconnectedConsumer = failoverConsumerBuilder.clone()
-                .consumerName("A").priorityLevel(0).subscribe();
+                .consumerName("A").subscribe();
         verify(consumerEventListener, timeout(10000).atLeastOnce()).becameInactive(reconnectedConsumer, -1);
 
         @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
@@ -1334,8 +1336,39 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
     }
 
     @Test(dataProvider = "nonPartitionedTopicDomains", timeOut = testTimeout)
+    public void testHigherPriorityConsumerReclaimsActiveRole(TopicDomain topicDomain) throws Exception {
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(true);
+        String topicName = topicDomain + "://" + getNamespace() + "/subscription-order-priority";
+        admin.topics().createNonPartitionedTopic(topicName);
+        ConsumerEventListener listener = mock(ConsumerEventListener.class);
+        ConsumerBuilder<byte[]> consumerBuilder = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").subscriptionType(SubscriptionType.Failover).consumerEventListener(listener);
+
+        @Cleanup Consumer<byte[]> preferredConsumer = consumerBuilder.clone()
+                .consumerName("A").priorityLevel(0).subscribe();
+        verify(listener, timeout(10000).atLeastOnce()).becameActive(preferredConsumer, -1);
+        @Cleanup Consumer<byte[]> firstStandbyConsumer = consumerBuilder.clone()
+                .consumerName("Z").priorityLevel(1).subscribe();
+        verify(listener, timeout(10000).atLeastOnce()).becameInactive(firstStandbyConsumer, -1);
+        @Cleanup Consumer<byte[]> secondStandbyConsumer = consumerBuilder.clone()
+                .consumerName("B").priorityLevel(1).subscribe();
+        verify(listener, timeout(10000).atLeastOnce()).becameInactive(secondStandbyConsumer, -1);
+
+        preferredConsumer.close();
+        verify(listener, timeout(10000).atLeastOnce()).becameActive(firstStandbyConsumer, -1);
+        @Cleanup Consumer<byte[]> returningConsumer = consumerBuilder.clone()
+                .consumerName("A").priorityLevel(0).subscribe();
+        verify(listener, timeout(10000).atLeastOnce()).becameActive(returningConsumer, -1);
+        verify(listener, timeout(10000).atLeast(2)).becameInactive(firstStandbyConsumer, -1);
+
+        returningConsumer.close();
+        verify(listener, timeout(10000).atLeast(2)).becameActive(firstStandbyConsumer, -1);
+        verify(listener, never()).becameActive(secondStandbyConsumer, -1);
+    }
+
+    @Test(dataProvider = "nonPartitionedTopicDomains", timeOut = testTimeout)
     public void testStandbyTakesOverWhenOriginalConnectionCloses(TopicDomain topicDomain) throws Exception {
-        getConfig().setNonPartitionedTopicFailoverUseSubscriptionOrder(true);
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(true);
         String topicName = topicDomain + "://" + getNamespace() + "/overlapping-connections";
         admin.topics().createNonPartitionedTopic(topicName);
         ConsumerEventListener listener = mock(ConsumerEventListener.class);
@@ -1378,7 +1411,7 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
 
     @Test(timeOut = testTimeout)
     public void testSeekReplaysToStandbyWithSubscriptionOrder() throws Exception {
-        getConfig().setNonPartitionedTopicFailoverUseSubscriptionOrder(true);
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(true);
         admin.namespaces().setRetention(getNamespace(), new RetentionPolicies(10, 10));
         String topicName = newTopicName();
         admin.topics().createNonPartitionedTopic(topicName);
@@ -1386,9 +1419,9 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
                 .subscriptionName("sub").subscriptionType(SubscriptionType.Failover)
                 .isAckReceiptEnabled(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS);
         @Cleanup Consumer<byte[]> activeConsumer = failoverConsumerBuilder.clone()
-                .consumerName("A").priorityLevel(0).subscribe();
+                .consumerName("A").subscribe();
         @Cleanup Consumer<byte[]> standbyConsumer = failoverConsumerBuilder.clone()
-                .consumerName("Z").priorityLevel(1).subscribe();
+                .consumerName("Z").subscribe();
         @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
 
         MessageId messageId = producer.send(new byte[1]);
@@ -1438,7 +1471,7 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
     public void testPartitionedTopicDistribution() throws Exception {
         getConfig().setActiveConsumerFailoverConsistentHashing(true);
         // Subscription order applies only to non-partitioned topics. Partition 0 of each topic still uses hashing.
-        getConfig().setNonPartitionedTopicFailoverUseSubscriptionOrder(true);
+        getConfig().setActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics(true);
         final String topic = getNamespace() + "/partitioned-topics-distribution";
         final int topicCount = 100;
         final int consumers = 10;
