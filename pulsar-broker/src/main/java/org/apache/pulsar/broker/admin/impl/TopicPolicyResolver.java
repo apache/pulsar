@@ -29,6 +29,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.SerializationUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.AppliedTopicPolicies;
@@ -82,8 +83,19 @@ public class TopicPolicyResolver {
      * @param global the global topic policies, never {@code null}
      * @param ns the namespace policies
      */
-    @SuppressWarnings("deprecation")
     public AppliedTopicPolicies resolve(TopicPolicies local, TopicPolicies global, Policies ns) {
+        return resolve(local, global, ns, true);
+    }
+
+    /**
+     * Resolves the policies in effect for a topic of the given domain.
+     *
+     * @param persistent {@code false} for a non-persistent topic, which never deduplicates messages
+     * @see #resolve(TopicPolicies, TopicPolicies, Policies)
+     */
+    @SuppressWarnings("deprecation")
+    public AppliedTopicPolicies resolve(TopicPolicies local, TopicPolicies global, Policies ns,
+                                        boolean persistent) {
         String cluster = config.getClusterName();
         AppliedTopicPolicies applied = new AppliedTopicPolicies();
         Levels l = new Levels(local, global);
@@ -96,8 +108,11 @@ public class TopicPolicyResolver {
                         config.getManagedLedgerDefaultWriteQuorum(), config.getManagedLedgerDefaultAckQuorum(),
                         config.getManagedLedgerDefaultMarkDeleteRateLimit()))));
         applied.setOffloadPolicies(resolveOffload(l, ns));
-        applied.setDeduplicationEnabled(l.get(TopicPolicies::getDeduplicationEnabled, ns.deduplicationEnabled,
-                config::isBrokerDeduplicationEnabled));
+        // A non-persistent topic does not deduplicate, whatever the levels say.
+        applied.setDeduplicationEnabled(persistent
+                ? l.get(TopicPolicies::getDeduplicationEnabled, ns.deduplicationEnabled,
+                        config::isBrokerDeduplicationEnabled)
+                : new AppliedValue<>(false, PolicySource.BROKER));
         applied.setDeduplicationSnapshotIntervalSeconds(l.get(TopicPolicies::getDeduplicationSnapshotIntervalSeconds,
                 ns.deduplicationSnapshotIntervalSeconds, config::getBrokerDeduplicationSnapshotIntervalSeconds));
         applied.setMessageTTLInSeconds(l.get(TopicPolicies::getMessageTTLInSeconds, TopicPolicyResolver::normalize,
@@ -179,8 +194,9 @@ public class TopicPolicyResolver {
                 TopicPolicies::getAutoSubscriptionCreationOverride, toImpl(ns.autoSubscriptionCreationOverride),
                 () -> AutoSubscriptionCreationOverrideImpl.builder()
                         .allowAutoSubscriptionCreation(config.isAllowAutoSubscriptionCreation()).build()));
-        applied.setSubscriptionTypesEnabled(l.get(t -> emptyToNull(t.getSubscriptionTypesEnabled()),
-                subTypes(ns.subscription_types_enabled), () -> subTypes(config.getSubscriptionTypesEnabled())));
+        applied.setSubscriptionTypesEnabled(withBrokerKeySharedGate(l.get(
+                t -> emptyToNull(t.getSubscriptionTypesEnabled()), subTypes(ns.subscription_types_enabled),
+                () -> subTypes(config.getSubscriptionTypesEnabled()))));
         applied.setReplicationClusters(l.get(t -> emptyToNull(t.getReplicationClusters()),
                 emptyToNull(ns.replication_clusters == null ? null : new ArrayList<>(ns.replication_clusters)),
                 Collections::emptyList));
@@ -272,8 +288,11 @@ public class TopicPolicyResolver {
 
     private AppliedValue<OffloadPoliciesImpl> resolveOffload(Levels l, Policies ns) {
         AppliedValue<OffloadPoliciesImpl> topic = l.getIfSet(t -> (OffloadPoliciesImpl) t.getOffloadPolicies());
+        // oldPoliciesCompatible fills the legacy namespace fields into the object it is given, and the namespace
+        // policies are shared through the metadata cache, so it must work on a copy.
+        OffloadPoliciesImpl nsOffload = (OffloadPoliciesImpl) ns.offload_policies;
         OffloadPoliciesImpl nsPolicies = OffloadPoliciesImpl.oldPoliciesCompatible(
-                (OffloadPoliciesImpl) ns.offload_policies, ns);
+                nsOffload == null ? null : SerializationUtils.clone(nsOffload), ns);
         OffloadPoliciesImpl merged = OffloadPoliciesImpl.mergeConfiguration(
                 topic == null ? null : topic.getValue(), nsPolicies, config.getProperties());
         PolicySource source = topic != null ? topic.getSource()
@@ -336,6 +355,18 @@ public class TopicPolicyResolver {
                 .dispatchThrottlingRateInByte(bytes)
                 .ratePeriodInSecond(1)
                 .build();
+    }
+
+    // A broker that disables Key_Shared rejects the subscription before it reads the topic policies, so the winning
+    // list is filtered after the precedence is applied. An emptied list is not replaced by a lower level.
+    private AppliedValue<List<SubType>> withBrokerKeySharedGate(AppliedValue<List<SubType>> applied) {
+        if (config.isSubscriptionKeySharedEnable() || applied.getValue() == null
+                || !applied.getValue().contains(SubType.Key_Shared)) {
+            return applied;
+        }
+        List<SubType> filtered = new ArrayList<>(applied.getValue());
+        filtered.remove(SubType.Key_Shared);
+        return new AppliedValue<>(filtered, applied.getSource());
     }
 
     private static List<SubType> subTypes(Set<String> names) {

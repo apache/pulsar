@@ -4000,7 +4000,8 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenCombine(getNamespacePoliciesAsync(namespaceName), (topicPolicies, namespacePolicies) ->
                         new TopicPolicyResolver(config(),
                                 pulsar().getBrokerService().getBacklogQuotaManager().getDefaultQuota())
-                                .resolve(topicPolicies.getLeft(), topicPolicies.getRight(), namespacePolicies));
+                                .resolve(topicPolicies.getLeft(), topicPolicies.getRight(), namespacePolicies,
+                                        topicName.isPersistent()));
     }
 
     @SuppressWarnings("deprecation")

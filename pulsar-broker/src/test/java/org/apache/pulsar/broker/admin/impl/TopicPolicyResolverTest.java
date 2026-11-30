@@ -19,16 +19,20 @@
 package org.apache.pulsar.broker.admin.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.AppliedTopicPolicies;
 import org.apache.pulsar.common.policies.data.AppliedValue;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PolicySource;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
@@ -106,5 +110,53 @@ public class TopicPolicyResolverTest {
         AppliedValue<?> value = resolver().resolve(new TopicPolicies(), global, new Policies())
                 .getAutoSubscriptionCreationOverride();
         assertEquals(value.getSource(), PolicySource.BROKER);
+    }
+
+    @Test
+    public void testResolvingOffloadDoesNotChangeTheNamespacePolicies() {
+        Policies ns = new Policies();
+        ns.offload_policies = OffloadPoliciesImpl.builder().managedLedgerOffloadDriver("s3")
+                .managedLedgerOffloadThresholdInBytes(null).build();
+        ns.offload_threshold = 1234;
+
+        AppliedValue<OffloadPoliciesImpl> value = resolver().resolve(new TopicPolicies(), new TopicPolicies(), ns)
+                .getOffloadPolicies();
+        assertEquals(value.getSource(), PolicySource.NAMESPACE);
+        assertEquals(value.getValue().getManagedLedgerOffloadThresholdInBytes(), Long.valueOf(1234));
+        // the namespace policies are shared through the metadata cache
+        assertNull(((OffloadPoliciesImpl) ns.offload_policies).getManagedLedgerOffloadThresholdInBytes());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testKeySharedGateAppliesToTheWinningList() {
+        TopicPolicies local = new TopicPolicies();
+        local.setSubscriptionTypesEnabled(List.of(SubType.Key_Shared));
+        Policies ns = new Policies();
+        ns.subscription_types_enabled = Set.of("Shared");
+
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setSubscriptionKeySharedEnable(true);
+        AppliedValue<List<SubType>> value = new TopicPolicyResolver(config, BacklogQuotaImpl.builder().build())
+                .resolve(local, new TopicPolicies(), ns).getSubscriptionTypesEnabled();
+        assertEquals(value.getValue(), List.of(SubType.Key_Shared));
+
+        config.setSubscriptionKeySharedEnable(false);
+        value = new TopicPolicyResolver(config, BacklogQuotaImpl.builder().build())
+                .resolve(local, new TopicPolicies(), ns).getSubscriptionTypesEnabled();
+        // the topic list wins, and is not replaced by the namespace list once emptied
+        assertEquals(value.getSource(), PolicySource.TOPIC);
+        assertTrue(value.getValue().isEmpty());
+    }
+
+    @Test
+    public void testNonPersistentTopicDoesNotDeduplicate() {
+        Policies ns = new Policies();
+        ns.deduplicationEnabled = true;
+        TopicPolicyResolver resolver = resolver();
+        assertEquals(resolver.resolve(new TopicPolicies(), new TopicPolicies(), ns, true)
+                .getDeduplicationEnabled().getValue(), Boolean.TRUE);
+        assertEquals(resolver.resolve(new TopicPolicies(), new TopicPolicies(), ns, false)
+                .getDeduplicationEnabled().getValue(), Boolean.FALSE);
     }
 }

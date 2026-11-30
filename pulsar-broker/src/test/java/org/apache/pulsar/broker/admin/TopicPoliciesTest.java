@@ -5008,6 +5008,7 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 "test-np-get-all-" + UUID.randomUUID()).toString();
         admin.topics().createNonPartitionedTopic(topic);
         admin.topicPolicies().setMaxSubscriptionsPerTopic(topic, 10);
+        admin.namespaces().setDeduplicationStatus(myNamespace, true);
 
         Awaitility.await().untilAsserted(() -> {
             Map<String, Object> raw = admin.topicPolicies().getTopicPolicies(topic);
@@ -5015,7 +5016,10 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
             Map<String, Object> applied = admin.topicPolicies().getTopicPolicies(topic, true);
             assertApplied(applied, "maxSubscriptionsPerTopic", "TOPIC");
             assertEquals(((Number) appliedValue(applied, "maxSubscriptionsPerTopic")).intValue(), 10);
+            // a non-persistent topic does not deduplicate, whatever the namespace says
+            assertEquals(appliedValue(applied, "deduplicationEnabled"), false);
         });
+        admin.namespaces().removeDeduplicationStatus(myNamespace);
     }
 
     @Test
