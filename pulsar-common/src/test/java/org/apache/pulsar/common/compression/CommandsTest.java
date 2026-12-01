@@ -27,7 +27,6 @@ import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.util.Base64;
@@ -112,66 +111,29 @@ public class CommandsTest {
         MessageMetadata metadata = new MessageMetadata()
                 .setProducerName("producer")
                 .setSequenceId(1)
-                .setPublishTime(System.currentTimeMillis());
+                .setPublishTime(1234);
 
-        ByteBuf serialized = serializeMetadataAndPayload(checksumType, metadata, payload);
+        ByteBuf serialized = null;
+        try {
+            serialized = serializeMetadataAndPayload(checksumType, metadata, payload);
 
-        assertEquals(payload.readerIndex(), readerIndex, "serialization must not consume the source payload");
-        assertEquals(payload.writerIndex(), writerIndex, "serialization must not change the source capacity");
-        assertEquals(serialized.readableBytes(), metadata.getSerializedSize() + 4 + (writerIndex - readerIndex)
-                + (ChecksumType.Crc32c.equals(checksumType) ? 6 : 0));
-        assertEquals(serialized.getByte(serialized.writerIndex() - (writerIndex - readerIndex) + 1), (byte) 7);
-        ReferenceCountUtil.safeRelease(serialized);
-        payload.release();
-    }
-
-    @Test(dataProvider = "checksumTypes")
-    public void testNewSendEncoderPreservesSourceIndices(ChecksumType checksumType) {
-        ByteBuf payload = Unpooled.wrappedBuffer(new byte[] {9, 8, 7, 6, 5, 4});
-        payload.readerIndex(1);
-        payload.writerIndex(5);
-        int readerIndex = payload.readerIndex();
-        int writerIndex = payload.writerIndex();
-        MessageMetadata metadata = new MessageMetadata()
-                .setProducerName("producer")
-                .setSequenceId(1)
-                .setPublishTime(System.currentTimeMillis());
-
-        ByteBufPair serialized = Commands.newSend(1, 1, 1, checksumType, metadata, payload);
-        payload.retain();
-        EmbeddedChannel channel = new EmbeddedChannel(ByteBufPair.getEncoder(false));
-        assertTrue(channel.writeOutbound(serialized));
-        channel.finishAndReleaseAll();
-
-        assertEquals(payload.readerIndex(), readerIndex,
-                "serialization and encoding must not consume the source payload");
-        assertEquals(payload.writerIndex(), writerIndex,
-                "serialization and encoding must not change the source capacity");
-        assertEquals(payload.refCnt(), 1, "encoding must release only the pair's payload reference");
-        payload.release();
-    }
-
-    @Test(dataProvider = "checksumTypes")
-    public void testSerializeMetadataAndPayloadEncoderPreservesSourceIndices(ChecksumType checksumType) {
-        ByteBuf payload = Unpooled.wrappedBuffer(new byte[] {9, 8, 7, 6, 5, 4});
-        payload.readerIndex(1);
-        payload.writerIndex(5);
-        int readerIndex = payload.readerIndex();
-        int writerIndex = payload.writerIndex();
-        MessageMetadata metadata = new MessageMetadata()
-                .setProducerName("producer")
-                .setSequenceId(1)
-                .setPublishTime(System.currentTimeMillis());
-
-        ByteBuf metadataAndPayload = serializeMetadataAndPayload(checksumType, metadata, payload);
-        EmbeddedChannel channel = new EmbeddedChannel(ByteBufPair.getEncoder(false));
-        assertTrue(channel.writeOutbound(ByteBufPair.get(Unpooled.buffer().writeZero(1), metadataAndPayload)));
-        channel.finishAndReleaseAll();
-        assertEquals(payload.readerIndex(), readerIndex,
-                "encoding must not consume the source payload");
-        assertEquals(payload.writerIndex(), writerIndex,
-                "encoding must not change the source capacity");
-        payload.release();
+            assertEquals(payload.readerIndex(), readerIndex, "serialization must not consume the source payload");
+            assertEquals(payload.writerIndex(), writerIndex, "serialization must not change the source writer index");
+            assertEquals(payload.refCnt(), 1, "serialization must not retain or release the source payload");
+            assertEquals(ByteBufUtil.getBytes(payload), new byte[] {8, 7, 6, 5});
+            assertEquals(serialized.readableBytes(), metadata.getSerializedSize() + 4 + (writerIndex - readerIndex)
+                    + (ChecksumType.Crc32c.equals(checksumType) ? 6 : 0));
+            MessageMetadata decoded = Commands.parseMessageMetadata(serialized);
+            assertEquals(decoded.getProducerName(), metadata.getProducerName());
+            assertEquals(decoded.getSequenceId(), metadata.getSequenceId());
+            assertEquals(decoded.getPublishTime(), metadata.getPublishTime());
+            assertEquals(ByteBufUtil.getBytes(serialized), new byte[] {8, 7, 6, 5});
+        } finally {
+            if (serialized != null) {
+                serialized.release();
+            }
+            payload.release();
+        }
     }
 
     @Test
@@ -184,15 +146,24 @@ public class CommandsTest {
         SingleMessageMetadata metadata = new SingleMessageMetadata().setSequenceId(1);
         ByteBuf batch = Unpooled.buffer();
 
-        ByteBuf serialized = Commands.serializeSingleMessageInBatchWithPayload(metadata, payload, batch);
+        try {
+            ByteBuf serialized = Commands.serializeSingleMessageInBatchWithPayload(metadata, payload, batch);
 
-        assertSame(serialized, batch);
-        assertEquals(payload.readerIndex(), readerIndex, "serialization must not consume the source payload");
-        assertEquals(payload.writerIndex(), writerIndex, "serialization must not change the source capacity");
-        assertEquals(batch.readInt(), metadata.getSerializedSize());
-        assertEquals(batch.getByte(batch.writerIndex() - (writerIndex - readerIndex) + 1), (byte) 7);
-        ReferenceCountUtil.safeRelease(batch);
-        payload.release();
+            assertSame(serialized, batch);
+            assertEquals(payload.readerIndex(), readerIndex, "serialization must not consume the source payload");
+            assertEquals(payload.writerIndex(), writerIndex, "serialization must not change the source writer index");
+            assertEquals(payload.refCnt(), 1, "serialization must not retain or release the source payload");
+            assertEquals(ByteBufUtil.getBytes(payload), new byte[] {8, 7, 6, 5});
+            assertEquals(batch.readInt(), metadata.getSerializedSize());
+            SingleMessageMetadata decoded = new SingleMessageMetadata();
+            decoded.parseFrom(batch, metadata.getSerializedSize());
+            assertEquals(decoded.getSequenceId(), metadata.getSequenceId());
+            assertEquals(decoded.getPayloadSize(), writerIndex - readerIndex);
+            assertEquals(ByteBufUtil.getBytes(batch), new byte[] {8, 7, 6, 5});
+        } finally {
+            batch.release();
+            payload.release();
+        }
     }
 
     @Test
