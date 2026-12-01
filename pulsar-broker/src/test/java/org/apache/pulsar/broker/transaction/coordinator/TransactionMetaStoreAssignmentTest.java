@@ -22,7 +22,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.net.InetSocketAddress;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
@@ -32,6 +34,7 @@ import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientExce
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -139,6 +142,144 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
         // No transaction client reconnects: the new owner has to recover the coordinator by itself.
         Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId));
+    }
+
+    @Test
+    public void testCoordinatorRecoveryDoesNotReopenLogAfterBundleMoves() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final PulsarService destination = pulsarServiceList.stream()
+                .filter(broker -> broker != source)
+                .findFirst().orElseThrow();
+
+        pulsarClient.close();
+        pulsarClient = null;
+
+        // Remove the store so that the next recovery opens the transaction log again.
+        source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+
+        final CompletableFuture<Void> openReached = new CompletableFuture<>();
+        final CompletableFuture<Void> openingReached = new CompletableFuture<>();
+        final CompletableFuture<Void> resumeOpen = new CompletableFuture<>();
+        source.getTransactionMetadataStoreService().setLoadBeforeOpenHook(id -> {
+            if (id.equals(tcId)) {
+                openReached.complete(null);
+                return resumeOpen;
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+        source.getTransactionMetadataStoreService().setLoadOpeningHook(id -> {
+            if (id.equals(tcId)) {
+                openingReached.complete(null);
+            }
+        });
+
+        // Pause the recovery after the ownership check and before the transaction log is opened.
+        source.getTransactionMetadataStoreService().handleTcClientConnect(tcId);
+        openReached.get(10, TimeUnit.SECONDS);
+
+        final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+        final String bundle = admin.lookups().getBundleRange(assignTopic.toString());
+        final CompletableFuture<Void> unloadFuture = admin.namespaces().unloadNamespaceBundleAsync(
+                assignTopic.getNamespace(), bundle, destination.getBrokerId());
+
+        // The old owner disables the bundle before its awaited unload completes.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(source.getNamespaceService().isServiceUnitOwned(assignTopic)).isFalse());
+
+        resumeOpen.complete(null);
+
+        // The awaited unload must not complete before the paused open is settled.
+        unloadFuture.get(30, TimeUnit.SECONDS);
+
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            try {
+                admin.lookups().lookupTopic(assignTopic.toString());
+            } catch (Exception ignore) {
+                // the destination may not have acquired the assignment yet
+            }
+            assertThat(destination.getNamespaceService().isServiceUnitOwned(assignTopic)).isTrue();
+            assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
+        });
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(source.getTransactionMetadataStoreService().getStores()).doesNotContainKey(tcId));
+        Assert.assertFalse(openingReached.isDone(),
+                "The old owner must not start opening the transaction log after the bundle handover");
+    }
+
+    @Test
+    public void testStartupRecoveryRetriesCoordinatorListRead() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        pulsarClient.close();
+        pulsarClient = null;
+
+        source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+
+        final AtomicBoolean failed = new AtomicBoolean();
+        source.getTransactionMetadataStoreService().setCoordinatorMetadataLoader(() -> {
+            if (failed.compareAndSet(false, true)) {
+                return FutureUtil.failedFuture(new RuntimeException("injected coordinator list failure"));
+            }
+            return source.getBrokerService().fetchPartitionedTopicMetadataAsync(
+                    SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN);
+        });
+
+        // No new ownership event and no transaction client: the startup enumeration has to retry by itself.
+        source.getTransactionMetadataStoreService().recoverAssignedTransactionCoordinators();
+
+        Awaitility.await().atMost(20, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(source.getTransactionMetadataStoreService().getStores()).containsKey(tcId));
+    }
+
+    @Test
+    public void testBundleTakeoverRetriesCoordinatorListRead() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final PulsarService destination = pulsarServiceList.stream()
+                .filter(broker -> broker != source)
+                .findFirst().orElseThrow();
+        pulsarClient.close();
+        pulsarClient = null;
+
+        final AtomicBoolean failed = new AtomicBoolean();
+        destination.getTransactionMetadataStoreService().setBundleCoordinatorMetadataLoader(() -> {
+            if (failed.compareAndSet(false, true)) {
+                return FutureUtil.failedFuture(new RuntimeException("injected coordinator list failure"));
+            }
+            return destination.getBrokerService().fetchPartitionedTopicMetadataAsync(
+                    SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN);
+        });
+
+        final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+        final String bundle = admin.lookups().getBundleRange(assignTopic.toString());
+        admin.namespaces().unloadNamespaceBundle(assignTopic.getNamespace(), bundle, destination.getBrokerId());
+
+        // No transaction client reconnects: the takeover callback has to retry the failed enumeration itself.
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            try {
+                admin.lookups().lookupTopic(assignTopic.toString());
+            } catch (Exception ignore) {
+                // the destination may not have acquired the assignment yet
+            }
+            assertThat(destination.getNamespaceService().isServiceUnitOwned(assignTopic)).isTrue();
+            assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
+        });
     }
 
     @Test
