@@ -909,10 +909,12 @@ public class MultiTopicsConsumerImplTest {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
         conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
         ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
         // The ack timeout expired for the first two messages in the queue. The message behind them is in the same
-        // entry as the second one, at another batch index
+        // entry as the second one, at another batch index, and the application did not receive it yet. It stays
+        // queued: removing it would move its first delivery behind the last message
         MessageIdImpl expired = new MessageIdImpl(1, 1, 0);
         MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
         MessageIdImpl nextInBatch = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
@@ -928,12 +930,105 @@ public class MultiTopicsConsumerImplTest {
 
         assertThat(impl.incomingMessages.toList())
                 .extracting(Message::getMessageId)
-                .as("messages that did not expire stay queued, in their order")
+                .as("messages that the application did not receive yet stay queued, in their order")
                 .containsExactly(new TopicMessageIdImpl(topic, nextInBatch), new TopicMessageIdImpl(topic, last));
         ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
         verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
         assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
                 .containsExactlyInAnyOrder(expiredId, expiredInBatchId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverExpiredMessagesRemovesNextQueuedMessageOfSameBatchReceivedBefore() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The ack timeout expired for the first two messages in the queue. The message behind them is in the same
+        // entry as the second one, at another batch index. The application received it before and did not
+        // acknowledge it, so the queued one is a second copy, and the broker redelivers it with its entry
+        MessageIdImpl expired = new MessageIdImpl(1, 1, 0);
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        MessageIdImpl last = new MessageIdImpl(1, 3, 0);
+        for (MessageIdImpl messageId : List.of(expired, expiredInBatch, nextInBatch, last)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(topic, nextInBatch));
+        TopicMessageIdImpl expiredId = new TopicMessageIdImpl(topic, expired);
+        TopicMessageIdImpl expiredInBatchId = new TopicMessageIdImpl(topic, expiredInBatch);
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(List.of(expiredId, expiredInBatchId)));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("only the message of an entry that is not redelivered stays queued")
+                .containsExactly(new TopicMessageIdImpl(topic, last));
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(expiredId, expiredInBatchId);
+    }
+
+    @Test(timeOut = 10000)
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfOtherTopic() {
+        String topic = "persistent://public/default/topic-partition-0";
+        String otherTopic = "persistent://public/default/other-topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        ConsumerImpl<byte[]> otherPartitionConsumer = addPartitionConsumer(impl, otherTopic, null, 10);
+        // The application received the message behind the expired one before and did not acknowledge it. It has the
+        // same ledger and entry as the expired one, but it is a message of another topic
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(1, 2, 0, 0, 2, null);
+        MessageIdImpl sameEntryOfOtherTopic = new BatchMessageIdImpl(1, 2, 0, 1, 2, null);
+        impl.enqueueMessageAndCheckBatchReceive(
+                new TopicMessageImpl<>(topic, newMessage(topic, expiredInBatch), partitionConsumer));
+        impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(otherTopic,
+                newMessage(otherTopic, sameEntryOfOtherTopic), otherPartitionConsumer));
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(otherTopic, sameEntryOfOtherTopic));
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(List.of(new TopicMessageIdImpl(topic, expiredInBatch))));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getTopicName)
+                .as("topics of the messages that stay queued")
+                .containsExactly(otherTopic);
+    }
+
+    @Test(timeOut = 10000)
+    public void testRedeliverExpiredMessagesKeepsNextQueuedMessageOfNonPersistentTopic() {
+        String topic = "non-persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Key_Shared);
+        conf.setAckTimeoutMillis(1000);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // All messages of a non-persistent topic have the same ledger and entry, so the id that the tracker holds
+        // can be the id of an earlier message. The broker does not redeliver the message behind the expired one
+        MessageIdImpl expiredInBatch = new BatchMessageIdImpl(0, 0, 0, 0, 2, null);
+        MessageIdImpl nextInBatch = new BatchMessageIdImpl(0, 0, 0, 1, 2, null);
+        for (MessageIdImpl messageId : List.of(expiredInBatch, nextInBatch)) {
+            impl.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(topic, newMessage(topic, messageId), partitionConsumer));
+        }
+        impl.getUnAckedMessageTracker().add(new TopicMessageIdImpl(topic, nextInBatch));
+
+        impl.redeliverUnacknowledgedMessages(new HashSet<>(List.of(new TopicMessageIdImpl(topic, expiredInBatch))));
+
+        assertThat(impl.incomingMessages.toList())
+                .extracting(Message::getMessageId)
+                .as("the message of a non-persistent topic that did not expire stays queued")
+                .containsExactly(new TopicMessageIdImpl(topic, nextInBatch));
     }
 
     @Test
