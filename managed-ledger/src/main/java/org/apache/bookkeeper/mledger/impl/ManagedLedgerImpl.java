@@ -2286,7 +2286,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         if (lh == null) {
             // No ledger to close, proceed with next step
-            failPendingAddsAfterClose(() -> {
+            failPendingAddsThenFinishClose(() -> {
                 invalidateAllReadHandles();
                 closeAllCursors(callback, ctx);
             });
@@ -2299,7 +2299,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         lh.asyncClose((rc, lh1, ctx1) -> {
             log.debug().attr("ledgerId", lh.getId()).attr("rc", rc).log("Close complete for ledger");
             mbean.endDataLedgerCloseOp();
-            failPendingAddsAfterClose(() -> {
+            failPendingAddsThenFinishClose(() -> {
                 // Release the read handles even if the current ledger failed to close, as nothing would release them
                 // later
                 invalidateAllReadHandles();
@@ -2317,25 +2317,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Fails the adds that are still pending once the current ledger is closed, and then runs the rest of the close.
-     * BookKeeper has answered every add of the ledger by then, and the completion of each add that it acknowledged
-     * has run or is queued on the managed ledger executor. This runs on that executor, after those completions:
-     * failing the pending adds on the thread that closes the managed ledger takes adds out of the queue while
-     * {@link OpAddEntry#run()} completes them, and each completion then fails the add after its own.
+     * Fails the adds that are still pending when the managed ledger closes, and then finishes the close. The caller
+     * has closed the current ledger, if there is one, so BookKeeper has answered every add of it. This runs on the
+     * managed ledger executor unless the executor is shut down: the adds that BookKeeper acknowledged complete first,
+     * and nothing takes an add out of the queue while {@link OpAddEntry#run()} completes the one at its head.
      */
-    private void failPendingAddsAfterClose(Runnable restOfClose) {
+    private void failPendingAddsThenFinishClose(Runnable finishClose) {
         Runnable failPendingAdds = () -> {
             try {
                 clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
             } catch (Throwable t) {
                 log.warn().exception(t).log("Failed to fail the pending adds of the closed managed ledger");
             }
-            restOfClose.run();
+            finishClose.run();
         };
         try {
             executor.execute(failPendingAdds);
         } catch (RejectedExecutionException e) {
-            // The executor is shutting down, so it completes no add anymore
             failPendingAdds.run();
         }
     }
