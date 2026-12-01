@@ -471,8 +471,8 @@ public class ManagedCursorImpl implements ManagedCursor {
      * could complete on another thread in between and install a newer snapshot that this update
      * would then roll back. A refresh that began from {@code expectedStat} may adopt a record from
      * a different node, as happens when a metadata store migration changes the creation timestamp.
-     * Once the cache has moved past {@code expectedStat}, a different node is adopted only when its
-     * creation timestamp proves that it is newer; an unknown creation timestamp is not enough.
+     * Once the cache has moved past {@code expectedStat}, a record from a different node no longer
+     * overrides it: the stores' wall clocks cannot order the two nodes.
      *
      * @return whether the record was adopted; retained-ledger cleanup and the completion of the
      *         caller's future stay with the caller, outside the lock
@@ -495,15 +495,15 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // The different creation timestamp may be from a metadata store migration.
                 notOlder = true;
             } else if (localStat.getCreationTimestamp() == stat.getCreationTimestamp()) {
+                // Same node: the version must not go back.
                 notOlder = localStat.getVersion() <= stat.getVersion();
             } else {
-                // A different creation timestamp can also be an old node whose delayed read arrived
-                // after the cursor node was recreated. Adopt it only when it proves it is the newer
-                // node; otherwise the stale read would move the cache back and a later CAS whose
-                // version happens to match could persist the stale properties.
-                notOlder = localStat.getCreationTimestamp() > 0
-                        && stat.getCreationTimestamp() > 0
-                        && stat.getCreationTimestamp() > localStat.getCreationTimestamp();
+                // The cache has moved and the record is from a different node. A metadata-store
+                // wall clock cannot order the two nodes — during an online migration the target
+                // store assigns a creation timestamp that can be smaller than the source's — so a
+                // different creation timestamp never overrides the moved cache, the same way
+                // reconcileCursorLedgerPublication treats it.
+                notOlder = false;
             }
             if (notOlder) {
                 this.managedCursorInfo = cursorInfo;

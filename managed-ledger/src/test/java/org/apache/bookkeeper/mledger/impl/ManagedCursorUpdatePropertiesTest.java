@@ -40,6 +40,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -774,6 +776,78 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
     }
 
     @Test
+    public void testDelayedReadWithLargerTimestampDoesNotRollBackAfterStoreMigration() throws Exception {
+        // An online metadata-store migration copies the value and the version but not the
+        // creation timestamp: the target store assigns its own, which can be smaller than the
+        // source's. A refresh read that the source served before the cutover carries the larger
+        // timestamp and must not override the cache after the cursor has written successfully on
+        // the target.
+        String ledgerName = "migration-larger-timestamp-read-ledger";
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean delayNextRead = new AtomicBoolean();
+        AtomicInteger delayedReads = new AtomicInteger();
+        CompletableFuture<Void> releaseDelayedRead = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<GetResult>> real =
+                    (CompletableFuture<Optional<GetResult>>) invocation.callRealMethod();
+            if (delayNextRead.compareAndSet(true, false)) {
+                delayedReads.incrementAndGet();
+                return real.thenCompose(value -> releaseDelayedRead.thenApply(__ -> value.map(result -> {
+                    // The source store's clock ran ahead of the target's: the same record and
+                    // version with a larger creation timestamp.
+                    Stat sourceStat = result.getStat();
+                    return new GetResult(result.getValue(),
+                            new Stat(path, sourceStat.getVersion(),
+                                    sourceStat.getCreationTimestamp() + TimeUnit.HOURS.toMillis(1),
+                                    sourceStat.getModificationTimestamp(), sourceStat.isEphemeral(),
+                                    sourceStat.isCreatedBySelf()));
+                })));
+            }
+            return real;
+        }).when(spyStore).get(eq(path), any());
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedger isolatedLedger = openLedgerWithOwnershipChecker(isolatedFactory, ledgerName,
+                () -> CompletableFuture.completedFuture(true));
+        ManagedCursor isolatedCursor = isolatedLedger.openCursor(cursorName);
+        assertThat(isolatedCursor.putCursorProperty("k", "old")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
+        assertThat(externalCursor.putCursorProperty("k", "external")).succeedsWithin(5, TimeUnit.SECONDS);
+
+        // The conflict refresh is served by the source store and held.
+        delayNextRead.set(true);
+        CompletableFuture<Void> firstWrite = isolatedCursor.putCursorProperty("k", "local");
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> delayedReads.get() == 1);
+
+        // After the cutover a target write advances the cursor; its creation timestamp is smaller
+        // than the held source read's. The next write's refresh adopts the target record while
+        // the source read is still held.
+        assertThat(externalCursor.putCursorProperty("k", "external2")).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.putCursorProperty("k", "second")).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties()).containsEntry("k", "external2");
+
+        releaseDelayedRead.complete(null);
+        assertThat(firstWrite).failsWithin(5, TimeUnit.SECONDS);
+        assertThat(isolatedCursor.getCursorProperties())
+                .as("the larger source timestamp must not override the moved cache")
+                .containsEntry("k", "external2");
+
+        // The next write CASes from the target record, not from the source read's version.
+        assertThat(isolatedCursor.putCursorProperty("hijack", "1")).succeedsWithin(5, TimeUnit.SECONDS);
+        CompletableFuture<Map<String, String>> durableRead =
+                isolatedFactory.getCursorPropertiesAsync(ledgerName, cursorName);
+        assertThat(durableRead).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(durableRead.join()).containsEntry("k", "external2").containsEntry("hijack", "1");
+    }
+
+    @Test
     public void testCursorPropertiesSkipAdoptionWithoutCheckerAfterClose() throws Exception {
         // Without a checker the refresh recognizes the cursor's own committed write, but the
         // cursor has closed by the time the re-read is served: the cache is left as it was,
@@ -879,24 +953,30 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
             } else {
                 // The reply, the ownership check and a later write are released together:
                 // whichever order the continuations run in, the cache must not end up behind
-                // the durable record.
+                // the durable record. The tasks run on a dedicated executor: a timed
+                // CyclicBarrier await is not a ManagedBlocker, so the ForkJoin common pool
+                // could leave the third task unstarted on a small or busy machine.
+                @Cleanup("shutdownNow")
+                ExecutorService executor = Executors.newFixedThreadPool(3);
                 CyclicBarrier barrier = new CyclicBarrier(3);
                 CompletableFuture<Void> laterWrite = CompletableFuture.supplyAsync(() -> {
                     await(barrier);
                     return null;
-                }).thenCompose(__ -> isolatedCursor.putCursorProperty("k", "third"));
-                CompletableFuture.runAsync(() -> {
+                }, executor).thenCompose(__ -> isolatedCursor.putCursorProperty("k", "third"));
+                CompletableFuture<Void> releaseReply = CompletableFuture.runAsync(() -> {
                     await(barrier);
                     releaseFirstReply.complete(null);
-                });
-                CompletableFuture.runAsync(() -> {
+                }, executor);
+                CompletableFuture<Void> releaseOwnership = CompletableFuture.runAsync(() -> {
                     await(barrier);
                     ownershipCheck.complete(true);
-                });
+                }, executor);
                 // The later write either commits (its base had already moved) or conflicts
                 // and fails after its own refresh: both interleavings are legal, the invariant
                 // below is what must hold.
                 assertThat(laterWrite.handle((__, ex) -> ex)).succeedsWithin(10, TimeUnit.SECONDS);
+                assertThat(releaseReply).succeedsWithin(10, TimeUnit.SECONDS);
+                assertThat(releaseOwnership).succeedsWithin(10, TimeUnit.SECONDS);
                 assertThat(conflictingWrite).failsWithin(5, TimeUnit.SECONDS);
             }
 
