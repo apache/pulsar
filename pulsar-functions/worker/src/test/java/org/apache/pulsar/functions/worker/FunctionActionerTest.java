@@ -294,6 +294,8 @@ public class FunctionActionerTest {
                 // not be created there.
                 {"package", "transform-function-package"},
                 {"transform-function-package", "package"},
+                // Only the last name of an original file name that has directories names the downloaded file.
+                {"a/b/sink.jar", ""},
         };
     }
 
@@ -432,6 +434,15 @@ public class FunctionActionerTest {
                     .as("package files of the other instance after the function is stopped")
                     .allSatisfy(packageFile ->
                             assertThat(new File(packageFile.path())).hasContent(packageFile.content()));
+
+            Path instanceDownloadDirectory = Path.of(workerConfig.getDownloadDirectory())
+                    .resolve(Path.of("test-tenant", "test-namespace", "test-sink", "0-v2"));
+            assertThat(Path.of(sinkPackageFile.path()).getParent())
+                    .as("directory of the sink package file")
+                    .isEqualTo(instanceDownloadDirectory.resolve("package"));
+            assertThat(Path.of(transformFunctionPackageFile.path()).getParent())
+                    .as("directory of the transform function package file")
+                    .isEqualTo(instanceDownloadDirectory.resolve("transform-function-package"));
         } finally {
             FileUtils.deleteDirectory(downloadDirectory);
         }
