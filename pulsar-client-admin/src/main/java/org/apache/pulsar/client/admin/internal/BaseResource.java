@@ -58,6 +58,7 @@ import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2;
+import org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2StandardAuthzServer;
 import org.apache.pulsar.client.impl.auth.v5.AsyncHttpAuthenticationProvider;
 import org.apache.pulsar.client.impl.auth.v5.HttpAuthenticationDriver;
 import org.apache.pulsar.client.impl.auth.v5.V5AuthContexts;
@@ -226,8 +227,11 @@ public abstract class BaseResource {
                 return CompletableFuture.completedFuture(null);
             }
             AuthenticationDataProvider authData;
-            if (partitionRequest != null && auth instanceof AuthenticationOAuth2) {
-                // OAuth2 refreshes the token under its own monitor. A partition can expire waiting for it.
+            if (partitionRequest != null && auth != null
+                    && (auth.getClass() == AuthenticationOAuth2.class
+                            || auth.getClass() == AuthenticationOAuth2StandardAuthzServer.class)) {
+                // A partition can expire waiting for the built-in OAuth2 refresh lock. Exact types keep plugin
+                // overrides out of this monitor.
                 synchronized (auth) {
                     if (partitionRequest.isDone()) {
                         return CompletableFuture.completedFuture(null);

@@ -30,6 +30,7 @@ import jakarta.ws.rs.client.AsyncInvoker;
 import jakarta.ws.rs.client.Invocation.Builder;
 import jakarta.ws.rs.client.InvocationCallback;
 import jakarta.ws.rs.client.WebTarget;
+import jakarta.ws.rs.core.MediaType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URI;
@@ -49,6 +50,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException.GettingAuthentication
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.CursorStats;
 import org.mockito.ArgumentMatchers;
 import org.testng.annotations.Test;
@@ -310,6 +312,31 @@ public class AdminAuthOffloadTest {
             }
         } finally {
             caller.shutdownNow();
+        }
+    }
+
+    @Test
+    public void customOAuth2CredentialOverrideRunsWithoutHoldingPluginMonitor() throws Exception {
+        List<Boolean> monitorHeld = new ArrayList<>();
+        AuthenticationDataProvider authData = mock(AuthenticationDataProvider.class);
+        try (var auth = new AuthenticationOAuth2() {
+            @Override
+            public AuthenticationDataProvider getAuthData(String brokerHostName) {
+                monitorHeld.add(Thread.holdsLock(this));
+                return authData;
+            }
+        }) {
+            TestResource resource = new TestResource(auth);
+            resource.setBlockingAuthExecutor(Runnable::run);
+            WebTarget target = mock(WebTarget.class);
+            when(target.getUri()).thenReturn(URI.create("http://broker.example:8080/admin/v2"));
+            Builder builder = mock(Builder.class);
+            when(target.request(MediaType.APPLICATION_JSON)).thenReturn(builder);
+
+            assertThat(resource.requestAsync(target).get(5, TimeUnit.SECONDS)).isSameAs(builder);
+            assertThat(resource.requestAsync(target, new CompletableFuture<>()).get(5, TimeUnit.SECONDS))
+                    .isSameAs(builder);
+            assertThat(monitorHeld).containsExactly(false, false);
         }
     }
 

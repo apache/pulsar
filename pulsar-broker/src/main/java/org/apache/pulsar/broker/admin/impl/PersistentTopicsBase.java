@@ -1694,13 +1694,14 @@ public class PersistentTopicsBase extends AdminResource {
         });
     }
 
-    private static <T> CompletableFuture<T> readCursorStatsDependency(CompletableFuture<T> dependency) {
+    private <T> CompletableFuture<T> readCursorStatsDependency(CompletableFuture<T> dependency) {
         return dependency.exceptionally(error -> {
             Throwable cause = FutureUtil.unwrapCompletionException(error);
             if (cause instanceof WebApplicationException webException
                     && webException.getResponse().getStatus() < 500) {
                 throw webException;
             }
+            LOG.warn().attr("topic", topicName).exception(cause).log("Failed to read subscription cursor stats");
             throw new RestException(Status.SERVICE_UNAVAILABLE,
                     "Topic authorization, metadata or ownership is unavailable");
         });
