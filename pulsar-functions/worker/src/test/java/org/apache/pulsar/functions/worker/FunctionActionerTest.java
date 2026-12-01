@@ -443,6 +443,9 @@ public class FunctionActionerTest {
             assertThat(Path.of(transformFunctionPackageFile.path()).getParent())
                     .as("directory of the transform function package file")
                     .isEqualTo(instanceDownloadDirectory.resolve("transform-function-package"));
+            assertThat(instanceDownloadDirectory)
+                    .as("download directory of the instance after the function is stopped")
+                    .doesNotExist();
         } finally {
             FileUtils.deleteDirectory(downloadDirectory);
         }
