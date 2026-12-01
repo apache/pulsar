@@ -23,10 +23,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.same;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -42,16 +39,17 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.EventExecutor;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Field;
+import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -878,56 +876,9 @@ public class ClientCnxTest {
     }
 
     @Test
-    public void testDisconnectBeforeFastLookupRegistration() throws Exception {
-        ClientCnx cnx = spy(newLookupClientCnx(mock(EventLoopGroup.class)));
-        EmbeddedChannel channel = newLookupChannel(cnx);
-        ChannelHandlerContext writes = useLookupExecutor(cnx, channel.eventLoop());
-        CountDownLatch beforeRegistration = new CountDownLatch(1);
-        CountDownLatch allowRegistration = new CountDownLatch(1);
-        doAnswer(invocation -> {
-            beforeRegistration.countDown();
-            assertThat(allowRegistration.await(10, TimeUnit.SECONDS)).as("Disconnect finished before registration")
-                    .isTrue();
-            return invocation.callRealMethod();
-        }).when(cnx).registerPendingLookup(eq(1L), any());
-
-        ExecutorService submitter = Executors.newSingleThreadExecutor(new DefaultThreadFactory("lookup-submitter"));
-        ByteBuf request = Unpooled.copyInt(1);
-        try {
-            Future<CompletableFuture<LookupDataResult>> submission = submitter.submit(() -> cnx.newLookup(request, 1));
-            assertThat(beforeRegistration.await(10, TimeUnit.SECONDS)).as("Reached lookup registration").isTrue();
-            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isZero();
-            assertThat(cnx.getPendingRequests().isEmpty()).isTrue();
-            assertThat(cnx.idleCheck()).as("Lookup reserved a permit before publishing its future").isFalse();
-            channel.close().get(10, TimeUnit.SECONDS);
-            assertThat(request.refCnt()).as("Submitter still owns the unsent buffer").isOne();
-            allowRegistration.countDown();
-
-            assertLookupFailure(submission.get(10, TimeUnit.SECONDS), PulsarClientException.ConnectException.class);
-            verify(writes, never()).writeAndFlush(any());
-            assertThat(request.refCnt()).as("Unsent lookup buffer").isZero();
-            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
-            assertThat(cnx.idleCheck()).isTrue();
-        } finally {
-            allowRegistration.countDown();
-            submitter.shutdown();
-            try {
-                assertThat(submitter.awaitTermination(10, TimeUnit.SECONDS)).as("Lookup submitter terminated").isTrue();
-            } finally {
-                channel.finishAndReleaseAll();
-                if (request.refCnt() > 0) {
-                    request.release();
-                }
-            }
-        }
-    }
-
-    @Test
-    public void testClosingResponseFailsPromotedAndWaitingLookups() {
+    public void testServiceNotReadyFailsPromotedAndWaitingLookupsInEventLoopOrder() {
         EmbeddedChannel channel = newLookupChannel();
         ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
-        EventExecutor executor = mock(EventExecutor.class);
-        ChannelHandlerContext writes = useLookupExecutor(cnx, executor);
         try {
             CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
             ByteBuf promoted = Unpooled.copyInt(2);
@@ -939,26 +890,56 @@ public class ClientCnxTest {
                     error -> cnx.newLookup(retry, 4));
             assertOnlyLookupWritten(channel, 1);
 
-            cnx.handleLookupResponse(new CommandLookupTopicResponse().setRequestId(1)
-                    .setResponse(CommandLookupTopicResponse.LookupType.Failed).setError(ServerError.ServiceNotReady));
-            channel.runPendingTasks();
+            channel.eventLoop().execute(() -> cnx.handleLookupResponse(new CommandLookupTopicResponse().setRequestId(1)
+                    .setResponse(CommandLookupTopicResponse.LookupType.Failed).setError(ServerError.ServiceNotReady)));
+            // Drain the embedded loop without reentering it from the close or the promoted write.
+            channel.flushInbound();
             assertThat(channel.isActive()).isFalse();
             assertLookupFailure(active, PulsarClientException.ServiceNotReadyException.class);
+            assertLookupFailure(next, ClosedChannelException.class);
             ByteBuf afterClose = Unpooled.copyInt(5);
             CompletableFuture<LookupDataResult> late = cnx.newLookup(afterClose, 5);
-            for (CompletableFuture<?> future : List.of(next, queued, retried, late)) {
+            for (CompletableFuture<?> future : List.of(queued, retried, late)) {
                 assertLookupFailure(future, PulsarClientException.ConnectException.class);
             }
-            // Disconnect already retired the promoted request when the event loop runs its deferred write.
-            ArgumentCaptor<Runnable> handoff = ArgumentCaptor.forClass(Runnable.class);
-            verify(executor).execute(handoff.capture());
-            handoff.getValue().run();
-            assertThat(promoted.refCnt()).as("Promoted buffer after its write task ran").isZero();
+            assertThat(promoted.refCnt()).as("Promoted buffer after the failed write").isZero();
             assertThat(waiting.refCnt()).as("Queued buffer on disconnect").isZero();
             assertThat(retry.refCnt()).as("Buffer submitted during disconnect").isZero();
             assertThat(afterClose.refCnt()).as("Buffer submitted after disconnect").isZero();
-            verify(writes).writeAndFlush(any());
+            assertThat(channel.outboundMessages()).isEmpty();
             assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            assertThat(cnx.idleCheck()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testDisconnectBeforeDeferredLookupWrite() {
+        EmbeddedChannel channel = newLookupChannel();
+        ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
+        EventExecutor executor = mock(EventExecutor.class);
+        ChannelHandlerContext writes = useLookupExecutor(cnx, executor);
+        try {
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            ByteBuf promoted = Unpooled.copyInt(2);
+            CompletableFuture<LookupDataResult> next = cnx.newLookup(promoted, 2);
+            assertOnlyLookupWritten(channel, 1);
+
+            completeLookup(cnx, 1);
+            assertThat(active).succeedsWithin(0, TimeUnit.SECONDS);
+            ArgumentCaptor<Runnable> handoff = ArgumentCaptor.forClass(Runnable.class);
+            verify(executor).execute(handoff.capture());
+            try {
+                channel.close();
+                assertLookupFailure(next, PulsarClientException.ConnectException.class);
+                assertThat(promoted.refCnt()).as("Deferred write still owns the unsent buffer").isOne();
+                assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            } finally {
+                handoff.getValue().run();
+            }
+            assertThat(promoted.refCnt()).as("Unsent buffer after the deferred write ran").isZero();
+            verify(writes).writeAndFlush(any());
             assertThat(cnx.idleCheck()).isTrue();
         } finally {
             channel.finishAndReleaseAll();
@@ -999,41 +980,48 @@ public class ClientCnxTest {
     }
 
     @Test
-    public void testConcurrentLookupSubmissionAndResponseMakeProgress() throws Exception {
-        EventLoopGroup group = EventLoopUtil.newEventLoopGroup(1, false,
-                new DefaultThreadFactory("testConcurrentLookupSubmissionAndResponseMakeProgress"));
+    public void testLookupAdmissionWhileLastPermitIsBeingReturned() throws Exception {
+        ClientCnx cnx = spy(newLookupClientCnx(mock(EventLoopGroup.class)));
+        EmbeddedChannel channel = newLookupChannel(cnx);
+        ByteBuf request = Unpooled.copyInt(2);
+        FutureTask<CompletableFuture<LookupDataResult>> submission = new FutureTask<>(() -> cnx.newLookup(request, 2));
+        Thread submitter = new Thread(submission, "lookup-submitter");
+        long responseThreadId = Thread.currentThread().threadId();
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
         try {
-            EventLoop eventLoop = group.next();
-            ClientCnx cnx = newLookupClientCnx(group);
-            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop);
-            cnx.setCtx(ctx);
-            cnx.state = ClientCnx.State.Ready;
-            CyclicBarrier start = new CyclicBarrier(2);
-            for (int round = 0; round < 16; round++) {
-                int firstId = 2 * round;
-                int nextId = firstId + 1;
-                CompletableFuture<LookupDataResult> first = cnx.newLookup(Unpooled.copyInt(firstId), firstId);
-                Future<?> response = eventLoop.submit(() -> {
-                    start.await(10, TimeUnit.SECONDS);
-                    completeLookup(cnx, firstId);
-                    return null;
+            CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
+            assertOnlyLookupWritten(channel, 1);
+            doAnswer(invocation -> {
+                // The response has found the queue empty and has not yet returned its permit.
+                submitter.start();
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> {
+                    ThreadInfo info = threads.getThreadInfo(submitter.threadId());
+                    // If admission is not serialized with the release, the submitter can finish enqueueing.
+                    return submission.isDone() || (info != null && info.getThreadState() == Thread.State.BLOCKED
+                            && info.getLockOwnerId() == responseThreadId);
                 });
-                ByteBuf request = Unpooled.copyInt(nextId);
-                start.await(10, TimeUnit.SECONDS);
-                CompletableFuture<LookupDataResult> next = cnx.newLookup(request, nextId);
-                response.get(10, TimeUnit.SECONDS);
-                assertThat(first).succeedsWithin(0, TimeUnit.SECONDS);
-                // Any handoff submitted by the response must precede this task on the connection's event loop.
-                eventLoop.submit(() -> {
-                    verify(ctx).writeAndFlush(same(request));
-                    completeLookup(cnx, nextId);
-                }).get(10, TimeUnit.SECONDS);
-                assertThat(next).succeedsWithin(0, TimeUnit.SECONDS);
-                assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
-                assertThat(cnx.idleCheck()).isTrue();
-            }
+                return invocation.callRealMethod();
+            }).doCallRealMethod().when(cnx).releaseLookupPermit();
+
+            completeLookup(cnx, 1);
+            assertThat(active).succeedsWithin(0, TimeUnit.SECONDS);
+            CompletableFuture<LookupDataResult> next = submission.get(10, TimeUnit.SECONDS);
+            assertOnlyLookupWritten(channel, 2);
+            assertThat(request.refCnt()).as("Dispatched lookup buffer").isZero();
+            completeLookup(cnx, 2);
+            assertThat(next).succeedsWithin(0, TimeUnit.SECONDS);
+            assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
+            assertThat(cnx.idleCheck()).isTrue();
         } finally {
-            group.shutdownGracefully(0, 0, TimeUnit.SECONDS).sync();
+            try {
+                submitter.join(TimeUnit.SECONDS.toMillis(10));
+                assertThat(submitter.isAlive()).as("Lookup submitter terminated").isFalse();
+            } finally {
+                channel.finishAndReleaseAll();
+                if (request.refCnt() > 0) {
+                    request.release();
+                }
+            }
         }
     }
 
