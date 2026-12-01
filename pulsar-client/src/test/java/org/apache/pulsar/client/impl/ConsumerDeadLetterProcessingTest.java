@@ -53,6 +53,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -1000,6 +1001,51 @@ public class ConsumerDeadLetterProcessingTest {
             unsubscribeResponse.complete(null);
             unsubscribeFuture.get(1, TimeUnit.SECONDS);
             verify(cnx.ctx(), never()).close();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRetryLetterCustomizerAlreadyClosedExceptionStillRedeliversOnOpenConsumer() throws Exception {
+        AtomicInteger customizations = new AtomicInteger();
+        try (Fixture fixture = new Fixture(false, null, (context, builder) -> {
+            if (customizations.incrementAndGet() <= 2) {
+                throw new CompletionException(
+                        new PulsarClientException.AlreadyClosedException("External dependency closed"));
+            }
+        }, false, false, true)) {
+            ByteBuf frame = fixture.deliver(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            try {
+                // Attempt 1 fails synchronously (failureCount -> 1); attempt 2 is queued on backoff timer.
+                CompletableFuture<Void> failedReconsume =
+                        fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                assertThat(customizations.get()).isEqualTo(1);
+                assertThat(fixture.scheduledTasks).hasSize(1);
+
+                // Backed-off attempt 2 also throws wrapped AlreadyClosedException on an open Ready consumer.
+                fixture.runScheduledTask(0);
+                assertThat(customizations.get()).isEqualTo(2);
+                assertThatThrownBy(() -> failedReconsume.get(1, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+                assertThat(fixture.redeliveries)
+                        .as("customizer AlreadyClosedException on an open consumer must still trigger redelivery")
+                        .isEqualTo(1);
+
+                // Once the dependency recovers, the next backed-off retry succeeds and acknowledges the message.
+                CompletableFuture<Void> recoveredReconsume =
+                        fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                assertThat(fixture.scheduledTasks).hasSize(2);
+                fixture.runScheduledTask(1);
+                assertThat(customizations.get()).isEqualTo(3);
+                assertThat(fixture.sends).hasSize(1);
+                fixture.completeSend(0, SendCompletion.SUCCESS);
+                recoveredReconsume.get(1, TimeUnit.SECONDS);
+                assertThat(fixture.acknowledgments).hasSize(1);
+            } finally {
+                message.release();
+            }
+            assertThat(frame.refCnt()).isZero();
         }
     }
 

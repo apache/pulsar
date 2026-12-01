@@ -924,8 +924,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         MessageId finalMessageId = messageId;
         result.exceptionally(ex -> {
-            if (FutureUtil.unwrapCompletionException(ex) instanceof PulsarClientException.AlreadyClosedException
-                    || getState() == State.Closing || getState() == State.Closed) {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
                 return null;
             }
             log.error().attr("retryLetterTopic", this.deadLetterPolicy.getRetryLetterTopic())
