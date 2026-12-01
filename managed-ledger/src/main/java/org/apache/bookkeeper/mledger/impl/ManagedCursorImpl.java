@@ -3968,7 +3968,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         // ZooKeeper's create response omits the creation timestamp. Resolve it before building the write.
         ledger.getStore().resolveCursorInfoForLedgerSwitch(ledger.getName(), name, localInfo, localStat,
-                new MetaStoreCallback<>() {
+                Duration.ofSeconds(getConfig().getMetadataOperationsTimeoutSeconds()), new MetaStoreCallback<>() {
                     @Override
                     public void operationComplete(ManagedCursorInfo info, Stat stat) {
                         if (info == localInfo && stat == localStat) {
