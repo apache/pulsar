@@ -1212,18 +1212,18 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
 
     @Test(timeOut = 30000)
     public void testQueueTerminationLeavesInterruptFlagClear() throws Exception {
-        String topicName = "persistent://my-property/my-ns/zero-queue-termination-flag-clear";
+        String topicName = newTopicName();
         @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("sub").receiverQueueSize(0).subscribe();
 
+        long receiveFailedBefore = consumer.getStats().getNumReceiveFailed();
+
         AtomicBoolean flagAfter = new AtomicBoolean(true);
         AtomicReference<Throwable> caught = new AtomicReference<>();
-        CountDownLatch readyLatch = new CountDownLatch(1);
         CountDownLatch doneLatch = new CountDownLatch(1);
         Thread t = new Thread(() -> {
             try {
-                readyLatch.countDown();
                 consumer.receive();
             } catch (Throwable e) {
                 caught.set(e);
@@ -1233,9 +1233,9 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             }
         });
         t.start();
-        assertTrue(readyLatch.await(1, TimeUnit.SECONDS));
-        // Give the thread a moment to actually park inside the queue wait.
-        Thread.sleep(100);
+        // Wait until the thread is actually parked inside the queue wait rather than sleeping.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
         consumer.close();
         assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
 
@@ -1243,22 +1243,24 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         assertTrue(caught.get() instanceof PulsarClientException);
         Assert.assertFalse(flagAfter.get(),
                 "queue termination from close() must not set the interrupt flag");
+        // The termination branch must count the failed receive the same way the InterruptedException
+        // catch does, so stats reported to users don't silently undercount close-time failures.
+        Assert.assertEquals(consumer.getStats().getNumReceiveFailed(), receiveFailedBefore + 1,
+                "termination branch must bump the public receive-failed counter");
     }
 
     @Test(timeOut = 30000)
     public void testRealInterruptRestoresFlagAfterPulsarClientException() throws Exception {
-        String topicName = "persistent://my-property/my-ns/zero-queue-real-interrupt-flag";
+        String topicName = newTopicName();
         @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("sub").receiverQueueSize(0).subscribe();
 
         AtomicBoolean flagAfter = new AtomicBoolean(false);
         AtomicReference<Throwable> caught = new AtomicReference<>();
-        CountDownLatch readyLatch = new CountDownLatch(1);
         CountDownLatch doneLatch = new CountDownLatch(1);
         Thread t = new Thread(() -> {
             try {
-                readyLatch.countDown();
                 consumer.receive();
             } catch (Throwable e) {
                 caught.set(e);
@@ -1268,10 +1270,10 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             }
         });
         t.start();
-        assertTrue(readyLatch.await(1, TimeUnit.SECONDS));
         // Wait until the thread has actually entered the queue wait, otherwise the interrupt
         // races with thread start and the test can report success while the flag was never cleared.
-        Thread.sleep(100);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
         t.interrupt();
         assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
 
@@ -1286,19 +1288,17 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         // interrupted while it is waiting for the lock, then close() terminates the queue.
         // When the second thread acquires the lock and enters take, the queue reports
         // 'terminated', but the interrupt was real and the flag must survive.
-        String topicName = "persistent://my-property/my-ns/zero-queue-concurrent-close-interrupt";
+        String topicName = newTopicName();
         @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("sub").receiverQueueSize(0).subscribe();
 
         AtomicBoolean secondFlagAfter = new AtomicBoolean(false);
         AtomicReference<Throwable> secondCaught = new AtomicReference<>();
-        CountDownLatch bothStarted = new CountDownLatch(2);
         CountDownLatch bothFinished = new CountDownLatch(2);
 
         Thread first = new Thread(() -> {
             try {
-                bothStarted.countDown();
                 consumer.receive();
             } catch (Throwable ignored) {
             } finally {
@@ -1307,7 +1307,6 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         });
         Thread second = new Thread(() -> {
             try {
-                bothStarted.countDown();
                 consumer.receive();
             } catch (Throwable e) {
                 secondCaught.set(e);
@@ -1317,10 +1316,14 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             }
         });
         first.start();
+        // Wait until the first thread actually holds the zero-queue monitor and is parked inside
+        // the queue wait — observable as WAITING or TIMED_WAITING state.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                first.getState() == Thread.State.WAITING || first.getState() == Thread.State.TIMED_WAITING);
         second.start();
-        assertTrue(bothStarted.await(1, TimeUnit.SECONDS));
-        // Let the first thread grab the zero-queue lock and the second one park waiting for it.
-        Thread.sleep(150);
+        // Wait until the second thread is BLOCKED on the receive() monitor the first one holds.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                second.getState() == Thread.State.BLOCKED);
         // Interrupt before close so the second thread is already carrying the flag when the queue
         // is terminated.
         second.interrupt();

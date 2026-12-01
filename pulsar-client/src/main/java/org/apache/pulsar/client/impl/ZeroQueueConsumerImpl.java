@@ -126,8 +126,11 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                 message = incomingMessages.takeWithTerminationSignal();
                 if (message == null) {
                     // Queue was terminated during close(). Preserve the existing exception type
-                    // (generic PulsarClientException wrapping the synthetic signal) and do NOT
-                    // touch the interrupt flag — close() is the signal, not a thread interrupt.
+                    // (generic PulsarClientException wrapping the synthetic signal). Do NOT touch
+                    // the interrupt flag — close() is the signal, not a thread interrupt. Count
+                    // the failed receive on the public stats counter so termination matches the
+                    // other failure paths that go through the InterruptedException catch.
+                    stats.incrementNumReceiveFailed();
                     throw new PulsarClientException(new InterruptedException("Queue is terminated"));
                 }
                 decreaseIncomingMessageSize(message);
