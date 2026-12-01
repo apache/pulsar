@@ -74,6 +74,7 @@ import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.BlobStoreContext;
 import org.jclouds.blobstore.domain.Blob;
 import org.jclouds.blobstore.domain.BlobBuilder;
+import org.jclouds.blobstore.domain.BlobMetadata;
 import org.jclouds.blobstore.domain.MultipartPart;
 import org.jclouds.blobstore.domain.MultipartUpload;
 import org.jclouds.blobstore.domain.PageSet;
@@ -320,6 +321,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
 
                 String etag = writeBlobStore.completeMultipartUpload(mpu, parts);
+                checkDataObject(writeBlobStore, dataBlockKey, etag);
                 log.info().attr("ledgerId", readHandle.getId()).attr("etag", etag)
                         .log("Upload finished");
                 mpu = null;
@@ -377,6 +379,20 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             }
         });
         return promise;
+    }
+
+    /**
+     * Checks that the blob store holds the data object after it reported the multipart upload as completed.
+     * A blob store can report a failed completion as a success. S3 can answer CompleteMultipartUpload with
+     * 200 OK and an error document in the body, and jclouds does not parse that body for an error.
+     */
+    private void checkDataObject(BlobStore blobStore, String dataBlockKey, String etag) throws IOException {
+        BlobMetadata dataObject = blobStore.blobMetadata(config.getBucket(), dataBlockKey);
+        if (dataObject == null) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object does not exist",
+                    dataBlockKey, config.getBucket(), etag));
+        }
     }
 
     BlobStore blobStore;
