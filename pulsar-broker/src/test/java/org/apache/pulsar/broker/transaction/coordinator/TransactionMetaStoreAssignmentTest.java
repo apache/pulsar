@@ -20,22 +20,32 @@ package org.apache.pulsar.broker.transaction.coordinator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.namespace.OwnedBundle;
+import org.apache.pulsar.broker.service.Producer;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException.CoordinatorNotFoundException;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.SystemTopicNames;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
+import org.apache.pulsar.transaction.coordinator.impl.MLTransactionLogImpl;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -280,6 +290,141 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
             assertThat(destination.getNamespaceService().isServiceUnitOwned(assignTopic)).isTrue();
             assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
         });
+    }
+
+    @Test
+    public void testReplayFailureDoesNotBlockBundleHandoff() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final PulsarService destination = pulsarServiceList.stream()
+                .filter(broker -> broker != source)
+                .findFirst().orElseThrow();
+
+        pulsarClient.close();
+        pulsarClient = null;
+        source.getTransactionMetadataStoreService().newTransaction(tcId, 30000, null).get();
+        source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+
+        final AtomicInteger failedReads = new AtomicInteger();
+        MLTransactionLogImpl.setReplayReadFailureInjector(() -> {
+            failedReads.incrementAndGet();
+            return true;
+        });
+        try {
+            // The coordinator replay keeps failing reads, as it did before the unload.
+            source.getTransactionMetadataStoreService().handleTcClientConnect(tcId);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(failedReads.get()).isGreaterThanOrEqualTo(2));
+
+            final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+            final String bundle = admin.lookups().getBundleRange(assignTopic.toString());
+            final CompletableFuture<Void> unloadFuture = admin.namespaces().unloadNamespaceBundleAsync(
+                    assignTopic.getNamespace(), bundle, destination.getBrokerId());
+
+            // The unload has to cancel the stuck replay instead of waiting for it forever.
+            unloadFuture.get(30, TimeUnit.SECONDS);
+            MLTransactionLogImpl.setReplayReadFailureInjector(null);
+
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+                try {
+                    admin.lookups().lookupTopic(assignTopic.toString());
+                } catch (Exception ignore) {
+                    // the destination may not have acquired the assignment yet
+                }
+                assertThat(destination.getNamespaceService().isServiceUnitOwned(assignTopic)).isTrue();
+                assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
+                assertThat(source.getTransactionMetadataStoreService().getStores()).doesNotContainKey(tcId);
+            });
+        } finally {
+            MLTransactionLogImpl.setReplayReadFailureInjector(null);
+        }
+    }
+
+    @Test
+    public void testTopicCloseFailureStillWaitsCoordinatorCleanup() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+        final NamespaceBundle bundle = source.getNamespaceService().getBundle(assignTopic);
+
+        // Find a system topic in the same bundle as the coordinator assignment.
+        TopicName failingTopicName = null;
+        for (int i = 0; i < 1000; i++) {
+            final TopicName candidate = TopicName.get("persistent://pulsar/system/failing-close-" + i);
+            if (source.getNamespaceService().getBundle(candidate).equals(bundle)) {
+                failingTopicName = candidate;
+                break;
+            }
+        }
+        Assert.assertNotNull(failingTopicName);
+        admin.topics().createNonPartitionedTopic(failingTopicName.toString());
+        pulsarClient.newProducer().topic(failingTopicName.toString()).create().close();
+        final PersistentTopic topic = (PersistentTopic) source.getBrokerService()
+                .getTopicReference(failingTopicName.toString()).orElseThrow();
+        final Producer failingProducer = mock(Producer.class);
+        final CompletableFuture<Void> disconnectFailure =
+                CompletableFuture.failedFuture(new RuntimeException("injected disconnect failure"));
+        final CountDownLatch disconnectCalled = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            disconnectCalled.countDown();
+            return disconnectFailure;
+        }).when(failingProducer).disconnect(any());
+        topic.getProducers().put("failing-producer", failingProducer);
+
+        pulsarClient.close();
+        pulsarClient = null;
+
+        final CompletableFuture<Void> openReached = new CompletableFuture<>();
+        final CompletableFuture<Void> resumeOpen = new CompletableFuture<>();
+        source.getTransactionMetadataStoreService().setLoadBeforeOpenHook(id -> {
+            if (id.equals(tcId)) {
+                openReached.complete(null);
+                return resumeOpen;
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+        final OwnedBundle originalOwnership =
+                source.getNamespaceService().getOwnershipCache().getOwnedBundle(bundle);
+        Assert.assertNotNull(originalOwnership);
+        try {
+            source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+            source.getTransactionMetadataStoreService().handleTcClientConnect(tcId);
+            openReached.get(10, TimeUnit.SECONDS);
+
+            final CompletableFuture<Void> unloadFuture = source.getNamespaceService()
+                    .unloadNamespaceBundle(bundle, 30, TimeUnit.SECONDS, false);
+            Assert.assertTrue(disconnectCalled.await(10, TimeUnit.SECONDS));
+            Thread.sleep(200);
+            Assert.assertFalse(unloadFuture.isDone(),
+                    "a failed topic close must not skip the coordinator cleanup wait");
+            Assert.assertSame(originalOwnership,
+                    source.getNamespaceService().getOwnershipCache().getOwnedBundle(bundle),
+                    "the old broker must retain the same ownership generation until the coordinator cleanup finishes");
+
+            resumeOpen.complete(null);
+            unloadFuture.get(30, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> assertThat(source.getNamespaceService().getOwnershipCache()
+                    .getOwnedBundle(bundle)).isNotSameAs(originalOwnership));
+        } finally {
+            resumeOpen.complete(null);
+            source.getTransactionMetadataStoreService().setLoadBeforeOpenHook(null);
+            topic.getProducers().remove("failing-producer");
+            try {
+                topic.close(true, true).get(10, TimeUnit.SECONDS);
+            } catch (Exception ignore) {
+                // the failed unload may already have closed the topic
+            }
+        }
     }
 
     @Test

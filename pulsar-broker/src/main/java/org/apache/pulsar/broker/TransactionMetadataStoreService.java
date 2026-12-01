@@ -444,7 +444,7 @@ public class TransactionMetadataStoreService {
                 TransactionTimeoutTracker timeoutTracker = timeoutTrackerFactory.newTracker(tcId);
                 TransactionRecoverTracker recoverTracker =
                         new TransactionRecoverTrackerImpl(TransactionMetadataStoreService.this,
-                                timeoutTracker, tcId.getId());
+                                timeoutTracker, tcId.getId(), round::isCancelled);
                 CompletableFuture<TransactionMetadataStore> openFuture;
                 synchronized (round) {
                     if (round.isCancelled()) {
@@ -487,7 +487,7 @@ public class TransactionMetadataStoreService {
                         tcLoadSemaphore.release();
                         completableFuture.completeExceptionally(realCause);
                         failPendingLoads(deque, realCause);
-                        if (realCause instanceof ServiceUnitNotReadyException) {
+                        if (round.isCancelled() || realCause instanceof ServiceUnitNotReadyException) {
                             log.debug().attr("tcId", tcId.getId()).exception(e)
                                     .log("Transaction coordinator load did not complete");
                         } else {
