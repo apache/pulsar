@@ -114,12 +114,14 @@ Pulsar relies heavily on `CompletableFuture`; prefer it over `ListenableFuture` 
   async wrappers while keeping the business exception and its cause. Do not assume `getCause()`
   returns the business exception.
 
-- **Log the original error.** When logging an async failure, use `.exception(error)` to preserve
-  the stack trace of any async wrapper along with the underlying failure.
+- **Log the original error.** When logging an async failure, pass the original `error` to the logger
+  to preserve the stack trace of any async wrapper along with the underlying failure. With slog,
+  use `.exception(error)`.
 
 - **Forward the original error.** When forwarding a failure to another future, pass the original
   `error` to `completeExceptionally(error)` or `CompletableFuture.failedFuture(error)`, even if
-  you unwrapped it to check its type.
+  you unwrapped it to check its type. Both accept an existing `CompletionException` without
+  wrapping it again.
 
   ```java
   // Avoid: extra wrapping can break callers' exception type checks
