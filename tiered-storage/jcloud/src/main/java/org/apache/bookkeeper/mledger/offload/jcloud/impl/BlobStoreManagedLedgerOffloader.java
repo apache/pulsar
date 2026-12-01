@@ -321,7 +321,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
 
                 String etag = writeBlobStore.completeMultipartUpload(mpu, parts);
-                checkDataObject(writeBlobStore, dataBlockKey, parts, etag);
+                verifyUploadedDataObject(writeBlobStore, dataBlockKey, parts, etag);
                 log.info().attr("ledgerId", readHandle.getId()).attr("etag", etag)
                         .log("Upload finished");
                 mpu = null;
@@ -385,10 +385,10 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
      * Checks that the blob store holds the data object with the length of the uploaded parts, after it reported
      * the multipart upload as completed. A blob store can report a failed completion as a success. S3 can answer
      * CompleteMultipartUpload with 200 OK and an error document in the body, and jclouds does not parse that
-     * body for an error.
+     * body for an error. A data object for which the blob store reports no length passes the check.
      */
-    private void checkDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts, String etag)
-            throws IOException {
+    private void verifyUploadedDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts,
+                                          String etag) throws IOException {
         BlobMetadata dataObject = blobStore.blobMetadata(config.getBucket(), dataBlockKey);
         if (dataObject == null) {
             throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
@@ -550,7 +550,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
     private void buildIndexAndCompleteResult(long dataObjectLength) {
         try {
             final String etag = blobStore.completeMultipartUpload(streamingMpu, streamingParts);
-            checkDataObject(blobStore, streamingDataBlockKey, streamingParts, etag);
+            verifyUploadedDataObject(blobStore, streamingDataBlockKey, streamingParts, etag);
             streamingIndexBuilder.withDataObjectLength(dataObjectLength);
             final OffloadIndexBlockV2 index = streamingIndexBuilder.buildV2();
             final IndexInputStream indexStream = index.toStream();

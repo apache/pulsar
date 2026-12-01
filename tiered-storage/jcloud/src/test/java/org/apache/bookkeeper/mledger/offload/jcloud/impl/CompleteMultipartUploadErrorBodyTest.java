@@ -56,6 +56,8 @@ public class CompleteMultipartUploadErrorBodyTest extends BlobStoreManagedLedger
 
     private static final String S3_BUCKET = "offload-bucket";
     private static final String UPLOAD_ID = "upload-1";
+    private static final String REGIONS_PROPERTY = "jclouds.regions";
+    private static final String REGION_ENDPOINT_PROPERTY = "jclouds.region.us-east-1.endpoint";
 
     // jclouds reads the ETag of the rejected part from this document as the ETag of the object
     private static final String ENTITY_TOO_SMALL = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -76,6 +78,8 @@ public class CompleteMultipartUploadErrorBodyTest extends BlobStoreManagedLedger
     private final List<String> requests = new CopyOnWriteArrayList<>();
     private HttpServer server;
     private volatile String completeMultipartUploadBody;
+    private String previousRegions;
+    private String previousRegionEndpoint;
 
     CompleteMultipartUploadErrorBodyTest() throws Exception {
         super();
@@ -88,16 +92,24 @@ public class CompleteMultipartUploadErrorBodyTest extends BlobStoreManagedLedger
         server.start();
         // TieredStorageConfiguration copies the jclouds.* system properties. With one region, the aws-s3 driver
         // does not ask s3.amazonaws.com for the region of the bucket
-        System.setProperty("jclouds.regions", "us-east-1");
-        System.setProperty("jclouds.region.us-east-1.endpoint", endpoint());
+        previousRegions = System.setProperty(REGIONS_PROPERTY, "us-east-1");
+        previousRegionEndpoint = System.setProperty(REGION_ENDPOINT_PROPERTY, endpoint());
     }
 
     @AfterClass(alwaysRun = true)
     public void stopS3() {
-        System.clearProperty("jclouds.regions");
-        System.clearProperty("jclouds.region.us-east-1.endpoint");
+        restoreProperty(REGIONS_PROPERTY, previousRegions);
+        restoreProperty(REGION_ENDPOINT_PROPERTY, previousRegionEndpoint);
         if (server != null) {
             server.stop(0);
+        }
+    }
+
+    private static void restoreProperty(String name, String previousValue) {
+        if (previousValue == null) {
+            System.clearProperty(name);
+        } else {
+            System.setProperty(name, previousValue);
         }
     }
 
@@ -185,14 +197,15 @@ public class CompleteMultipartUploadErrorBodyTest extends BlobStoreManagedLedger
         String indexObject = "/" + S3_BUCKET + "/" + DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid);
 
         assertThatThrownBy(() -> offloader.offload(readHandle, uuid, new HashMap<>()).get(60, TimeUnit.SECONDS))
+                .as("offload after CompleteMultipartUpload answered 200 OK with the %s document", errorCode)
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(IOException.class);
 
-        // The offloader wrote no index object for the data object that S3 did not create, and it aborted the
-        // multipart upload so that the uploaded part does not stay in the bucket
-        assertThat(requests)
-                .contains("POST " + dataObject + "?uploadId=" + UPLOAD_ID)
-                .doesNotContain("PUT " + indexObject)
+        assertThat(requests).as("the offloader completed the multipart upload")
+                .contains("POST " + dataObject + "?uploadId=" + UPLOAD_ID);
+        assertThat(requests).as("no index object for the data object that S3 did not create")
+                .doesNotContain("PUT " + indexObject);
+        assertThat(requests).as("the offloader aborted the multipart upload, so the part does not stay in the bucket")
                 .contains("DELETE " + dataObject + "?uploadId=" + UPLOAD_ID);
     }
 }

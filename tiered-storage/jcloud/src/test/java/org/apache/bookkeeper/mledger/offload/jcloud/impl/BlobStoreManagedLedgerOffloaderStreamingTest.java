@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -132,11 +133,10 @@ public class BlobStoreManagedLedgerOffloaderStreamingTest extends BlobStoreManag
 
     @Test
     public void testOffloadFailsWhenDataObjectIsMissingAfterUploadComplete() throws Exception {
-        // The blob store reports the completion of the multipart upload as a success, but it creates no data object
-        BlobStore spiedBlobStore = mock(BlobStore.class, delegatesTo(blobStore));
-        Mockito.doReturn("etag").when(spiedBlobStore).completeMultipartUpload(any(), any());
+        BlobStore blobStoreCompletingWithoutObject = mock(BlobStore.class, delegatesTo(blobStore));
+        Mockito.doReturn("etag").when(blobStoreCompletingWithoutObject).completeMultipartUpload(any(), any());
         @Cleanup
-        LedgerOffloader offloader = getOffloader(spiedBlobStore, new HashMap<String, String>() {{
+        LedgerOffloader offloader = getOffloader(blobStoreCompletingWithoutObject, new HashMap<String, String>() {{
             put(TieredStorageConfiguration.MAX_OFFLOAD_SEGMENT_SIZE_IN_BYTES, "1000");
             put(config.getKeys(TieredStorageConfiguration.METADATA_FIELD_MAX_BLOCK_SIZE).get(0), "5242880");
             put(TieredStorageConfiguration.MAX_OFFLOAD_SEGMENT_ROLLOVER_TIME_SEC, "600");
@@ -151,10 +151,13 @@ public class BlobStoreManagedLedgerOffloaderStreamingTest extends BlobStoreManag
             offloadHandle.offerEntry(EntryImpl.create(0, i, data));
         }
 
-        assertThatThrownBy(() -> offloadHandle.getOffloadResultAsync().get())
+        assertThatThrownBy(() -> offloadHandle.getOffloadResultAsync().get(60, TimeUnit.SECONDS))
+                .as("streaming offload whose data object does not exist after the multipart upload")
                 .isInstanceOf(ExecutionException.class)
                 .hasCauseInstanceOf(IOException.class);
-        Assert.assertFalse(blobStore.blobExists(BUCKET, uuid + "-index"));
+        assertThat(blobStore.blobExists(BUCKET, uuid + "-index"))
+                .as("index object of the failed streaming offload exists")
+                .isFalse();
     }
 
     @Test
