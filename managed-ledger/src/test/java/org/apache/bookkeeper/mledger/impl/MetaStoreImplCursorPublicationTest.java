@@ -31,6 +31,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -57,6 +58,7 @@ import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.proto.MLDataFormats.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.MLDataFormats.StringProperty;
 import org.apache.bookkeeper.mledger.util.Futures.CloseFuture;
+import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.bookkeeper.test.ZooKeeperUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
@@ -761,6 +763,64 @@ public class MetaStoreImplCursorPublicationTest extends MockedBookKeeperTestCase
     @DataProvider
     public Object[][] verificationReadStalls() {
         return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "verificationReadStalls", timeOut = 30_000)
+    public void firstSwitchReadTimeoutReleasesQueuedAcks(boolean withholdReply) throws Exception {
+        var cluster = new ZooKeeperUtil("/ledgers");
+        try {
+            cluster.startCluster();
+            var zk = cluster.getZooKeeperClient();
+            ZooKeeper client = mock(ZooKeeper.class, delegatesTo(zk));
+            try (var store = new ZKMetadataStore(client)) {
+                var writer = new ManagedLedgerFactoryImpl(store, bkc);
+                try {
+                    var config = new ManagedLedgerConfig().setMetadataOperationsTimeoutSeconds(1);
+                    var ledger = writer.open("ledger", config);
+                    var cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+                    var first = ledger.addEntry(new byte[]{1});
+                    var second = ledger.addEntry(new byte[]{2});
+                    var third = ledger.addEntry(new byte[]{3});
+                    var before = Set.copyOf(bkc.getLedgers());
+                    var ledgersAtFirstRead = new CompletableFuture<Set<Long>>();
+                    var attempts = new AtomicInteger();
+                    doAnswer(inv -> {
+                        int attempt = attempts.incrementAndGet();
+                        if (attempt == 1) {
+                            ledgersAtFirstRead.complete(Set.copyOf(bkc.getLedgers()));
+                        }
+                        if (!withholdReply) {
+                            DataCallback cb = inv.getArgument(2);
+                            Code code = attempt % 2 == 1 ? Code.THROTTLEDOP : Code.OPERATIONTIMEOUT;
+                            cb.processResult(code.intValue(), PATH, inv.getArgument(3), null, null);
+                        }
+                        return null;
+                    }).when(client).getData(eq(PATH), eq(false), any(DataCallback.class), any());
+
+                    var firstAck = ManagedLedgerUtils.markDelete(cursor, first, Map.of());
+                    var secondAck = ManagedLedgerUtils.markDelete(cursor, second, Map.of());
+                    assertThat(ledgersAtFirstRead.get(5, TimeUnit.SECONDS))
+                            .containsAll(before).hasSize(before.size() + 1);
+                    for (var ack : List.of(firstAck, secondAck)) {
+                        assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                                .hasCauseExactlyInstanceOf(MetaStoreException.class)
+                                .hasRootCauseInstanceOf(TimeoutException.class);
+                    }
+                    assertThat(attempts.get()).isGreaterThanOrEqualTo(withholdReply ? 1 : 2);
+                    assertThat(zk.exists(PATH, false).getVersion()).isZero();
+                    assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(before);
+
+                    doAnswer(delegatesTo(zk)).when(client).getData(eq(PATH), eq(false), any(DataCallback.class), any());
+                    ManagedLedgerUtils.markDelete(cursor, third, Map.of()).get(5, TimeUnit.SECONDS);
+                    assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(third);
+                    assertThat(zk.exists(PATH, false).getVersion()).isOne();
+                } finally {
+                    writer.shutdown();
+                }
+            }
+        } finally {
+            cluster.killCluster();
+        }
     }
 
     @Test(dataProvider = "verificationReadStalls", timeOut = 30_000)

@@ -156,10 +156,11 @@ public interface MetaStore {
 
     /**
      * Resolve a missing creation timestamp before building the first ledger-switch write.
+     * The timeout bounds the entire read, including retries. On timeout no switch write has been submitted.
      * Stores that do not verify node identity can publish using the supplied cursor state.
      */
     default void resolveCursorInfoForLedgerSwitch(String ledgerName, String cursorName, ManagedCursorInfo localInfo,
-            Stat localStat, MetaStoreCallback<ManagedCursorInfo> callback) {
+            Stat localStat, Duration timeout, MetaStoreCallback<ManagedCursorInfo> callback) {
         callback.operationComplete(localInfo, localStat);
     }
 

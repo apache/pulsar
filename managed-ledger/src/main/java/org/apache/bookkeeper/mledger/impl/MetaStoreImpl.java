@@ -332,13 +332,13 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     @Override
     public void resolveCursorInfoForLedgerSwitch(String ledgerName, String cursorName, ManagedCursorInfo localInfo,
-            Stat localStat, MetaStoreCallback<ManagedCursorInfo> callback) {
+            Stat localStat, Duration timeout, MetaStoreCallback<ManagedCursorInfo> callback) {
         if (!(store instanceof ZKMetadataStore zkStore)) {
             callback.operationComplete(localInfo, localStat);
             return;
         }
         String path = PREFIX + ledgerName + "/" + cursorName;
-        var read = readCursorPublication(ledgerName, path, zkStore.getZkClient(), null).thenApply(value -> value
+        var read = readCursorNode(ledgerName, path, zkStore.getZkClient(), timeout).thenApply(value -> value
                 .filter(stored -> !stored.getStat().isEphemeral() && stored.getStat().getCreationTimestamp() > 0)
                 .orElseThrow(() -> new CompletionException(new MetadataStoreException.BadVersionException(path))));
         completeCursorRead(ledgerName, read, callback);
@@ -485,29 +485,36 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     private CompletableFuture<Optional<GetResult>> readCursorPublication(
             String ledgerName, String path, ZooKeeper zk, Duration verificationTimeout) {
+        var result = readCursorNode(ledgerName, path, zk, verificationTimeout);
+        if (verificationTimeout == null) {
+            return result;
+        }
+        return result.exceptionally(error -> {
+            if (error instanceof TimeoutException) {
+                throw new CompletionException(new TimeoutException(
+                        "Verification timed out for " + path + ": cursor publication outcome is unknown"));
+            }
+            throw new CompletionException(error);
+        });
+    }
+
+    private CompletableFuture<Optional<GetResult>> readCursorNode(
+            String ledgerName, String path, ZooKeeper zk, Duration timeout) {
         var result = new CompletableFuture<Optional<GetResult>>();
         publicationReads.add(result);
         result.whenComplete((__, error) -> publicationReads.remove(result));
         Backoff backoff = new BackoffBuilder().setInitialTime(100, TimeUnit.MILLISECONDS)
                 .setMax(1, TimeUnit.SECONDS).create();
         // Expire the same future that guards every retry, including when getData never replies.
-        var verified = result;
-        if (verificationTimeout != null) {
-            verified = result.orTimeout(TimeUnit.MILLISECONDS.convert(verificationTimeout), TimeUnit.MILLISECONDS)
-                    .exceptionally(error -> {
-                        if (error instanceof TimeoutException) {
-                            throw new CompletionException(new TimeoutException(
-                                    "Verification timed out for " + path + ": cursor publication outcome is unknown"));
-                        }
-                        throw new CompletionException(error);
-                    });
+        if (timeout != null) {
+            result.orTimeout(TimeUnit.MILLISECONDS.convert(timeout), TimeUnit.MILLISECONDS);
         }
-        readCursorPublication(ledgerName, path, zk, result, backoff);
-        return verified;
+        readCursorNode(ledgerName, path, zk, result, backoff);
+        return result;
     }
 
-    private void readCursorPublication(String ledgerName, String path, ZooKeeper zk,
-                                       CompletableFuture<Optional<GetResult>> result, Backoff backoff) {
+    private void readCursorNode(String ledgerName, String path, ZooKeeper zk,
+                                CompletableFuture<Optional<GetResult>> result, Backoff backoff) {
         if (result.isDone()) {
             return;
         }
@@ -532,10 +539,9 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                         } else if (code == Code.NONODE) {
                             result.complete(Optional.empty());
                         } else if (isUncertainResult(code) || code == Code.THROTTLEDOP) {
-                            // Keep the original write pending so repeated openCursor calls join it. Retry only
-                            // verification, never another write. The one-second cap bounds retention after close.
+                            // Retry the read while its shared result is pending. A deadline or store close ends it.
                             CompletableFuture.delayedExecutor(backoff.next(), TimeUnit.MILLISECONDS).execute(
-                                    () -> readCursorPublication(ledgerName, path, zk, result, backoff));
+                                    () -> readCursorNode(ledgerName, path, zk, result, backoff));
                         } else {
                             result.completeExceptionally(
                                     new MetadataStoreException(KeeperException.create(code, path)));
