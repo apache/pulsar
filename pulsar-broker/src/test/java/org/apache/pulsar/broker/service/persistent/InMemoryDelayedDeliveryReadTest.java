@@ -474,7 +474,13 @@ public class InMemoryDelayedDeliveryReadTest extends SharedPulsarBaseTest {
                     assertThat(message.getValue()).isEqualTo("delayed");
                     consumer.acknowledge(message);
                     assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
-                    assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero();
+                    // Acknowledging replay does not wait for the rewound normal read to catch up.
+                    producer.send("catch-up-marker");
+                    Message<String> marker = receive(consumer);
+                    assertThat(marker.getValue()).isEqualTo("catch-up-marker");
+                    consumer.acknowledge(marker);
+                    await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                            assertThat(dispatcher.getDelayedTrackerMemoryUsage()).isZero());
                 }
             }
         }
