@@ -3730,7 +3730,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                         boolean notOlder = localStat == null || localStat == expectedStat
                                 || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
                                 && localStat.getVersion() <= stat.getVersion());
-                        if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed() && notOlder) {
+                        // A closing cursor waits for an in-flight ledger switch to finish, so install
+                        // the confirmed ledger even while Closing. Only a fully-closed cursor must not
+                        // adopt it: close would then write its final ACK snapshot to the old ledger
+                        // while recovery opens the new one.
+                        boolean mayInstallLedger = !state.isClosed() || state == State.Closing;
+                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
                             updateCursorLedgerStat(current, stat);
                             if (committed) {
                                 updateIdlePersisted(lastActiveToPersist);
