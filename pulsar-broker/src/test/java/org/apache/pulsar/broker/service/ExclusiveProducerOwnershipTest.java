@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -37,6 +39,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.Schema;
@@ -270,6 +273,56 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
         assertTrue(producer.close(true).isDone());
         publish.completed(null, 1L, 1L);
         assertEquals(topic.currentUsageCount(), usageCount);
+    }
+
+    @Test
+    public void testFencedProducerCannotReconnectWhileEpochIncrementIsInFlight() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer fenced = mockProducer(topic, "fenced", ProducerAccessMode.ExclusiveWithFencing);
+        long fencedEpoch = add(topic, fenced).get(10, TimeUnit.SECONDS).orElseThrow();
+
+        CompletableFuture<Long> epochIncrement = new CompletableFuture<>();
+        doReturn(epochIncrement).when(topic).incrementTopicEpoch(any());
+        Producer fencing = mockProducer(topic, "fencing", ProducerAccessMode.ExclusiveWithFencing);
+        CompletableFuture<Optional<Long>> fencingAdded = add(topic, fencing);
+        topic.removeProducer(fenced);
+
+        Producer reconnected = mockProducer(topic, "fenced", ProducerAccessMode.ExclusiveWithFencing);
+        when(reconnected.getTopicEpoch()).thenReturn(Optional.of(fencedEpoch));
+        assertThat(add(topic, reconnected))
+                .as("reconnect of the fenced producer while the epoch increment is in flight")
+                .failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.ProducerFencedException.class);
+
+        epochIncrement.complete(fencedEpoch + 1);
+        assertThat(fencingAdded)
+                .as("add of the producer that fenced")
+                .succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(topic.getProducers().get("fencing")).as("producer on the topic").isSameAs(fencing);
+
+        topic.removeProducer(fencing);
+        Producer fencingReconnected = mockProducer(topic, "fencing", ProducerAccessMode.ExclusiveWithFencing);
+        when(fencingReconnected.getTopicEpoch()).thenReturn(Optional.of(fencedEpoch + 1));
+        assertThat(add(topic, fencingReconnected))
+                .as("reconnect of the producer that fenced, after the epoch increment")
+                .succeedsWithin(10, TimeUnit.SECONDS)
+                .isEqualTo(Optional.of(fencedEpoch + 1));
+
+        topic.removeProducer(fencingReconnected);
+        assertFalse(isSharedProducerRejected(topic));
+    }
+
+    @Test
+    public void testFenceClosesProducerWhenConnectionRejectsTheCloseCommand() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer producer = realProducer(topic);
+        add(topic, producer).get(10, TimeUnit.SECONDS);
+        doThrow(new RejectedExecutionException()).when((ServerCnx) producer.getCnx()).execute(any(Runnable.class));
+
+        assertThat(producer.fence()).as("close of the fenced producer").isDone();
+
+        assertThat(topic.getProducers().get(producer.getProducerName())).as("producer on the topic").isNull();
     }
 
     private AbstractTopic spyTopic() throws Exception {

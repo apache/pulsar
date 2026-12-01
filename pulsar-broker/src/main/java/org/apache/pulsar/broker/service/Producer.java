@@ -841,6 +841,22 @@ public class Producer {
         isDisconnecting.set(false);
     }
 
+    /**
+     * Closes a producer that another producer fenced out. Unlike {@link #close(boolean)}, it also sends the close
+     * command to the client, so that the client stops using the producer and the connection ignores the messages
+     * that are already in flight.
+     *
+     * @return completable future indicate completion of close
+     */
+    public CompletableFuture<Void> fence() {
+        try {
+            cnx.execute(() -> cnx.closeProducer(this));
+        } catch (RuntimeException e) {
+            log.debug().exception(e).log("Failed to send the close command to the fenced producer");
+        }
+        return close(true);
+    }
+
     public CompletableFuture<Void> disconnect() {
         return disconnect(Optional.empty());
     }
