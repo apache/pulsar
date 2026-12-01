@@ -2002,6 +2002,15 @@ public class PulsarClientImpl implements PulsarClient {
             }
             pendingPartitionedTopicMetadataFutures.add(metadataFuture);
             metadataFuture.whenComplete((r, t) -> pendingPartitionedTopicMetadataFutures.remove(metadataFuture));
+            // Close the race between registration and the shutdown drain: if close() already
+            // scanned the pending set (empty at that point), a lookup started after the drain
+            // would otherwise schedule a retry on an executor that is about to be shut down
+            // and stay pending forever.
+            if (isClosed()) {
+                metadataFuture.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                        "Client is shutting down, pending partitioned-topic metadata lookup was cancelled"));
+                return metadataFuture;
+            }
             AtomicLong opTimeoutMs = new AtomicLong(conf.getLookupTimeoutMs());
             Backoff backoff = Backoff.builder()
                     .initialDelay(Duration.ofNanos(conf.getInitialBackoffIntervalNanos()))
@@ -2072,16 +2081,27 @@ public class PulsarClientImpl implements PulsarClient {
                             metadataAutoCreationEnabled, useFallbackForNonPIP344Brokers);
                 }, nextDelay, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException ree) {
-                PulsarClientException.AlreadyClosedException closed =
-                        new PulsarClientException.AlreadyClosedException(String.format(
-                                "getPartitionedTopicMetadata retry for topic %s was rejected: "
-                                        + "client is shutting down", topicName.toString()));
-                closed.initCause(ree);
+                // AlreadyClosedException only when the client itself is closing; a user-supplied
+                // scheduler can reject while the client is still open, in which case callers
+                // should not treat the client as closed.
+                PulsarClientException toComplete;
+                if (isClosed()) {
+                    PulsarClientException.AlreadyClosedException closed =
+                            new PulsarClientException.AlreadyClosedException(String.format(
+                                    "getPartitionedTopicMetadata retry for topic %s was rejected: "
+                                            + "client is shutting down", topicName.toString()));
+                    closed.initCause(ree);
+                    toComplete = closed;
+                } else {
+                    toComplete = new PulsarClientException(String.format(
+                            "getPartitionedTopicMetadata retry for topic %s was rejected by its "
+                                    + "scheduler", topicName.toString()), ree);
+                }
                 // Keep the lookup failure that made a retry necessary for diagnosis.
                 if (e.getCause() != null) {
-                    closed.addSuppressed(e.getCause());
+                    toComplete.addSuppressed(e.getCause());
                 }
-                future.completeExceptionally(closed);
+                future.completeExceptionally(toComplete);
             }
             return null;
         });
