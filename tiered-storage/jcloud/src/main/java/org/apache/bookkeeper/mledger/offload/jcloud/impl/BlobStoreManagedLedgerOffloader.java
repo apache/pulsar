@@ -549,7 +549,8 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
     private void buildIndexAndCompleteResult(long dataObjectLength) {
         try {
-            blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            final String etag = blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            checkDataObject(blobStore, streamingDataBlockKey, streamingParts, etag);
             streamingIndexBuilder.withDataObjectLength(dataObjectLength);
             final OffloadIndexBlockV2 index = streamingIndexBuilder.buildV2();
             final IndexInputStream indexStream = index.toStream();
