@@ -1130,6 +1130,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 // can be redirected, so this is not final like a plain termination
                 throw new ServiceUnitNotReadyException("Topic migration is in progress");
             } else if (isTerminated()) {
+                // The migration check records the start and stops the ledger without taking this lock, so the
+                // migration can begin between the reads above and this one. A termination it caused is not final,
+                // so read the migration state again before reporting one.
+                if (isMigrated()) {
+                    throw new TopicMigratedException("Topic was already migrated");
+                } else if (isMigrationStarted()) {
+                    throw new ServiceUnitNotReadyException("Topic migration is in progress");
+                }
                 log.warn("Attempting to add producer to a terminated topic");
                 throw new TopicTerminatedException("Topic was already terminated");
             }

@@ -672,6 +672,10 @@ public class ClusterMigrationTest extends TestRetrySupport {
             // producer is disconnected from cluster-1
             Awaitility.await()
                     .untilAsserted(() -> assertTrue(topic1.getProducers().isEmpty()));
+            // The marker write follows the termination asynchronously; the gate has to be holding it before it is
+            // closed, otherwise the marker reaches the store without ever being held and the release is never
+            // exercised
+            marker.captured().get(30, TimeUnit.SECONDS);
         }
 
         // The marker is stored with the backlog still there, so the disconnected producer is not redirected to
@@ -709,12 +713,17 @@ public class ClusterMigrationTest extends TestRetrySupport {
     /**
      * Holds the write of the migration marker back until closed. By then {@code asyncMigrate()} has terminated the
      * ledger, so the topic sits in the window where writes fail while the marker is not visible yet.
+     * {@link #captured()} completes once the marker write has reached the gate; a write that reaches the gate after
+     * it was closed goes straight to the store instead of being held with nothing left to release it.
      */
     private static final class MigrationMarkerGate implements AutoCloseable {
         private final ManagedLedgerImpl ledger;
         private final Field storeField;
         private final MetaStore store;
+        private final Object handoff = new Object();
         private final List<Runnable> held = new ArrayList<>();
+        private final CompletableFuture<Void> captured = new CompletableFuture<>();
+        private boolean released;
 
         private MigrationMarkerGate(PersistentTopic topic) throws Exception {
             ledger = (ManagedLedgerImpl) topic.getManagedLedger();
@@ -726,11 +735,19 @@ public class ClusterMigrationTest extends TestRetrySupport {
                 ManagedLedgerInfo info = invocation.getArgument(1);
                 boolean isMarker = info.getPropertiesList().stream()
                         .anyMatch(property -> "migrated".equals(property.getKey()));
-                if (isMarker) {
-                    held.add(() -> forward(invocation));
-                } else {
+                if (!isMarker) {
                     forward(invocation);
+                    return null;
                 }
+                Runnable write = () -> forward(invocation);
+                synchronized (handoff) {
+                    if (!released) {
+                        held.add(write);
+                        captured.complete(null);
+                        return null;
+                    }
+                }
+                write.run();
                 return null;
             }).when(gate).asyncUpdateLedgerIds(any(), any(), any(), any());
             storeField.set(ledger, gate);
@@ -745,10 +762,20 @@ public class ClusterMigrationTest extends TestRetrySupport {
             return new MigrationMarkerGate(topic);
         }
 
+        CompletableFuture<Void> captured() {
+            return captured;
+        }
+
         @Override
         public void close() throws Exception {
             storeField.set(ledger, store);
-            held.forEach(Runnable::run);
+            List<Runnable> writes;
+            synchronized (handoff) {
+                released = true;
+                writes = new ArrayList<>(held);
+                held.clear();
+            }
+            writes.forEach(Runnable::run);
         }
     }
 

@@ -458,6 +458,32 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .hasCauseInstanceOf(BrokerServiceException.TopicTerminatedException.class);
     }
 
+    /**
+     * A producer creation has to recheck the migration state before it reports a terminated topic: the migration
+     * check records the start and stops the ledger without taking the topic lock, so it can begin between the
+     * creation's reads, and a termination the migration caused is not final.
+     */
+    @Test
+    public void testProducerCreationRechecksTheMigrationAfterReadingTheLedgerTerminated() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        migrationUrlLookup();
+        doReturn(new CompletableFuture<>()).when(ledgerMock).asyncMigrate();
+        doReturn(false).when(ledgerMock).isMigrated();
+        // The migration starts after the creation read the topic as not migrating and before it reads the ledger:
+        // the termination read kicks it off and only answers once the start is recorded
+        doAnswer(invocation -> {
+            topic.checkClusterMigration();
+            Awaitility.await().untilAsserted(() -> assertTrue(((AbstractTopic) topic).isMigrationStarted()));
+            return true;
+        }).when(ledgerMock).isTerminated();
+
+        Producer producer = new Producer(topic, serverCnx, 1 /* producer id */, "prod-name", "appid1", false, null,
+                SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+    }
+
     private void migrationUrlLookup() {
         var clusterResources = mock(ClusterResources.class);
         var clusterPolicies = mock(ClusterPoliciesResources.class);
