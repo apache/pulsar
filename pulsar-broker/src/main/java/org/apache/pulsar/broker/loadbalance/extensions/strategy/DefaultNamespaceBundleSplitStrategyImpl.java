@@ -247,23 +247,20 @@ public class DefaultNamespaceBundleSplitStrategyImpl implements NamespaceBundleS
                 log.warn().exception(e).logf(CANNOT_SPLIT_BUNDLE_MSG + " Failed to get split boundaries.", bundle);
                 continue;
             }
-            if (splitBoundary == null) {
+            if (splitBoundary == null || splitBoundary.isEmpty()) {
                 counter.update(Failure, Unknown);
-                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The split boundaries is null.", bundle));
-                continue;
-            }
-            if (splitBoundary.size() != 1) {
-                counter.update(Failure, Unknown);
-                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The size of split boundaries is not 1. "
-                        + "splitBoundary:%s", bundle, splitBoundary));
+                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The split boundaries is null or empty.", bundle));
                 continue;
             }
 
+            // A Split must have exactly two children, but flow_or_qps_equally_divide can return several
+            // boundaries. Split at the middle one; a child still over the limits is split in a later cycle.
+            long boundary = splitBoundary.get((splitBoundary.size() - 1) / 2);
             var parentRange = namespaceBundle.getKeyRange();
             var leftChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
-                    NamespaceBundleFactory.getRange(parentRange.lowerEndpoint(), splitBoundary.get(0)));
+                    NamespaceBundleFactory.getRange(parentRange.lowerEndpoint(), boundary));
             var rightChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
-                    NamespaceBundleFactory.getRange(splitBoundary.get(0), parentRange.upperEndpoint()));
+                    NamespaceBundleFactory.getRange(boundary, parentRange.upperEndpoint()));
             Map<String, Optional<String>> splitServiceUnitToDestBroker = Map.of(
                     leftChildBundle.getBundleRange(), Optional.empty(),
                     rightChildBundle.getBundleRange(), Optional.empty());
