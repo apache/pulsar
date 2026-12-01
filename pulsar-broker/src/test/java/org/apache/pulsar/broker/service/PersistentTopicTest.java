@@ -395,6 +395,35 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testMarkerPublishDoesNotDriveNonMarkerCounterNegativeWhenContextIsRecycled() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A replicated marker's pooled publish context can be recycled and re-obtained for a non-marker message
+        // once completed() runs, so the decrement must use the marker flag captured at publish time.
+        final AtomicBoolean marker = new AtomicBoolean(true);
+        Topic.PublishContext publishContext = new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                marker.set(false);
+            }
+
+            @Override
+            public boolean isMarkerMessage() {
+                return marker.get();
+            }
+        };
+        ByteBuf payload = Unpooled.wrappedBuffer("content".getBytes());
+        try {
+            topic.publishMessage(payload, publishContext);
+        } finally {
+            payload.release();
+        }
+
+        assertEquals(topic.getPendingWriteOps().get(), 0L);
+        assertEquals(topic.getPendingNonMarkerWriteOps().get(), 0L);
+    }
+
+    @Test
     public void testPublishTxnMessageCompletesPublishContextOnce() throws Exception {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
