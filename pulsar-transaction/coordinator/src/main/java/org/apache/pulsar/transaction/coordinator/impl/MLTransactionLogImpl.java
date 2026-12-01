@@ -21,6 +21,7 @@ package org.apache.pulsar.transaction.coordinator.impl;
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_MAGIC_NUMBER;
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_MAGIC_NUMBER_LEN;
 import static org.apache.pulsar.transaction.coordinator.impl.TxnLogBufferedWriter.BATCHED_ENTRY_DATA_PREFIX_VERSION_LEN;
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -29,6 +30,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
@@ -57,6 +59,8 @@ import org.jctools.queues.SpscArrayQueue;
 
 @CustomLog
 public class MLTransactionLogImpl implements TransactionLog {
+    @VisibleForTesting
+    private static volatile BooleanSupplier replayReadFailureInjector;
     private final ManagedLedgerFactory managedLedgerFactory;
     private final ManagedLedgerConfig managedLedgerConfig;
     private ManagedLedger managedLedger;
@@ -151,11 +155,28 @@ public class MLTransactionLogImpl implements TransactionLog {
 
     @Override
     public void replayAsync(TransactionLogReplayCallback transactionLogReplayCallback) {
-        new TransactionLogReplayer(transactionLogReplayCallback).start();
+        replayAsync(transactionLogReplayCallback, () -> false);
+    }
+
+    @Override
+    public void replayAsync(TransactionLogReplayCallback transactionLogReplayCallback,
+                            BooleanSupplier cancelled) {
+        new TransactionLogReplayer(transactionLogReplayCallback, cancelled).start();
+    }
+
+    @VisibleForTesting
+    public static void setReplayReadFailureInjector(BooleanSupplier injector) {
+        replayReadFailureInjector = injector;
     }
 
     private void readAsync(int numberOfEntriesToRead,
                            AsyncCallbacks.ReadEntriesCallback readEntriesCallback) {
+        final BooleanSupplier injector = replayReadFailureInjector;
+        if (injector != null && injector.getAsBoolean()) {
+            readEntriesCallback.readEntriesFailed(
+                    new ManagedLedgerException("injected transaction log read failure"), null);
+            return;
+        }
         cursor.asyncReadEntries(numberOfEntriesToRead, readEntriesCallback, System.nanoTime(), PositionFactory.LATEST);
     }
 
@@ -241,14 +262,23 @@ public class MLTransactionLogImpl implements TransactionLog {
 
         private final FillEntryQueueCallback fillEntryQueueCallback;
         private final TransactionLogReplayCallback transactionLogReplayCallback;
+        private final BooleanSupplier cancelled;
+        private final Object cancellationLock = new Object();
 
-        TransactionLogReplayer(TransactionLogReplayCallback transactionLogReplayCallback) {
-            this.fillEntryQueueCallback = new FillEntryQueueCallback();
+        TransactionLogReplayer(TransactionLogReplayCallback transactionLogReplayCallback,
+                               BooleanSupplier cancelled) {
+            this.fillEntryQueueCallback = new FillEntryQueueCallback(cancelled, cancellationLock);
             this.transactionLogReplayCallback = transactionLogReplayCallback;
+            this.cancelled = cancelled;
         }
 
         public void start() {
-            while (fillEntryQueueCallback.fillQueue() || entryQueue.size() > 0) {
+            while (true) {
+                if (cancelled.getAsBoolean()) {
+                    cancelReplay();
+                    return;
+                }
+                boolean readable = fillEntryQueueCallback.fillQueue();
                 Entry entry = entryQueue.poll();
                 if (entry != null) {
                     try {
@@ -287,15 +317,32 @@ public class MLTransactionLogImpl implements TransactionLog {
                     } finally {
                         entry.release();
                     }
-                } else {
-                    try {
-                        Thread.sleep(1);
-                    } catch (InterruptedException e) {
-                        //no-op
-                    }
+                    continue;
+                }
+                if (!readable) {
+                    break;
+                }
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    //no-op
                 }
             }
+            if (cancelled.getAsBoolean()) {
+                cancelReplay();
+                return;
+            }
             transactionLogReplayCallback.replayComplete();
+        }
+
+        private void cancelReplay() {
+            synchronized (cancellationLock) {
+                Entry entry;
+                while ((entry = entryQueue.poll()) != null) {
+                    entry.release();
+                }
+            }
+            transactionLogReplayCallback.replayCancelled();
         }
     }
 
@@ -324,10 +371,20 @@ public class MLTransactionLogImpl implements TransactionLog {
     class FillEntryQueueCallback implements AsyncCallbacks.ReadEntriesCallback {
 
         private final AtomicLong outstandingReadsRequests = new AtomicLong(0);
+        private final BooleanSupplier cancelled;
+        private final Object cancellationLock;
         private volatile boolean isReadable = true;
         private static final int NUMBER_OF_PER_READ_ENTRY = 100;
 
+        FillEntryQueueCallback(BooleanSupplier cancelled, Object cancellationLock) {
+            this.cancelled = cancelled;
+            this.cancellationLock = cancellationLock;
+        }
+
         boolean fillQueue() {
+            if (cancelled.getAsBoolean()) {
+                return false;
+            }
             if (entryQueue.size() + NUMBER_OF_PER_READ_ENTRY < entryQueue.capacity()
                     && outstandingReadsRequests.get() == 0) {
                 if (cursor.hasMoreEntries()) {
@@ -344,21 +401,32 @@ public class MLTransactionLogImpl implements TransactionLog {
 
         @Override
         public void readEntriesComplete(List<Entry> entries, Object ctx) {
-            entryQueue.fill(new MessagePassingQueue.Supplier<Entry>() {
-                private int i = 0;
-                @Override
-                public Entry get() {
-                    Entry entry = entries.get(i);
-                    i++;
-                    return entry;
+            synchronized (cancellationLock) {
+                if (cancelled.getAsBoolean()) {
+                    entries.forEach(Entry::release);
+                    outstandingReadsRequests.decrementAndGet();
+                    return;
                 }
-            }, entries.size());
+                entryQueue.fill(new MessagePassingQueue.Supplier<Entry>() {
+                    private int i = 0;
+                    @Override
+                    public Entry get() {
+                        Entry entry = entries.get(i);
+                        i++;
+                        return entry;
+                    }
+                }, entries.size());
 
-            outstandingReadsRequests.decrementAndGet();
+                outstandingReadsRequests.decrementAndGet();
+            }
         }
 
         @Override
         public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+            if (cancelled.getAsBoolean()) {
+                outstandingReadsRequests.decrementAndGet();
+                return;
+            }
             if (managedLedgerConfig.isAutoSkipNonRecoverableData()
                     && exception instanceof ManagedLedgerException.NonRecoverableLedgerException
                     || exception instanceof ManagedLedgerException.ManagedLedgerFencedException

@@ -3341,7 +3341,18 @@ public class BrokerService implements Closeable {
         }, timeout, unit);
 
         future.whenComplete((r, ex) -> taskTimeout.cancel(true));
-        return future.thenCompose(count -> coordinatorUnload.thenApply(__ -> count));
+        CompletableFuture<Integer> result = new CompletableFuture<>();
+        future.whenComplete((count, topicError) ->
+                coordinatorUnload.whenComplete((v, coordinatorError) -> {
+                    if (topicError != null) {
+                        result.completeExceptionally(topicError);
+                    } else if (coordinatorError != null) {
+                        result.completeExceptionally(coordinatorError);
+                    } else {
+                        result.complete(count);
+                    }
+                }));
+        return result;
     }
 
     /**

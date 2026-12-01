@@ -144,6 +144,23 @@ public class MLTransactionMetadataStore
                 }
 
                 @Override
+                public void replayCancelled() {
+                    if (!changeToClosingState()) {
+                        log.warn().attr("tcId", tcID).log("Transaction metadata store replay cancelled in state");
+                    }
+                    transactionLog.closeAsync().whenComplete((v, ex) -> {
+                        if (ex != null) {
+                            log.warn().attr("tcId", tcID).exception(ex)
+                                    .log("Close transaction log after replay cancellation failed");
+                        }
+                        changeToCloseState();
+                        completableFuture.completeExceptionally(new TransactionCoordinatorClientException(
+                                "transaction metadata store with tcId " + tcID
+                                        + " replay cancelled because the coordinator is being unloaded"));
+                    });
+                }
+
+                @Override
                 public void handleMetadataEntry(Position position, TransactionMetadataEntry transactionMetadataEntry) {
 
                     try {
@@ -220,7 +237,7 @@ public class MLTransactionMetadataStore
                         log.error().exception(e).log(e.getMessage());
                     }
                 }
-            }), internalPinnedExecutor, completableFuture);
+            }, recoverTracker::isCancelled), internalPinnedExecutor, completableFuture);
         }
         return completableFuture;
     }
