@@ -158,9 +158,14 @@ public abstract class BaseResource {
      */
     protected void withAuthentication(final WebTarget target, final CompletableFuture<?> future,
                                       final Consumer<Builder> action) {
+        final long authStartNanos = System.nanoTime();
         requestAsync(target).whenComplete((builder, ex) -> {
             if (ex != null) {
                 future.completeExceptionally(authenticationFailure(ex));
+                return;
+            }
+            if (authenticationOutlivedRequestTimeout(authStartNanos)) {
+                future.completeExceptionally(authenticationTimedOut());
                 return;
             }
             try {
@@ -178,9 +183,14 @@ public abstract class BaseResource {
      */
     protected <T> void withAuthentication(final WebTarget target, final InvocationCallback<T> callback,
                                           final Consumer<Builder> action) {
+        final long authStartNanos = System.nanoTime();
         requestAsync(target).whenComplete((builder, ex) -> {
             if (ex != null) {
                 callback.failed(authenticationFailure(ex));
+                return;
+            }
+            if (authenticationOutlivedRequestTimeout(authStartNanos)) {
+                callback.failed(authenticationTimedOut());
                 return;
             }
             try {
@@ -189,6 +199,31 @@ public abstract class BaseResource {
                 callback.failed(getApiException(t));
             }
         });
+    }
+
+    /**
+     * Whether an authentication stage that started at {@code authStartNanos} finished only after the
+     * request timeout had elapsed, in which case the request it was preparing must not be sent.
+     *
+     * <p>The {@code *Async} methods return before their authentication stage completes, so a synchronous
+     * wrapper's {@link #sync(Supplier)} can time out and report it while that stage is still pending. The
+     * stage starts before {@code sync} begins its timed wait, with the same timeout, so any stage that
+     * completes after {@code sync} gave up has also outlived this check, and the request is dropped instead
+     * of being sent after the caller was told it timed out. A request already submitted is not recalled.
+     */
+    protected final boolean authenticationOutlivedRequestTimeout(long authStartNanos) {
+        return requestTimeoutMs > 0
+                && System.nanoTime() - authStartNanos >= TimeUnit.MILLISECONDS.toNanos(requestTimeoutMs);
+    }
+
+    /**
+     * The failure for a request dropped by {@link #authenticationOutlivedRequestTimeout(long)}: the same
+     * subtype {@link #sync(Supplier)} reports for the timeout, so a caller sees one exception either way.
+     */
+    protected final PulsarAdminException authenticationTimedOut() {
+        return new PulsarAdminException.TimeoutException(new TimeoutException(
+                "Authentication did not complete within the request timeout of " + requestTimeoutMs
+                        + " ms, so the request was not sent"));
     }
 
     /**

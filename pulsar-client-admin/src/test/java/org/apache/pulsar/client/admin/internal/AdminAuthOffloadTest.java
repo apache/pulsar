@@ -20,6 +20,8 @@ package org.apache.pulsar.client.admin.internal;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.put;
+import static com.github.tomakehurst.wiremock.client.WireMock.putRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -27,6 +29,7 @@ import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import jakarta.ws.rs.client.Client;
 import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.InvocationCallback;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.Response;
@@ -43,6 +46,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -51,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.GettingAuthenticationDataException;
 import org.apache.pulsar.client.admin.internal.http.AsyncHttpRequestExecutor;
 import org.apache.pulsar.client.api.Authentication;
@@ -240,6 +245,33 @@ public class AdminAuthOffloadTest {
         @Deprecated
         public AuthenticationDataProvider getAuthData() {
             throw new IllegalStateException("credential refresh failed");
+        }
+    }
+
+    /** A plugin whose credential resolution waits until the test releases it, past the request timeout. */
+    private static final class GatedAuthentication extends ThreadRecordingAuthentication {
+        final CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        @Deprecated
+        public AuthenticationDataProvider getAuthData() {
+            try {
+                release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return super.getAuthData();
+        }
+    }
+
+    /** A resource with a short request timeout, issuing a Jersey-backed mutation through {@code sync}. */
+    private static final class ShortTimeoutResource extends BaseResource {
+        ShortTimeoutResource(Authentication auth) {
+            super(auth, 500L);
+        }
+
+        void put(WebTarget target) throws PulsarAdminException {
+            sync(() -> asyncPutRequest(target, Entity.json("{}")));
         }
     }
 
@@ -559,6 +591,70 @@ public class AdminAuthOffloadTest {
                     .isZero();
         } finally {
             client.close();
+        }
+    }
+
+    /**
+     * Before the {@code *Async} helpers composed on {@code requestAsync}, a synchronous call waited for its
+     * credentials before {@code sync} started its timed wait, so it could never report a timeout and then
+     * send the request. Now the async method returns while authentication is still pending, so the
+     * continuation that submits the request checks that the request timeout has not already passed: a
+     * mutation whose caller was told it timed out must not reach the server afterwards, where it could race
+     * with a retry or a cleanup. Both shapes are covered: a Jersey-backed mutation and a raw upload.
+     */
+    @Test
+    public void aSynchronousCallThatTimedOutDuringAuthenticationSendsNothingLater() throws Exception {
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().port(0));
+        server.start();
+        Client client = ClientBuilder.newClient();
+        GatedAuthentication jerseyAuth = new GatedAuthentication();
+        GatedAuthentication rawAuth = new GatedAuthentication();
+        try {
+            server.stubFor(put(urlEqualTo("/admin/v2/tenants/t")).willReturn(aResponse().withStatus(204)));
+            ShortTimeoutResource resource = new ShortTimeoutResource(jerseyAuth);
+
+            assertThatThrownBy(() -> resource.put(
+                    client.target("http://localhost:" + server.port() + "/admin/v2/tenants/t")))
+                    .isInstanceOf(PulsarAdminException.TimeoutException.class);
+
+            AtomicInteger rawRequestsSent = new AtomicInteger();
+            AsyncHttpRequestExecutor executor = new AsyncHttpRequestExecutor() {
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request) {
+                    rawRequestsSent.incrementAndGet();
+                    return new CompletableFuture<>();
+                }
+
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request,
+                        Supplier<AsyncHandler<org.asynchttpclient.Response>> handlerSupplier) {
+                    rawRequestsSent.incrementAndGet();
+                    return new CompletableFuture<>();
+                }
+            };
+            FunctionsImpl functions = new FunctionsImpl(client.target("http://broker.example:8080"),
+                    rawAuth, executor, 500L);
+            FunctionConfig config = FunctionConfig.builder().tenant("t").namespace("ns").name("fn").build();
+
+            assertThatThrownBy(() -> functions.createFunction(config, null))
+                    .isInstanceOf(PulsarAdminException.TimeoutException.class);
+
+            // The credentials arrive only after both callers have been told the requests timed out.
+            jerseyAuth.release.countDown();
+            rawAuth.release.countDown();
+            Thread.sleep(1000);
+
+            assertThat(server.findAll(putRequestedFor(urlEqualTo("/admin/v2/tenants/t"))))
+                    .as("a mutation reported as timed out must not be sent once authentication completes")
+                    .isEmpty();
+            assertThat(rawRequestsSent.get())
+                    .as("an upload reported as timed out must not be sent once authentication completes")
+                    .isZero();
+        } finally {
+            jerseyAuth.release.countDown();
+            rawAuth.release.countDown();
+            client.close();
+            server.stop();
         }
     }
 }

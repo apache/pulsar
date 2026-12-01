@@ -46,17 +46,26 @@ public class ComponentResource extends BaseResource {
      * connector those operations submit over (PIP-478): waiting for it on the calling thread deadlocks a
      * caller that chains an admin operation onto a previous admin future, because that continuation runs on
      * the connector's IO thread and the warmup needs the very loop it would hold.
+     *
+     * <p>Headers that only arrive after the request timeout fail the future instead, as in
+     * {@link BaseResource#withAuthentication}, so a synchronous wrapper that has already reported the
+     * timeout does not see its upload sent afterwards.
      */
     public CompletableFuture<RequestBuilder> addAuthHeaders(WebTarget target, RequestBuilder requestBuilder) {
         if (auth == null) {
             return CompletableFuture.completedFuture(requestBuilder);
         }
         CompletableFuture<RequestBuilder> future = new CompletableFuture<>();
+        final long authStartNanos = System.nanoTime();
         try {
             computeAuthHeaders(target.getUri()).whenComplete((headers, ex) -> {
                 if (ex != null) {
                     future.completeExceptionally(new PulsarAdminException.GettingAuthenticationDataException(
                             FutureUtil.unwrapCompletionException(ex)));
+                    return;
+                }
+                if (authenticationOutlivedRequestTimeout(authStartNanos)) {
+                    future.completeExceptionally(authenticationTimedOut());
                     return;
                 }
                 try {

@@ -58,6 +58,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLEngine;
@@ -114,6 +115,8 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     private static final TimeoutException REQUEST_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Request timeout", AsyncHttpConnector.class, "retryOrTimeout(...)");
     private static final int DEFAULT_MAX_QUEUE_SIZE_PER_HOST = 10000;
+    // Marks a request future that completed before its redirect hop was created; see executeRequest.
+    private static final CompletableFuture<Response> REDIRECT_ABANDONED = new CompletableFuture<>();
     @Getter
     private final AsyncHttpClient httpClient;
     private final Duration requestTimeout;
@@ -686,15 +689,29 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         } else {
             responseFuture = doExecuteRequest(request, handlerSupplier);
         }
+        // Cancelling the composed future only reaches the first hop, which has already completed once a redirect
+        // is being followed. The hop that follows is tracked here so that cancellation or a timeout reaches it as
+        // well, including while it is still queued for its own host's permit. REDIRECT_ABANDONED marks a composed
+        // future that completed first, so a hop created concurrently with that is cancelled as soon as it exists.
+        AtomicReference<CompletableFuture<Response>> nextHop = new AtomicReference<>();
         CompletableFuture<Response> futureWithRedirect = responseFuture.thenCompose(response -> {
             if (followRedirects && isRedirectStatusCode(response.getStatusCode())) {
-                return executeRedirect(request, response, handlerSupplier, redirectCount);
+                CompletableFuture<Response> redirect =
+                        executeRedirect(request, response, handlerSupplier, redirectCount);
+                if (!nextHop.compareAndSet(null, redirect)) {
+                    redirect.cancel(false);
+                }
+                return redirect;
             }
             return CompletableFuture.completedFuture(response);
         });
         futureWithRedirect.whenComplete((response, throwable) -> {
-            // propagate cancellation or timeout to the original response future
+            // propagate cancellation or timeout to the original response future and to the redirect hop, if any
             responseFuture.cancel(false);
+            CompletableFuture<Response> redirect = nextHop.getAndSet(REDIRECT_ABANDONED);
+            if (redirect != null) {
+                redirect.cancel(false);
+            }
         });
         return futureWithRedirect;
     }

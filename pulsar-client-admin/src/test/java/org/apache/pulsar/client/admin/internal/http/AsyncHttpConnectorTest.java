@@ -643,6 +643,63 @@ public class AsyncHttpConnectorTest {
                 "the expired challenge round must not be sent once the permit frees up");
     }
 
+    /**
+     * Cancelling the future {@code executeRequest} returns used to reach only the first hop, which has already
+     * completed by the time a redirect is being followed. A warmup that is redirected to a host whose single
+     * permit is busy therefore stayed queued there after the driver's budget expired, and the obsolete round was
+     * sent once that permit freed up. The cancellation has to reach the hop that is queued now.
+     */
+    @Test
+    public void testAnExpiredChallengeRoundIsNotSentAfterARedirectHopIsQueued() throws Exception {
+        WireMockServer redirectTarget = new WireMockServer(WireMockConfiguration.wireMockConfig().port(0));
+        redirectTarget.start();
+        try {
+            redirectTarget.stubFor(get(urlEqualTo("/slow"))
+                    .willReturn(aResponse().withStatus(200).withFixedDelay(2000)));
+            redirectTarget.stubFor(get(urlEqualTo("/normalised/clusters"))
+                    .willReturn(aResponse().withStatus(401).withHeader("SASL-State", "negotiate")));
+            server.stubFor(get(urlEqualTo("/admin/v2/clusters"))
+                    .willReturn(aResponse().withStatus(307).withHeader("Location",
+                            "http://localhost:" + redirectTarget.port() + "/normalised/clusters")));
+
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setServiceUrl("http://localhost:" + server.port());
+            conf.setConnectionsPerBroker(1);
+
+            @Cleanup
+            AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000,
+                    5000, 0, conf, false, null);
+
+            // Occupy the redirect destination's single per-host permit.
+            CompletableFuture<Response> inFlight = connector.executeRequest(new RequestBuilder("GET")
+                    .setUrl("http://localhost:" + redirectTarget.port() + "/slow").build());
+
+            CompletableFuture<HttpChallengeTransport.Result> warmup = connector.getChallengeTransport()
+                    .get(URI.create("http://localhost:" + server.port() + "/admin/v2/clusters"),
+                            HttpAuthHeaders.of("SASL-Token", "initial"), Duration.ofSeconds(10));
+
+            // The first hop is answered with the redirect, and the second one queues behind the slow request.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (server.findAll(getRequestedFor(urlEqualTo("/admin/v2/clusters"))).isEmpty()
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals(server.findAll(getRequestedFor(urlEqualTo("/admin/v2/clusters"))).size(), 1);
+            Thread.sleep(300);
+
+            // The driver's budget expires while that hop is still queued.
+            warmup.cancel(false);
+
+            inFlight.get(30, TimeUnit.SECONDS);
+            Thread.sleep(500);
+
+            assertEquals(redirectTarget.findAll(getRequestedFor(urlEqualTo("/normalised/clusters"))).size(), 0,
+                    "the expired challenge round must not be sent to the redirect destination once its permit frees");
+        } finally {
+            redirectTarget.stop();
+        }
+    }
+
     @Test
     void testResolveNewTlsFactoryShutdownExecutorOnFailure() throws Exception {
         ClientConfigurationData conf = new ClientConfigurationData();
