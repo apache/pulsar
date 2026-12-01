@@ -321,7 +321,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
 
                 String etag = writeBlobStore.completeMultipartUpload(mpu, parts);
-                checkDataObject(writeBlobStore, dataBlockKey, etag);
+                checkDataObject(writeBlobStore, dataBlockKey, parts, etag);
                 log.info().attr("ledgerId", readHandle.getId()).attr("etag", etag)
                         .log("Upload finished");
                 mpu = null;
@@ -382,16 +382,26 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
     }
 
     /**
-     * Checks that the blob store holds the data object after it reported the multipart upload as completed.
-     * A blob store can report a failed completion as a success. S3 can answer CompleteMultipartUpload with
-     * 200 OK and an error document in the body, and jclouds does not parse that body for an error.
+     * Checks that the blob store holds the data object with the length of the uploaded parts, after it reported
+     * the multipart upload as completed. A blob store can report a failed completion as a success. S3 can answer
+     * CompleteMultipartUpload with 200 OK and an error document in the body, and jclouds does not parse that
+     * body for an error.
      */
-    private void checkDataObject(BlobStore blobStore, String dataBlockKey, String etag) throws IOException {
+    private void checkDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts, String etag)
+            throws IOException {
         BlobMetadata dataObject = blobStore.blobMetadata(config.getBucket(), dataBlockKey);
         if (dataObject == null) {
             throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
                     + " in bucket %s as completed with ETag %s, but the data object does not exist",
                     dataBlockKey, config.getBucket(), etag));
+        }
+        long partsLength = parts.stream().mapToLong(MultipartPart::partSize).sum();
+        Long dataObjectLength = dataObject.getContentMetadata().getContentLength();
+        if (dataObjectLength != null && dataObjectLength != partsLength) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object has %d bytes and the %d"
+                    + " uploaded parts have %d bytes",
+                    dataBlockKey, config.getBucket(), etag, dataObjectLength, parts.size(), partsLength));
         }
     }
 
