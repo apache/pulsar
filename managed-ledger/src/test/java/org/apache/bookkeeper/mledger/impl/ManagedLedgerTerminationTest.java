@@ -226,6 +226,16 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertTrue(reopened.isTerminated());
         // Recovery discards the empty data ledger and creates no new ledger after termination.
         assertTrue(reopened.getLedgersInfo().isEmpty());
+
+        AtomicBoolean ledgerPredicateInvoked = new AtomicBoolean();
+        CompletableFuture<Position> ledgerPosition = reopened.asyncFindPosition(entry -> {
+            ledgerPredicateInvoked.set(true);
+            entry.release();
+            return true;
+        });
+        assertThat(ledgerPosition.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(ledgerPredicateInvoked.get()).as("the empty ledger has no entries to search").isFalse();
+
         @Cleanup
         ManagedCursor cursor = durable ? reopened.openCursor("fresh-earliest", InitialPosition.Earliest)
                 : reopened.newNonDurableCursor(PositionFactory.EARLIEST, "fresh-earliest");
