@@ -5080,6 +5080,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 log.info("First non deleted Ledger is not found, stop trimming");
                 metadataMutex.unlock();
                 trimmerMutex.unlock();
+                promise.completeExceptionally(e);
                 return;
             }
 
