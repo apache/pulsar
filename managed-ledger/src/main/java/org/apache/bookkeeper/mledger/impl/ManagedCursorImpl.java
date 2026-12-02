@@ -3731,10 +3731,17 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
                                 && localStat.getVersion() <= stat.getVersion());
                         // A closing cursor waits for an in-flight ledger switch to finish, so install
-                        // the confirmed ledger even while Closing. Only a fully-closed cursor must not
-                        // adopt it: close would then write its final ACK snapshot to the old ledger
-                        // while recovery opens the new one.
-                        boolean mayInstallLedger = !state.isClosed() || state == State.Closing;
+                        // the confirmed ledger while Closing only while that switch is still pending:
+                        // the close then writes its final ACK snapshot to the new ledger. When no
+                        // switch is in flight the close has already run (and failed) on its own, so
+                        // the publication must fail and the committed ledger stays retained for a
+                        // later owner instead of reopening the cursor.
+                        boolean switchStillPending;
+                        synchronized (pendingMarkDeleteOps) {
+                            switchStillPending = !ledgerSwitchFuture.isDone();
+                        }
+                        boolean mayInstallLedger = !state.isClosed()
+                                || (state == State.Closing && switchStillPending);
                         if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
                             updateCursorLedgerStat(current, stat);
                             if (committed) {
