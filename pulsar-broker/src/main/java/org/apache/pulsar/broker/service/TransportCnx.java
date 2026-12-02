@@ -64,7 +64,11 @@ public interface TransportCnx {
     default void notifyProducerClosed(Producer producer) {
     }
 
-    /** Run {@link #notifyProducerClosed} on the connection event loop (not under topic/subscription locks). */
+    /**
+     * Run {@link #notifyProducerClosed} on the connection event loop, so plugin code does not run under the caller's
+     * topic/subscription locks. If the event loop rejects the task (shutdown), it runs on the calling thread, which
+     * may hold those locks; see {@link #executeOrRunInline}.
+     */
     default void scheduleNotifyProducerClosed(Producer producer) {
         executeOrRunInline(() -> notifyProducerClosed(producer));
     }
@@ -79,14 +83,20 @@ public interface TransportCnx {
     default void notifyConsumerClosed(Consumer consumer) {
     }
 
-    /** Run {@link #notifyConsumerClosed} on the connection event loop (not under topic/subscription locks). */
+    /**
+     * Run {@link #notifyConsumerClosed} on the connection event loop, so plugin code does not run under the caller's
+     * topic/subscription locks. If the event loop rejects the task (shutdown), it runs on the calling thread, which
+     * may hold those locks; see {@link #executeOrRunInline}.
+     */
     default void scheduleNotifyConsumerClosed(Consumer consumer) {
         executeOrRunInline(() -> notifyConsumerClosed(consumer));
     }
 
     /**
      * Queues the task on the connection event loop, or runs it on the calling thread if the event loop rejects it
-     * (it is shutting down), so lifecycle callbacks are not lost at shutdown.
+     * (it is shutting down), so lifecycle callbacks are not lost at shutdown. In that case the task runs under any
+     * locks the caller holds (e.g. the topic or subscription lock in {@code Producer#closeNow} or
+     * {@code Consumer#close}).
      */
     default void executeOrRunInline(Runnable task) {
         try {

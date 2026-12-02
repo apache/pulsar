@@ -5028,7 +5028,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
      * work queued behind it (dispatch, acks); otherwise queues it there.
      */
     private void runOnEventLoop(Runnable task) {
-        if (ctx.executor().inEventLoop()) {
+        // Same event loop that execute() queues on
+        if (ctx().channel().eventLoop().inEventLoop()) {
             task.run();
         } else {
             executeOrRunInline(task);
