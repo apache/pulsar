@@ -43,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.Cleanup;
@@ -471,8 +472,9 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     public void testCancelledBatchReadNextDoesNotConsumeMessages(BatchReaderTopology topology, boolean async)
             throws Exception {
         BatchReaderTopics topics = createBatchReaderTopics(topology);
+        BatchReceivePolicy policy = BatchReceivePolicy.builder().maxNumMessages(1).build();
         try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
-                .startMessageId(MessageId.earliest).create();
+                .startMessageId(MessageId.earliest).batchReceivePolicy(policy).create();
              Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
                      .topic(topics.sourceTopics().get(0)).enableBatching(false).create()) {
             CompletableFuture<Messages<String>> cancelled = reader.readNextBatchAsync();
@@ -481,6 +483,45 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
             Messages<String> messages = batchRead(reader, async);
             assertEquals(messages.size(), 1);
             assertEquals(messages.iterator().next().getValue(), "after-cancellation");
+        }
+    }
+
+    @DataProvider
+    public static Object[] batchReaderTopologies() {
+        return BatchReaderTopology.values();
+    }
+
+    @Test(dataProvider = "batchReaderTopologies", timeOut = 30000)
+    public void testInterruptedBatchReadNextDoesNotConsumeMessages(BatchReaderTopology topology) throws Exception {
+        BatchReaderTopics topics = createBatchReaderTopics(topology);
+        BatchReceivePolicy policy = BatchReceivePolicy.builder().maxNumMessages(1).build();
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
+                .startMessageId(MessageId.earliest).batchReceivePolicy(policy).create();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topics.sourceTopics().get(0)).enableBatching(false).create()) {
+            ConsumerBase<?> consumer = reader instanceof ReaderImpl<?> singleReader
+                    ? singleReader.getConsumer() : ((MultiTopicsReaderImpl<?>) reader).getMultiTopicsConsumer();
+            FutureTask<Void> read = new FutureTask<>(() -> {
+                assertThatThrownBy(reader::readNextBatch)
+                        .isInstanceOf(PulsarClientException.class)
+                        .hasCauseInstanceOf(InterruptedException.class);
+                assertTrue(Thread.currentThread().isInterrupted());
+                return null;
+            });
+            Thread readingThread = new Thread(read, "batch-reader");
+            readingThread.start();
+            try {
+                Awaitility.await().atMost(5, TimeUnit.SECONDS).until(consumer::hasPendingBatchReceive);
+                readingThread.interrupt();
+                read.get(5, TimeUnit.SECONDS);
+
+                producer.send("after-interruption");
+                Messages<String> messages = batchRead(reader, true);
+                assertEquals(messages.size(), 1);
+                assertEquals(messages.iterator().next().getValue(), "after-interruption");
+            } finally {
+                read.cancel(true);
+            }
         }
     }
 

@@ -481,12 +481,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     @Override
     protected Messages<T> internalBatchReceive() throws PulsarClientException {
         try {
-            return internalBatchReceiveAsync().get();
+            return awaitBatchReceive();
         } catch (InterruptedException | ExecutionException e) {
             ExceptionHandler.handleInterruptedException(e);
             State state = getState();
             if (state != State.Closing && state != State.Closed) {
-                stats.incrementNumBatchReceiveFailed();
+                if (stats != null) {
+                    stats.incrementNumBatchReceiveFailed();
+                }
                 throw PulsarClientException.unwrap(e);
             } else {
                 return null;
@@ -495,18 +497,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     @Override
-    protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
-        CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
-        CompletableFuture<Messages<T>> result = cancellationHandler.createFuture();
+    protected BatchReceiveFuture<T> internalBatchReceiveAsync() {
+        BatchReceiveFuture<T> result = new BatchReceiveFuture<>();
         internalPinnedExecutor.execute(() -> {
             if (hasEnoughMessagesForBatchReceive()) {
                 notifyPendingBatchReceivedCallBack(result);
             } else {
                 expectMoreIncomingMessages();
-                OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
-                pendingBatchReceives.add(opBatchReceive);
-                triggerBatchReceiveTimeoutTask();
-                cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
+                enqueueBatchReceive(result);
             }
             resumeReceivingFromPausedConsumersIfNeeded();
         });

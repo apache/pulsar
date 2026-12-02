@@ -56,9 +56,13 @@ public interface Reader<T> extends Closeable {
      * It can return an empty batch if no messages are available when the timeout expires. A batch can contain
      * messages from multiple topics or partitions.
      *
+     * <p>If interrupted while the batch is being assembled, this method waits for that batch and preserves
+     * the thread's interrupt status.
+     *
      * @return the next messages, possibly empty
      * @throws PulsarClientException.AlreadyClosedException if the reader is closed before or during the read
-     * @throws PulsarClientException if the reader has a listener or has a zero receiver queue size
+     * @throws PulsarClientException if the reader has a listener, has a zero receiver queue size,
+     *                               or the thread is interrupted while the batch request is pending
      * @throws UnsupportedOperationException if the reader implementation does not support batch reads
      */
     default Messages<T> readNextBatch() throws PulsarClientException {
