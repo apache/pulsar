@@ -16,30 +16,29 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pulsar.broker.intercept;
+package org.apache.pulsar.broker.service;
 
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import org.apache.pulsar.broker.service.Producer;
-import org.apache.pulsar.broker.service.ServerCnx;
-import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.intercept.BrokerInterceptorWithClassLoader;
+import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.awaitility.Awaitility;
+import org.mockito.Mockito;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -47,8 +46,6 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumerBase {
-
-    private ProducerCloseOrderingBrokerInterceptor orderingInterceptor;
 
     @BeforeClass(alwaysRun = true)
     @Override
@@ -73,74 +70,62 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
 
     @Override
     protected void customizeMainPulsarTestContextBuilder(PulsarTestContext.Builder pulsarTestContextBuilder) {
-        NarClassLoader narClassLoader = org.mockito.Mockito.mock(NarClassLoader.class,
+        NarClassLoader narClassLoader = Mockito.mock(NarClassLoader.class,
                 delegatesTo(new URLClassLoader(new URL[0], getClass().getClassLoader())));
-        orderingInterceptor = new ProducerCloseOrderingBrokerInterceptor();
         pulsarTestContextBuilder.brokerInterceptor(
-                new BrokerInterceptorWithClassLoader(orderingInterceptor, narClassLoader));
+                new BrokerInterceptorWithClassLoader(new ProducerCloseOrderingBrokerInterceptor(), narClassLoader));
     }
 
-    @Test
+    @Test(timeOut = 60_000)
     public void testProducerClosedAfterMessageProducedOnGracefulCloseWithPendingAck() throws Exception {
         String topic = "persistent://public/default/producer-close-ordering-" + UUID.randomUUID();
         var clientProducer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
-        ProducerCloseOrderingBrokerInterceptor.prepareBlockOnFirstMessageProduced();
+        Producer brokerProducer = pulsar.getBrokerService().getTopicReference(topic).orElseThrow()
+                .getProducers().values().iterator().next();
 
+        // Hold the bookie add response so the publish stays pending without blocking the connection's event loop:
+        // MessagePublishContext.run() is not queued until the gate opens.
+        CompletableFuture<Void> addResponseGate = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
         CompletableFuture<?> inFlight = clientProducer.sendAsync("payload");
-        assertTrue(ProducerCloseOrderingBrokerInterceptor.messageProducedEntered
-                .await(20, TimeUnit.SECONDS));
+        Awaitility.await().until(() -> brokerProducer.getPendingPublishAcks() == 1);
 
+        // The close request is processed while the ack is still pending, so the broker defers closeNow
         CompletableFuture<Void> closeFuture = clientProducer.closeAsync();
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !closeFuture.isDone());
+        Awaitility.await().until(brokerProducer::isClosed);
+        assertEquals(brokerProducer.getPendingPublishAcks(), 1);
+        assertFalse(closeFuture.isDone());
+        assertTrue(ProducerCloseOrderingBrokerInterceptor.LIFECYCLE_EVENTS.isEmpty());
 
-        ProducerCloseOrderingBrokerInterceptor.unblockMessageProduced.countDown();
-        closeFuture.get(30, TimeUnit.SECONDS);
+        addResponseGate.complete(null);
         inFlight.get(30, TimeUnit.SECONDS);
+        closeFuture.get(30, TimeUnit.SECONDS);
 
-        List<String> events = new ArrayList<>(ProducerCloseOrderingBrokerInterceptor.LIFECYCLE_EVENTS);
-        assertEquals(events.indexOf(ProducerCloseOrderingBrokerInterceptor.MESSAGE_PRODUCED),
-                0);
-        assertEquals(events.indexOf(ProducerCloseOrderingBrokerInterceptor.PRODUCER_CLOSED),
-                1);
-        assertEquals(events.size(), 2);
+        Awaitility.await().untilAsserted(() -> assertEquals(ProducerCloseOrderingBrokerInterceptor.LIFECYCLE_EVENTS,
+                List.of(ProducerCloseOrderingBrokerInterceptor.MESSAGE_PRODUCED,
+                        ProducerCloseOrderingBrokerInterceptor.PRODUCER_CLOSED)));
     }
 
     @Test(timeOut = 30_000)
     public void testGracefulCloseWhenMessageProducedThrows() throws Exception {
-        ProducerCloseOrderingBrokerInterceptor.setFailMessageProduced(true);
+        ProducerCloseOrderingBrokerInterceptor.FAIL_MESSAGE_PRODUCED.set(true);
         String topic = "persistent://public/default/producer-close-msg-fail-" + UUID.randomUUID();
         var clientProducer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
         clientProducer.send("payload");
         clientProducer.closeAsync().get(10, TimeUnit.SECONDS);
     }
 
-    /**
-     * Records {@code messageProduced} / {@code producerClosed} order. Can pause the first {@code messageProduced}
-     * while a graceful client close is pending so the publish-ack path runs with {@code isClosed} set.
-     */
+    /** Records the order of {@code messageProduced} and {@code producerClosed}; can make messageProduced throw. */
     static final class ProducerCloseOrderingBrokerInterceptor extends MockBrokerInterceptor {
 
         static final String MESSAGE_PRODUCED = "messageProduced";
         static final String PRODUCER_CLOSED = "producerClosed";
 
         static final List<String> LIFECYCLE_EVENTS = new CopyOnWriteArrayList<>();
-        static CountDownLatch messageProducedEntered = new CountDownLatch(1);
-        static CountDownLatch unblockMessageProduced = new CountDownLatch(1);
         static final AtomicBoolean FAIL_MESSAGE_PRODUCED = new AtomicBoolean(false);
 
         static void reset() {
             LIFECYCLE_EVENTS.clear();
-            messageProducedEntered = new CountDownLatch(1);
-            unblockMessageProduced = new CountDownLatch(1);
             FAIL_MESSAGE_PRODUCED.set(false);
-        }
-
-        static void setFailMessageProduced(boolean fail) {
-            FAIL_MESSAGE_PRODUCED.set(fail);
-        }
-
-        static void prepareBlockOnFirstMessageProduced() {
-            reset();
         }
 
         @Override
@@ -154,21 +139,7 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
             if (FAIL_MESSAGE_PRODUCED.get()) {
                 throw new RuntimeException("fail messageProduced");
             }
-            messageProducedEntered.countDown();
-            try {
-                if (!unblockMessageProduced.await(30, TimeUnit.SECONDS)) {
-                    throw new RuntimeException("timed out waiting to unblock messageProduced");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            }
             LIFECYCLE_EVENTS.add(MESSAGE_PRODUCED);
-        }
-
-        @Override
-        public void producerCreated(ServerCnx cnx, Producer producer, Map<String, String> metadata) {
-            producer.markBrokerInterceptorCreatedNotified(0);
         }
     }
 }

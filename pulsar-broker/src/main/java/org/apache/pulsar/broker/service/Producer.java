@@ -951,6 +951,11 @@ public class Producer {
         return pendingPublishAcks;
     }
 
+    @VisibleForTesting
+    boolean isClosed() {
+        return isClosed;
+    }
+
     public CompletableFuture<Void> checkPermissionsAsync() {
         TopicName topicName = TopicName.get(topic.getName());
         if (cnx.getBrokerService().getAuthorizationService() != null) {
