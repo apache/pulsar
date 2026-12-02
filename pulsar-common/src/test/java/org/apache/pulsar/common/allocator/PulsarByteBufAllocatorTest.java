@@ -227,7 +227,7 @@ public class PulsarByteBufAllocatorTest {
 
         PulsarByteBufAllocator.notifyOutOfMemory(failure);
 
-        assertThat(notified).containsExactly(failure);
+        assertThat(notified).as("errors that the OOM listener received").containsExactly(failure);
     }
 
     @DataProvider
@@ -250,8 +250,8 @@ public class PulsarByteBufAllocatorTest {
         if (defaultExit != null) {
             properties.setProperty("pulsar.allocator.default.exit_on_oom", defaultExit);
         }
-        // The setting of another allocator has no effect
-        properties.setProperty("pulsar.allocator.ml-cache.exit_on_oom", String.valueOf(!expectedExit));
+        String ignoredCacheExit = String.valueOf(!expectedExit);
+        properties.setProperty("pulsar.allocator.ml-cache.exit_on_oom", ignoredCacheExit);
         try (MockedStatic<ShutdownUtil> shutdown = Mockito.mockStatic(ShutdownUtil.class)) {
             AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
 

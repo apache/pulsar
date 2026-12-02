@@ -74,6 +74,12 @@ public class PulsarByteBufAllocator {
         LISTENERS.add(listener);
     }
 
+    private static final AllocatorRegistry REGISTRY = new AllocatorRegistry(System::getProperty);
+
+    static {
+        DEFAULT = getOrCreate(DEFAULT_ALLOCATOR_NAME);
+    }
+
     /**
      * Reports an {@link OutOfMemoryError} that no allocation through an allocator of this class raised.
      *
@@ -83,12 +89,6 @@ public class PulsarByteBufAllocator {
      */
     public static void notifyOutOfMemory(OutOfMemoryError oomException) {
         REGISTRY.notifyOutOfMemory(oomException);
-    }
-
-    private static final AllocatorRegistry REGISTRY = new AllocatorRegistry(System::getProperty);
-
-    static {
-        DEFAULT = getOrCreate(DEFAULT_ALLOCATOR_NAME);
     }
 
     /** Returns the registered allocator, creating it atomically on first use. Settings are read once per identifier. */
@@ -222,7 +222,6 @@ public class PulsarByteBufAllocator {
     }
 
     private static void handleOutOfMemory(OutOfMemoryError oomException, boolean isExitOnOutOfMemory) {
-        // First notify all listeners
         LISTENERS.forEach(c -> {
             try {
                 c.accept(oomException);

@@ -526,8 +526,8 @@ public class ServerCnxTest {
 
         channel.pipeline().fireExceptionCaught(oom);
 
-        assertThat(notified).containsExactly(oom);
-        assertFalse(channel.isActive());
+        assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
+        assertThat(channel.isActive()).as("channel is active after the OutOfMemoryError").isFalse();
     }
 
     private static ByteBuf newConnect(AuthMethod authMethod, String authData, int protocolVersion) {

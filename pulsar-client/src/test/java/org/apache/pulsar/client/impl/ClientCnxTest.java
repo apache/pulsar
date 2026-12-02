@@ -102,7 +102,7 @@ public class ClientCnxTest {
 
             cnx.exceptionCaught(ctx, oom);
 
-            assertThat(notified).containsExactly(oom);
+            assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
             verify(ctx).close();
         } finally {
             eventLoop.shutdownGracefully();
