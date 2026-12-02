@@ -128,6 +128,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundExce
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.ManagedLedgerMXBean;
+import org.apache.bookkeeper.mledger.OffloadReadHandle;
 import org.apache.bookkeeper.mledger.OffloadedLedgerHandle;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
@@ -152,6 +153,7 @@ import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.qos.AsyncTokenBucket;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
@@ -3163,6 +3165,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return ledgerHandle;
         }
 
+        return openLedgerHandleOnCacheMiss(ledgerId);
+    }
+
+    @VisibleForTesting
+    CompletableFuture<ReadHandle> openLedgerHandleOnCacheMiss(long ledgerId) {
         // If not present try again and create if necessary
         return ledgerCache.computeIfAbsent(ledgerId, lid -> {
             // Open the ledger for reading if it was not already opened
@@ -5073,6 +5080,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 log.info("First non deleted Ledger is not found, stop trimming");
                 metadataMutex.unlock();
                 trimmerMutex.unlock();
+                promise.completeExceptionally(e);
                 return;
             }
 
@@ -5682,6 +5690,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             prepareLedgerInfoForOffloaded(ledgerId, uuid, driverName, driverMetadata)
                 .thenCompose((ignore) -> getLedgerHandle(ledgerId))
+                .thenCompose(h -> {
+                    // only wrap the handle when the offload read throttling is enabled, so that
+                    // the offloader receives the raw handle with the default configuration
+                    AsyncTokenBucket offloadTokenBucket = factory.getOffloadTokenBucket();
+                    return offloadTokenBucket != null
+                            ? OffloadReadHandle.create(h, offloadTokenBucket, scheduledExecutor)
+                            : CompletableFuture.completedFuture(h);
+                })
                 .thenCompose(readHandle -> config.getLedgerOffloader().offload(readHandle, uuid, extraMetadata))
                 .thenCompose((ignore) -> {
                         return Retries.run(Backoff.exponentialJittered(TimeUnit.SECONDS.toMillis(1),
