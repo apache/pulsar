@@ -156,6 +156,7 @@ import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.AuthMethod;
 import org.apache.pulsar.common.api.proto.BaseCommand;
@@ -513,6 +514,20 @@ public class ServerCnxTest {
         assertEquals(serverCnx.getState(), State.Connected);
         assertTrue(getResponse() instanceof CommandConnected);
         channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testOutOfMemoryErrorInExceptionCaughtNotifiesOomListeners() throws Exception {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        resetChannel();
+        // A buffer that fails to grow throws from inside Netty, so the error does not pass the allocator
+        OutOfMemoryError oom = new OutOfMemoryError("failed to allocate 4194304 byte(s) of direct memory");
+
+        channel.pipeline().fireExceptionCaught(oom);
+
+        assertThat(notified).containsExactly(oom);
+        assertFalse(channel.isActive());
     }
 
     private static ByteBuf newConnect(AuthMethod authMethod, String authData, int protocolVersion) {
