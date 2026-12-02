@@ -145,15 +145,11 @@ public class MLTransactionMetadataStore
 
                 @Override
                 public void replayCancelled() {
-                    if (!changeToClosingState()) {
-                        log.warn().attr("tcId", tcID).log("Transaction metadata store replay cancelled in state");
-                    }
-                    transactionLog.closeAsync().whenComplete((v, ex) -> {
+                    closeInternal(false).whenComplete((v, ex) -> {
                         if (ex != null) {
                             log.warn().attr("tcId", tcID).exception(ex)
-                                    .log("Close transaction log after replay cancellation failed");
+                                    .log("Clean up transaction metadata store after replay cancellation failed");
                         }
-                        changeToCloseState();
                         completableFuture.completeExceptionally(new TransactionCoordinatorClientException(
                                 "transaction metadata store with tcId " + tcID
                                         + " replay cancelled because the coordinator is being unloaded"));
@@ -525,25 +521,36 @@ public class MLTransactionMetadataStore
 
     @Override
     public CompletableFuture<Void> closeAsync() {
-        if (changeToClosingState()) {
-            // Disable new tasks from being submitted
-            internalPinnedExecutor.shutdown();
-            return transactionLog.closeAsync().thenCompose(v -> {
-                txnMetaMap.clear();
-                onGoingTxnCount.reset();
-                this.timeoutTracker.close();
-                if (!this.changeToCloseState()) {
-                    return FutureUtil.failedFuture(
-                            new IllegalStateException(
-                                    "Managed ledger transaction metadata store state to close error!"));
-                }
-                // Shutdown the ExecutorService
-                MoreExecutors.shutdownAndAwaitTermination(internalPinnedExecutor, Duration.ofSeconds(5L));
-                return CompletableFuture.completedFuture(null);
-            });
-        } else {
+        return closeInternal(true);
+    }
+
+    /**
+     * Close the transaction log and release the store resources. The replay cancellation path runs on the store's
+     * own executor, so it must not wait for that executor to terminate from the same thread.
+     */
+    private CompletableFuture<Void> closeInternal(boolean awaitExecutorTermination) {
+        if (!changeToClosingState()) {
             return CompletableFuture.completedFuture(null);
         }
+        // Disable new tasks from being submitted.
+        internalPinnedExecutor.shutdown();
+        return transactionLog.closeAsync().handle((v, logError) -> {
+            txnMetaMap.clear();
+            onGoingTxnCount.reset();
+            timeoutTracker.close();
+            boolean stateClosed = changeToCloseState();
+            if (awaitExecutorTermination) {
+                MoreExecutors.shutdownAndAwaitTermination(internalPinnedExecutor, Duration.ofSeconds(5L));
+            }
+            if (logError != null) {
+                throw FutureUtil.wrapToCompletionException(logError);
+            }
+            if (!stateClosed) {
+                throw new IllegalStateException(
+                        "Managed ledger transaction metadata store state to close error!");
+            }
+            return (Void) null;
+        });
     }
 
     @Override
