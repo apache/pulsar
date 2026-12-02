@@ -32,6 +32,7 @@ import io.netty.util.ResourceLeakDetector;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -215,6 +216,52 @@ public class PulsarByteBufAllocatorTest {
             assertThatThrownBy(() -> defaultAllocator.directBuffer(128)).isSameAs(failure);
             shutdown.verify(ShutdownUtil::triggerImmediateForcefulShutdown);
             assertThat(mocked.constructed()).hasSize(2);
+        }
+    }
+
+    @Test
+    public void testNotifyOutOfMemoryCallsRegisteredListeners() {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        OutOfMemoryError failure = new OutOfMemoryError("test buffer growth failure");
+
+        PulsarByteBufAllocator.notifyOutOfMemory(failure);
+
+        assertThat(notified).containsExactly(failure);
+    }
+
+    @DataProvider
+    public Object[][] exitOnOutOfMemorySettings() {
+        return new Object[][]{
+                {null, null, false},
+                {"true", null, true},
+                {"true", "false", false},
+                {"false", "true", true}
+        };
+    }
+
+    @Test(dataProvider = "exitOnOutOfMemorySettings")
+    public void testNotifyOutOfMemoryExitsLikeDefaultAllocator(String globalExit, String defaultExit,
+                                                                boolean expectedExit) {
+        Properties properties = new Properties();
+        if (globalExit != null) {
+            properties.setProperty("pulsar.allocator.exit_on_oom", globalExit);
+        }
+        if (defaultExit != null) {
+            properties.setProperty("pulsar.allocator.default.exit_on_oom", defaultExit);
+        }
+        // The setting of another allocator has no effect
+        properties.setProperty("pulsar.allocator.ml-cache.exit_on_oom", String.valueOf(!expectedExit));
+        try (MockedStatic<ShutdownUtil> shutdown = Mockito.mockStatic(ShutdownUtil.class)) {
+            AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
+
+            registry.notifyOutOfMemory(new OutOfMemoryError("test buffer growth failure"));
+
+            if (expectedExit) {
+                shutdown.verify(ShutdownUtil::triggerImmediateForcefulShutdown);
+            } else {
+                shutdown.verifyNoInteractions();
+            }
         }
     }
 
