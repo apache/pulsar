@@ -1221,6 +1221,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
      * @return true if the producer was still queued and has been removed
      */
     public boolean removeWaitingExclusiveProducer(Producer producer, Throwable cause) {
+        // Fast path: most disconnects (e.g. mass disconnects on unload) involve no waiting producers
+        if (waitingExclusiveProducers.isEmpty()) {
+            return false;
+        }
         CompletableFuture<Optional<Long>> waitingFuture = null;
         lock.writeLock().lock();
         try {
