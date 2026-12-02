@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.namespace.OwnedBundle;
 import org.apache.pulsar.broker.service.Producer;
@@ -311,7 +312,9 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
         source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
 
         final AtomicInteger failedReads = new AtomicInteger();
+        final AtomicReference<Thread> replayThread = new AtomicReference<>();
         MLTransactionLogImpl.setReplayReadFailureInjector(() -> {
+            replayThread.compareAndSet(null, Thread.currentThread());
             failedReads.incrementAndGet();
             return true;
         });
@@ -340,6 +343,9 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
                 assertThat(destination.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
                 assertThat(source.getTransactionMetadataStoreService().getStores()).doesNotContainKey(tcId);
             });
+            Assert.assertNotNull(replayThread.get());
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(replayThread.get().isAlive()).isFalse());
         } finally {
             MLTransactionLogImpl.setReplayReadFailureInjector(null);
         }
