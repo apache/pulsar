@@ -1713,11 +1713,22 @@ public class PersistentTopics extends PersistentTopicsBase {
 
                     // If the exception is not redirect exception we need to log it.
                     if (!isRedirectException(cause)) {
-                        log.error()
-                                .attr("subscription", subName)
-                                .attr("topic", topicName)
-                                .exception(cause)
-                                .log("Failed to delete subscription from topic");
+                        // Deleting a subscription that still has connected consumers is an expected precondition
+                        // failure, answered with 412 and retried by the caller once the consumers are gone (or
+                        // with force=true): it is a client-side mistake, not a broker error.
+                        if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
+                            log.warn()
+                                    .attr("subscription", subName)
+                                    .attr("topic", topicName)
+                                    .exceptionMessage(cause)
+                                    .log("Failed to delete subscription from topic");
+                        } else {
+                            log.error()
+                                    .attr("subscription", subName)
+                                    .attr("topic", topicName)
+                                    .exception(cause)
+                                    .log("Failed to delete subscription from topic");
+                        }
                     }
 
                     if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
