@@ -485,16 +485,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         producers.forEach((producerId, producerFuture) -> {
             // prevent race conditions in completing producers
             if (!producerFuture.isDone()) {
-                // Remove before completing: whenComplete drops producersUnderCreation on the same thread.
-                Producer pending = producersUnderCreation.remove(producerId);
+                // Read before completing: whenComplete drops producersUnderCreation on the same thread.
+                Producer pending = producersUnderCreation.get(producerId);
                 if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
-                    if (pending != null) {
-                        pending.closeNow(true);
+                    // Only dequeue a producer still waiting for exclusive access. If admission is already in flight
+                    // (e.g. the topic epoch write), its completion path sees the inactive connection and cleans up;
+                    // closing here would make that cleanup a no-op and leave a stale exclusive owner.
+                    if (pending != null && pending.getTopic() instanceof AbstractTopic abstractTopic) {
+                        abstractTopic.removeWaitingExclusiveProducer(pending,
+                                new IllegalStateException("Producer connection closed while waiting for exclusive "
+                                        + "access"));
                     }
                     return;
-                }
-                if (pending != null) {
-                    producersUnderCreation.put(producerId, pending);
                 }
             }
             if (producerFuture.isDone() && !producerFuture.isCompletedExceptionally()) {

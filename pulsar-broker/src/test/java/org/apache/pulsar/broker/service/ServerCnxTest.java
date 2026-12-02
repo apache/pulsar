@@ -97,6 +97,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -2614,6 +2615,49 @@ public class ServerCnxTest {
 
         // cleanup.
         backGroundExecutor.close();
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testExclusiveProducerDisconnectedDuringEpochWriteReleasesOwnership() throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        // Pause the topic epoch write so the connection closes while exclusive admission is in flight
+        CompletableFuture<Runnable> epochWrite = new CompletableFuture<>();
+        doAnswer(invocationOnMock -> {
+            UpdatePropertiesCallback callback = invocationOnMock.getArgument(2);
+            Object ctx = invocationOnMock.getArgument(3);
+            epochWrite.complete(() -> callback.updatePropertiesComplete(Collections.emptyMap(), ctx));
+            return null;
+        }).when(ledgerMock).asyncSetProperty(anyString(), anyString(), any(UpdatePropertiesCallback.class), any());
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "exclusive-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Exclusive, Optional.empty(), false));
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(epochWrite.isDone());
+        });
+
+        PersistentTopic topicRef = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        channel.close().get();
+
+        // Admission completes after the disconnect; its completion path must remove the producer
+        epochWrite.get().run();
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(topicRef.getProducers().isEmpty());
+        });
+
+        // Exclusive ownership was released: a new producer can join
+        resetChannel();
+        setChannelConnected();
+        channel.writeInbound(Commands.newProducer(successTopicName, 2 /* producer id */, 2 /* request id */,
+                "shared-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Shared, Optional.empty(), false));
+        assertEquals(getResponse().getClass(), CommandProducerSuccess.class);
+
         channel.finish();
     }
 
