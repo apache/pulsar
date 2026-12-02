@@ -2699,11 +2699,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
-            producer.closeNow(true);
-            if (!producerFuture.isDone()) {
-                producerFuture.completeExceptionally(ex);
-            }
-            producers.remove(producerId, producerFuture);
             closeProducer(producer);
         } else {
             if (clusterURL.isPresent()) {
@@ -5025,7 +5020,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (brokerInterceptor == null || !consumer.startBrokerInterceptorCreate()) {
             return;
         }
-        execute(() -> runConsumerCreatedInterceptor(consumer, metadata));
+        runOnEventLoop(() -> runConsumerCreatedInterceptor(consumer, metadata));
+    }
+
+    /**
+     * Runs the task inline when already on the connection event loop, so a created callback is not ordered after
+     * work queued behind it (dispatch, acks); otherwise queues it there.
+     */
+    private void runOnEventLoop(Runnable task) {
+        if (ctx.executor().inEventLoop()) {
+            task.run();
+        } else {
+            executeOrRunInline(task);
+        }
     }
 
     private void runConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
@@ -5053,7 +5060,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (brokerInterceptor == null || !producer.startBrokerInterceptorCreate()) {
             return;
         }
-        execute(() -> runProducerCreatedInterceptor(producer, metadata));
+        runOnEventLoop(() -> runProducerCreatedInterceptor(producer, metadata));
     }
 
     private void runProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {

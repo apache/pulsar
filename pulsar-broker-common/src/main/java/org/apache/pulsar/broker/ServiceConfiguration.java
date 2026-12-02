@@ -2000,7 +2000,8 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_SERVER,
-            doc = "List of broker interceptor to load, which is a list of broker interceptor names"
+            doc = "List of broker interceptor to load, which is a list of broker interceptor names."
+                    + " At most 64 broker interceptors are supported; the broker fails to start with more."
     )
     private Set<String> brokerInterceptors = new TreeSet<>();
 

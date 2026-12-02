@@ -533,26 +533,31 @@ public class Consumer {
         cnx.scheduleNotifyConsumerClosed(this);
     }
 
+    /**
+     * Internal broker API, not for plugin use: records that interceptor {@code interceptorIndex} returned normally from
+     * {@code consumerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
+     */
     public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
         brokerInterceptorCreatedMask |= 1L << interceptorIndex;
     }
 
+    /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
     public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
         return (brokerInterceptorCreatedMask & (1L << interceptorIndex)) != 0;
     }
 
     /** See {@link BrokerInterceptorLifecycle#startCreate}. */
-    public boolean startBrokerInterceptorCreate() {
+    boolean startBrokerInterceptorCreate() {
         return BrokerInterceptorLifecycle.startCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
     }
 
     /** See {@link BrokerInterceptorLifecycle#finishCreate}. */
-    public boolean finishBrokerInterceptorCreate() {
+    boolean finishBrokerInterceptorCreate() {
         return BrokerInterceptorLifecycle.finishCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
     }
 
     /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code consumerCreated} succeeded. */
-    public boolean claimBrokerInterceptorClose() {
+    boolean claimBrokerInterceptorClose() {
         return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
                 && brokerInterceptorCreatedMask != 0;
     }

@@ -33,6 +33,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -78,6 +79,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -2733,6 +2735,20 @@ public class ServerCnxTest {
         // cleanup.
         backGroundExecutor.close();
         channel.finish();
+    }
+
+    @Test
+    public void testScheduledCloseNotificationsRunInlineWhenEventLoopRejects() {
+        TransportCnx cnx = mock(TransportCnx.class, CALLS_REAL_METHODS);
+        doThrow(new RejectedExecutionException("event loop shut down")).when(cnx).execute(any());
+        Producer producer = mock(Producer.class);
+        Consumer consumer = mock(Consumer.class);
+
+        cnx.scheduleNotifyProducerClosed(producer);
+        cnx.scheduleNotifyConsumerClosed(consumer);
+
+        verify(cnx).notifyProducerClosed(producer);
+        verify(cnx).notifyConsumerClosed(consumer);
     }
 
     @Test(timeOut = 30000)

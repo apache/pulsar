@@ -23,6 +23,7 @@ import io.netty.util.concurrent.Promise;
 import java.net.SocketAddress;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.common.api.proto.FeatureFlags;
@@ -65,7 +66,7 @@ public interface TransportCnx {
 
     /** Run {@link #notifyProducerClosed} on the connection event loop (not under topic/subscription locks). */
     default void scheduleNotifyProducerClosed(Producer producer) {
-        execute(() -> notifyProducerClosed(producer));
+        executeOrRunInline(() -> notifyProducerClosed(producer));
     }
 
     void closeProducer(Producer producer);
@@ -80,7 +81,19 @@ public interface TransportCnx {
 
     /** Run {@link #notifyConsumerClosed} on the connection event loop (not under topic/subscription locks). */
     default void scheduleNotifyConsumerClosed(Consumer consumer) {
-        execute(() -> notifyConsumerClosed(consumer));
+        executeOrRunInline(() -> notifyConsumerClosed(consumer));
+    }
+
+    /**
+     * Queues the task on the connection event loop, or runs it on the calling thread if the event loop rejects it
+     * (it is shutting down), so lifecycle callbacks are not lost at shutdown.
+     */
+    default void executeOrRunInline(Runnable task) {
+        try {
+            execute(task);
+        } catch (RejectedExecutionException e) {
+            task.run();
+        }
     }
 
     void closeConsumer(Consumer consumer, Optional<BrokerLookupData> assignedBrokerLookupData);
