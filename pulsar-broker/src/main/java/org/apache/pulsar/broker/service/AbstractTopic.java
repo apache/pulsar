@@ -177,8 +177,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected volatile int userCreatedProducerCount = 0;
 
     protected volatile Optional<Long> topicEpoch = Optional.empty();
-    // The increments of the topic epoch that have no result yet. Guarded by the write lock.
-    private int topicEpochIncrementsInFlight;
+    // Set while its increment of the topic epoch has no result yet; a producer that replaces it meanwhile
+    // overwrites it. Guarded by the write lock.
+    private Producer producerTakingOver;
     // the exclusive producer, or null if there is none; only written with the write lock held
     private volatile Producer exclusiveProducer;
 
@@ -1032,33 +1033,28 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         long producerEpoch = producer.getTopicEpoch().get();
         long currentEpoch = topicEpoch.orElse(-1L);
         // While a new producer takes the topic over, the topic epoch is about to move past the current epoch
-        return producerEpoch < currentEpoch || (topicEpochIncrementsInFlight > 0 && producerEpoch == currentEpoch);
+        return producerEpoch < currentEpoch || (producerTakingOver != null && producerEpoch == currentEpoch);
     }
 
     private ProducerFencedException staleTopicEpochException(Producer producer) {
         return new ProducerFencedException(
                 String.format("Topic epoch has already moved. Current epoch: %d, Producer epoch: %d%s",
                         topicEpoch.get(), producer.getTopicEpoch().get(),
-                        topicEpochIncrementsInFlight > 0 ? ", and a new producer is taking the topic over" : ""));
+                        producerTakingOver != null ? ", and a new producer is taking the topic over" : ""));
     }
 
     // must be called with the write lock held
-    private CompletableFuture<Long> incrementTopicEpochInFlight() {
-        topicEpochIncrementsInFlight++;
-        CompletableFuture<Long> future;
-        try {
-            future = incrementTopicEpoch(topicEpoch);
-        } catch (Throwable t) {
-            topicEpochIncrementsInFlight--;
-            throw t;
-        }
-        return future.whenComplete((epoch, ex) -> {
+    private CompletableFuture<Long> incrementTopicEpochFor(Producer producer) {
+        producerTakingOver = producer;
+        return FutureUtil.supplySafely(() -> incrementTopicEpoch(topicEpoch)).whenComplete((epoch, ex) -> {
             lock.writeLock().lock();
             try {
                 if (ex == null) {
                     topicEpoch = Optional.of(epoch);
                 }
-                topicEpochIncrementsInFlight--;
+                if (producerTakingOver == producer) {
+                    producerTakingOver = null;
+                }
             } finally {
                 lock.writeLock().unlock();
             }
@@ -1078,7 +1074,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         if (producer.getTopicEpoch().isPresent()) {
             future = setTopicEpoch(producer.getTopicEpoch().get());
         } else {
-            future = incrementTopicEpochInFlight();
+            future = incrementTopicEpochFor(producer);
         }
         future.exceptionally(ex -> {
             releaseExclusiveProducer(producer);
@@ -1322,7 +1318,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             if (nextProducer.getTopicEpoch().isPresent()) {
                 future = setTopicEpoch(nextProducer.getTopicEpoch().get());
             } else {
-                future = incrementTopicEpochInFlight();
+                future = incrementTopicEpochFor(nextProducer);
             }
 
             future.thenAccept(epoch -> {

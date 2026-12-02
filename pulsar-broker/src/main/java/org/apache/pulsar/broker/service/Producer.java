@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -89,6 +90,7 @@ public class Producer {
             .newUpdater(Producer.class, "pendingPublishAcks");
 
     private volatile boolean isClosed = false;
+    private volatile boolean fenced = false;
     private boolean removeFromTopicOnClose;
     private boolean cleanupStarted;
     private final CompletableFuture<Void> closeFuture;
@@ -278,6 +280,13 @@ public class Producer {
             return false;
         }
         if (isClosed) {
+            if (fenced) {
+                // An error would make the client reconnect the producer while it is still on this connection.
+                // The client fails the message when its reconnect after the close command is rejected.
+                int msgSize = headersAndPayload.readableBytes();
+                cnx.execute(() -> cnx.completedSendOperation(isNonPersistentTopic, msgSize));
+                return false;
+            }
             cnx.execute(() -> {
                 cnx.getCommandSender().sendSendError(producerId, sequenceId, ServerError.PersistenceError,
                         "Producer is closed");
@@ -834,7 +843,11 @@ public class Producer {
         if (removeProducer) {
             topic.removeProducer(this);
         }
-        cnx.removedProducer(this);
+        if (fenced && cnx.isActive()) {
+            sendCloseCommand();
+        } else {
+            cnx.removedProducer(this);
+        }
 
         log.debug("Removed producer");
         closeFuture.complete(null);
@@ -844,17 +857,23 @@ public class Producer {
     /**
      * Closes a producer that another producer fenced out. Unlike {@link #close(boolean)}, it also sends the close
      * command to the client, so that the client stops using the producer and the connection ignores the messages
-     * that are already in flight.
+     * that are already in flight. The close command follows the answers to the publishes that are pending now,
+     * because the client drops the answers for a producer that it has removed from the connection.
      *
      * @return completable future indicate completion of close
      */
     public CompletableFuture<Void> fence() {
+        fenced = true;
+        return close(true);
+    }
+
+    private void sendCloseCommand() {
         try {
             cnx.execute(() -> cnx.closeProducer(this));
-        } catch (RuntimeException e) {
+        } catch (RejectedExecutionException e) {
             log.debug().exception(e).log("Failed to send the close command to the fenced producer");
+            cnx.removedProducer(this);
         }
-        return close(true);
     }
 
     public CompletableFuture<Void> disconnect() {
