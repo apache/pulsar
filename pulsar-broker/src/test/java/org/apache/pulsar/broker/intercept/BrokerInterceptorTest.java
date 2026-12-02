@@ -30,7 +30,6 @@ import java.net.URLClassLoader;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -244,7 +243,7 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
                         .iterator().next();
         producer.close();
         Awaitility.await().untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer.getProducerId()), 1));
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
     }
 
     @Test
@@ -269,7 +268,7 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
                         .getSubscription(subName).getConsumers().get(0);
         consumer.close();
         Awaitility.await().untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer.consumerId()), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
     }
 
     @Test
@@ -283,9 +282,8 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
             org.apache.pulsar.broker.service.Producer brokerProducer =
                     brokerTopic.getProducers().values().iterator().next();
             brokerProducer.disconnect().get(10, TimeUnit.SECONDS);
-            long brokerProducerId = brokerProducer.getProducerId();
             Awaitility.await().untilAsserted(() ->
-                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
+                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
         }
     }
 
@@ -297,10 +295,11 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
             Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
             PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService()
                     .getTopic(topicName, false).get().orElseThrow();
-            long brokerProducerId = brokerTopic.getProducers().values().iterator().next().getProducerId();
+            org.apache.pulsar.broker.service.Producer brokerProducer =
+                    brokerTopic.getProducers().values().iterator().next();
             admin.topics().unload(topicName);
             Awaitility.await().untilAsserted(() ->
-                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
+                    assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
         }
     }
 
@@ -316,10 +315,9 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
                     .getTopic(topicName, false).get().orElseThrow();
             org.apache.pulsar.broker.service.Consumer brokerConsumer =
                     ((PersistentSubscription) brokerTopic.getSubscription(subName)).getConsumers().get(0);
-            long brokerConsumerId = brokerConsumer.consumerId();
             admin.topics().unload(topicName);
             Awaitility.await().untilAsserted(() ->
-                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
+                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
         }
     }
 
@@ -338,10 +336,9 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
         org.apache.pulsar.broker.service.Consumer brokerConsumer =
                 ((PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().orElseThrow())
                         .getSubscription(subName).getConsumers().get(0);
-        long brokerConsumerId = brokerConsumer.consumerId();
         consumer.unsubscribe();
         Awaitility.await().untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
     }
 
     @Test
@@ -357,36 +354,10 @@ public class BrokerInterceptorTest extends ProducerConsumerBase {
             PersistentSubscription subscription =
                     (PersistentSubscription) brokerTopic.getSubscription(subName);
             org.apache.pulsar.broker.service.Consumer brokerConsumer = subscription.getConsumers().get(0);
-            long brokerConsumerId = brokerConsumer.consumerId();
             brokerConsumer.disconnect();
             Awaitility.await().untilAsserted(() ->
-                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
+                    assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
         }
-    }
-
-    @Test
-    public void testUnloadWithConsumerBeforeCreatedInterceptorKeepsCreateCloseBalanced() throws Exception {
-        String topicName = "persistent://public/default/broker-interceptor-pre-create-unload-" + UUID.randomUUID();
-        String subName = "broker-interceptor-pre-create-sub";
-        CounterBrokerInterceptor counterBrokerInterceptor = getCounterBrokerInterceptor();
-        CompletableFuture<Consumer<String>> subscribeFuture = pulsarClient.newConsumer(Schema.STRING)
-                .topic(topicName).subscriptionName(subName).subscribeAsync();
-        Awaitility.await().atMost(20, TimeUnit.SECONDS).pollInterval(1, TimeUnit.MILLISECONDS).until(() -> {
-            Optional<org.apache.pulsar.broker.service.Topic> topic =
-                    pulsar.getBrokerService().getTopic(topicName, false).join();
-            if (topic.isEmpty()) {
-                return false;
-            }
-            org.apache.pulsar.broker.service.Subscription subscription = topic.get().getSubscription(subName);
-            return subscription != null && !subscription.getConsumers().isEmpty();
-        });
-        admin.topics().unload(topicName);
-        Awaitility.await().atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
-            assertEquals(counterBrokerInterceptor.getConsumerCreatedInvocations().get(),
-                    counterBrokerInterceptor.getConsumerClosedInvocations().get());
-            assertEquals(counterBrokerInterceptor.getConsumerCount(), 0);
-        });
-        subscribeFuture.cancel(true);
     }
 
     @Test

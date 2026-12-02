@@ -97,11 +97,11 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         @Cleanup
         Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic(topic).create();
         Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
-        long brokerProducerId = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
-                .orElseThrow()).getProducers().values().iterator().next().getProducerId();
+        var brokerProducer = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
+                .orElseThrow()).getProducers().values().iterator().next();
         producer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
     }
 
     @Test(groups = CREATE_FAILURE)
@@ -116,12 +116,12 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
                 .subscriptionName(subName)
                 .subscribe();
         Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
-        long brokerConsumerId = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
+        var brokerConsumer = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
                 .getTopic(topic, false).join().orElseThrow()).getSubscription(subName))
-                .getConsumers().get(0).consumerId();
+                .getConsumers().get(0);
         consumer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
     }
 
     @Test(groups = CLOSE_FAILURE)
@@ -132,11 +132,11 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         @Cleanup
         Producer<Boolean> producer = pulsarClient.newProducer(Schema.BOOL).topic(topic).create();
         Awaitility.await().until(() -> counterBrokerInterceptor.getProducerCount() == 1);
-        long brokerProducerId = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
-                .orElseThrow()).getProducers().values().iterator().next().getProducerId();
+        var brokerProducer = ((PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).join()
+                .orElseThrow()).getProducers().values().iterator().next();
         producer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducerId), 1));
+                assertEquals(counterBrokerInterceptor.getProducerClosedCount(brokerProducer), 1));
     }
 
     @Test(groups = CLOSE_FAILURE)
@@ -151,12 +151,12 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
                 .subscriptionName(subName)
                 .subscribe();
         Awaitility.await().until(() -> counterBrokerInterceptor.getConsumerCount() == 1);
-        long brokerConsumerId = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
+        var brokerConsumer = ((PersistentSubscription) ((PersistentTopic) pulsar.getBrokerService()
                 .getTopic(topic, false).join().orElseThrow()).getSubscription(subName))
-                .getConsumers().get(0).consumerId();
+                .getConsumers().get(0);
         consumer.close();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumerId), 1));
+                assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
     }
 
     /**

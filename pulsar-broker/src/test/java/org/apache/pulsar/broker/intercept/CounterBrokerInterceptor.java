@@ -26,9 +26,10 @@ import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.AllArgsConstructor;
@@ -77,8 +78,9 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     private final AtomicInteger txnCount = new AtomicInteger();
     private final AtomicInteger committedTxnCount = new AtomicInteger();
     private final AtomicInteger abortedTxnCount = new AtomicInteger();
-    private final ConcurrentHashMap<Long, Integer> producerClosedCountByProducerId = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, Integer> consumerClosedCountByConsumerId = new ConcurrentHashMap<>();
+    // Keyed by broker object identity: client ids are reused on reconnect, and Consumer overrides equals
+    private final Map<Producer, Integer> producerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Consumer, Integer> consumerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
     public static final String NAME = "COUNTER-BROKER-INTERCEPTOR";
 
     public void reset() {
@@ -101,16 +103,16 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         committedTxnCount.set(0);
         abortedTxnCount.set(0);
         handleNackCount.set(0);
-        producerClosedCountByProducerId.clear();
-        consumerClosedCountByConsumerId.clear();
+        producerClosedCounts.clear();
+        consumerClosedCounts.clear();
     }
 
-    public int getProducerClosedCount(long producerId) {
-        return producerClosedCountByProducerId.getOrDefault(producerId, 0);
+    public int getProducerClosedCount(Producer producer) {
+        return producerClosedCounts.getOrDefault(producer, 0);
     }
 
-    public int getConsumerClosedCount(long consumerId) {
-        return consumerClosedCountByConsumerId.getOrDefault(consumerId, 0);
+    public int getConsumerClosedCount(Consumer consumer) {
+        return consumerClosedCounts.getOrDefault(consumer, 0);
     }
 
     private final List<ResponseEvent> responseList = new CopyOnWriteArrayList<>();
@@ -143,7 +145,7 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         log.debug().attr("name", producer.getProducerName())
                 .attr("id", producer.getProducerId()).log("Producer closed");
         producerClosedInvocations.incrementAndGet();
-        producerClosedCountByProducerId.merge(producer.getProducerId(), 1, Integer::sum);
+        producerClosedCounts.merge(producer, 1, Integer::sum);
         producerCount.decrementAndGet();
     }
 
@@ -164,7 +166,7 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         log.debug().attr("name", consumer.consumerName())
                 .attr("id", consumer.consumerId()).log("Consumer closed");
         consumerClosedInvocations.incrementAndGet();
-        consumerClosedCountByConsumerId.merge(consumer.consumerId(), 1, Integer::sum);
+        consumerClosedCounts.merge(consumer, 1, Integer::sum);
         consumerCount.decrementAndGet();
     }
 
