@@ -5030,105 +5030,74 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         safelyRemoveConsumer(consumer);
     }
 
+    /**
+     * Fires {@code consumerCreated} on the connection event loop, at most once per {@link Consumer}; skipped if the
+     * consumer already closed. A close that arrives meanwhile is delivered once the callback returns.
+     */
     private void scheduleConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
-        if (brokerInterceptor == null) {
+        if (brokerInterceptor == null || !consumer.startBrokerInterceptorCreate()) {
             return;
         }
-        if (consumer.isBrokerInterceptorClosedBeforeCreate()) {
-            return;
-        }
-        consumer.beginBrokerInterceptorCreate();
         execute(() -> runConsumerCreatedInterceptor(consumer, metadata));
     }
 
     private void runConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
         try {
-            if (consumer.isBrokerInterceptorClosedBeforeCreate()) {
-                return;
+            brokerInterceptor.consumerCreated(this, consumer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                consumer.markBrokerInterceptorCreatedNotified(0);
             }
-            consumer.markBrokerInterceptorCreateAttempted();
-            try {
-                brokerInterceptor.consumerCreated(this, consumer, metadata);
-                if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                    consumer.markBrokerInterceptorCreatedNotified(0);
-                }
-            } catch (Throwable t) {
-                if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                    log.error().exception(t).log("Exception occur when intercept consumer created.");
-                }
-            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept consumer created.");
         } finally {
-            consumer.endBrokerInterceptorCreate(this);
+            if (consumer.finishBrokerInterceptorCreate()) {
+                notifyConsumerClosed(consumer);
+            }
         }
     }
 
     /**
-     * Fires {@code producerCreated} when the broker producer is ready to publish (including WaitForExclusive
-     * after promotion). At most once per {@link Producer} ({@code markBrokerInterceptorCreateLifecycleInvoked}).
+     * Fires {@code producerCreated} on the connection event loop when the producer is ready to publish (including
+     * WaitForExclusive after promotion), at most once per {@link Producer}; skipped if the producer already closed.
+     * A close that arrives meanwhile is delivered once the callback returns.
      */
     private void scheduleProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
-        if (brokerInterceptor == null || !producer.markBrokerInterceptorCreateLifecycleInvoked()) {
+        if (brokerInterceptor == null || !producer.startBrokerInterceptorCreate()) {
             return;
         }
-        if (producer.isBrokerInterceptorClosedBeforeCreate()) {
-            return;
-        }
-        producer.beginBrokerInterceptorCreate();
         execute(() -> runProducerCreatedInterceptor(producer, metadata));
     }
 
     private void runProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
         try {
-            if (producer.isBrokerInterceptorClosedBeforeCreate()) {
-                return;
+            brokerInterceptor.producerCreated(this, producer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                producer.markBrokerInterceptorCreatedNotified(0);
             }
-            producer.markBrokerInterceptorCreateAttempted();
-            try {
-                brokerInterceptor.producerCreated(this, producer, metadata);
-                if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                    producer.markBrokerInterceptorCreatedNotified(0);
-                }
-            } catch (Throwable t) {
-                if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                    log.error().exception(t).log("Exception occur when intercept producer created.");
-                }
-            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept producer created.");
         } finally {
-            producer.endBrokerInterceptorCreate(this);
+            if (producer.finishBrokerInterceptorCreate()) {
+                notifyProducerClosed(producer);
+            }
         }
     }
 
     /**
-     * Delivers {@code consumerClosed} on the connection event loop when {@code consumerCreated} succeeded for at least
-     * one listener ({@link Consumer#hasBrokerInterceptorCreateNotifications()}). Lone plugins use index {@code 0};
-     * {@link BrokerInterceptors} pairs close per successful index inside the composite.
+     * Delivers {@code consumerClosed} on the connection event loop, once, and only if {@code consumerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
      */
     @Override
     public void notifyConsumerClosed(Consumer consumer) {
-        if (brokerInterceptor == null) {
+        if (brokerInterceptor == null || !consumer.claimBrokerInterceptorClose()) {
             return;
         }
-        if (consumer.isBrokerInterceptorCreateInProgress()) {
-            consumer.noteBrokerInterceptorClosePendingDuringCreate();
-            return;
-        }
-        if (!consumer.hasBrokerInterceptorCreateNotifications()) {
-            if (!consumer.wasBrokerInterceptorCreateAttempted()) {
-                consumer.noteBrokerInterceptorClosePendingDuringCreate();
-                consumer.markBrokerInterceptorClosedBeforeCreate();
-            }
-            return;
-        }
-        if (!consumer.markBrokerInterceptorClosedNotified()) {
-            return;
-        }
-        Map<String, String> metadata = consumer.getMetadata();
         try {
-            brokerInterceptor.consumerClosed(this, consumer, metadata);
+            brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
         } catch (Throwable t) {
-            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                log.error().exception(t).log("Exception occur when intercept consumer closed.");
-            }
+            log.error().exception(t).log("Exception occur when intercept consumer closed.");
         }
     }
 
@@ -5138,36 +5107,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     }
 
     /**
-     * Delivers {@code producerClosed} on the connection event loop when {@code producerCreated} succeeded for at least
-     * one listener ({@link Producer#hasBrokerInterceptorCreateNotifications()}). Lone plugins use index {@code 0};
-     * {@link BrokerInterceptors} pairs close per successful index inside the composite.
+     * Delivers {@code producerClosed} on the connection event loop, once, and only if {@code producerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
      */
     @Override
     public void notifyProducerClosed(Producer producer) {
-        if (brokerInterceptor == null) {
+        if (brokerInterceptor == null || !producer.claimBrokerInterceptorClose()) {
             return;
         }
-        if (producer.isBrokerInterceptorCreateInProgress()) {
-            producer.noteBrokerInterceptorClosePendingDuringCreate();
-            return;
-        }
-        if (!producer.hasBrokerInterceptorCreateNotifications()) {
-            if (!producer.wasBrokerInterceptorCreateAttempted()) {
-                producer.noteBrokerInterceptorClosePendingDuringCreate();
-                producer.markBrokerInterceptorClosedBeforeCreate();
-            }
-            return;
-        }
-        if (!producer.markBrokerInterceptorClosedNotified()) {
-            return;
-        }
-        Map<String, String> metadata = producer.getMetadata();
         try {
-            brokerInterceptor.producerClosed(this, producer, metadata);
+            brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
         } catch (Throwable t) {
-            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
-                log.error().exception(t).log("Exception occur when intercept producer closed.");
-            }
+            log.error().exception(t).log("Exception occur when intercept producer closed.");
         }
     }
 

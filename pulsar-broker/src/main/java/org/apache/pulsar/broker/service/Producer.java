@@ -37,12 +37,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Position;
@@ -119,15 +117,15 @@ public class Producer {
     private final String clientAddress; // IP address only, no port number included
     private final AtomicBoolean isDisconnecting = new AtomicBoolean(false);
 
-    /** Interceptor indices (see {@code BrokerInterceptors}) that received a successful {@code producerCreated}. */
-    private final Set<Integer> brokerInterceptorCreateSuccessIndices = ConcurrentHashMap.newKeySet();
-
-    private final AtomicBoolean brokerInterceptorClosedNotified = new AtomicBoolean(false);
-    private final AtomicInteger brokerInterceptorCreateInProgress = new AtomicInteger();
-    private final AtomicBoolean brokerInterceptorClosePendingDuringCreate = new AtomicBoolean();
-    private final AtomicBoolean brokerInterceptorClosedBeforeCreate = new AtomicBoolean();
-    private final AtomicBoolean brokerInterceptorCreateAttempted = new AtomicBoolean();
-    private final AtomicBoolean brokerInterceptorCreateLifecycleInvoked = new AtomicBoolean(false);
+    /** Broker interceptor create/close lifecycle state, see {@link BrokerInterceptorLifecycle}. */
+    private volatile int brokerInterceptorState = BrokerInterceptorLifecycle.NEW;
+    private static final AtomicIntegerFieldUpdater<Producer> BROKER_INTERCEPTOR_STATE_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Producer.class, "brokerInterceptorState");
+    /**
+     * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code producerCreated}.
+     * Written on the connection event loop before the transition to CREATED, which publishes it.
+     */
+    private long brokerInterceptorCreatedMask;
 
     public Producer(Topic topic, TransportCnx cnx, long producerId, String producerName, String appId,
             boolean isEncrypted, Map<String, String> metadata, SchemaVersion schemaVersion, long epoch,
@@ -862,66 +860,27 @@ public class Producer {
     }
 
     public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        brokerInterceptorCreateSuccessIndices.add(interceptorIndex);
-    }
-
-    public boolean hasBrokerInterceptorCreateNotifications() {
-        return !brokerInterceptorCreateSuccessIndices.isEmpty();
+        brokerInterceptorCreatedMask |= 1L << interceptorIndex;
     }
 
     public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        return brokerInterceptorCreateSuccessIndices.contains(interceptorIndex);
+        return (brokerInterceptorCreatedMask & (1L << interceptorIndex)) != 0;
     }
 
-    public boolean markBrokerInterceptorClosedNotified() {
-        return brokerInterceptorClosedNotified.compareAndSet(false, true);
+    /** See {@link BrokerInterceptorLifecycle#startCreate}. */
+    public boolean startBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.startCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
     }
 
-    public boolean markBrokerInterceptorCreateLifecycleInvoked() {
-        return brokerInterceptorCreateLifecycleInvoked.compareAndSet(false, true);
+    /** See {@link BrokerInterceptorLifecycle#finishCreate}. */
+    public boolean finishBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.finishCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
     }
 
-    public void beginBrokerInterceptorCreate() {
-        brokerInterceptorCreateInProgress.incrementAndGet();
-    }
-
-    public void endBrokerInterceptorCreate(TransportCnx transportCnx) {
-        if (brokerInterceptorCreateInProgress.decrementAndGet() != 0) {
-            return;
-        }
-        if (brokerInterceptorClosePendingDuringCreate.getAndSet(false)
-                && hasBrokerInterceptorCreateNotifications()) {
-            transportCnx.scheduleNotifyProducerClosed(this);
-        }
-    }
-
-    public boolean isBrokerInterceptorCreateInProgress() {
-        return brokerInterceptorCreateInProgress.get() > 0;
-    }
-
-    public void noteBrokerInterceptorClosePendingDuringCreate() {
-        brokerInterceptorClosePendingDuringCreate.set(true);
-    }
-
-    public void markBrokerInterceptorClosedBeforeCreate() {
-        brokerInterceptorClosedBeforeCreate.set(true);
-    }
-
-    public boolean isBrokerInterceptorClosedBeforeCreate() {
-        return brokerInterceptorClosedBeforeCreate.get();
-    }
-
-    /**
-     * Records that {@code ServerCnx} invoked the broker {@code producerCreated} chain for this entity (including when
-     * the listener threw). Distinguishes close-before-create from failed-create; pairing uses
-     * {@link #markBrokerInterceptorCreatedNotified(int)} only.
-     */
-    public void markBrokerInterceptorCreateAttempted() {
-        brokerInterceptorCreateAttempted.set(true);
-    }
-
-    public boolean wasBrokerInterceptorCreateAttempted() {
-        return brokerInterceptorCreateAttempted.get();
+    /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code producerCreated} succeeded. */
+    public boolean claimBrokerInterceptorClose() {
+        return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
+                && brokerInterceptorCreatedMask != 0;
     }
 
     public CompletableFuture<Void> disconnect() {
