@@ -316,6 +316,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // Identifies the ledger creation in progress, so that the late completion of a creation that was given up on is
     // discarded instead of replacing the current ledger
     private long ledgerCreationGeneration = 0;
+    // The result of the close, set before the state becomes Closed
+    private Futures.CloseFuture closeResult;
 
     // Guarded by this. State.Terminated rejects writes immediately, but termination is only durable when this
     // future succeeds. A null future with State.Terminated means the terminated position was recovered from metadata.
@@ -2271,13 +2273,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             callback.closeFailed(new ManagedLedgerFencedException(), ctx);
             return;
         } else if (state == State.Closed) {
-            log.debug("Ignoring request to close a closed managed ledger");
-            callback.closeComplete(ctx);
+            if (closeResult.isDone()) {
+                log.debug("Ignoring request to close a closed managed ledger");
+                callback.closeComplete(ctx);
+            } else {
+                // The close in progress still completes or fails the pending adds: report its result, and not before it
+                log.debug("Joining the close in progress of the managed ledger");
+                notifyCloseResult(closeResult, callback, ctx);
+            }
             return;
         }
 
         log.info("Closing managed ledger");
 
+        Futures.CloseFuture result = new Futures.CloseFuture();
+        closeResult = result;
+        notifyCloseResult(result, callback, ctx);
         factory.close(this);
         STATE_UPDATER.set(this, State.Closed);
         cancelScheduledTasks();
@@ -2288,7 +2299,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // No ledger to close, proceed with next step
             failPendingAddsThenFinishClose(() -> {
                 invalidateAllReadHandles();
-                closeAllCursors(callback, ctx);
+                closeAllCursors(result, null);
             });
             return;
         }
@@ -2305,11 +2316,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 invalidateAllReadHandles();
                 if (rc != BKException.Code.OK) {
                     closeReadOnlyCursorLedgers();
-                    callback.closeFailed(createManagedLedgerException(rc), ctx);
+                    result.closeFailed(createManagedLedgerException(rc), null);
                     return;
                 }
 
-                closeAllCursors(callback, ctx);
+                closeAllCursors(result, null);
             });
         }, null);
 
@@ -2324,11 +2335,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     private void failPendingAddsThenFinishClose(Runnable finishClose) {
         Runnable failPendingAdds = () -> {
-            try {
-                clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
-            } catch (Throwable t) {
-                log.warn().exception(t).log("Failed to fail the pending adds of the closed managed ledger");
-            }
+            clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
             finishClose.run();
         };
         try {
@@ -2336,6 +2343,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } catch (RejectedExecutionException e) {
             failPendingAdds.run();
         }
+    }
+
+    private static void notifyCloseResult(CompletableFuture<Void> result, CloseCallback callback, Object ctx) {
+        result.whenComplete((ignore, e) -> {
+            if (e != null) {
+                callback.closeFailed(ManagedLedgerException.getManagedLedgerException(e), ctx);
+            } else {
+                callback.closeComplete(ctx);
+            }
+        });
     }
 
     private void closeReadOnlyCursorLedgers() {
@@ -2970,7 +2987,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     synchronized void clearPendingAddEntries(ManagedLedgerException e) {
         OpAddEntry op;
         while ((op = pendingAddEntries.poll()) != null) {
-            op.failed(e);
+            try {
+                op.failed(e);
+            } catch (Throwable t) {
+                // The adds behind this one still need their callback
+                log.warn().exception(t).log("The callback of a failed add threw an exception");
+            }
         }
     }
 
@@ -7364,7 +7386,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     boolean shouldCacheAddedEntry() {
-        // Avoid caching entries if no cursor has been created
-        return getActiveCursors().shouldCacheAddedEntry();
+        // Avoid caching entries if no cursor has been created, and once the close removed the entry cache from the
+        // factory: an add that completes after that must not fill it again
+        return STATE_UPDATER.get(this) != State.Closed && getActiveCursors().shouldCacheAddedEntry();
     }
 }

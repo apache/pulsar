@@ -71,11 +71,9 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
     @Test(timeOut = 30000)
     public void closeCompletesTheAddsWhoseCompletionWaitsOnTheExecutor() throws Exception {
         ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
-        CountDownLatch releaseBookKeeper = new CountDownLatch(1);
         CountDownLatch releaseExecutor = new CountDownLatch(1);
         AtomicBoolean firstFailure = new AtomicBoolean(true);
-        block("BookKeeper thread", this::runOnBookKeeperThread, releaseBookKeeper);
-        addEntries(ledger, () -> {
+        holdAcknowledgedAddsOnTheExecutor(ledger, releaseExecutor, () -> {
             if (firstFailure.compareAndSet(true, false)) {
                 // Reached when the close fails the pending adds on its own thread: let the executor complete the
                 // acknowledged adds while that thread is still failing the rest, as in a broker under load
@@ -83,20 +81,69 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
                 Awaitility.await().until(() -> completed.size() + failed.size() == ADDS);
             }
         });
-        awaitAddsInFlight(ledger, ADDS);
-        block("managed ledger executor", ledger.getExecutor()::execute, releaseExecutor);
-        releaseBookKeeper.countDown();
-        // BookKeeper runs this after it acknowledged the adds
-        CompletableFuture<Void> acknowledged = new CompletableFuture<>();
-        runOnBookKeeperThread(() -> acknowledged.complete(null));
-        acknowledged.get(10, TimeUnit.SECONDS);
-        assertThat(ledger.getPendingAddEntriesCount()).as("adds whose completion waits").isEqualTo(ADDS);
 
         CompletableFuture<Void> closed = closeAsync(ledger);
         releaseExecutor.countDown();
         closed.get(10, TimeUnit.SECONDS);
 
         assertAllAddsCompleted(ledger);
+    }
+
+    @Test(timeOut = 30000)
+    public void secondCloseWaitsForTheAddsWhoseCompletionWaitsOnTheExecutor() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        CountDownLatch releaseExecutor = new CountDownLatch(1);
+        holdAcknowledgedAddsOnTheExecutor(ledger, releaseExecutor, () -> { });
+
+        CompletableFuture<Void> closed = closeAsync(ledger);
+        CompletableFuture<Integer> addsCompletedAtSecondClose =
+                closeAsync(ledger).thenApply(ignore -> completed.size());
+        assertThat(addsCompletedAtSecondClose).as("second close while the adds are pending").isNotDone();
+        releaseExecutor.countDown();
+        closed.get(10, TimeUnit.SECONDS);
+
+        assertThat(addsCompletedAtSecondClose.get(10, TimeUnit.SECONDS))
+                .as("adds completed when the second close completed").isEqualTo(ADDS);
+    }
+
+    @Test(timeOut = 30000)
+    public void closeDoesNotCacheTheAddsThatCompleteAfterIt() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        ledger.openCursor("cursor").setActive();
+        CountDownLatch releaseExecutor = new CountDownLatch(1);
+        holdAcknowledgedAddsOnTheExecutor(ledger, releaseExecutor, () -> { });
+
+        CompletableFuture<Void> closed = closeAsync(ledger);
+        releaseExecutor.countDown();
+        closed.get(10, TimeUnit.SECONDS);
+
+        assertAllAddsCompleted(ledger);
+        assertThat(ledger.entryCache.getSize()).as("size of the entry cache that the close removed").isZero();
+        assertThat(factory.getEntryCacheManager().getSize()).as("size of the caches of the factory").isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void closeWaitsForTheAddThatFilledItsLedger() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        CompletableFuture<Void> closed = closeWithOneAddInFlightAndTheOthersUnsent(ledger, () -> { });
+        // BookKeeper answers the close of the managed ledger, and then no other close of the full ledger
+        block("BookKeeper thread", this::runOnBookKeeperThread, new CountDownLatch(1));
+        closed.get(10, TimeUnit.SECONDS);
+
+        assertThat(completed).as("positions of the adds completed when the close completed")
+                .containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
+    }
+
+    @Test(timeOut = 30000)
+    public void closeFailsTheAddsBehindOneWhoseCallbackThrows() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        CompletableFuture<Void> closed = closeWithOneAddInFlightAndTheOthersUnsent(ledger, () -> {
+            throw new IllegalStateException("from the callback of a failed add");
+        });
+        closed.get(10, TimeUnit.SECONDS);
+
+        assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
     }
 
     @Test(timeOut = 30000)
@@ -175,6 +222,41 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
             }
         });
         assertThat(blocked.await(10, TimeUnit.SECONDS)).as("%s is blocked", threadName).isTrue();
+    }
+
+    /**
+     * Adds the entries, and returns when BookKeeper has acknowledged them and their completions wait on the blocked
+     * managed ledger executor.
+     */
+    private void holdAcknowledgedAddsOnTheExecutor(ManagedLedgerImpl ledger, CountDownLatch releaseExecutor,
+                                                   Runnable onFailure) throws Exception {
+        CountDownLatch releaseBookKeeper = new CountDownLatch(1);
+        block("BookKeeper thread", this::runOnBookKeeperThread, releaseBookKeeper);
+        addEntries(ledger, onFailure);
+        awaitAddsInFlight(ledger, ADDS);
+        block("managed ledger executor", ledger.getExecutor()::execute, releaseExecutor);
+        releaseBookKeeper.countDown();
+        // BookKeeper runs this after it acknowledged the adds
+        CompletableFuture<Void> acknowledged = new CompletableFuture<>();
+        runOnBookKeeperThread(() -> acknowledged.complete(null));
+        acknowledged.get(10, TimeUnit.SECONDS);
+        assertThat(ledger.getPendingAddEntriesCount()).as("adds whose completion waits").isEqualTo(ADDS);
+    }
+
+    /**
+     * The first add fills the ledger and is in flight when the close starts. The other adds wait for the next ledger,
+     * so the close fails them.
+     */
+    private CompletableFuture<Void> closeWithOneAddInFlightAndTheOthersUnsent(ManagedLedgerImpl ledger,
+                                                                            Runnable onFailure) throws Exception {
+        ledger.getConfig().setMaxEntriesPerLedger(1);
+        CountDownLatch releaseBookKeeper = new CountDownLatch(1);
+        block("BookKeeper thread", this::runOnBookKeeperThread, releaseBookKeeper);
+        addEntries(ledger, onFailure);
+        awaitAddsInFlight(ledger, ADDS);
+        CompletableFuture<Void> closed = closeAsync(ledger);
+        releaseBookKeeper.countDown();
+        return closed;
     }
 
     private void addEntries(ManagedLedgerImpl ledger, Runnable onFailure) {
