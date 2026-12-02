@@ -464,6 +464,56 @@ public class ManagedCursorImpl implements ManagedCursor {
         this.ledgerForceRecovery = getConfig().isLedgerForceRecovery();
     }
 
+    /**
+     * Adopts the stored record as the cached one unless a concurrent write or refresh has already
+     * moved the cache past its version. The version check and the publication run in one critical
+     * section: with them split, a conflict refresh waiting on its asynchronous ownership check
+     * could complete on another thread in between and install a newer snapshot that this update
+     * would then roll back. A refresh that began from {@code expectedStat} may adopt a record from
+     * a different node, as happens when a metadata store migration changes the creation timestamp.
+     * Once the cache has moved past {@code expectedStat}, a record from a different node no longer
+     * overrides it: the stores' wall clocks cannot order the two nodes.
+     *
+     * @return whether the record was adopted; retained-ledger cleanup and the completion of the
+     *         caller's future stay with the caller, outside the lock
+     */
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
+        // The three fields describe one persisted cursor state: the properties are rebuilt from
+        // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
+        // is written last: a lock-free reader that observes the new stat then also observes the
+        // new properties, as the pre-existing volatile ordering guaranteed.
+        Map<String, String> rebuiltProperties = new HashMap<>();
+        for (int i = 0; i < cursorInfo.getCursorPropertiesCount(); i++) {
+            StringProperty property = cursorInfo.getCursorPropertyAt(i);
+            rebuiltProperties.put(property.getName(), property.getValue());
+        }
+        synchronized (cursorPropertiesLock) {
+            Stat localStat = this.cursorLedgerStat;
+            boolean notOlder;
+            if (localStat == null || localStat == expectedStat) {
+                // No concurrent write or refresh moved the cache while this operation was in flight.
+                // The different creation timestamp may be from a metadata store migration.
+                notOlder = true;
+            } else if (localStat.getCreationTimestamp() == stat.getCreationTimestamp()) {
+                // Same node: the version must not go back.
+                notOlder = localStat.getVersion() <= stat.getVersion();
+            } else {
+                // The cache has moved and the record is from a different node. A metadata-store
+                // wall clock cannot order the two nodes — during an online migration the target
+                // store assigns a creation timestamp that can be smaller than the source's — so a
+                // different creation timestamp never overrides the moved cache, the same way
+                // reconcileCursorLedgerPublication treats it.
+                notOlder = false;
+            }
+            if (notOlder) {
+                this.managedCursorInfo = cursorInfo;
+                this.cursorProperties = Collections.unmodifiableMap(rebuiltProperties);
+                this.cursorLedgerStat = stat;
+            }
+            return notOlder;
+        }
+    }
+
     private void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
@@ -584,7 +634,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
                         log.info("Updated ledger cursor");
-                        updateCursorLedgerStat(copy, stat);
+                        // A delayed success reply can arrive after a conflict refresh or a later
+                        // write has already moved the cache past this write's version. The check
+                        // and the publication are atomic, so a concurrent refresh cannot install
+                        // a newer snapshot in between; a committed reply too old to adopt still
+                        // reports success.
+                        if (adoptCursorInfoIfNotOlder(copy, stat, lastCursorLedgerStat)) {
+                            deleteUnreferencedRetainedCursorLedgers(copy, stat);
+                        }
                         updateCursorPropertiesResult.complete(result);
                     }
 
@@ -594,7 +651,52 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .attr("properties", newProperties)
                                 .exception(e)
                                 .log("Error while updating ledger cursor properties");
-                        updateCursorPropertiesResult.completeExceptionally(e);
+                        // Read first: the ownership may move between the check and the read.
+                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+                            @Override
+                            public void operationComplete(ManagedCursorInfo current, Stat stat) {
+                                // The publication id identifies this attempt's own committed write.
+                                // MetaStoreImpl stamps one on every cursor-info write; a store that
+                                // stamps none cannot be recognized, and the call fails with the
+                                // original error.
+                                boolean ownWrite = !copy.getPublication().isEmpty()
+                                        && copy.getPublication().equals(current.getPublication());
+                                Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
+                                if (ledger.mlOwnershipChecker == null) {
+                                    // Without a checker, adopt only this cursor's own write, never
+                                    // another writer's version, and not once the cursor is closed.
+                                    if (ownWrite) {
+                                        if (!state.isClosed()
+                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        updateCursorPropertiesResult.complete(null);
+                                    } else {
+                                        fail.run();
+                                    }
+                                    return;
+                                }
+                                FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
+                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
+                                        if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        if (ownWrite) {
+                                            updateCursorPropertiesResult.complete(null);
+                                            return;
+                                        }
+                                    }
+                                    fail.run();
+                                });
+                            }
+
+                            @Override
+                            public void operationFailed(MetaStoreException readError) {
+                                // Best effort: the cache keeps the pre-write state and the caller
+                                // sees the original error.
+                                updateCursorPropertiesResult.completeExceptionally(e);
+                            }
+                        });
                     }
                 });
 
