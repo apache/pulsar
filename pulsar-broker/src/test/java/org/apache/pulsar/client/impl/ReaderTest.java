@@ -366,26 +366,29 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     @Test(dataProvider = "batchReaderCases", timeOut = 30000)
     public void testBatchReadNextWithCustomPolicy(BatchReaderTopology topology, boolean async) throws Exception {
         BatchReaderTopics topics = createBatchReaderTopics(topology);
-        for (String topic : topics.sourceTopics()) {
+        int batchSize = 100;
+        int totalMessages = batchSize + 1;
+        int sourceCount = topics.sourceTopics().size();
+        for (int source = 0; source < sourceCount; source++) {
             try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                    .topic(topic).enableBatching(false).create()) {
-                producer.send("first");
-                producer.send("second");
+                    .topic(topics.sourceTopics().get(source)).enableBatching(false).create()) {
+                for (int i = source; i < totalMessages; i += sourceCount) {
+                    producer.send("message-" + i);
+                }
             }
         }
 
-        BatchReceivePolicy policy = BatchReceivePolicy.builder().maxNumMessages(1).build();
+        BatchReceivePolicy policy = BatchReceivePolicy.builder().maxNumMessages(batchSize).build();
         try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
                 .startMessageId(MessageId.earliest).batchReceivePolicy(policy).create()) {
             ConsumerBase<?> consumer = reader instanceof ReaderImpl<?> singleReader
                     ? singleReader.getConsumer() : ((MultiTopicsReaderImpl<?>) reader).getMultiTopicsConsumer();
-            int totalMessages = topics.sourceTopics().size() * 2;
             Awaitility.await().atMost(10, TimeUnit.SECONDS)
                     .until(() -> consumer.getTotalIncomingMessages() == totalMessages);
 
-            for (int i = 0; i < totalMessages; i++) {
-                assertEquals(batchRead(reader, async).size(), 1);
-            }
+            Messages<String> messages = batchRead(reader, async);
+            assertEquals(messages.size(), batchSize, "A single batch read must honor the configured message limit");
+            assertNotNull(reader.readNext(5, TimeUnit.SECONDS), "The extra message must remain available");
         }
     }
 
