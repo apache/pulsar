@@ -239,13 +239,17 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .exceptionally(ex -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("tenant", tenant)
-                            .exception(cause)
-                            .log("Failed to delete tenant");
                     if (cause instanceof IllegalStateException) {
+                        log.warn()
+                                .attr("tenant", tenant)
+                                .exceptionMessage(cause)
+                                .log("Failed to delete tenant: tenant still has active namespaces");
                         asyncResponse.resume(new RestException(Status.CONFLICT, cause));
                     } else {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .exception(cause)
+                                .log("Failed to delete tenant");
                         resumeAsyncResponseExceptionally(asyncResponse, cause);
                     }
                     return null;
