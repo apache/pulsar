@@ -3432,7 +3432,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return null;
             });
         } else {
-            log.error().attr("ledgerId", position.getLedgerId())
+            // Not an error of this managed ledger: the entry is either already removed by
+            // TTL/retention/truncation, or the caller passed a ledgerId of another topic. Callers get the
+            // failure through LedgerNotExistException and handle it themselves, so don't log it at ERROR.
+            log.warn().attr("ledgerId", position.getLedgerId())
                     .attr("entryId", position.getEntryId())
                     .log("Failed to get message with ledger:"
                             + " the ledgerId does not belong to this topic or has been deleted");
