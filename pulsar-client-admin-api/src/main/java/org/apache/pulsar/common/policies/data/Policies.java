@@ -154,6 +154,11 @@ public class Policies {
     @SuppressWarnings("checkstyle:MemberName")
     public EntryFilters entryFilters = null;
 
+    // If set, it will override the broker settings for enabling broker-side subscription pattern evaluation
+    public Boolean enableBrokerSideSubscriptionPatternEvaluation = null;
+    // If set, it will override the broker settings for max length of subscription pattern
+    public Integer subscriptionPatternMaxLength = null;
+
     @Override
     public int hashCode() {
         return Objects.hash(auth_policies, replication_clusters, allowed_clusters,
@@ -180,7 +185,9 @@ public class Policies {
                 allowed_topic_property_keys_for_metrics,
                 properties,
                 resource_group_name, entryFilters, migrated,
-                dispatcherPauseOnAckStatePersistentEnabled);
+                dispatcherPauseOnAckStatePersistentEnabled,
+                enableBrokerSideSubscriptionPatternEvaluation,
+                subscriptionPatternMaxLength);
     }
 
     @Override
@@ -236,7 +243,10 @@ public class Policies {
                     && Objects.equals(resource_group_name, other.resource_group_name)
                     && Objects.equals(entryFilters, other.entryFilters)
                     && Objects.equals(dispatcherPauseOnAckStatePersistentEnabled,
-                    other.dispatcherPauseOnAckStatePersistentEnabled);
+                    other.dispatcherPauseOnAckStatePersistentEnabled)
+                    && Objects.equals(enableBrokerSideSubscriptionPatternEvaluation,
+                    other.enableBrokerSideSubscriptionPatternEvaluation)
+                    && Objects.equals(subscriptionPatternMaxLength, other.subscriptionPatternMaxLength);
         }
         return false;
     }

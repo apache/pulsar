@@ -29,6 +29,7 @@ import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingDeque;
 import java.util.concurrent.CompletableFuture;
@@ -49,6 +50,8 @@ import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicListener;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.topiclistlimit.TopicListMemoryLimiter;
@@ -58,6 +61,7 @@ import org.apache.pulsar.common.api.proto.CommandWatchTopicListClose;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterUtil;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore;
@@ -528,27 +532,72 @@ public class TopicListService {
                 topicsPatternRegexImplementation, topicsHash, lookupSemaphore, null);
     }
 
+    private CompletableFuture<Optional<Policies>> getNamespacePoliciesAsync(NamespaceName namespaceName) {
+        PulsarResources pulsarResources = pulsar.getPulsarResources();
+        NamespaceResources namespaceResources =
+                pulsarResources != null ? pulsarResources.getNamespaceResources() : null;
+        if (namespaceResources == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        CompletableFuture<Optional<Policies>> future = namespaceResources.getPoliciesAsync(namespaceName);
+        return future != null ? future : CompletableFuture.completedFuture(Optional.empty());
+    }
+
     void handleWatchTopicList(NamespaceName namespaceName, long watcherId, long requestId,
                              String topicsPatternString,
                              TopicsPattern.RegexImplementation topicsPatternRegexImplementation,
                              String topicsHash, Semaphore lookupSemaphore, WatchTopicListRequest request) {
         // remove the domain scheme from the topic pattern
-        topicsPatternString = TopicList.removeTopicDomainScheme(topicsPatternString);
+        final String strippedPattern = TopicList.removeTopicDomainScheme(topicsPatternString);
 
-        if (!enableSubscriptionPatternEvaluation || topicsPatternString.length() > maxSubscriptionPatternLength) {
+        getNamespacePoliciesAsync(namespaceName).whenComplete((policiesOpt, ex) -> {
+            if (ex != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                log.warn()
+                        .attr("connection", connection)
+                        .attr("namespace", namespaceName)
+                        .exception(cause)
+                        .log("Unable to create topic list watcher: Failed to read namespace policies");
+                failWatchTopicListRequest(request, cause);
+                if (connection.isActive()) {
+                    connection.getCommandSender().sendErrorResponse(requestId, ServerError.MetadataError,
+                            "Failed to read namespace policies: " + cause.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            handleWatchTopicListWithPolicies(namespaceName, watcherId, requestId, strippedPattern,
+                    topicsPatternRegexImplementation, topicsHash, lookupSemaphore, request, policiesOpt);
+        });
+    }
+
+    private void handleWatchTopicListWithPolicies(NamespaceName namespaceName, long watcherId, long requestId,
+                                                  String topicsPatternString,
+                                                  TopicsPattern.RegexImplementation topicsPatternRegexImplementation,
+                                                  String topicsHash, Semaphore lookupSemaphore,
+                                                  WatchTopicListRequest request, Optional<Policies> policiesOpt) {
+        boolean effectiveEvaluation = policiesOpt
+                .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
+                .orElse(enableSubscriptionPatternEvaluation);
+        int effectiveMaxLength = policiesOpt
+                .map(p -> p.subscriptionPatternMaxLength)
+                .orElse(maxSubscriptionPatternLength);
+        if (!effectiveEvaluation || topicsPatternString.length() > effectiveMaxLength) {
             String msg = "Unable to create topic list watcher: ";
-            if (!enableSubscriptionPatternEvaluation) {
+            if (!effectiveEvaluation) {
                 msg += "Evaluating subscription patterns is disabled.";
             } else {
-                msg += "Pattern longer than maximum: " + maxSubscriptionPatternLength;
+                msg += "Pattern longer than maximum: " + effectiveMaxLength;
             }
             log.warn()
                     .attr("connection", connection)
-                    .attr("maxSubscriptionPatternLength", maxSubscriptionPatternLength)
+                    .attr("maxSubscriptionPatternLength", effectiveMaxLength)
                     .attr("namespace", namespaceName)
                     .log(msg);
             failWatchTopicListRequest(request, new IllegalArgumentException(msg));
-            connection.getCommandSender().sendErrorResponse(requestId, ServerError.NotAllowedError, msg);
+            if (connection.isActive()) {
+                connection.getCommandSender().sendErrorResponse(requestId, ServerError.NotAllowedError, msg);
+            }
             lookupSemaphore.release();
             return;
         }

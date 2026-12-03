@@ -4935,4 +4935,108 @@ public interface Namespaces {
      */
     CompletableFuture<Void> setNamespaceAllowedClustersAsync(String namespace, Set<String> clusterIds);
 
+    /**
+     * Get the broker-side subscription pattern evaluation setting for a namespace.
+     *
+     * @param namespace Namespace name
+     * @return {@code Boolean} override if set on the namespace, or {@code null} if inheriting broker configuration
+     * @throws PulsarAdminException Unexpected error
+     */
+    Boolean getBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException;
+
+    /**
+     * Get the broker-side subscription pattern evaluation setting for a namespace asynchronously.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Boolean> getBrokerSideSubscriptionPatternEvaluationAsync(String namespace);
+
+    /**
+     * Set the broker-side subscription pattern evaluation setting for a namespace.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
+     * @throws PulsarAdminException Unexpected error
+     */
+    void setBrokerSideSubscriptionPatternEvaluation(String namespace, boolean enabled) throws PulsarAdminException;
+
+    /**
+     * Set the broker-side subscription pattern evaluation setting for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
+     */
+    CompletableFuture<Void> setBrokerSideSubscriptionPatternEvaluationAsync(String namespace, boolean enabled);
+
+    /**
+     * Remove the broker-side subscription pattern evaluation override for a namespace so it inherits
+     * the broker configuration. Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @throws PulsarAdminException Unexpected error
+     */
+    void removeBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException;
+
+    /**
+     * Remove the broker-side subscription pattern evaluation override for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Void> removeBrokerSideSubscriptionPatternEvaluationAsync(String namespace);
+
+    /**
+     * Get the maximum subscription pattern length override for a namespace.
+     *
+     * @param namespace Namespace name
+     * @return {@code Integer} override if set on the namespace, or {@code null} if inheriting broker configuration
+     * @throws PulsarAdminException Unexpected error
+     */
+    Integer getSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException;
+
+    /**
+     * Get the maximum subscription pattern length override for a namespace asynchronously.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Integer> getSubscriptionPatternMaxLengthAsync(String namespace);
+
+    /**
+     * Set the maximum subscription pattern length for a namespace.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @param maxLength Maximum pattern length (must be &gt;= 0)
+     * @throws PulsarAdminException Unexpected error
+     */
+    void setSubscriptionPatternMaxLength(String namespace, int maxLength) throws PulsarAdminException;
+
+    /**
+     * Set the maximum subscription pattern length for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @param maxLength Maximum pattern length (must be &gt;= 0)
+     */
+    CompletableFuture<Void> setSubscriptionPatternMaxLengthAsync(String namespace, int maxLength);
+
+    /**
+     * Remove the maximum subscription pattern length override for a namespace so it inherits
+     * the broker configuration. Requires super-user access.
+     *
+     * @param namespace Namespace name
+     * @throws PulsarAdminException Unexpected error
+     */
+    void removeSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException;
+
+    /**
+     * Remove the maximum subscription pattern length override for a namespace asynchronously.
+     * Requires super-user access.
+     *
+     * @param namespace Namespace name
+     */
+    CompletableFuture<Void> removeSubscriptionPatternMaxLengthAsync(String namespace);
+
 }

@@ -4556,6 +4556,78 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @Test
+    public void testSubscriptionPatternNamespacePolicyOverrides() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        resetChannel();
+        @Cleanup
+        BackGroundExecutor backGroundExecutor = startBackgroundExecutorForEmbeddedChannel(channel);
+        setChannelConnected();
+
+        NamespaceName ns = NamespaceName.get("use/ns-abc");
+        String pattern = "use/ns-abc/topic-.*";
+
+        // 1. Namespace policy disables evaluation
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(ns, disabledPolicies);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(2, 10, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 2);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 2. Namespace policy re-enables evaluation but lowers max length below pattern length
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.enableBrokerSideSubscriptionPatternEvaluation = true;
+            p.subscriptionPatternMaxLength = 10;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 3, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(4, 11, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 4);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 3. Namespace policy raises max length -> filtering and watcher both succeed
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.subscriptionPatternMaxLength = 100;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 5, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(6, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 7)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.finish();
+    }
+
     @DataProvider
     public Object[][] retryWatchBeforeOldAuthorizationCompletes() {
         return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
