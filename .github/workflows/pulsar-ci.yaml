@@ -458,7 +458,7 @@ jobs:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
       - name: Setup Docker
-        uses: gradle/develocity-actions/setup-docker@9d8792ab22712b19790c2abce53e9ebb2694c312 # v2.5
+        uses: gradle/develocity-actions/setup-docker@943a479a212bba581c53489a13a2dfe02973ece0 # v2.7
         with:
           develocity-url: https://develocity.apache.org
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -585,7 +585,7 @@ jobs:
       # which requires a GraalVM JDK. This overrides JAVA_HOME for that matrix entry only.
       - name: Set up GraalVM
         if: ${{ matrix.group == 'NATIVE_IMAGE' }}
-        uses: graalvm/setup-graalvm@0426e2e191540e8514dff98dc52a5f5146a2a276 # v1.6.6
+        uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1.6.10
         with:
           distribution: 'graalvm-community'
           java-version: 25 # always use GraalVM 25.x
@@ -705,7 +705,7 @@ jobs:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
       - name: Setup Docker
-        uses: gradle/develocity-actions/setup-docker@9d8792ab22712b19790c2abce53e9ebb2694c312 # v2.5
+        uses: gradle/develocity-actions/setup-docker@943a479a212bba581c53489a13a2dfe02973ece0 # v2.7
         with:
           develocity-url: https://develocity.apache.org
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
