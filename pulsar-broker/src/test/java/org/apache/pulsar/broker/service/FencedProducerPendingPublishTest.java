@@ -19,11 +19,16 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -145,5 +150,60 @@ public class FencedProducerPendingPublishTest extends BrokerTestBase {
         }
         assertThat(stored).as("messages on the topic of the fenced producer")
                 .containsExactly("before-fencing", "pending-at-fencing");
+    }
+
+    @Test
+    public void testProducerFencedBeforeItsCreateResponseDoesNotTakeTheTopicBack() throws Exception {
+        String topicName = "persistent://" + newTopicName();
+        pulsarClient.newProducer(Schema.STRING).topic(topicName).create().close();
+        var topics = pulsar.getBrokerService().getTopics();
+        AbstractTopic brokerTopic = spy((AbstractTopic) topics.get(topicName).join().orElseThrow());
+        // Holds the result of the first add. The producer is on the topic then, and its connection has not got the
+        // task that answers the create request.
+        CompletableFuture<Void> createResponseGate = new CompletableFuture<>();
+        AtomicBoolean firstAdd = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Optional<Long>> added =
+                    (CompletableFuture<Optional<Long>>) invocation.callRealMethod();
+            return firstAdd.compareAndSet(true, false)
+                    ? added.thenCombine(createResponseGate, (epoch, ignore) -> epoch)
+                    : added;
+        }).when(brokerTopic).addProducer(any(), any());
+        topics.put(topicName, CompletableFuture.completedFuture(Optional.of(brokerTopic)));
+
+        @Cleanup
+        PulsarClient fencedClient = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        CompletableFuture<Producer<String>> fencedCreated = fencedClient.newProducer(Schema.STRING)
+                .topic(topicName)
+                .accessMode(ProducerAccessMode.ExclusiveWithFencing)
+                .enableBatching(false)
+                .createAsync();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(brokerTopic.getProducers()).as("producers on the topic").hasSize(1));
+
+        @Cleanup
+        PulsarClient fencingClient = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        Producer<String> fencing = fencingClient.newProducer(Schema.STRING)
+                .topic(topicName)
+                .accessMode(ProducerAccessMode.ExclusiveWithFencing)
+                .create();
+        var brokerFencing = brokerTopic.getProducers().get(fencing.getProducerName());
+        assertThat(brokerFencing).as("producer that fenced").isNotNull();
+
+        createResponseGate.complete(null);
+
+        // The create fails when the client handles the close command before it completes the create. Otherwise the
+        // send fails, when the broker has rejected the reconnect of the fenced producer.
+        assertThat(fencedCreated.thenCompose(fenced -> fenced.sendAsync("after-fencing")))
+                .as("create and send of the producer that was fenced before its create response")
+                .failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ProducerFencedException.class);
+        assertThat(brokerTopic.getProducers().get(fencing.getProducerName()))
+                .as("producer that fenced, after the reconnect of the fenced producer")
+                .isSameAs(brokerFencing);
+        fencing.send("after-fencing");
     }
 }

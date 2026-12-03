@@ -91,6 +91,8 @@ public class Producer {
 
     private volatile boolean isClosed = false;
     private volatile boolean fenced = false;
+    // Set when the close command of a fenced producer waits for a publish. Only used on the connection's thread.
+    private boolean closeCommandPending;
     private boolean removeFromTopicOnClose;
     private boolean cleanupStarted;
     private final CompletableFuture<Void> closeFuture;
@@ -410,6 +412,11 @@ public class Producer {
     private void publishOperationCompleted() {
         long newPendingPublishAcks = this.pendingPublishAcks - 1;
         pendingPublishAcksUpdater.lazySet(this, newPendingPublishAcks);
+
+        if (newPendingPublishAcks == 0 && closeCommandPending) {
+            closeCommandPending = false;
+            cnx.closeProducer(this);
+        }
 
         // Check the close future to avoid grabbing the mutex every time the pending acks goes down to 0
         if (newPendingPublishAcks == 0 && !closeFuture.isDone()) {
@@ -869,7 +876,15 @@ public class Producer {
 
     private void sendCloseCommand() {
         try {
-            cnx.execute(() -> cnx.closeProducer(this));
+            cnx.execute(() -> {
+                // close() can read no pending publish while a message is between the closed check and its count.
+                // This thread starts and completes the publishes, so that message is counted here.
+                if (pendingPublishAcks == 0) {
+                    cnx.closeProducer(this);
+                } else {
+                    closeCommandPending = true;
+                }
+            });
         } catch (RejectedExecutionException e) {
             log.debug().exception(e).log("Failed to send the close command to the fenced producer");
             cnx.removedProducer(this);

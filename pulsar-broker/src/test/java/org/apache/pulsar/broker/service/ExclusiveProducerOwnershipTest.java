@@ -40,7 +40,9 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import java.util.ArrayDeque;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -502,6 +504,39 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testFenceSendsCloseCommandAfterReceiptOfPublishThatPassedTheClosedCheck() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer producer = realProducer(topic);
+        add(topic, producer).get(10, TimeUnit.SECONDS);
+        ServerCnx cnx = (ServerCnx) producer.getCnx();
+        PulsarCommandSender commandSender = cnx.getCommandSender();
+        // The connection runs a task only after the task that handles the message, like its event loop
+        Queue<Runnable> cnxTasks = new ArrayDeque<>();
+        doAnswer(invocation -> {
+            cnxTasks.add(invocation.getArgument(0));
+            return null;
+        }).when(cnx).execute(any(Runnable.class));
+        // The topic reads this between the closed check and the count of the publish
+        doAnswer(invocation -> {
+            producer.fence();
+            return false;
+        }).when(topic).isEncryptionRequired();
+
+        Topic.PublishContext publish = publishOneMessage(topic, producer);
+        runAll(cnxTasks);
+        verify(cnx, never()).closeProducer(producer);
+
+        publish.completed(null, 1L, 1L);
+        runAll(cnxTasks);
+
+        InOrder inOrder = inOrder(commandSender, cnx);
+        inOrder.verify(commandSender).sendSendReceiptResponse(eq(producer.getProducerId()), eq(1L), anyLong(), eq(1L),
+                eq(1L));
+        inOrder.verify(cnx).closeProducer(producer);
+        assertThat(topic.getProducers().get(producer.getProducerName())).as("producer on the topic").isNull();
+    }
+
+    @Test
     public void testFenceClosesProducerWhenConnectionRejectsTheCloseCommand() throws Exception {
         AbstractTopic topic = spyTopic();
         Producer producer = realProducer(topic);
@@ -561,6 +596,12 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
                 null);
         assertEquals(producer.getPendingPublishAcks(), 1L);
         return publish.get();
+    }
+
+    private static void runAll(Queue<Runnable> tasks) {
+        for (Runnable task = tasks.poll(); task != null; task = tasks.poll()) {
+            task.run();
+        }
     }
 
     private void awaitWaitingProducers(AbstractTopic topic, int count) {
