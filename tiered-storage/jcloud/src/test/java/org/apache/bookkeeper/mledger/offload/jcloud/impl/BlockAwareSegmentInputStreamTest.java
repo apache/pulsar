@@ -19,7 +19,10 @@
 package org.apache.bookkeeper.mledger.offload.jcloud.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -40,6 +43,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import lombok.Cleanup;
@@ -50,6 +54,7 @@ import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.ReadHandle;
+import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.offload.jcloud.DataBlockHeader;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -841,8 +846,10 @@ public class BlockAwareSegmentInputStreamTest {
         ReadHandle readHandle = mock(ReadHandle.class);
         when(readHandle.getLastAddConfirmed()).thenReturn(2L);
         when(readHandle.readAsync(0, 2)).thenReturn(CompletableFuture.completedFuture(entries));
+        LedgerOffloaderStats offloaderStats = mock(LedgerOffloaderStats.class);
 
-        assertThat(BlockAwareSegmentInputStreamImpl.readLedgerLength(readHandle))
+        assertThat(BlockAwareSegmentInputStreamImpl.readLedgerLength(readHandle, offloaderStats, "topic"))
                 .as("ledger length").isEqualTo(200);
+        verify(offloaderStats).recordReadLedgerLatency(eq("topic"), anyLong(), eq(TimeUnit.NANOSECONDS));
     }
 }

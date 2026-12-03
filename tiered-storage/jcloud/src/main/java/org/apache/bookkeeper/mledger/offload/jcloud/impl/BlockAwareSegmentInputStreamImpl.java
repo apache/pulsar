@@ -337,7 +337,8 @@ public class BlockAwareSegmentInputStreamImpl extends BlockAwareSegmentInputStre
      * Calculate the block size after uploaded `entryBytesAlreadyWritten` bytes.
      *
      * @param ledgerLength the sum of the sizes of the entries of the ledger. {@link ReadHandle#getLength()} is 0
-     *                     for some ledgers that have entries, see {@link #readLedgerLength(ReadHandle)}
+     *                     for some ledgers that have entries, see
+     *                     {@link #readLedgerLength(ReadHandle, LedgerOffloaderStats, String)}
      */
     public static int calculateBlockSize(int maxBlockSize, ReadHandle readHandle, long ledgerLength,
                                          long firstEntryToWrite, long entryBytesAlreadyWritten) {
@@ -352,12 +353,16 @@ public class BlockAwareSegmentInputStreamImpl extends BlockAwareSegmentInputStre
      * Read all entries of the ledger and return the sum of their sizes. BookKeeper can close a ledger with length 0
      * in the metadata although the ledger has entries, and the data blocks need the real length.
      */
-    static long readLedgerLength(ReadHandle ledger) throws IOException {
+    static long readLedgerLength(ReadHandle ledger, LedgerOffloaderStats offloaderStats, String topicName)
+            throws IOException {
         long lastEntryId = ledger.getLastAddConfirmed();
         long length = 0;
         for (long start = 0; start <= lastEntryId; start += ENTRIES_PER_READ) {
             long end = Math.min(start + ENTRIES_PER_READ - 1, lastEntryId);
+            long startTime = System.nanoTime();
             try (LedgerEntries entries = ledger.readAsync(start, end).get()) {
+                offloaderStats.recordReadLedgerLatency(topicName, System.nanoTime() - startTime,
+                        TimeUnit.NANOSECONDS);
                 for (LedgerEntry entry : entries) {
                     // Not LedgerEntry#getLength(): for an entry that the BookKeeper client read, it is the length
                     // of the ledger up to that entry

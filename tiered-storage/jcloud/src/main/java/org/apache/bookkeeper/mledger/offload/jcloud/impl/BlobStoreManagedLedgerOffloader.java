@@ -288,8 +288,15 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 int partId = 1;
                 long start = System.nanoTime();
                 long entryBytesWritten = 0;
-                long ledgerLength = readHandle.getLength() > 0 ? readHandle.getLength()
-                        : BlockAwareSegmentInputStreamImpl.readLedgerLength(readHandle);
+                long ledgerLength = readHandle.getLength();
+                if (ledgerLength <= 0) {
+                    ledgerLength = BlockAwareSegmentInputStreamImpl.readLedgerLength(
+                            readHandle, this.offloaderStats, topicName);
+                    log.info().attr("topic", topicName).attr("ledgerId", readHandle.getId())
+                            .attr("ledgerLength", ledgerLength)
+                            .attr("elapsedMs", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                            .log("Read the entries of the zero-length ledger to get the length");
+                }
                 while (startEntry <= readHandle.getLastAddConfirmed()) {
                     int blockSize = BlockAwareSegmentInputStreamImpl.calculateBlockSize(
                             config.getMaxBlockSizeInBytes(), readHandle, ledgerLength, startEntry, entryBytesWritten);
