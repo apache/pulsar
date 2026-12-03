@@ -421,17 +421,37 @@ public class PersistentTopicsBase extends AdminResource {
 
     /**
      * Updates the partition count of an existing partitioned topic. The requested count must be at least the current
-     * count. Repeating the current count repairs missing partitions and subscriptions.
+     * count. Repeating the current count creates missing partitions and copies missing durable subscriptions from
+     * partition 0.
      *
-     * @exception RestException Conflict, status code: 409, when the topic is being deleted.
-     * @exception RestException Unprocessable entity, status code: 422. throw it when some pre-check failed.
-     * @exception RestException Internal Server Error, status code: 500. throw it when get unknown Exception
+     * @throws RestException HTTP 409 for an unpartitioned topic, a deletion marker, unexpected existing partitions
+     *                       with force disabled, a lower partition count during repair, or a conflicting count
+     *                       change while rechecking a deletion marker
+     * @throws RestException HTTP 422 if the requested count is below the current count, exceeds the configured
+     *                       maximum when enabled, or the local cluster is outside the replication cluster list
+     * @throws RestException HTTP 500 if an unexpected error occurs
      */
     protected @NonNull CompletableFuture<Void> internalUpdatePartitionedTopicAsync(int expectPartitions,
                                                                                    boolean updateLocal,
                                                                                    boolean force) {
         PulsarService pulsarService = pulsar();
-        return pulsarService.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+        var brokerService = pulsarService.getBrokerService();
+        return brokerService.fetchPartitionedTopicMetadataAsync(topicName)
+            .thenCompose(metadata -> {
+                if (!metadata.deleted) {
+                    return CompletableFuture.completedFuture(metadata);
+                }
+                // A failed delete may have cleared the marker since the cached read.
+                return brokerService.fetchPartitionedTopicMetadataAsync(topicName, true).thenApply(currentMetadata -> {
+                    if (currentMetadata.partitions != metadata.partitions) {
+                        validatePartitionedTopicUpdate(currentMetadata, expectPartitions);
+                        throw new RestException(Status.CONFLICT, String.format(
+                                "Topic %s changed from %s to %s partitions while rechecking its deletion marker.",
+                                topicName, metadata.partitions, currentMetadata.partitions));
+                    }
+                    return currentMetadata;
+                });
+            })
             .thenCompose(partitionedTopicMetadata -> {
                 int currentMetadataPartitions = partitionedTopicMetadata.partitions;
                 validatePartitionedTopicUpdate(partitionedTopicMetadata, expectPartitions);
@@ -452,31 +472,30 @@ public class PersistentTopicsBase extends AdminResource {
                 final CompletableFuture<Void> checkFuture;
                 if (!force) {
                     checkFuture = admin.topics().getListAsync(topicName.getNamespace(), topicName.getDomain())
-                            .thenAccept(topics -> {
-                                final List<TopicName> existingPartitions = topics.stream()
+                            .thenCompose(topics -> {
+                                List<TopicName> existingPartitions = topics.stream()
                                         .map(TopicName::get)
-                                        .filter(candidateTopicName -> candidateTopicName.getPartitionedTopicName()
+                                        .filter(partition -> partition.getPartitionedTopicName()
                                                 .equals(topicName.getPartitionedTopicName()))
-                                        .collect(Collectors.toList());
-                                    // Check whether exist unexpected partition
-                                    Optional<Integer> maximumPartitionIndex = existingPartitions.stream()
-                                            .map(TopicName::getPartitionIndex)
-                                            .max(Integer::compareTo);
-                                    if (maximumPartitionIndex.isPresent()
-                                            && maximumPartitionIndex.get() >= currentMetadataPartitions) {
-                                        List<String> unexpectedPartitions = existingPartitions.stream()
-                                                .filter(candidateTopicName ->
-                                                        candidateTopicName
-                                                                .getPartitionIndex() > currentMetadataPartitions)
-                                                .map(TopicName::toString)
-                                                .collect(Collectors.toList());
-                                        throw new RestException(Status.CONFLICT,
-                                                String.format(
-                                                        "Exist unexpected topic partition(partition index grater than"
-                                                                + " current metadata maximum index %s) %s ",
-                                                        currentMetadataPartitions,
-                                                        StringUtils.join(unexpectedPartitions, ",")));
-                                    }
+                                        .toList();
+                                if (existingPartitions.stream().noneMatch(
+                                        partition -> partition.getPartitionIndex() >= currentMetadataPartitions)) {
+                                    return CompletableFuture.completedFuture(null);
+                                }
+                                // A concurrent expansion may have provisioned partitions since the initial read.
+                                return brokerService.fetchPartitionedTopicMetadataAsync(topicName, true)
+                                        .thenAccept(metadata -> {
+                                            validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                            List<TopicName> unexpectedPartitions = existingPartitions.stream()
+                                                    .filter(partition -> partition.getPartitionIndex()
+                                                            >= metadata.partitions)
+                                                    .toList();
+                                            if (!unexpectedPartitions.isEmpty()) {
+                                                throw new RestException(Status.CONFLICT, String.format(
+                                                        "Unexpected partitions %s for topic %s with %s partitions.",
+                                                        unexpectedPartitions, topicName, metadata.partitions));
+                                            }
+                                        });
                             });
                 } else {
                     checkFuture = CompletableFuture.completedFuture(null);
@@ -485,8 +504,7 @@ public class PersistentTopicsBase extends AdminResource {
                     CompletableFuture<Void> metadataFuture;
                     if (expectPartitions == currentMetadataPartitions) {
                         // Repair uses a fresh read and leaves the parent metadata untouched.
-                        metadataFuture = pulsarService.getBrokerService()
-                                .fetchPartitionedTopicMetadataAsync(topicName, true)
+                        metadataFuture = brokerService.fetchPartitionedTopicMetadataAsync(topicName, true)
                                 .thenAccept(metadata -> {
                                     validatePartitionedTopicUpdate(metadata, expectPartitions);
                                     if (metadata.partitions != expectPartitions) {

@@ -141,38 +141,127 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
     }
 
     @DataProvider
+    public Object[][] concurrentExpansionCounts() {
+        return new Object[][]{{4, 8}, {8, 4}};
+    }
+
+    @Test(dataProvider = "concurrentExpansionCounts")
+    public void testConcurrentExpansionWithDefaultPartitionCheck(int competingCount, int requestedCount)
+            throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/concurrent-expansion"));
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        BrokerService brokerService = pulsar.getBrokerService();
+        CompletableFuture<Void> resumeRead = new CompletableFuture<>();
+        var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
+        try {
+            var update = admin.topics().updatePartitionedTopicAsync(topic.toString(), requestedCount);
+            assertThat(initialMetadata.get(10, TimeUnit.SECONDS).partitions).isEqualTo(2);
+            admin.topics().updatePartitionedTopicAsync(topic.toString(), competingCount).get(10, TimeUnit.SECONDS);
+            resumeRead.complete(null);
+
+            if (requestedCount > competingCount) {
+                update.get(10, TimeUnit.SECONDS);
+            } else {
+                var failure = expectThrows(ExecutionException.class, () -> update.get(10, TimeUnit.SECONDS));
+                assertThat(failure.getCause()).isInstanceOfSatisfying(PulsarAdminException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(422));
+            }
+
+            int finalCount = Math.max(competingCount, requestedCount);
+            assertThat(admin.topics().getPartitionedTopicMetadata(topic.toString()).partitions).isEqualTo(finalCount);
+            assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(
+                    topic.getPartition(finalCount - 1)).get(10, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            resumeRead.complete(null);
+            doCallRealMethod().when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
+        }
+    }
+
+    @Test
+    public void testExpansionRejectsOutOfRangePartitionUnlessForced() throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/out-of-range"));
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        TopicName unexpectedPartition = topic.getPartition(2);
+        pulsar.getPulsarResources().getTopicResources().createPersistentTopicAsync(unexpectedPartition)
+                .get(10, TimeUnit.SECONDS);
+
+        var conflict = expectThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.topics().updatePartitionedTopic(topic.toString(), 4));
+        assertThat(conflict).hasMessageContaining(unexpectedPartition.toString());
+        assertThat(admin.topics().getPartitionedTopicMetadata(topic.toString()).partitions).isEqualTo(2);
+
+        admin.topics().updatePartitionedTopic(topic.toString(), 4, true, true);
+        assertThat(admin.topics().getPartitionedTopicMetadata(topic.toString()).partitions).isEqualTo(4);
+    }
+
+    @DataProvider
     public Object[][] partitionCountsDuringDeletion() {
         return new Object[][]{{2}, {4}};
     }
 
     @Test(dataProvider = "partitionCountsDuringDeletion")
-    public void testExpansionRejectedAfterDeletionMark(int requestedPartitions) throws Exception {
-        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/deleting-expansion"));
-        admin.topics().createPartitionedTopic(topic.toString(), 2);
-        BrokerService brokerService = pulsar.getBrokerService();
+    public void testUpdateRejectedAfterDeletionMark(int requestedPartitions) throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/deleting-topic"));
         var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        resources.createPartitionedTopicAsync(topic, new PartitionedTopicMetadata(2)).get(10, TimeUnit.SECONDS);
+        admin.topics().createNonPartitionedTopic(topic.getPartition(0).toString());
+        var topicResources = pulsar.getPulsarResources().getTopicResources();
+        assertFalse(topicResources.persistentTopicExists(topic.getPartition(1)).get(10, TimeUnit.SECONDS));
+
+        BrokerService brokerService = pulsar.getBrokerService();
         CompletableFuture<Void> resumeRead = new CompletableFuture<>();
         var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
         try {
-            var expansion = admin.topics().updatePartitionedTopicAsync(topic.toString(), requestedPartitions,
+            var update = admin.topics().updatePartitionedTopicAsync(topic.toString(), requestedPartitions,
                     true, true);
             assertFalse(initialMetadata.get(10, TimeUnit.SECONDS).deleted);
             resources.markPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
             resumeRead.complete(null);
 
-            var failure = expectThrows(ExecutionException.class, () -> expansion.get(10, TimeUnit.SECONDS));
+            var failure = expectThrows(ExecutionException.class, () -> update.get(10, TimeUnit.SECONDS));
             assertThat(failure.getCause()).isInstanceOfSatisfying(PulsarAdminException.class,
                     error -> assertEquals(error.getStatusCode(), 409));
             var metadata = resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
                     .orElseThrow();
             assertThat(metadata.deleted).isTrue();
             assertEquals(metadata.partitions, 2);
-            assertFalse(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topic.getPartition(2))
-                    .get(10, TimeUnit.SECONDS));
+            for (int partitionIndex = 1; partitionIndex < requestedPartitions; partitionIndex++) {
+                TopicName partition = topic.getPartition(partitionIndex);
+                assertThat(topicResources.persistentTopicExists(partition).get(10, TimeUnit.SECONDS))
+                        .as("partition %s", partition).isFalse();
+            }
         } finally {
             resumeRead.complete(null);
             doCallRealMethod().when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
             resources.unmarkPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test(dataProvider = "partitionCountsDuringDeletion")
+    public void testUpdateAfterDeletionMarkIsCleared(int requestedPartitions) throws Exception {
+        TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/unmarked-topic"));
+        admin.topics().createPartitionedTopic(topic.toString(), 2);
+        var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+        resources.markPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
+        resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS);
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        CompletableFuture<Void> resumeRead = new CompletableFuture<>();
+        var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
+        try {
+            var update = admin.topics().updatePartitionedTopicAsync(topic.toString(), requestedPartitions, true, true);
+            assertThat(initialMetadata.get(10, TimeUnit.SECONDS).deleted).isTrue();
+            resources.unmarkPartitionedTopicDeletedAsync(topic).get(10, TimeUnit.SECONDS);
+            resumeRead.complete(null);
+
+            update.get(10, TimeUnit.SECONDS);
+            var metadata = resources.getPartitionedTopicMetadataAsync(topic, true).get(10, TimeUnit.SECONDS)
+                    .orElseThrow();
+            assertFalse(metadata.deleted);
+            assertEquals(metadata.partitions, requestedPartitions);
+        } finally {
+            resumeRead.complete(null);
+            doCallRealMethod().when(brokerService).fetchPartitionedTopicMetadataAsync(topic);
         }
     }
 
@@ -196,17 +285,19 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
 
     @DataProvider
     public Object[][] recreatedPartitionCounts() {
-        return new Object[][]{{8, 422}, {1, 409}};
+        return new Object[][]{{8, 422, false}, {1, 409, false}, {1, 409, true}};
     }
 
     @Test(dataProvider = "recreatedPartitionCounts")
-    public void testSamePartitionCountRepairDoesNotOverwriteRecreatedMetadata(int recreatedCount, int statusCode)
+    public void testSamePartitionCountRepairDoesNotOverwriteRecreatedMetadata(int recreatedCount, int statusCode,
+                                                                             boolean deletionMarked)
             throws Exception {
         TopicName topic = TopicName.get(BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/recreated-topic"));
         String metadataPath = "/admin/partitioned-topics/" + topic.getPersistenceNamingEncoding();
         var resources = pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
-        resources.createPartitionedTopicAsync(topic, new PartitionedTopicMetadata(2, Map.of("key", "original")))
-                .get(10, TimeUnit.SECONDS);
+        var originalMetadata = new PartitionedTopicMetadata(2, Map.of("key", "original"));
+        originalMetadata.deleted = deletionMarked;
+        resources.createPartitionedTopicAsync(topic, originalMetadata).get(10, TimeUnit.SECONDS);
         Map<String, String> recreatedProperties = Map.of("key", "recreated");
         byte[] recreatedMetadata = ObjectMapperFactory.getMapper().writer()
                 .writeValueAsBytes(new PartitionedTopicMetadata(recreatedCount, recreatedProperties));
@@ -215,7 +306,9 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
         var initialMetadata = pauseFirstPartitionMetadataRead(brokerService, topic, resumeRead);
         try {
             var repair = admin.topics().updatePartitionedTopicAsync(topic.toString(), 2, true, true);
-            assertThat(initialMetadata.get(10, TimeUnit.SECONDS).partitions).isEqualTo(2);
+            var snapshot = initialMetadata.get(10, TimeUnit.SECONDS);
+            assertThat(snapshot.partitions).isEqualTo(2);
+            assertThat(snapshot.deleted).isEqualTo(deletionMarked);
 
             CompletableFuture<Void> recreated = new CompletableFuture<>();
             // Replace the znode after the repair's first read. A versioned write against the original
