@@ -26,6 +26,7 @@ import io.netty.buffer.ByteBufAllocatorMetricProvider;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.ResourceLeakDetector;
+import io.netty.util.concurrent.FastThreadLocal;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -70,6 +71,9 @@ public class PulsarByteBufAllocator {
 
     private static final List<Consumer<OutOfMemoryError>> LISTENERS = new CopyOnWriteArrayList<>();
 
+    // An allocator rethrows the error that it reported, and Netty passes it to exceptionCaught() on the same thread
+    private static final FastThreadLocal<OutOfMemoryError> REPORTED_BY_ALLOCATOR = new FastThreadLocal<>();
+
     public static void registerOOMListener(Consumer<OutOfMemoryError> listener) {
         LISTENERS.add(listener);
     }
@@ -86,6 +90,9 @@ public class PulsarByteBufAllocator {
      * <p>An allocator notifies the OOM listeners only when a new allocation fails. Netty also throws the error
      * from other places, for example when a buffer fails to grow. Code that catches such an error reports it here.
      * The error then has the same effect as a failed allocation through {@link #DEFAULT}.
+     *
+     * <p>The method does nothing for an error that an allocator of this class already reported on the calling
+     * thread, so that the OOM listeners receive each error once.
      */
     public static void notifyOutOfMemory(OutOfMemoryError oomException) {
         REGISTRY.notifyOutOfMemory(oomException);
@@ -120,6 +127,10 @@ public class PulsarByteBufAllocator {
         }
 
         void notifyOutOfMemory(OutOfMemoryError oomException) {
+            if (REPORTED_BY_ALLOCATOR.get() == oomException) {
+                REPORTED_BY_ALLOCATOR.remove();
+                return;
+            }
             handleOutOfMemory(oomException, register(DEFAULT_ALLOCATOR_NAME).exitOnOutOfMemory());
         }
 
@@ -210,7 +221,10 @@ public class PulsarByteBufAllocator {
         ByteBufAllocatorBuilder builder = ByteBufAllocatorBuilder.create()
                 .leakDetectionPolicy(leakDetectionPolicy)
                 .pooledAllocator(nettyAllocator)
-                .outOfMemoryListener(oomException -> handleOutOfMemory(oomException, isExitOnOutOfMemory));
+                .outOfMemoryListener(oomException -> {
+                    handleOutOfMemory(oomException, isExitOnOutOfMemory);
+                    REPORTED_BY_ALLOCATOR.set(oomException);
+                });
 
         if (allocatorType != AllocatorType.UNPOOLED) {
             builder.poolingPolicy(PoolingPolicy.PooledDirect);

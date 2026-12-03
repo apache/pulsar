@@ -230,6 +230,33 @@ public class PulsarByteBufAllocatorTest {
         assertThat(notified).as("errors that the OOM listener received").containsExactly(failure);
     }
 
+    @Test
+    public void testNotifyOutOfMemorySkipsErrorThatAnAllocatorReported() {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        Properties properties = new Properties();
+        properties.setProperty("pulsar.allocator.type", "adaptive");
+        OutOfMemoryError allocationFailure = new OutOfMemoryError("test allocation failure");
+        OutOfMemoryError growthFailure = new OutOfMemoryError("test buffer growth failure");
+        try (MockedConstruction<AdaptiveByteBufAllocator> mocked = Mockito.mockConstruction(
+                AdaptiveByteBufAllocator.class, (allocator, context) -> Mockito.when(
+                        allocator.directBuffer(Mockito.anyInt(), Mockito.anyInt())).thenThrow(allocationFailure))) {
+            AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
+            ByteBufAllocator allocator = registry.getOrCreate(DEFAULT_ALLOCATOR_NAME);
+            assertThatThrownBy(() -> allocator.directBuffer(128)).isSameAs(allocationFailure);
+
+            registry.notifyOutOfMemory(allocationFailure);
+
+            assertThat(notified).as("errors that the OOM listener received for the failed allocation")
+                    .containsExactly(allocationFailure);
+
+            registry.notifyOutOfMemory(growthFailure);
+
+            assertThat(notified).as("errors that the OOM listener received after the failed buffer growth")
+                    .containsExactly(allocationFailure, growthFailure);
+        }
+    }
+
     @DataProvider
     public Object[][] exitOnOutOfMemorySettings() {
         return new Object[][]{
