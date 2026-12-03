@@ -32,6 +32,7 @@ import java.util.stream.LongStream;
 import org.apache.bookkeeper.client.BookKeeper.DigestType;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
@@ -108,7 +109,8 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
 
     @Test(timeOut = 30000)
     public void closeDoesNotCacheTheAddsThatCompleteAfterIt() throws Exception {
-        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        // With the default eviction by expected read count, the close of the cursor does not clear the cache
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory, new ManagedLedgerConfig());
         ledger.openCursor("cursor").setActive();
         CountDownLatch releaseExecutor = new CountDownLatch(1);
         holdAcknowledgedAddsOnTheExecutor(ledger, releaseExecutor, () -> { });
@@ -169,20 +171,26 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
     public void factoryShutdownCompletesTheAcknowledgedAddThatFillsTheCache() throws Exception {
         ManagedLedgerFactoryConfig config = new ManagedLedgerFactoryConfig();
         config.setMaxCacheSize(1024 * 1024);
+        config.setNumManagedLedgerSchedulerThreads(1);
         ManagedLedgerFactoryImpl smallCacheFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc, config);
-        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(smallCacheFactory);
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(smallCacheFactory, new ManagedLedgerConfig());
         ledger.openCursor("cursor").setActive();
         CountDownLatch releaseBookKeeper = new CountDownLatch(1);
         block("BookKeeper thread", this::runOnBookKeeperThread, releaseBookKeeper);
         ledger.asyncAddEntry(new byte[1100 * 1024], recordResult(() -> { }), null);
         awaitAddsInFlight(ledger, 1);
+        // The shutdown closes the managed ledger on the scheduler: the add completes before that, with the cache
+        // eviction already stopped
+        CountDownLatch releaseScheduler = new CountDownLatch(1);
+        block("factory scheduler", smallCacheFactory.scheduledExecutor::execute, releaseScheduler);
 
         CompletableFuture<Void> shutdown = smallCacheFactory.shutdownAsync();
         releaseBookKeeper.countDown();
+        Awaitility.await().untilAsserted(() -> assertThat(completed).as("completed adds").hasSize(1));
+        releaseScheduler.countDown();
         shutdown.get(10, TimeUnit.SECONDS);
 
         assertThat(failed).as("adds that failed although BookKeeper acknowledged them").isEmpty();
-        assertThat(completed).as("completed adds").hasSize(1);
     }
 
     /**
@@ -190,8 +198,13 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
      * the two leaves the other running.
      */
     private ManagedLedgerImpl openLedgerOffTheBookKeeperThread(ManagedLedgerFactoryImpl factory) throws Exception {
+        return openLedgerOffTheBookKeeperThread(factory, initManagedLedgerConfig(new ManagedLedgerConfig()));
+    }
+
+    private ManagedLedgerImpl openLedgerOffTheBookKeeperThread(ManagedLedgerFactoryImpl factory,
+                                                               ManagedLedgerConfig config) throws Exception {
         for (int i = 0;; i++) {
-            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("close-with-pending-adds-" + i);
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("close-with-pending-adds-" + i, config);
             Thread ledgerThread = CompletableFuture.supplyAsync(Thread::currentThread, ledger.getExecutor())
                     .get(10, TimeUnit.SECONDS);
             if (ledgerThread != bookKeeperThread) {
