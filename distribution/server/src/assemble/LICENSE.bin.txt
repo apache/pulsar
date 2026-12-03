@@ -393,7 +393,7 @@ The Apache Software License, Version 2.0
  * AirCompressor
     - io.airlift-aircompressor-2.0.3.jar
  * AsyncHttpClient
-    - org.asynchttpclient-async-http-client-3.0.14.jar
+    - org.asynchttpclient-async-http-client-3.0.15.jar
  * Jetty
     - org.eclipse.jetty-jetty-alpn-client-12.1.15.jar
     - org.eclipse.jetty-jetty-alpn-conscrypt-server-12.1.15.jar
