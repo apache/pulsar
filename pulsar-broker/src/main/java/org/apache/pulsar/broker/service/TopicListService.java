@@ -505,9 +505,10 @@ public class TopicListService {
 
         List<WatcherToClose> toClose = new ArrayList<>();
         watchers.forEach((watcherId, watcherFuture) -> {
-            NamespaceName watcherNamespace = watcherFuture.getNamespace();
-            if (namespace.equals(watcherNamespace)
-                    && (!effectiveEvaluation || watcherFuture.getPatternLength() > effectiveMaxLength)) {
+            WatcherFuture.WatcherMetadata metadata = watcherFuture.getMetadata();
+            if (metadata != null
+                    && namespace.equals(metadata.namespace())
+                    && (!effectiveEvaluation || metadata.patternLength() > effectiveMaxLength)) {
                 toClose.add(new WatcherToClose(watcherId, watcherFuture));
             }
         });
@@ -522,11 +523,18 @@ public class TopicListService {
     boolean hasActiveWatchers(NamespaceName namespace) {
         boolean[] found = {false};
         watchers.forEach((watcherId, watcherFuture) -> {
-            if (namespace.equals(watcherFuture.getNamespace())) {
+            WatcherFuture.WatcherMetadata metadata = watcherFuture.getMetadata();
+            if (metadata != null && namespace.equals(metadata.namespace())) {
                 found[0] = true;
             }
         });
         return found[0];
+    }
+
+    private static final class PolicyNotAllowedException extends IllegalArgumentException {
+        PolicyNotAllowedException(String message) {
+            super(message);
+        }
     }
 
     static final class WatcherFuture extends CompletableFuture<TopicListWatcher> {
@@ -536,9 +544,11 @@ public class TopicListService {
             FAILED
         }
 
+        record WatcherMetadata(NamespaceName namespace, int patternLength) {
+        }
+
         private final AtomicReference<State> state = new AtomicReference<>(State.AUTHORIZING);
-        private volatile NamespaceName namespace;
-        private volatile int patternLength;
+        private volatile WatcherMetadata metadata;
 
         boolean tryInitialize() {
             return state.compareAndSet(State.AUTHORIZING, State.INITIALIZING);
@@ -549,16 +559,11 @@ public class TopicListService {
         }
 
         void setMetadata(NamespaceName namespace, int patternLength) {
-            this.namespace = namespace;
-            this.patternLength = patternLength;
+            this.metadata = new WatcherMetadata(namespace, patternLength);
         }
 
-        NamespaceName getNamespace() {
-            return namespace;
-        }
-
-        int getPatternLength() {
-            return patternLength;
+        WatcherMetadata getMetadata() {
+            return metadata;
         }
     }
 
@@ -632,36 +637,51 @@ public class TopicListService {
         });
     }
 
+    private boolean isSubscriptionPatternEvaluationEnabled(Optional<Policies> policiesOpt) {
+        return policiesOpt
+                .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
+                .orElse(enableSubscriptionPatternEvaluation);
+    }
+
+    private int getEffectiveSubscriptionPatternMaxLength(Optional<Policies> policiesOpt) {
+        return policiesOpt
+                .map(p -> p.subscriptionPatternMaxLength)
+                .orElse(maxSubscriptionPatternLength);
+    }
+
+    private static String subscriptionPatternNotAllowedMessage(boolean effectiveEvaluation, int effectiveMaxLength) {
+        String msg = "Unable to create topic list watcher: ";
+        if (!effectiveEvaluation) {
+            return msg + "Evaluating subscription patterns is disabled.";
+        }
+        return msg + "Pattern longer than maximum: " + effectiveMaxLength;
+    }
+
     private void handleWatchTopicListWithPolicies(NamespaceName namespaceName, long watcherId, long requestId,
                                                   String topicsPatternString,
                                                   TopicsPattern.RegexImplementation topicsPatternRegexImplementation,
                                                   String topicsHash, Semaphore lookupSemaphore,
                                                   WatchTopicListRequest request, Optional<Policies> policiesOpt) {
-        boolean effectiveEvaluation = policiesOpt
-                .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
-                .orElse(enableSubscriptionPatternEvaluation);
-        int effectiveMaxLength = policiesOpt
-                .map(p -> p.subscriptionPatternMaxLength)
-                .orElse(maxSubscriptionPatternLength);
+        boolean effectiveEvaluation = isSubscriptionPatternEvaluationEnabled(policiesOpt);
+        int effectiveMaxLength = getEffectiveSubscriptionPatternMaxLength(policiesOpt);
         if (!effectiveEvaluation || topicsPatternString.length() > effectiveMaxLength) {
-            String msg = "Unable to create topic list watcher: ";
-            if (!effectiveEvaluation) {
-                msg += "Evaluating subscription patterns is disabled.";
-            } else {
-                msg += "Pattern longer than maximum: " + effectiveMaxLength;
-            }
+            String msg = subscriptionPatternNotAllowedMessage(effectiveEvaluation, effectiveMaxLength);
             log.warn()
                     .attr("connection", connection)
                     .attr("maxSubscriptionPatternLength", effectiveMaxLength)
                     .attr("namespace", namespaceName)
                     .log(msg);
-            IllegalArgumentException error = new IllegalArgumentException(msg);
+            PolicyNotAllowedException error = new PolicyNotAllowedException(msg);
             if (request != null && request.created() && request.watcherFuture().failBeforeInitialization()) {
                 watchers.remove(request.watcherId(), request.watcherFuture());
                 request.watcherFuture().completeExceptionally(error);
             } else {
                 WatcherFuture existingFuture = request != null ? request.watcherFuture() : watchers.get(watcherId);
-                if (existingFuture != null && watchers.remove(watcherId, existingFuture)) {
+                WatcherFuture.WatcherMetadata metadata = existingFuture != null ? existingFuture.getMetadata() : null;
+                if (metadata != null
+                        && namespaceName.equals(metadata.namespace())
+                        && (!effectiveEvaluation || metadata.patternLength() > effectiveMaxLength)
+                        && watchers.remove(watcherId, existingFuture)) {
                     closeTopicListWatcher(watcherId, existingFuture);
                 }
             }
@@ -711,15 +731,13 @@ public class TopicListService {
         // may never finish, so reserving the id must not make later authorized retries depend on that request.
         boolean initialize = admitted.watcherFuture().tryInitialize();
 
-        // the watcher and the snapshot of its matching topics to respond with
-        CompletableFuture<WatcherTopics> watcherTopicsFuture;
         if (!initialize) {
             log.debug()
                     .attr("connection", connection)
                     .attr("watcherId", watcherId)
                     .log("Watcher with the same watcherId is already created. Refreshing.");
             // use the existing watcher if it's already created
-            watcherTopicsFuture = watcherFuture.thenCompose(watcher -> {
+            CompletableFuture<WatcherTopics> watcherTopicsFuture = watcherFuture.thenCompose(watcher -> {
                 CompletableFuture<WatcherTopics> future = new CompletableFuture<>();
                 BiConsumer<Collection<String>, Throwable> callback = watcherTopicsCallback(watcher, future);
                 // trigger a new update unless an update is already ongoing. Register the callback to complete
@@ -734,29 +752,90 @@ public class TopicListService {
                 }
                 return future;
             });
-        } else {
-            admitted.watcherFuture().setMetadata(namespaceName, topicsPatternString.length());
-            if (!inactive) {
-                BrokerService brokerService = pulsar.getBrokerService();
-                if (brokerService != null) {
-                    brokerService.registerTopicListService(this);
-                    if (inactive) {
-                        brokerService.deregisterTopicListService(this);
-                    }
+            completeWatchTopicListRequest(namespaceName, watcherId, requestId, topicsHash, lookupSemaphore,
+                    watcherFuture, null, watcherTopicsFuture);
+            return;
+        }
+
+        admitted.watcherFuture().setMetadata(namespaceName, topicsPatternString.length());
+        if (!inactive) {
+            BrokerService brokerService = pulsar.getBrokerService();
+            if (brokerService != null) {
+                brokerService.registerTopicListService(this);
+                if (inactive) {
+                    brokerService.deregisterTopicListService(this);
                 }
             }
-            initializeTopicsListWatcher(watcherFuture, namespaceName, watcherId, topicsPattern);
-            watcherTopicsFuture = watcherFuture.thenCompose(watcher -> {
+        }
+        // Recheck namespace policies after publishing watcher metadata and registering for update scans so a policy
+        // update processed between the initial check and registration cannot slip past both checks.
+        TopicsPattern compiledPattern = topicsPattern;
+        getNamespacePoliciesAsync(namespaceName).whenComplete((recheckedPoliciesOpt, recheckEx) -> {
+            if (recheckEx != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(recheckEx);
+                log.warn()
+                        .attr("connection", connection)
+                        .attr("namespace", namespaceName)
+                        .exception(cause)
+                        .log("Unable to create topic list watcher: Failed to recheck namespace policies");
+                watchers.remove(watcherId, watcherFuture);
+                watcherFuture.completeExceptionally(cause);
+                if (connection.isActive()) {
+                    connection.getCommandSender().sendErrorResponse(requestId, ServerError.MetadataError,
+                            "Failed to read namespace policies: " + cause.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            boolean recheckedEvaluation = isSubscriptionPatternEvaluationEnabled(recheckedPoliciesOpt);
+            int recheckedMaxLength = getEffectiveSubscriptionPatternMaxLength(recheckedPoliciesOpt);
+            if (!recheckedEvaluation || topicsPatternString.length() > recheckedMaxLength) {
+                String msg = subscriptionPatternNotAllowedMessage(recheckedEvaluation, recheckedMaxLength);
+                log.warn()
+                        .attr("connection", connection)
+                        .attr("maxSubscriptionPatternLength", recheckedMaxLength)
+                        .attr("namespace", namespaceName)
+                        .log(msg);
+                watchers.remove(watcherId, watcherFuture);
+                watcherFuture.completeExceptionally(new PolicyNotAllowedException(msg));
+                if (connection.isActive()) {
+                    connection.getCommandSender().sendErrorResponse(requestId, ServerError.NotAllowedError, msg);
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            if (inactive || !connection.isActive() || watchers.get(watcherId) != watcherFuture
+                    || watcherFuture.isCompletedExceptionally()) {
+                IllegalStateException closed =
+                        new IllegalStateException("Watcher was closed before initialization completed");
+                watchers.remove(watcherId, watcherFuture);
+                watcherFuture.completeExceptionally(closed);
+                if (connection.isActive()) {
+                    connection.getCommandSender().sendErrorResponse(requestId, ServerError.ServiceNotReady,
+                            closed.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            initializeTopicsListWatcher(watcherFuture, namespaceName, watcherId, compiledPattern);
+            CompletableFuture<WatcherTopics> watcherTopicsFuture = watcherFuture.thenCompose(watcher -> {
                 CompletableFuture<WatcherTopics> future = new CompletableFuture<>();
                 // waits for an update that started after the watcher was created, for example after a metadata
                 // store session event, since the matching topics are incomplete until the update completes
                 watcher.whenMatchingTopicsAvailable(watcherTopicsCallback(watcher, future));
                 return future;
             });
-        }
+            completeWatchTopicListRequest(namespaceName, watcherId, requestId, topicsHash, lookupSemaphore,
+                    watcherFuture, watcherFuture, watcherTopicsFuture);
+        });
+    }
 
+    private void completeWatchTopicListRequest(NamespaceName namespaceName, long watcherId, long requestId,
+                                               String topicsHash, Semaphore lookupSemaphore,
+                                               CompletableFuture<TopicListWatcher> watcherFuture,
+                                               CompletableFuture<TopicListWatcher> createdWatcherFuture,
+                                               CompletableFuture<WatcherTopics> watcherTopicsFuture) {
         // A failed request removes the watcher it initialized, not one initialized by another authorized request.
-        CompletableFuture<TopicListWatcher> createdWatcherFuture = initialize ? watcherFuture : null;
         watcherTopicsFuture.thenAccept(watcherTopics -> {
                     TopicListWatcher watcher = watcherTopics.watcher();
                     Collection<String> topicList = watcherTopics.matchingTopics();
@@ -1250,7 +1329,8 @@ public class TopicListService {
      * measured again.
      */
     private static ServerError getWatchTopicListErrorCode(Throwable failure) {
-        if (AsyncDualMemoryLimiterUtil.isPermitAcquireLimitExceeded(failure)) {
+        if (AsyncDualMemoryLimiterUtil.isPermitAcquireLimitExceeded(failure)
+                || FutureUtil.unwrapCompletionException(failure) instanceof PolicyNotAllowedException) {
             return ServerError.NotAllowedError;
         }
         return BrokerServiceException.getClientErrorCode(new BrokerServiceException.ServerMetadataException(failure));

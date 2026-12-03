@@ -1806,5 +1806,141 @@ public class TopicListServiceTest {
         verify(pulsarCommandSender).sendErrorResponse(eq(206L), eq(ServerError.NotAllowedError),
                 eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
         assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+        // Part D: Rejected incoming request with an over-long pattern must NOT close an existing valid watcher
+        when(namespaceResources.getPoliciesAsync(ns))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req6 = topicListService.beginWatchTopicListRequest(6);
+        topicListService.handleWatchTopicList(ns, 6, 207, "tenant/ns/topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, req6);
+        TopicListService.TopicListWatcher watcher6 = req6.watcherFuture().join();
+
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest badReq6 = topicListService.beginWatchTopicListRequest(6);
+        topicListService.handleWatchTopicList(ns, 6, 208, "tenant/ns/" + "a".repeat(31),
+                topicsPatternImplementation, null, lookupSemaphore, badReq6);
+
+        assertThat(topicListService.getWatcherFuture(6)).isSameAs(req6.watcherFuture());
+        verify(topicResources, never()).deregisterPersistentTopicListener(watcher6);
+        verify(pulsarCommandSender).sendErrorResponse(eq(208L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Pattern longer than maximum: 30"));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+    }
+
+    @Test
+    public void testNamespacePolicyUpdateBetweenInitialCheckAndRegistrationIsCaughtByRecheck() {
+        NamespaceResources namespaceResources = mock(NamespaceResources.class);
+        when(pulsar.getPulsarResources().getNamespaceResources()).thenReturn(namespaceResources);
+
+        NamespaceName ns = NamespaceName.get("tenant/ns");
+        String pattern = "tenant/ns/topic.*";
+        AtomicReference<Optional<Policies>> currentPolicies = new AtomicReference<>(Optional.empty());
+        when(namespaceResources.getPoliciesAsync(ns))
+                .thenAnswer(__ -> CompletableFuture.completedFuture(currentPolicies.get()));
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        List<TopicListService> registeredServices = new ArrayList<>();
+
+        // Case 1: Policy disables evaluation after initial check and before registration scan sees this service
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        doAnswer(invocation -> {
+            TopicListService service = invocation.getArgument(0);
+            // Policy update is persisted and update scan runs BEFORE service is registered, so scan misses it.
+            currentPolicies.set(Optional.of(disabledPolicies));
+            registeredServices.forEach(s -> s.onNamespacePoliciesUpdate(ns, disabledPolicies));
+            registeredServices.add(service);
+            return null;
+        }).when(brokerService).registerTopicListService(any(TopicListService.class));
+
+        TopicListService.WatchTopicListRequest req1 = topicListService.beginWatchTopicListRequest(1);
+        topicListService.handleWatchTopicList(ns, 1, 301, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, req1);
+
+        assertThat(req1.watcherFuture()).isCompletedExceptionally();
+        assertThat(topicListService.getWatcherFuture(1)).isNull();
+        verify(topicResources, never()).registerPersistentTopicListener(any());
+        verify(namespaceService, never()).getListOfUserTopics(any(), any());
+        verify(pulsarCommandSender).sendErrorResponse(eq(301L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+        // Case 2: Policy lowers max pattern length after initial check and before registration
+        registeredServices.clear();
+        currentPolicies.set(Optional.empty());
+        Policies cappedPolicies = new Policies();
+        cappedPolicies.subscriptionPatternMaxLength = 5;
+        doAnswer(invocation -> {
+            TopicListService service = invocation.getArgument(0);
+            currentPolicies.set(Optional.of(cappedPolicies));
+            registeredServices.forEach(s -> s.onNamespacePoliciesUpdate(ns, cappedPolicies));
+            registeredServices.add(service);
+            return null;
+        }).when(brokerService).registerTopicListService(any(TopicListService.class));
+
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req2 = topicListService.beginWatchTopicListRequest(2);
+        topicListService.handleWatchTopicList(ns, 2, 302, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, req2);
+
+        assertThat(req2.watcherFuture()).isCompletedExceptionally();
+        assertThat(topicListService.getWatcherFuture(2)).isNull();
+        verify(topicResources, never()).registerPersistentTopicListener(any());
+        verify(namespaceService, never()).getListOfUserTopics(any(), any());
+        verify(pulsarCommandSender).sendErrorResponse(eq(302L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Pattern longer than maximum: 5"));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+        // Case 3: Duplicate request coalescing on pending recheck also receives NotAllowedError
+        CompletableFuture<Optional<Policies>> pendingRecheck = new CompletableFuture<>();
+        AtomicInteger callCount = new AtomicInteger(0);
+        when(namespaceResources.getPoliciesAsync(ns)).thenAnswer(__ -> {
+            int call = callCount.incrementAndGet();
+            // 1st call: req3 initial check (allowed)
+            // 2nd call: req3 post-registration recheck (pending)
+            // 3rd call: req3Duplicate initial check (allowed)
+            return call == 2 ? pendingRecheck : CompletableFuture.completedFuture(Optional.empty());
+        });
+        doAnswer(__ -> null).when(brokerService).registerTopicListService(any(TopicListService.class));
+
+        Semaphore sharedSemaphore = new Semaphore(2);
+        sharedSemaphore.acquireUninterruptibly(2);
+        TopicListService.WatchTopicListRequest req3 = topicListService.beginWatchTopicListRequest(3);
+        topicListService.handleWatchTopicList(ns, 3, 303, pattern, topicsPatternImplementation,
+                null, sharedSemaphore, req3);
+        TopicListService.WatchTopicListRequest req3Dup = topicListService.beginWatchTopicListRequest(3);
+        topicListService.handleWatchTopicList(ns, 3, 304, pattern, topicsPatternImplementation,
+                null, sharedSemaphore, req3Dup);
+
+        pendingRecheck.complete(Optional.of(disabledPolicies));
+
+        assertThat(req3.watcherFuture()).isCompletedExceptionally();
+        assertThat(topicListService.getWatcherFuture(3)).isNull();
+        verify(topicResources, never()).registerPersistentTopicListener(any());
+        verify(pulsarCommandSender).sendErrorResponse(eq(303L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+        verify(pulsarCommandSender).sendErrorResponse(eq(304L), eq(ServerError.NotAllowedError), anyString());
+        assertThat(sharedSemaphore.availablePermits()).isEqualTo(2);
+
+        // Case 4: Metadata error during post-registration recheck cleans up reservation and releases semaphore
+        AtomicInteger metaCalls = new AtomicInteger(0);
+        when(namespaceResources.getPoliciesAsync(ns)).thenAnswer(__ -> {
+            if (metaCalls.incrementAndGet() == 1) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            return CompletableFuture.failedFuture(new RuntimeException("recheck metadata failure"));
+        });
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req4 = topicListService.beginWatchTopicListRequest(4);
+        topicListService.handleWatchTopicList(ns, 4, 305, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, req4);
+
+        assertThat(req4.watcherFuture()).isCompletedExceptionally();
+        assertThat(topicListService.getWatcherFuture(4)).isNull();
+        verify(topicResources, never()).registerPersistentTopicListener(any());
+        verify(pulsarCommandSender).sendErrorResponse(eq(305L), eq(ServerError.MetadataError),
+                eq("Failed to read namespace policies: recheck metadata failure"));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
     }
 }
