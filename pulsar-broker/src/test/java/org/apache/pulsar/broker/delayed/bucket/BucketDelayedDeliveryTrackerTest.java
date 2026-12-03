@@ -1889,7 +1889,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> putCursorProperty(String key, String value) {
                 if (failPublication.get()) {
-                    return FutureUtil.failedFuture(new ManagedLedgerException("publication failed"));
+                    return FutureUtil.failedFuture(
+                            new ManagedLedgerException.BadVersionException("publication failed"));
                 }
                 return super.putCursorProperty(key, value);
             }
@@ -1918,6 +1919,83 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             long replacementId = storage.createdBucketIds.iterator().next();
             Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
                     assertThat(storage.deletedBucketIds).contains(replacementId));
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testPublicationLandedDespiteFailureCompletesTheSave() throws Exception {
+        // A lost response can arrive after the property was committed. The refreshed cursor
+        // cache then shows the replacement id, so the save must succeed and keep the ledger.
+        AtomicBoolean failAfterWrite = new AtomicBoolean();
+        MockManagedCursor cursor = new MockManagedCursor("publication-landed-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                CompletableFuture<Void> write = super.putCursorProperty(key, value);
+                if (failAfterWrite.get()) {
+                    return write.thenCompose(__ -> FutureUtil.failedFuture(
+                            new ManagedLedgerException("response lost")));
+                }
+                return write;
+            }
+        };
+        RecordingCreatedDeletedStorage storage = new RecordingCreatedDeletedStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(31L, 5, storage, -1, cursor);
+        try {
+            ImmutableBucket bucket = createMergeableBucket(ts, 31L, 35L, List.of(1L));
+            String bucketKey = bucket.bucketKey();
+            long supersededId = 10L;
+            assertThat(cursor.putCursorProperty(bucketKey, String.valueOf(supersededId)))
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            failAfterWrite.set(true);
+
+            assertThat(bucket.asyncSaveBucketSnapshot(new BucketDelayedMessageIndexStats(),
+                    new SnapshotMetadata(), List.of())).succeedsWithin(5, TimeUnit.SECONDS);
+
+            long replacementId = storage.createdBucketIds.iterator().next();
+            assertThat(cursor.getCursorProperties()).containsEntry(bucketKey, String.valueOf(replacementId));
+            assertThat(storage.deletedBucketIds).contains(supersededId).doesNotContain(replacementId);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testAmbiguousPublicationFailureKeepsReplacementLedger() throws Exception {
+        // A non-version failure may have committed the replacement id. Deleting the ledger then
+        // could remove the one the durable property references, so the reclaim must leave it
+        // for clear() or the residual-snapshot cleanup.
+        AtomicBoolean failPublication = new AtomicBoolean();
+        MockManagedCursor cursor = new MockManagedCursor("ambiguous-publish-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                if (failPublication.get()) {
+                    return FutureUtil.failedFuture(new ManagedLedgerException("publication failed"));
+                }
+                return super.putCursorProperty(key, value);
+            }
+        };
+        RecordingCreatedDeletedStorage storage = new RecordingCreatedDeletedStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(31L, 5, storage, -1, cursor);
+        try {
+            ImmutableBucket bucket = createMergeableBucket(ts, 31L, 35L, List.of(1L));
+            String bucketKey = bucket.bucketKey();
+            long supersededId = 10L;
+            assertThat(cursor.putCursorProperty(bucketKey, String.valueOf(supersededId)))
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            failPublication.set(true);
+
+            assertThat(bucket.asyncSaveBucketSnapshot(new BucketDelayedMessageIndexStats(),
+                    new SnapshotMetadata(), List.of()))
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().havingCause()
+                    .withMessageContaining("publication failed");
+
+            long replacementId = storage.createdBucketIds.iterator().next();
+            assertThat(cursor.getCursorProperties()).containsEntry(bucketKey, String.valueOf(supersededId));
+            assertThat(storage.deleteAttempts).doesNotContainKey(replacementId);
+            assertThat(storage.deletedBucketIds).doesNotContain(replacementId);
         } finally {
             ts.close();
         }
@@ -1966,7 +2044,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> putCursorProperty(String key, String value) {
                 if (failPublication.get()) {
-                    return FutureUtil.failedFuture(new ManagedLedgerException("publication failed"));
+                    return FutureUtil.failedFuture(
+                            new ManagedLedgerException.BadVersionException("publication failed"));
                 }
                 return super.putCursorProperty(key, value);
             }
@@ -2008,7 +2087,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> putCursorProperty(String key, String value) {
                 if (failPublication.get()) {
-                    return FutureUtil.failedFuture(new ManagedLedgerException("publication failed"));
+                    return FutureUtil.failedFuture(
+                            new ManagedLedgerException.BadVersionException("publication failed"));
                 }
                 return super.putCursorProperty(key, value);
             }
@@ -2019,10 +2099,11 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             for (int i = 1; i <= 5; i++) {
                 ts.tracker.addMessage(31, i, 100L * i);
             }
-            ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
             // The save fails on cursor publication and the immediate reclaim is made to fail
-            // persistently, so the unpublished ledger is left for the clear() retry.
+            // persistently, so the unpublished ledger is left for the clear() retry. Arm the
+            // failure before sealing, as the save starts asynchronously from addMessage.
             storage.failNextCreatedDelete.set(Integer.MAX_VALUE);
+            ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
 
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                     assertEquals(0, ts.tracker.getImmutableBuckets().asMapOfRanges().size()));
@@ -2043,6 +2124,165 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
+    public void testPublicationCommittedThroughStoreRetryKeepsTheReplacementLedger() throws Exception {
+        // The publication write commits through a store-side retry whose reply is lost, and a
+        // later cursor update leaves the save's own retry conflicting on version: the save sees a
+        // BadVersionException while the durable property already references the replacement. The
+        // reclaim must confirm against the durable record before deleting — here it proves the
+        // publication landed, the save completes with the published id, and the ledger is kept.
+        // Every publication attempt reports a version conflict, yet the first attempt committed
+        // through the store-side retry: the durable side carries the new id, the cached map never
+        // sees it, and the save's executeWithRetry exhausts on the conflict.
+        Map<String, String> committedByStoreRetry = new ConcurrentHashMap<>();
+        MockManagedCursor cursor = new MockManagedCursor("committed-publication-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                committedByStoreRetry.put(key, value);
+                return CompletableFuture.failedFuture(
+                        new ManagedLedgerException.BadVersionException("version conflict"));
+            }
+
+            @Override
+            public CompletableFuture<Void> updateCursorProperties(
+                    Function<Map<String, String>, Map<String, String>> updateFunction) {
+                // The probe re-evaluates against the refreshed snapshot, which carries the
+                // store-side retry's committed value.
+                updateFunction.apply(committedByStoreRetry);
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, -1, cursor);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                ImmutableBucket bucket = ts.tracker.getImmutableBuckets().asMapOfRanges().values().iterator().next();
+                assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                assertThat(bucket.getSnapshotCreateFuture().orElseThrow())
+                        .as("a confirmed publication completes the save").isNotCompletedExceptionally();
+            });
+            ImmutableBucket bucket = ts.tracker.getImmutableBuckets().asMapOfRanges().values().iterator().next();
+            long published = bucket.getBucketId().orElseThrow();
+            // The durable record references the replacement and the snapshot ledger still exists.
+            assertThat(committedByStoreRetry)
+                    .containsEntry(bucket.bucketKey(), String.valueOf(published));
+            assertThat(storage.getBucketSnapshotMetadata(published))
+                    .as("the ledger the durable property references is not reclaimed")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testClearDoesNotReclaimLedgerTheDurableRecordReferences() throws Exception {
+        // The publication commits durably but fails back with a connection error — an ambiguous
+        // failure, so the immediate path keeps the ledger. The deferred reclaim through clear()
+        // must not infer from the cached map, which still shows the pre-write value: the durable
+        // record proves the replacement is referenced and the ledger is kept. The publication is
+        // gated so the bucket is captured deterministically before its failure removes it.
+        Map<String, String> committedByStoreRetry = new ConcurrentHashMap<>();
+        AtomicBoolean publicationStarted = new AtomicBoolean();
+        CompletableFuture<Void> releasePublication = new CompletableFuture<>();
+        MockManagedCursor cursor = new MockManagedCursor("ambiguous-clear-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                publicationStarted.set(true);
+                return releasePublication.thenCompose(__ -> {
+                    committedByStoreRetry.put(key, value);
+                    return CompletableFuture.<Void>failedFuture(
+                            new RuntimeException("write response was lost"));
+                });
+            }
+
+            @Override
+            public CompletableFuture<Void> updateCursorProperties(
+                    Function<Map<String, String>, Map<String, String>> updateFunction) {
+                // The deferred confirmation probes the refreshed snapshot.
+                updateFunction.apply(committedByStoreRetry);
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, -1, cursor);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            // The publication is held at the gate: the save cannot have failed yet, so the
+            // bucket is still tracked and can be captured without racing the failure path.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> publicationStarted.get());
+            ImmutableBucket bucket = ts.tracker.getImmutableBuckets().asMapOfRanges().values().iterator().next();
+            releasePublication.complete(null);
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(bucket.getSnapshotCreateFuture().orElseThrow())
+                            .as("the ambiguous failure fails the save").isCompletedExceptionally());
+            long published = bucket.getBucketId().orElseThrow();
+            // The cached map never saw the write, but the durable record references the ledger.
+            assertThat(cursor.getCursorProperties()).doesNotContainKey(bucket.bucketKey());
+            assertThat(committedByStoreRetry)
+                    .containsEntry(bucket.bucketKey(), String.valueOf(published));
+
+            assertThat(ts.tracker.clear()).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(storage.getBucketSnapshotMetadata(published))
+                    .as("clear() must not reclaim the ledger the durable record references")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testUnconfirmableRecordKeepsTheReplacementLedger() throws Exception {
+        // The publication conflicts on version and the confirmation probe itself keeps
+        // conflicting — the refresh behind it cannot complete: the conservative outcome treats
+        // the replacement as referenced, so neither the immediate path nor clear() reclaims the
+        // ledger.
+        AtomicBoolean publicationStarted = new AtomicBoolean();
+        CompletableFuture<Void> releasePublication = new CompletableFuture<>();
+        MockManagedCursor cursor = new MockManagedCursor("unconfirmable-record-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                publicationStarted.set(true);
+                return releasePublication.thenCompose(__ -> CompletableFuture.<Void>failedFuture(
+                        new ManagedLedgerException.BadVersionException("version conflict")));
+            }
+
+            @Override
+            public CompletableFuture<Void> updateCursorProperties(
+                    Function<Map<String, String>, Map<String, String>> updateFunction) {
+                updateFunction.apply(Map.of());
+                return CompletableFuture.failedFuture(
+                        new ManagedLedgerException.BadVersionException("confirmation conflicted"));
+            }
+        };
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, -1, cursor);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> publicationStarted.get());
+            ImmutableBucket bucket = ts.tracker.getImmutableBuckets().asMapOfRanges().values().iterator().next();
+            releasePublication.complete(null);
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(bucket.getSnapshotCreateFuture().orElseThrow())
+                            .as("the conservative outcome completes the save with the published id")
+                            .isNotCompletedExceptionally());
+            long published = bucket.getBucketId().orElseThrow();
+            // The immediate path did not reclaim the replacement on the unconfirmed state.
+            assertThat(storage.getBucketSnapshotMetadata(published))
+                    .as("an unconfirmable record keeps the ledger for the residual cleanup")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            ts.close();
+        }
+    }
+
     public void testSuccessfulReclaimDoesNotQueueBucketForClearRetry() throws Exception {
         // When the immediate reclaim of an unpublished replacement ledger succeeds, the cached
         // ledger id is dropped so the create-failure callback does not also queue the bucket in
@@ -2052,7 +2292,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> putCursorProperty(String key, String value) {
                 if (failPublication.get()) {
-                    return FutureUtil.failedFuture(new ManagedLedgerException("publication failed"));
+                    return FutureUtil.failedFuture(
+                            new ManagedLedgerException.BadVersionException("publication failed"));
                 }
                 return super.putCursorProperty(key, value);
             }
@@ -2063,10 +2304,11 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             for (int i = 1; i <= 5; i++) {
                 ts.tracker.addMessage(31, i, 100L * i);
             }
-            ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
             // The save fails on cursor publication; the first reclaim attempt fails transiently
-            // and the retry succeeds.
+            // and the retry succeeds. Arm the failure before sealing, as the save starts
+            // asynchronously from addMessage.
             storage.failNextCreatedDelete.set(1);
+            ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
 
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                     assertEquals(0, ts.tracker.getImmutableBuckets().asMapOfRanges().size()));
@@ -2114,6 +2356,11 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             // Wait for the whole trim+merge chain to settle before asserting: the gate only
             // schedules the reads, it does not wait for them.
             assertThat(ts.tracker.getTrimFuture()).succeedsWithin(10, TimeUnit.SECONDS);
+            String mergeSuccessKey = BucketDelayedMessageIndexStats.OP_COUNT_NAME
+                    + BucketDelayedMessageIndexStats.joinKey("state", "succeed", "type", "merge");
+            assertThat(ts.tracker.genTopicMetricMap())
+                    .as("aborted merge must not be counted as a successful merge")
+                    .doesNotContainKey(mergeSuccessKey);
 
             synchronized (ts.tracker) {
                 assertThat(ts.tracker.getImmutableBuckets().asMapOfRanges())

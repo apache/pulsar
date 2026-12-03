@@ -49,6 +49,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.ThreadSafe;
@@ -498,10 +499,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         // example a cursor publication failure) leaves that ledger unreferenced
                         // by the cursor property: keep the bucket in uncleanedBuckets so that
                         // clear() retries the reclaim through resolveBucketIdForDelete().
-                        if (immutableBucket.getBucketId().isPresent()
-                                && !String.valueOf(immutableBucket.getBucketId().get())
-                                        .equals(ctx.cursor().getCursorProperties()
-                                                .get(immutableBucket.bucketKey()))) {
+                        Long unpublishedBucketId = immutableBucket.getBucketId().orElse(null);
+                        if (unpublishedBucketId != null && !String.valueOf(unpublishedBucketId).equals(
+                                ctx.cursor().getCursorProperties().get(immutableBucket.bucketKey()))) {
                             uncleanedBuckets.add(immutableBucket);
                         }
                     }
@@ -627,16 +627,17 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         final String bucketsStr = toBeMergeImmutableBuckets.stream().map(ImmutableBucket::bucketKey).collect(
                 Collectors.joining(",")).replaceAll(DELAYED_BUCKET_KEY_PREFIX + "_", "");
-            log.info()
-                    .attr("bucketKeys", bucketsStr)
-                    .log("Merging bucket snapshot, bucketKeys");
-                for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
+        log.info()
+                .attr("bucketKeys", bucketsStr)
+                .log("Merging bucket snapshot, bucketKeys");
+        for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
             immutableBucket.merging = true;
         }
 
+        AtomicBoolean mergeAborted = new AtomicBoolean();
         long mergeStartTime = System.currentTimeMillis();
         stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.merge);
-        return asyncMergeBucketSnapshot(toBeMergeImmutableBuckets).whenComplete((__, ex) -> {
+        return asyncMergeBucketSnapshot(toBeMergeImmutableBuckets, mergeAborted).whenComplete((__, ex) -> {
             synchronized (this) {
                 for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
                     immutableBucket.merging = false;
@@ -649,6 +650,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         .log("Failed to merge bucket snapshot, bucketKeys");
 
                 stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.merge);
+            } else if (mergeAborted.get()) {
+                log.debug()
+                        .attr("bucketKeys", bucketsStr)
+                        .log("Merge bucket snapshot aborted, the covered ranges changed");
             } else {
                 log.info()
                         .attr("bucketKeys", bucketsStr)
@@ -661,7 +666,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         });
     }
 
-    private synchronized CompletableFuture<Void> asyncMergeBucketSnapshot(List<ImmutableBucket> buckets) {
+    private synchronized CompletableFuture<Void> asyncMergeBucketSnapshot(List<ImmutableBucket> buckets,
+                                                                          AtomicBoolean mergeAborted) {
         List<CompletableFuture<Long>> createFutures =
                 buckets.stream().map(bucket -> bucket.getSnapshotCreateFuture().orElse(NULL_LONG_PROMISE))
                         .toList();
@@ -687,6 +693,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                     .subRangeMap(Range.closed(mergedStartLedgerId, mergedEndLedgerId))
                                     .asMapOfRanges().values();
                             if (covered.size() != buckets.size() || !covered.containsAll(buckets)) {
+                                mergeAborted.set(true);
                                 return CompletableFuture.completedFuture(null);
                             }
                             long createStartTime = System.currentTimeMillis();
