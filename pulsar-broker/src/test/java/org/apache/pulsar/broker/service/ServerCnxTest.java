@@ -2738,6 +2738,18 @@ public class ServerCnxTest {
     }
 
     @Test
+    public void testCloseNotificationsNotScheduledWithoutInterceptor() throws Exception {
+        assertNull(brokerService.getInterceptor());
+        resetChannel();
+        ServerCnx cnx = spy(serverCnx);
+
+        cnx.scheduleNotifyProducerClosed(mock(Producer.class));
+        cnx.scheduleNotifyConsumerClosed(mock(Consumer.class));
+
+        verify(cnx, never()).execute(any());
+    }
+
+    @Test
     public void testScheduledCloseNotificationsRunInlineWhenEventLoopRejects() {
         TransportCnx cnx = mock(TransportCnx.class, CALLS_REAL_METHODS);
         doThrow(new RejectedExecutionException("event loop shut down")).when(cnx).execute(any());

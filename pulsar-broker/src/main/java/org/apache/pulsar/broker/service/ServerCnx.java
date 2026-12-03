@@ -5080,6 +5080,21 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
     }
 
+    @Override
+    public void scheduleNotifyConsumerClosed(Consumer consumer) {
+        // Skip the task entirely without interceptors: closes are frequent (e.g. mass disconnects on unload)
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyConsumerClosed(consumer);
+        }
+    }
+
+    @Override
+    public void scheduleNotifyProducerClosed(Producer producer) {
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyProducerClosed(producer);
+        }
+    }
+
     /**
      * Delivers {@code consumerClosed} on the connection event loop, once, and only if {@code consumerCreated}
      * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
