@@ -101,7 +101,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         String ledgerName = "close-after-lost-cursor-ledger-publication";
         String cursorName = "cursor";
         String cursorPath = "/managed-ledgers/" + ledgerName + "/" + cursorName;
-        ManagedLedgerConfig config = defaultConfig().setMaxUnackedRangesToPersistInMetadataStore(0);
+        ManagedLedgerConfig config = defaultConfig();
 
         // Drop the metadata-write response for the rollover publication only, after it commits, and hold
         // the verification read that follows it.
@@ -155,7 +155,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
             releaseVerificationRead.complete(null);
             closeFuture.get(10, TimeUnit.SECONDS);
-            assertThat(secondAck.isDone()).isTrue();
+            secondAck.get(10, TimeUnit.SECONDS);
             ledger.close();
 
             ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
