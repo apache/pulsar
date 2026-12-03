@@ -143,6 +143,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
@@ -6016,31 +6017,35 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         initManagedLedgerConfig(config);
         config.setMaxEntriesPerLedger(1);
 
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("testLockReleaseWhenTrimLedger", config));
-        doThrow(new ManagedLedgerException.LedgerNotExistException("First non deleted Ledger is not found"))
-                .when(ledger).advanceCursorsIfNecessary(any());
+        @Cleanup ManagedLedgerImpl ledger =
+                spy((ManagedLedgerImpl) factory.open("testLockReleaseWhenTrimLedger", config));
+        LedgerNotExistException failure = new LedgerNotExistException("First non deleted Ledger is not found");
+        doThrow(failure).when(ledger).advanceCursorsIfNecessary(any());
         final int entries = 10;
-        ManagedCursor cursor = ledger.openCursor("test-cursor" + UUID.randomUUID());
+        @Cleanup ManagedCursor cursor = ledger.openCursor("test-cursor" + UUID.randomUUID());
         for (int i = 0; i < entries; i++) {
             ledger.addEntry(String.valueOf(i).getBytes(Encoding));
         }
         List<Entry> entryList = cursor.readEntries(entries);
+        entryList.forEach(Entry::release);
         assertEquals(entryList.size(), entries);
         assertEquals(ledger.ledgers.size() - 1, entries);
         assertEquals(ledger.ledgerCache.size() - 1, entries - 1);
         cursor.clearBacklog();
+        CompletableFuture<Void> trimPromise = new CompletableFuture<>();
         ledger.trimConsumedLedgersInBackground(Futures.NULL_PROMISE);
-        ledger.trimConsumedLedgersInBackground(Futures.NULL_PROMISE);
-        // Cleanup fails because ManagedLedgerNotFoundException is thrown
+        ledger.trimConsumedLedgersInBackground(trimPromise);
+        // A failed cursor advance leaves the ledgers and their cached handles in place.
         Awaitility.await().untilAsserted(() -> {
             assertEquals(ledger.ledgers.size() - 1, entries);
             assertEquals(ledger.ledgerCache.size() - 1, entries - 1);
         });
-        // The lock is released even if an ManagedLedgerNotFoundException occurs, so it can be called repeatedly
+        // A second trim can acquire the locks after the first one fails.
         Awaitility.await().untilAsserted(() ->
                 verify(ledger, atLeast(2)).advanceCursorsIfNecessary(any()));
-        cursor.close();
-        ledger.close();
+        assertThatThrownBy(() -> trimPromise.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause().isSameAs(failure);
     }
 
     @Test

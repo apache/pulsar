@@ -2888,6 +2888,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             @Override
             public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                if (exception instanceof ManagedLedgerFencedException) {
+                    // The load's error reports only the first failing replicator, which may hide this fence.
+                    brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
+                }
                 future.completeExceptionally(new PersistenceException(exception));
             }
 
