@@ -123,9 +123,12 @@ public class Producer {
             AtomicIntegerFieldUpdater.newUpdater(Producer.class, "brokerInterceptorState");
     /**
      * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code producerCreated}.
-     * Written on the connection event loop before the transition to CREATED, which publishes it.
+     * Bits for interceptors 64 and up go in {@link #brokerInterceptorCreatedOverflow}, which stays null unless more
+     * than 64 interceptors are configured. Both are written on the connection event loop before the transition to
+     * CREATED, which publishes them.
      */
     private long brokerInterceptorCreatedMask;
+    private long[] brokerInterceptorCreatedOverflow;
 
     public Producer(Topic topic, TransportCnx cnx, long producerId, String producerName, String appId,
             boolean isEncrypted, Map<String, String> metadata, SchemaVersion schemaVersion, long epoch,
@@ -864,12 +867,18 @@ public class Producer {
      * {@code producerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
      */
     public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        if (interceptorIndex < Long.SIZE) {
+            brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        } else {
+            brokerInterceptorCreatedOverflow = BrokerInterceptorLifecycle.setOverflowBit(
+                    brokerInterceptorCreatedOverflow, interceptorIndex);
+        }
     }
 
     /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
     public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        return (brokerInterceptorCreatedMask & (1L << interceptorIndex)) != 0;
+        return BrokerInterceptorLifecycle.isCreatedBitSet(brokerInterceptorCreatedMask,
+                brokerInterceptorCreatedOverflow, interceptorIndex);
     }
 
     /** See {@link BrokerInterceptorLifecycle#startCreate}. */
@@ -885,7 +894,7 @@ public class Producer {
     /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code producerCreated} succeeded. */
     boolean claimBrokerInterceptorClose() {
         return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
-                && brokerInterceptorCreatedMask != 0;
+                && (brokerInterceptorCreatedMask != 0 || brokerInterceptorCreatedOverflow != null);
     }
 
     public CompletableFuture<Void> disconnect() {

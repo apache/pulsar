@@ -54,11 +54,6 @@ public class BrokerInterceptors implements BrokerInterceptor {
 
     public BrokerInterceptors(Map<String, BrokerInterceptorWithClassLoader> interceptors) {
         this.interceptors = interceptors.values().toArray(new BrokerInterceptorWithClassLoader[0]);
-        // Producer and Consumer track which created callbacks succeeded in a long bitmask, one bit per interceptor
-        if (this.interceptors.length > Long.SIZE) {
-            throw new IllegalArgumentException("At most " + Long.SIZE + " broker interceptors are supported, got "
-                    + this.interceptors.length);
-        }
     }
 
     /**

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /**
@@ -41,6 +42,38 @@ final class BrokerInterceptorLifecycle {
     static final int CLOSE_REQUESTED = 4;
 
     private BrokerInterceptorLifecycle() {
+    }
+
+    /**
+     * Sets the created bit for interceptor {@code index} (at least {@link Long#SIZE}) in the overflow words, which
+     * hold the bits beyond the entity's {@code long} mask. Allocates or grows the array as needed, so entities pay for
+     * it only when more than 64 interceptors are configured.
+     *
+     * @return the overflow array to store back on the entity
+     */
+    static long[] setOverflowBit(long[] overflow, int index) {
+        int bit = index - Long.SIZE;
+        int word = bit / Long.SIZE;
+        if (overflow == null) {
+            overflow = new long[word + 1];
+        } else if (overflow.length <= word) {
+            overflow = Arrays.copyOf(overflow, word + 1);
+        }
+        overflow[word] |= 1L << (bit % Long.SIZE);
+        return overflow;
+    }
+
+    /** Whether the created bit for interceptor {@code index} is set in the entity's mask or overflow words. */
+    static boolean isCreatedBitSet(long mask, long[] overflow, int index) {
+        if (index < Long.SIZE) {
+            return (mask & (1L << index)) != 0;
+        }
+        if (overflow == null) {
+            return false;
+        }
+        int bit = index - Long.SIZE;
+        int word = bit / Long.SIZE;
+        return word < overflow.length && (overflow[word] & (1L << (bit % Long.SIZE))) != 0;
     }
 
     /** NEW → CREATING. False if the create callback was already scheduled or the entity closed first. */

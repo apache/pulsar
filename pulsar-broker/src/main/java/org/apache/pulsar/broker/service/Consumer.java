@@ -194,9 +194,12 @@ public class Consumer {
             AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "brokerInterceptorState");
     /**
      * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code consumerCreated}.
-     * Written on the connection event loop before the transition to CREATED, which publishes it.
+     * Bits for interceptors 64 and up go in {@link #brokerInterceptorCreatedOverflow}, which stays null unless more
+     * than 64 interceptors are configured. Both are written on the connection event loop before the transition to
+     * CREATED, which publishes them.
      */
     private long brokerInterceptorCreatedMask;
+    private long[] brokerInterceptorCreatedOverflow;
 
     @Getter
     @Setter
@@ -538,12 +541,18 @@ public class Consumer {
      * {@code consumerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
      */
     public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        if (interceptorIndex < Long.SIZE) {
+            brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        } else {
+            brokerInterceptorCreatedOverflow = BrokerInterceptorLifecycle.setOverflowBit(
+                    brokerInterceptorCreatedOverflow, interceptorIndex);
+        }
     }
 
     /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
     public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
-        return (brokerInterceptorCreatedMask & (1L << interceptorIndex)) != 0;
+        return BrokerInterceptorLifecycle.isCreatedBitSet(brokerInterceptorCreatedMask,
+                brokerInterceptorCreatedOverflow, interceptorIndex);
     }
 
     /** See {@link BrokerInterceptorLifecycle#startCreate}. */
@@ -559,7 +568,7 @@ public class Consumer {
     /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code consumerCreated} succeeded. */
     boolean claimBrokerInterceptorClose() {
         return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
-                && brokerInterceptorCreatedMask != 0;
+                && (brokerInterceptorCreatedMask != 0 || brokerInterceptorCreatedOverflow != null);
     }
 
     public void disconnect() {

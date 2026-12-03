@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -49,6 +50,26 @@ public class BrokerInterceptorLifecycleTest {
         assertFalse(BrokerInterceptorLifecycle.claimClose(UPDATER, entity), "nothing was created");
         assertFalse(BrokerInterceptorLifecycle.startCreate(UPDATER, entity), "create is skipped after close");
         assertFalse(BrokerInterceptorLifecycle.claimClose(UPDATER, entity));
+    }
+
+    @Test
+    public void testCreatedBitsBeyondLongMask() {
+        long mask = 0;
+        long[] overflow = null;
+        mask |= 1L;
+        mask |= 1L << 63;
+        overflow = BrokerInterceptorLifecycle.setOverflowBit(overflow, 64);
+        assertEquals(overflow.length, 1);
+        overflow = BrokerInterceptorLifecycle.setOverflowBit(overflow, 130);
+        assertEquals(overflow.length, 2, "the overflow array grows to hold index 130");
+
+        for (int index : new int[] {0, 63, 64, 130}) {
+            assertTrue(BrokerInterceptorLifecycle.isCreatedBitSet(mask, overflow, index), "index " + index);
+        }
+        for (int index : new int[] {1, 62, 65, 127, 128, 129, 131, 200}) {
+            assertFalse(BrokerInterceptorLifecycle.isCreatedBitSet(mask, overflow, index), "index " + index);
+        }
+        assertFalse(BrokerInterceptorLifecycle.isCreatedBitSet(0, null, 64), "no overflow array means not set");
     }
 
     @Test
