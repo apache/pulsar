@@ -86,7 +86,7 @@ snakeyaml = "2.7"
 # Vert.x
 vertx = "4.5.36"
 # Networking / HTTP
-asynchttpclient = "3.0.14"
+asynchttpclient = "3.0.15"
 conscrypt = "2.8.0"
 okhttp3 = "5.5.1"
 okio = "3.18.2"

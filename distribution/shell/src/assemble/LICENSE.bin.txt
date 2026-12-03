@@ -407,7 +407,7 @@ The Apache Software License, Version 2.0
   * AirCompressor
      - aircompressor-2.0.3.jar
  * AsyncHttpClient
-    - async-http-client-3.0.14.jar
+    - async-http-client-3.0.15.jar
  * Jetty
     - jetty-alpn-client-12.1.15.jar
     - jetty-client-12.1.15.jar
