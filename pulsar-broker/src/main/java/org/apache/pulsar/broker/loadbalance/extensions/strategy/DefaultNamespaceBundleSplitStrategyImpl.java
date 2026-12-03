@@ -247,16 +247,20 @@ public class DefaultNamespaceBundleSplitStrategyImpl implements NamespaceBundleS
                 log.warn().exception(e).logf(CANNOT_SPLIT_BUNDLE_MSG + " Failed to get split boundaries.", bundle);
                 continue;
             }
-            if (splitBoundary == null || splitBoundary.isEmpty()) {
+            var parentRange = namespaceBundle.getKeyRange();
+            // flow_or_qps_equally_divide can return several boundaries, some on the parent's upper endpoint. A Split
+            // has two children, so use the middle one inside the range; a child over the limits splits again later.
+            List<Long> boundaries = splitBoundary == null ? List.of() : splitBoundary.stream()
+                    .filter(b -> parentRange.lowerEndpoint() < b && b < parentRange.upperEndpoint())
+                    .toList();
+            if (boundaries.isEmpty()) {
                 counter.update(Failure, Unknown);
-                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The split boundaries is null or empty.", bundle));
+                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " No split boundary is inside the bundle range. "
+                        + "splitBoundary:%s", bundle, splitBoundary));
                 continue;
             }
 
-            // A Split must have exactly two children, but flow_or_qps_equally_divide can return several
-            // boundaries. Split at the middle one; a child still over the limits is split in a later cycle.
-            long boundary = splitBoundary.get((splitBoundary.size() - 1) / 2);
-            var parentRange = namespaceBundle.getKeyRange();
+            long boundary = boundaries.get((boundaries.size() - 1) / 2);
             var leftChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
                     NamespaceBundleFactory.getRange(parentRange.lowerEndpoint(), boundary));
             var rightChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
