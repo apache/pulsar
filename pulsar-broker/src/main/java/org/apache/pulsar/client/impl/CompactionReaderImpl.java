@@ -27,6 +27,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
@@ -82,6 +83,17 @@ public class CompactionReaderImpl<T> extends ReaderImpl<T> {
     @Override
     public CompletableFuture<Message<T>> readNextAsync() {
         return consumer.receiveAsync();
+    }
+
+    @Override
+    public Messages<T> readNextBatch() {
+        throw new UnsupportedOperationException("Batch reads are not supported by the compaction reader");
+    }
+
+    @Override
+    public CompletableFuture<Messages<T>> readNextBatchAsync() {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("Batch reads are not supported by the compaction reader"));
     }
 
     @SuppressWarnings("deprecation")
