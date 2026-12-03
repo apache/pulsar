@@ -86,17 +86,22 @@ public class BrokerInterceptorProducerCloseOrderingTest extends ProducerConsumer
         // Hold the bookie add response so the publish stays pending without blocking the connection's event loop:
         // MessagePublishContext.run() is not queued until the gate opens.
         CompletableFuture<Void> addResponseGate = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
-        CompletableFuture<?> inFlight = clientProducer.sendAsync("payload");
-        Awaitility.await().until(() -> brokerProducer.getPendingPublishAcks() == 1);
+        CompletableFuture<?> inFlight;
+        CompletableFuture<Void> closeFuture;
+        try {
+            inFlight = clientProducer.sendAsync("payload");
+            Awaitility.await().until(() -> brokerProducer.getPendingPublishAcks() == 1);
 
-        // The close request is processed while the ack is still pending, so the broker defers closeNow
-        CompletableFuture<Void> closeFuture = clientProducer.closeAsync();
-        Awaitility.await().until(brokerProducer::isClosed);
-        assertEquals(brokerProducer.getPendingPublishAcks(), 1);
-        assertFalse(closeFuture.isDone());
-        assertTrue(ProducerCloseOrderingBrokerInterceptor.LIFECYCLE_EVENTS.isEmpty());
-
-        addResponseGate.complete(null);
+            // The close request is processed while the ack is still pending, so the broker defers closeNow
+            closeFuture = clientProducer.closeAsync();
+            Awaitility.await().until(brokerProducer::isClosed);
+            assertEquals(brokerProducer.getPendingPublishAcks(), 1);
+            assertFalse(closeFuture.isDone());
+            assertTrue(ProducerCloseOrderingBrokerInterceptor.LIFECYCLE_EVENTS.isEmpty());
+        } finally {
+            // Always release the gate: left armed on the shared mock BookKeeper, it would hang later tests and cleanup
+            addResponseGate.complete(null);
+        }
         inFlight.get(30, TimeUnit.SECONDS);
         closeFuture.get(30, TimeUnit.SECONDS);
 
