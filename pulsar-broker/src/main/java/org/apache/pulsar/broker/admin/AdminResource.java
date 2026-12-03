@@ -47,10 +47,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
+import org.apache.pulsar.broker.admin.v2.PersistentTopics;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
+import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.TopicEventsListener.EventStage;
 import org.apache.pulsar.broker.service.TopicEventsListener.TopicEvent;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
@@ -1008,6 +1010,24 @@ public abstract class AdminResource extends PulsarWebResource {
         return realCause instanceof WebApplicationException
                 && ((WebApplicationException) realCause).getResponse().getStatus()
                 == Status.TEMPORARY_REDIRECT.getStatusCode();
+    }
+
+    /**
+     * Check whether the exception is the rejection of a subscription delete because consumers are still connected to
+     * the subscription.
+     *
+     * <p>The rejection is raised as a {@link SubscriptionBusyException} by the subscription itself. When a partitioned
+     * topic fans the request out per partition, the child's answer crosses the admin client, which reports it as a
+     * {@link PulsarAdminException.PreconditionFailedException} carrying only the answer's status and message: the type
+     * is then not available any more, so the message it is answered with identifies it.
+     *
+     * @param ex The throwable.
+     * @return Whether the subscription is busy.
+     */
+    public static boolean isSubscriptionBusyException(Throwable ex) {
+        Throwable realCause = FutureUtil.unwrapCompletionException(ex);
+        return realCause instanceof SubscriptionBusyException
+                || PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE.equals(realCause.getMessage());
     }
 
     protected static boolean isNotFoundOrConflictException(Throwable ex) {

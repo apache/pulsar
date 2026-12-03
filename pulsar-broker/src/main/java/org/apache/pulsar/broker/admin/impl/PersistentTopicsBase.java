@@ -1887,18 +1887,46 @@ public class PersistentTopicsBase extends AdminResource {
                         for (int i = 0; i < partitionMetadata.partitions; i++) {
                             TopicName topicNamePartition = topicName.getPartition(i);
                             futures.add(adminClient.topics()
-                                    .deleteSubscriptionAsync(topicNamePartition.toString(), subName, force));
+                                    .deleteSubscriptionAsync(topicNamePartition.toString(), subName, force)
+                                    .whenComplete((ignored, ex) -> {
+                                        if (ex == null) {
+                                            return;
+                                        }
+                                        Throwable t = FutureUtil.unwrapCompletionException(ex);
+                                        // A partition rejecting the delete because consumers are still connected
+                                        // is the expected precondition, logged once as a warning without a stack
+                                        // trace; the failure of the whole delete is reported at ERROR otherwise.
+                                        if (isSubscriptionBusyException(t)) {
+                                            log.warn().attr("subscription", subName).attr("topic", topicName)
+                                                    .attr("partition", topicNamePartition)
+                                                    .exceptionMessage(t)
+                                                    .log("Failed to delete subscription from partition");
+                                        } else {
+                                            log.error().attr("subscription", subName).attr("topic", topicName)
+                                                    .attr("partition", topicNamePartition)
+                                                    .exception(t)
+                                                    .log("Failed to delete subscription from partition");
+                                        }
+                                    }));
                         }
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
                                 } else if (t instanceof PreconditionFailedException) {
-                                    throw new RestException(Status.PRECONDITION_FAILED,
-                                            "Subscription has active connected consumers");
+                                    // The admin client maps every answer of the child to an exception carrying only its
+                                    // status and message, so the busy reason is recognized from the message the child
+                                    // answers busy with, and restored as the cause for the caller. Any other 412 is
+                                    // forwarded as it is. Either way the status and the message stay the child's, and
+                                    // the failure has already been logged, per partition, where it happened.
+                                    if (isSubscriptionBusyException(t)) {
+                                        throw new RestException(Status.PRECONDITION_FAILED,
+                                                new SubscriptionBusyException(t.getMessage()));
+                                    }
+                                    throw new RestException(Status.PRECONDITION_FAILED, t.getMessage());
                                 } else {
                                     throw new RestException(t);
                                 }

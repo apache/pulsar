@@ -32,6 +32,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
@@ -58,6 +59,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -74,6 +76,7 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -2009,6 +2012,88 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                                 && event.getMessage().toString()
                                 .contains("Failed to get replicated subscription status")),
                 "A 307 redirect must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testDeleteSubscriptionWithConnectedConsumersDoesNotLogError() throws Exception {
+        // Deleting a subscription whose consumers are still connected is rejected with 412: an expected
+        // precondition, retried by the caller once the consumers are gone or with force=true, not a broker
+        // failure. It must not reach the log at ERROR level, neither from the subscription nor from the
+        // fan-out over the partitions of a partitioned topic, and the response must stay a 412 carrying the
+        // same message on both paths.
+        @Cleanup
+        TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class);
+        @Cleanup
+        TestLogAppender subscriptionLog = TestLogAppender.create(PersistentSubscription.class);
+
+        String partitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError-partitioned";
+        String nonPartitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError";
+        String subName = "sub";
+        admin.topics().createPartitionedTopic(partitionedTopic, 3);
+        admin.topics().createNonPartitionedTopic(nonPartitionedTopic);
+        admin.topics().createSubscription(partitionedTopic, subName, MessageId.latest);
+        admin.topics().createSubscription(nonPartitionedTopic, subName, MessageId.latest);
+
+        // A consumer subscribed to the partitioned topic name attaches to every partition, so each of them
+        // refuses the delete in the same way.
+        @Cleanup
+        Consumer<String> partitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(partitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        @Cleanup
+        Consumer<String> nonPartitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(nonPartitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        webResourceLog.clearEvents();
+        subscriptionLog.clearEvents();
+
+        assertBusyDeleteRejected(partitionedTopic, subName);
+        assertBusyDeleteRejected(nonPartitionedTopic, subName);
+
+        for (TestLogAppender appender : List.of(webResourceLog, subscriptionLog)) {
+            assertTrue(appender.getEvents().stream().noneMatch(event -> event.getLevel() == Level.ERROR),
+                    "A delete rejected because consumers are connected must not be logged at ERROR level, got: "
+                            + appender.getEvents().stream().filter(e -> e.getLevel() == Level.ERROR)
+                            .map(e -> e.getMessage().toString()).collect(Collectors.joining(", ")));
+        }
+
+        // The subscription is still there on both topics: the rejection did not delete anything.
+        assertTrue(admin.topics().getSubscriptions(partitionedTopic).contains(subName));
+        assertTrue(admin.topics().getSubscriptions(nonPartitionedTopic).contains(subName));
+
+        // And a force delete still goes through for both.
+        admin.topics().deleteSubscription(partitionedTopic, subName, true);
+        admin.topics().deleteSubscription(nonPartitionedTopic, subName, true);
+    }
+
+    private void assertBusyDeleteRejected(String topic, String subName) {
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(e.getStatusCode(), Response.Status.PRECONDITION_FAILED.getStatusCode());
+        assertEquals(e.getMessage(), PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE);
+    }
+
+    @Test
+    public void testOtherPreconditionFailuresAreStillRecognizedAsFailures() {
+        // Only the answer a busy subscription is rejected with may be downgraded: any other 412 the delete could
+        // forward, in particular one whose message merely mentions the same words, is still a failure.
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED, PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new BrokerServiceException.SubscriptionBusyException(PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        "Partitioned Topic Name should not contain '-partition-'")));
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE + " (retried)")));
     }
 
     @Test

@@ -108,6 +108,17 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 @SuppressWarnings("deprecation")
 public class PersistentTopics extends PersistentTopicsBase {
 
+    /**
+     * The message a delete of a subscription answers with when it is rejected because consumers are still connected
+     * to the subscription, together with {@code 412 Precondition Failed}.
+     *
+     * <p>The rejection is expected and retryable: the caller closes the consumers first, or repeats the delete with
+     * {@code force=true}. It is not a broker failure, so it is not reported at ERROR level. A partitioned topic fans
+     * the delete out per partition through the admin client, which maps the child's answer to an exception carrying
+     * only the status and this message: this message is what identifies the rejection on every path.
+     */
+    public static final String SUBSCRIPTION_BUSY_MESSAGE = "Subscription has active connected consumers";
+
     @GET
     @Path("/{tenant}/{namespace}")
     @Operation(summary = "Get the list of topics under a namespace.")
@@ -1709,15 +1720,14 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalDeleteSubscriptionAsync(subName, authoritative, force)
                 .thenRun(() -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
+                    // A delete rejected because consumers are still connected is an expected precondition, reported
+                    // once at WARN where it is detected, either by the subscription or by the fan-out over the
+                    // partitions. This stage only forwards it to the caller, so it logs it at debug level to avoid
+                    // reporting the same client-side mistake twice. Any other failure is still an error.
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-
-                    // If the exception is not redirect exception we need to log it.
                     if (!isRedirectException(cause)) {
-                        // Deleting a subscription that still has connected consumers is an expected precondition
-                        // failure, answered with 412 and retried by the caller once the consumers are gone (or
-                        // with force=true): it is a client-side mistake, not a broker error.
-                        if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
-                            log.warn()
+                        if (isSubscriptionBusyException(cause)) {
+                            log.debug()
                                     .attr("subscription", subName)
                                     .attr("topic", topicName)
                                     .exceptionMessage(cause)
@@ -1731,10 +1741,10 @@ public class PersistentTopics extends PersistentTopicsBase {
                         }
                     }
 
-                    if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
+                    if (isSubscriptionBusyException(cause)) {
                         resumeAsyncResponseExceptionally(asyncResponse,
                                 new RestException(Response.Status.PRECONDITION_FAILED,
-                                        "Subscription has active connected consumers"));
+                                        SUBSCRIPTION_BUSY_MESSAGE));
                     } else {
                         resumeAsyncResponseExceptionally(asyncResponse, cause);
                     }
