@@ -4621,11 +4621,19 @@ public class ServerCnxTest {
             assertEquals(success.getWatcherId(), 12);
             assertEquals(success.getTopicsList(), matchingTopics);
         });
-        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 8)));
+
+        // 3. Dynamically disable and re-enable enableBrokerTopicListWatcher on existing connection:
+        //    existing active watcher (12) can still reconcile, while new watcher registration (13) is rejected
+        svcConfig.setEnableBrokerTopicListWatcher(false);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(8, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 18)));
         assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
 
-        // 3. Dynamically disable and re-enable enableBrokerTopicListWatcher on existing connection
-        svcConfig.setEnableBrokerTopicListWatcher(false);
         channel.writeInbound(Commands.serializeWithSize(
                 Commands.newWatchTopicList(9, 13, "use/ns-abc", pattern, null)));
         assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {

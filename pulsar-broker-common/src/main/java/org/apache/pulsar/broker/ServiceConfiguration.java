@@ -1653,7 +1653,6 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             dynamic = true,
-            minValue = 0,
             category = CATEGORY_POLICIES,
             doc = "Max length of subscription pattern"
     )

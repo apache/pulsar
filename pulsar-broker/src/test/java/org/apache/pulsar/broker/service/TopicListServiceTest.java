@@ -1713,4 +1713,48 @@ public class TopicListServiceTest {
                 eq(104L), eq(4L), anyString(), eq(Collections.singletonList("persistent://tenant/ns/topic1")),
                 any(), any());
     }
+
+    @Test
+    public void testDisableWatcherAllowsActiveWatcherReconcileButRejectsNewRegistration() {
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        config.setEnableBrokerTopicListWatcher(true);
+        config.setSubscriptionPatternMaxLength(50);
+        when(pulsar.getConfiguration()).thenReturn(config);
+
+        topicListService = new TopicListService(pulsar, connection);
+        NamespaceName ns = NamespaceName.get("tenant/ns");
+        String pattern = "tenant/ns/topic.*";
+        List<String> topics = Collections.singletonList("persistent://tenant/ns/topic1");
+
+        // Register an active watcher while watching is enabled
+        TopicListService.WatchTopicListRequest createReq = topicListService.beginWatchTopicListRequest(1);
+        topicListService.handleWatchTopicList(ns, 1, 201, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, createReq);
+        topicListFuture.complete(topics);
+        assertThat(createReq.watcherFuture()).isCompleted();
+        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
+                eq(201L), eq(1L), anyString(), eq(topics), any(), any());
+
+        // Disable enableBrokerTopicListWatcher dynamically
+        config.setEnableBrokerTopicListWatcher(false);
+
+        // Reconciling the already-active watcher still succeeds
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest reconcileReq = topicListService.beginWatchTopicListRequest(1);
+        topicListService.handleWatchTopicList(ns, 1, 202, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, reconcileReq);
+        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
+                eq(202L), eq(1L), anyString(), eq(topics), any(), any());
+
+        // Registering a brand-new watcher is rejected with NotAllowedError
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest newReq = topicListService.beginWatchTopicListRequest(2);
+        topicListService.handleWatchTopicList(ns, 2, 203, pattern, topicsPatternImplementation,
+                null, lookupSemaphore, newReq);
+        assertThat(newReq.watcherFuture()).isCompletedExceptionally();
+        verify(pulsarCommandSender).sendErrorResponse(eq(203L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Topic list watcher is disabled."));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+    }
 }

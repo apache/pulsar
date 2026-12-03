@@ -519,6 +519,10 @@ public class TopicListService {
             return state.compareAndSet(State.AUTHORIZING, State.INITIALIZING);
         }
 
+        boolean isInitialized() {
+            return state.get() == State.INITIALIZING;
+        }
+
         boolean failBeforeInitialization() {
             return state.compareAndSet(State.AUTHORIZING, State.FAILED);
         }
@@ -562,12 +566,13 @@ public class TopicListService {
         // remove the domain scheme from the topic pattern
         topicsPatternString = TopicList.removeTopicDomainScheme(topicsPatternString);
 
-        boolean watcherEnabled = enableTopicListWatcher.getAsBoolean();
+        boolean existingWatcher = isExistingWatcher(watcherId, request);
+        boolean watcherAllowed = existingWatcher || enableTopicListWatcher.getAsBoolean();
         boolean evaluationEnabled = enableSubscriptionPatternEvaluation.getAsBoolean();
         int maxPatternLength = maxSubscriptionPatternLength.getAsInt();
-        if (!watcherEnabled || !evaluationEnabled || topicsPatternString.length() > maxPatternLength) {
+        if (!watcherAllowed || !evaluationEnabled || topicsPatternString.length() > maxPatternLength) {
             String msg = "Unable to create topic list watcher: ";
-            if (!watcherEnabled) {
+            if (!watcherAllowed) {
                 msg += "Topic list watcher is disabled.";
             } else if (!evaluationEnabled) {
                 msg += "Evaluating subscription patterns is disabled.";
@@ -718,6 +723,17 @@ public class TopicListService {
                     lookupSemaphore.release();
                     return null;
                 });
+    }
+
+    /**
+     * Returns whether this watch request targets an already-initialized watcher that is still registered.
+     */
+    private boolean isExistingWatcher(long watcherId, WatchTopicListRequest request) {
+        WatcherFuture existingFuture = request != null ? request.watcherFuture() : watchers.get(watcherId);
+        return existingFuture != null
+                && existingFuture.isInitialized()
+                && watchers.get(watcherId) == existingFuture
+                && !existingFuture.isCompletedExceptionally();
     }
 
     /**
