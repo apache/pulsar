@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.intercept;
 
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import java.net.URL;
@@ -30,11 +31,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -73,7 +78,7 @@ public class BrokerInterceptorCreateCloseRaceTest extends ProducerConsumerBase {
 
     @Override
     protected void customizeMainPulsarTestContextBuilder(PulsarTestContext.Builder pulsarTestContextBuilder) {
-        NarClassLoader narClassLoader = org.mockito.Mockito.mock(NarClassLoader.class,
+        NarClassLoader narClassLoader = mock(NarClassLoader.class,
                 delegatesTo(new URLClassLoader(new URL[0], getClass().getClassLoader())));
         counterBrokerInterceptor = new CounterBrokerInterceptor();
         Map<String, BrokerInterceptorWithClassLoader> interceptors = new HashMap<>();
@@ -108,13 +113,14 @@ public class BrokerInterceptorCreateCloseRaceTest extends ProducerConsumerBase {
                     .getTopic(topic, false).get().orElseThrow();
             PersistentSubscription subscription =
                     (PersistentSubscription) brokerTopic.getSubscription(subName);
-            org.apache.pulsar.broker.service.Consumer brokerConsumer = subscription.getConsumers().get(0);
+            Consumer brokerConsumer = subscription.getConsumers().get(0);
             brokerConsumer.disconnect();
             BlockingConsumerCreateInterceptor.unblockCreate.countDown();
             subscribeFuture.get(10, TimeUnit.SECONDS).close();
+            // The original broker consumer itself must get its close; the reconnected consumer's close does not count
             Awaitility.await().atMost(10, TimeUnit.SECONDS)
                     .untilAsserted(() ->
-                            assertEquals(counterBrokerInterceptor.getConsumerClosedInvocations().get(), 1));
+                            assertEquals(counterBrokerInterceptor.getConsumerClosedCount(brokerConsumer), 1));
         } finally {
             executor.shutdownNow();
         }
@@ -134,8 +140,8 @@ public class BrokerInterceptorCreateCloseRaceTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void consumerCreated(org.apache.pulsar.broker.service.ServerCnx cnx,
-                                    org.apache.pulsar.broker.service.Consumer consumer,
+        public void consumerCreated(ServerCnx cnx,
+                                    Consumer consumer,
                                     Map<String, String> metadata) {
             createEntered.countDown();
             try {
@@ -149,7 +155,7 @@ public class BrokerInterceptorCreateCloseRaceTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void initialize(org.apache.pulsar.broker.PulsarService pulsarService) {
+        public void initialize(PulsarService pulsarService) {
         }
 
         @Override
@@ -157,12 +163,12 @@ public class BrokerInterceptorCreateCloseRaceTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void onPulsarCommand(org.apache.pulsar.common.api.proto.BaseCommand command,
-                                    org.apache.pulsar.broker.service.ServerCnx cnx) {
+        public void onPulsarCommand(BaseCommand command,
+                                    ServerCnx cnx) {
         }
 
         @Override
-        public void onConnectionClosed(org.apache.pulsar.broker.service.ServerCnx cnx) {
+        public void onConnectionClosed(ServerCnx cnx) {
         }
 
         @Override

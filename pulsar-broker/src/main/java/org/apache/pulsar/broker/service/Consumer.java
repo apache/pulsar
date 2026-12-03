@@ -528,12 +528,17 @@ public class Consumer {
     }
 
     public void close(boolean isResetCursor) throws BrokerServiceException {
-        subscription.removeConsumer(this, isResetCursor);
-        cnx.removedConsumer(this);
-        // Broker-initiated close can run under dispatcher/subscription locks; notify off the connection thread.
-        // Interceptor close is idempotent via claimBrokerInterceptorClose; repeat closes are required for
-        // STICKY Key_Shared selector cleanup when subscribe and disconnect race.
-        cnx.scheduleNotifyConsumerClosed(this);
+        try {
+            subscription.removeConsumer(this, isResetCursor);
+            cnx.removedConsumer(this);
+        } finally {
+            // removeConsumer throws when the dispatcher no longer has this consumer (e.g. Exclusive/Failover), which
+            // must not suppress the close callback: this is the only place it is sent.
+            // Broker-initiated close can run under dispatcher/subscription locks; notify off the connection thread.
+            // Interceptor close is idempotent via claimBrokerInterceptorClose; repeat closes are required for
+            // STICKY Key_Shared selector cleanup when subscribe and disconnect race.
+            cnx.scheduleNotifyConsumerClosed(this);
+        }
     }
 
     /**

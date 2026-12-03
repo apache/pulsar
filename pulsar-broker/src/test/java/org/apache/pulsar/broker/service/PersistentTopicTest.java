@@ -46,6 +46,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -947,6 +948,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
             consumer.close();
             previousSubType = subType;
         }
+    }
+
+    @Test
+    public void testConsumerCloseSchedulesCloseNotificationWhenRemoveFails() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
+        Consumer consumer = new Consumer(sub, SubType.Exclusive, topic.getName(), 1 /* consumer id */, 0,
+                "Cons1"/* consumer name */,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false /* read compacted */, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
+        sub.addConsumer(consumer);
+        sub.removeConsumer(consumer);
+
+        // The Exclusive dispatcher no longer has the consumer, so removeConsumer throws inside close()
+        assertThrows(BrokerServiceException.ServerMetadataException.class, consumer::close);
+        verify(serverCnx).scheduleNotifyConsumerClosed(consumer);
     }
 
     @Test

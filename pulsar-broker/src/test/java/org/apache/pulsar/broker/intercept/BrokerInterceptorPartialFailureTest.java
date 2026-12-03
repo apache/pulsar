@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.intercept;
 
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -27,7 +28,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -36,6 +40,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -63,7 +68,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
 
     @Override
     protected void customizeMainPulsarTestContextBuilder(PulsarTestContext.Builder pulsarTestContextBuilder) {
-        NarClassLoader narClassLoader = org.mockito.Mockito.mock(NarClassLoader.class,
+        NarClassLoader narClassLoader = mock(NarClassLoader.class,
                 delegatesTo(new URLClassLoader(new URL[0], getClass().getClassLoader())));
         counterBrokerInterceptor = new CounterBrokerInterceptor();
         Map<String, BrokerInterceptorWithClassLoader> interceptors = new HashMap<>();
@@ -166,10 +171,10 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
 
         static final AtomicBoolean FAIL_CREATE = new AtomicBoolean(true);
         static final AtomicBoolean FAIL_CLOSE = new AtomicBoolean(false);
-        static final java.util.concurrent.atomic.AtomicInteger PRODUCER_CLOSE_INVOCATIONS =
-                new java.util.concurrent.atomic.AtomicInteger();
-        static final java.util.concurrent.atomic.AtomicInteger CONSUMER_CLOSE_INVOCATIONS =
-                new java.util.concurrent.atomic.AtomicInteger();
+        static final AtomicInteger PRODUCER_CLOSE_INVOCATIONS =
+                new AtomicInteger();
+        static final AtomicInteger CONSUMER_CLOSE_INVOCATIONS =
+                new AtomicInteger();
 
         static void resetCloseInvocations() {
             PRODUCER_CLOSE_INVOCATIONS.set(0);
@@ -190,7 +195,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void producerCreated(org.apache.pulsar.broker.service.ServerCnx cnx,
+        public void producerCreated(ServerCnx cnx,
                                     org.apache.pulsar.broker.service.Producer producer,
                                     Map<String, String> metadata) {
             if (FAIL_CREATE.get()) {
@@ -199,7 +204,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void producerClosed(org.apache.pulsar.broker.service.ServerCnx cnx,
+        public void producerClosed(ServerCnx cnx,
                                    org.apache.pulsar.broker.service.Producer producer,
                                    Map<String, String> metadata) {
             PRODUCER_CLOSE_INVOCATIONS.incrementAndGet();
@@ -209,7 +214,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void consumerCreated(org.apache.pulsar.broker.service.ServerCnx cnx,
+        public void consumerCreated(ServerCnx cnx,
                                     org.apache.pulsar.broker.service.Consumer consumer,
                                     Map<String, String> metadata) {
             if (FAIL_CREATE.get()) {
@@ -218,7 +223,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void consumerClosed(org.apache.pulsar.broker.service.ServerCnx cnx,
+        public void consumerClosed(ServerCnx cnx,
                                    org.apache.pulsar.broker.service.Consumer consumer,
                                    Map<String, String> metadata) {
             CONSUMER_CLOSE_INVOCATIONS.incrementAndGet();
@@ -228,7 +233,7 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void initialize(org.apache.pulsar.broker.PulsarService pulsarService) {
+        public void initialize(PulsarService pulsarService) {
         }
 
         @Override
@@ -236,12 +241,12 @@ public class BrokerInterceptorPartialFailureTest extends ProducerConsumerBase {
         }
 
         @Override
-        public void onPulsarCommand(org.apache.pulsar.common.api.proto.BaseCommand command,
-                                    org.apache.pulsar.broker.service.ServerCnx cnx) {
+        public void onPulsarCommand(BaseCommand command,
+                                    ServerCnx cnx) {
         }
 
         @Override
-        public void onConnectionClosed(org.apache.pulsar.broker.service.ServerCnx cnx) {
+        public void onConnectionClosed(ServerCnx cnx) {
         }
 
         @Override
