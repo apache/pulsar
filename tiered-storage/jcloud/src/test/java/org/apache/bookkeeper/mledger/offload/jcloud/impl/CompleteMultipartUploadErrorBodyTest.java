@@ -203,6 +203,8 @@ public class CompleteMultipartUploadErrorBodyTest extends BlobStoreManagedLedger
 
         assertThat(requests).as("the offloader completed the multipart upload")
                 .contains("POST " + dataObject + "?uploadId=" + UPLOAD_ID);
+        assertThat(requests).as("the offloader asked S3 for the metadata of the data object")
+                .contains("HEAD " + dataObject);
         assertThat(requests).as("no index object for the data object that S3 did not create")
                 .doesNotContain("PUT " + indexObject);
         assertThat(requests).as("the offloader aborted the multipart upload, so the part does not stay in the bucket")
