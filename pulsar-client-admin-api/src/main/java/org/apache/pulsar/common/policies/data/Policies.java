@@ -154,9 +154,24 @@ public class Policies {
     @SuppressWarnings("checkstyle:MemberName")
     public EntryFilters entryFilters = null;
 
-    // If set, it will override the broker settings for enabling broker-side subscription pattern evaluation
+    /**
+     * If set, overrides the broker's {@code enableBrokerSideSubscriptionPatternEvaluation} setting for this namespace.
+     *
+     * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
+     * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers
+     * ignore unknown fields when deserializing {@code Policies}, so an unrelated policy update (such as changing TTL)
+     * written by an older broker will quietly drop this override.
+     */
     public Boolean enableBrokerSideSubscriptionPatternEvaluation = null;
-    // If set, it will override the broker settings for max length of subscription pattern
+
+    /**
+     * If set, overrides the broker's {@code subscriptionPatternMaxLength} setting for this namespace.
+     *
+     * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
+     * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers
+     * ignore unknown fields when deserializing {@code Policies}, so an unrelated policy update (such as changing TTL)
+     * written by an older broker will quietly drop this override.
+     */
     public Integer subscriptionPatternMaxLength = null;
 
     @Override

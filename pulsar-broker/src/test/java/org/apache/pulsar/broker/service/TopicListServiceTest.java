@@ -1728,4 +1728,83 @@ public class TopicListServiceTest {
                 eq(104L), eq(4L), anyString(), eq(Collections.singletonList("persistent://tenant/ns/topic1")),
                 any(), any());
     }
+
+    @Test
+    public void testNamespacePolicyClosesActiveWatchersOnPolicyUpdateAndReconcile() {
+        NamespaceResources namespaceResources = mock(NamespaceResources.class);
+        when(pulsar.getPulsarResources().getNamespaceResources()).thenReturn(namespaceResources);
+
+        NamespaceName ns = NamespaceName.get("tenant/ns");
+        NamespaceName otherNs = NamespaceName.get("tenant/other");
+        when(namespaceResources.getPoliciesAsync(any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        topicListFuture.complete(Collections.singletonList("persistent://tenant/ns/topic1"));
+
+        // Part A: Policy update disabling evaluation closes affected watcher and stops pushing updates
+        TopicListService.WatchTopicListRequest req1 = topicListService.beginWatchTopicListRequest(1);
+        topicListService.handleWatchTopicList(ns, 1, 201, "tenant/ns/topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, req1);
+        TopicListService.TopicListWatcher watcher1 = req1.watcherFuture().join();
+
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req2 = topicListService.beginWatchTopicListRequest(2);
+        topicListService.handleWatchTopicList(otherNs, 2, 202, "tenant/other/topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, req2);
+        req2.watcherFuture().join();
+
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        topicListService.onNamespacePoliciesUpdate(ns, disabledPolicies);
+
+        assertThat(topicListService.getWatcherFuture(1)).isNull();
+        assertThat(topicListService.getWatcherFuture(2)).isNotNull();
+        verify(topicResources).deregisterPersistentTopicListener(watcher1);
+
+        // Subsequent topic creation on tenant/ns must NOT push updates to closed watcher 1
+        notificationConsumer.accept(
+                new Notification(NotificationType.Created, "/managed-ledgers/tenant/ns/persistent/topic2"));
+        verify(pulsarCommandSender, never())
+                .sendWatchTopicListUpdate(eq(1L), any(), any(), anyString(), any(), any());
+
+        // Part B: Lowering subscriptionPatternMaxLength closes only watchers exceeding the new cap
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req3 = topicListService.beginWatchTopicListRequest(3);
+        topicListService.handleWatchTopicList(ns, 3, 203, "tenant/ns/a.*", topicsPatternImplementation,
+                null, lookupSemaphore, req3);
+        req3.watcherFuture().join();
+
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req4 = topicListService.beginWatchTopicListRequest(4);
+        topicListService.handleWatchTopicList(ns, 4, 204, "tenant/ns/very-long-topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, req4);
+        TopicListService.TopicListWatcher watcher4 = req4.watcherFuture().join();
+
+        Policies cappedPolicies = new Policies();
+        cappedPolicies.subscriptionPatternMaxLength = 15;
+        topicListService.onNamespacePoliciesUpdate(ns, cappedPolicies);
+
+        assertThat(topicListService.getWatcherFuture(3)).isNotNull();
+        assertThat(topicListService.getWatcherFuture(4)).isNull();
+        verify(topicResources).deregisterPersistentTopicListener(watcher4);
+
+        // Part C: Reconcile on an already-open watcher whose namespace policy now disables evaluation closes it
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest req5 = topicListService.beginWatchTopicListRequest(5);
+        topicListService.handleWatchTopicList(ns, 5, 205, "tenant/ns/topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, req5);
+        TopicListService.TopicListWatcher watcher5 = req5.watcherFuture().join();
+
+        when(namespaceResources.getPoliciesAsync(ns))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(disabledPolicies)));
+        lookupSemaphore.acquireUninterruptibly();
+        TopicListService.WatchTopicListRequest reconcileReq5 = topicListService.beginWatchTopicListRequest(5);
+        topicListService.handleWatchTopicList(ns, 5, 206, "tenant/ns/topic.*", topicsPatternImplementation,
+                null, lookupSemaphore, reconcileReq5);
+
+        assertThat(topicListService.getWatcherFuture(5)).isNull();
+        verify(topicResources).deregisterPersistentTopicListener(watcher5);
+        verify(pulsarCommandSender).sendErrorResponse(eq(206L), eq(ServerError.NotAllowedError),
+                eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+    }
 }

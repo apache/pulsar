@@ -3851,9 +3851,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
     }
 
-    private record TopicsWithPolicies(List<String> topics, Optional<Policies> policies) {
-    }
-
     private CompletableFuture<Optional<Policies>> getNamespacePoliciesAsync(NamespaceName namespaceName) {
         PulsarResources pulsarResources = getBrokerService().pulsar().getPulsarResources();
         NamespaceResources namespaceResources =
@@ -3870,107 +3867,127 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     Optional<String> topicsPattern, Optional<String> topicsHash,
                                                     Map<String, String> properties,
                                                     Semaphore lookupSemaphore) {
-        BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
-        TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
-                .getTopicListSize(namespaceName.toString(), mode, properties);
-        listSizeHolder.getSizeAsync().thenAccept(initialSize -> {
-            maxTopicListInFlightLimiter.withAcquiredPermits(initialSize,
-                    AsyncDualMemoryLimiter.LimitType.HEAP_MEMORY, isPermitRequestCancelled, initialPermits -> {
-                        CompletableFuture<Optional<Policies>> policiesFuture = topicsPattern.isPresent()
-                                ? getNamespacePoliciesAsync(namespaceName)
-                                : CompletableFuture.completedFuture(Optional.empty());
-                        return getBrokerService().pulsar().getNamespaceService()
-                                .getListOfUserTopicsByProperties(namespaceName, mode, properties)
-                                .thenCombine(policiesFuture, TopicsWithPolicies::new)
-                                .thenCompose(topicsWithPolicies -> {
-                                    List<String> topics = topicsWithPolicies.topics();
-                                    Optional<Policies> policiesOpt = topicsWithPolicies.policies();
-                                    long actualSize = TopicListMemoryLimiter.estimateTopicListSize(topics);
-                                    listSizeHolder.updateSize(actualSize);
-                                    return maxTopicListInFlightLimiter.withUpdatedPermits(initialPermits, actualSize,
-                                            isPermitRequestCancelled, permits -> {
-                                                boolean filterTopics = false;
-                                                // filter system topic
-                                                List<String> filteredTopics = topics;
+        CompletableFuture<Optional<Policies>> policiesFuture = topicsPattern.isPresent()
+                ? getNamespacePoliciesAsync(namespaceName)
+                : CompletableFuture.completedFuture(Optional.empty());
+        policiesFuture.whenComplete((policiesOpt, policyEx) -> {
+            if (policyEx != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(policyEx);
+                log.warn()
+                        .attr("namespace", namespace)
+                        .attr("requestId", requestId)
+                        .exception(cause)
+                        .log("Error GetTopicsOfNamespace: failed to read namespace policies");
+                if (ctx().channel().isActive()) {
+                    commandSender.sendErrorResponse(requestId,
+                            BrokerServiceException.getClientErrorCode(new ServerMetadataException(cause)),
+                            cause.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            if (!ctx().channel().isActive()) {
+                lookupSemaphore.release();
+                return;
+            }
+            boolean effectiveEvaluation = policiesOpt
+                    .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
+                    .orElse(enableSubscriptionPatternEvaluation);
+            int effectiveMaxLength = policiesOpt
+                    .map(p -> p.subscriptionPatternMaxLength)
+                    .orElse(maxSubscriptionPatternLength);
 
-                                                boolean effectiveEvaluation = policiesOpt
-                                                        .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
-                                                        .orElse(enableSubscriptionPatternEvaluation);
-                                                int effectiveMaxLength = policiesOpt
-                                                        .map(p -> p.subscriptionPatternMaxLength)
-                                                        .orElse(maxSubscriptionPatternLength);
-                                                if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                    if (topicsPattern.get().length() <= effectiveMaxLength) {
-                                                        filterTopics = true;
-                                                        filteredTopics = TopicList.filterTopics(filteredTopics,
-                                                                service.getTopicsPatternCache().get(
-                                                                        topicsPattern.get(),
-                                                                        topicsPatternImplementation));
-                                                    } else {
-                                                        log.info()
-                                                                .attr("get", topicsPattern.get())
-                                                                .attr("maxSubscriptionPatternLength",
-                                                                        effectiveMaxLength)
-                                                                .log("Subscription pattern provided was longer "
-                                                                        + "than maximum.");
+            BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
+            TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
+                    .getTopicListSize(namespaceName.toString(), mode, properties);
+            listSizeHolder.getSizeAsync().thenAccept(initialSize -> {
+                maxTopicListInFlightLimiter.withAcquiredPermits(initialSize,
+                        AsyncDualMemoryLimiter.LimitType.HEAP_MEMORY, isPermitRequestCancelled, initialPermits -> {
+                            return getBrokerService().pulsar().getNamespaceService()
+                                    .getListOfUserTopicsByProperties(namespaceName, mode, properties)
+                                    .thenCompose(topics -> {
+                                        long actualSize = TopicListMemoryLimiter.estimateTopicListSize(topics);
+                                        listSizeHolder.updateSize(actualSize);
+                                        return maxTopicListInFlightLimiter.withUpdatedPermits(initialPermits,
+                                                actualSize, isPermitRequestCancelled, permits -> {
+                                                    boolean filterTopics = false;
+                                                    // filter system topic
+                                                    List<String> filteredTopics = topics;
+
+                                                    if (effectiveEvaluation && topicsPattern.isPresent()) {
+                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                            filterTopics = true;
+                                                            filteredTopics = TopicList.filterTopics(filteredTopics,
+                                                                    service.getTopicsPatternCache().get(
+                                                                            topicsPattern.get(),
+                                                                            topicsPatternImplementation));
+                                                        } else {
+                                                            log.info()
+                                                                    .attr("get", topicsPattern.get())
+                                                                    .attr("maxSubscriptionPatternLength",
+                                                                            effectiveMaxLength)
+                                                                    .log("Subscription pattern provided was longer "
+                                                                            + "than maximum.");
+                                                        }
                                                     }
-                                                }
-                                                String hash = TopicList.calculateHash(filteredTopics);
-                                                boolean hashUnchanged =
-                                                        topicsHash.isPresent() && topicsHash.get().equals(hash);
-                                                if (hashUnchanged) {
-                                                    filteredTopics = Collections.emptyList();
-                                                }
-                                                log.debug()
-                                                        .attr("namespace", namespace)
-                                                        .attr("requestId", requestId)
-                                                        .attr("size", topics.size())
-                                                        .log("Received CommandGetTopicsOfNamespace for namespace "
-                                                                + "[// by, size");
-                                                return commandSender.sendGetTopicsOfNamespaceResponse(filteredTopics,
-                                                        hash,
-                                                        filterTopics, !hashUnchanged, requestId, ex -> {
-                                                            if (!isTopicListRequestCancelled(ex,
-                                                                    "Failed to acquire direct memory permits for "
-                                                                            + "GetTopicsOfNamespace")) {
-                                                                sendTopicListPermitsErrorResponse(requestId, ex,
-                                                                        true, "direct",
-                                                                        "Cannot acquire permits for direct memory");
-                                                            }
-                                                            return CompletableFuture.completedFuture(null);
-                                                        });
-                                            }, t -> {
-                                                if (!isTopicListRequestCancelled(t,
-                                                        "Failed to acquire heap memory permits for "
-                                                                + "GetTopicsOfNamespace")) {
-                                                    sendTopicListPermitsErrorResponse(requestId, t, true,
-                                                            "heap", "Failed due to heap memory limit exceeded");
-                                                }
-                                                return CompletableFuture.completedFuture(null);
-                                            });
-                                }).whenComplete((__, ___) -> {
-                                    lookupSemaphore.release();
-                                }).exceptionally(ex -> {
-                                    log.warn()
-                                            .attr("namespace", namespace)
-                                            .attr("requestId", requestId)
-                                            .log("Error GetTopicsOfNamespace for namespace [// by");
-                                    listSizeHolder.resetIfInitializing();
-                                    commandSender.sendErrorResponse(requestId,
-                                            BrokerServiceException.getClientErrorCode(new ServerMetadataException(ex)),
-                                            ex.getMessage());
-                                    return null;
-                                });
-                    }, t -> {
-                        listSizeHolder.resetIfInitializing();
-                        if (!isTopicListRequestCancelled(t,
-                                "Failed to acquire initial heap memory permits for GetTopicsOfNamespace")) {
-                            sendTopicListPermitsErrorResponse(requestId, t, listSizeHolder.isMeasured(), "heap",
-                                    "Failed due to heap memory limit exceeded");
-                        }
-                        lookupSemaphore.release();
-                        return CompletableFuture.completedFuture(null);
-                    });
+                                                    String hash = TopicList.calculateHash(filteredTopics);
+                                                    boolean hashUnchanged =
+                                                            topicsHash.isPresent() && topicsHash.get().equals(hash);
+                                                    if (hashUnchanged) {
+                                                        filteredTopics = Collections.emptyList();
+                                                    }
+                                                    log.debug()
+                                                            .attr("namespace", namespace)
+                                                            .attr("requestId", requestId)
+                                                            .attr("size", topics.size())
+                                                            .log("Received CommandGetTopicsOfNamespace for namespace "
+                                                                    + "[// by, size");
+                                                    return commandSender.sendGetTopicsOfNamespaceResponse(
+                                                            filteredTopics, hash, filterTopics, !hashUnchanged,
+                                                            requestId, ex -> {
+                                                                if (!isTopicListRequestCancelled(ex,
+                                                                        "Failed to acquire direct memory permits for "
+                                                                                + "GetTopicsOfNamespace")) {
+                                                                    sendTopicListPermitsErrorResponse(requestId, ex,
+                                                                            true, "direct",
+                                                                            "Cannot acquire permits for direct memory");
+                                                                }
+                                                                return CompletableFuture.completedFuture(null);
+                                                            });
+                                                }, t -> {
+                                                    if (!isTopicListRequestCancelled(t,
+                                                            "Failed to acquire heap memory permits for "
+                                                                    + "GetTopicsOfNamespace")) {
+                                                        sendTopicListPermitsErrorResponse(requestId, t, true,
+                                                                "heap", "Failed due to heap memory limit exceeded");
+                                                    }
+                                                    return CompletableFuture.completedFuture(null);
+                                                });
+                                    }).whenComplete((__, ___) -> {
+                                        lookupSemaphore.release();
+                                    }).exceptionally(ex -> {
+                                        log.warn()
+                                                .attr("namespace", namespace)
+                                                .attr("requestId", requestId)
+                                                .log("Error GetTopicsOfNamespace for namespace [// by");
+                                        listSizeHolder.resetIfInitializing();
+                                        commandSender.sendErrorResponse(requestId,
+                                                BrokerServiceException.getClientErrorCode(
+                                                        new ServerMetadataException(ex)),
+                                                ex.getMessage());
+                                        return null;
+                                    });
+                        }, t -> {
+                            listSizeHolder.resetIfInitializing();
+                            if (!isTopicListRequestCancelled(t,
+                                    "Failed to acquire initial heap memory permits for GetTopicsOfNamespace")) {
+                                sendTopicListPermitsErrorResponse(requestId, t, listSizeHolder.isMeasured(), "heap",
+                                        "Failed due to heap memory limit exceeded");
+                            }
+                            lookupSemaphore.release();
+                            return CompletableFuture.completedFuture(null);
+                        });
+            });
         });
     }
 

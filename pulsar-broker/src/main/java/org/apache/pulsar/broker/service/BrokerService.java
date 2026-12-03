@@ -269,6 +269,7 @@ public class BrokerService implements Closeable {
     // Multi-layer topics map:
     // Namespace --> Bundle --> topicName --> topic
     private final Map<String, Map<String, Map<String, Topic>>> multiLayerTopicsMap = new ConcurrentHashMap<>();
+    private final Set<TopicListService> topicListServices = ConcurrentHashMap.newKeySet();
     private final Runnable cancelLocalMetadataStoreListener;
     private final Runnable cancelConfigurationMetadataStoreListener;
     private long numberOfNamespaceBundles = 0;
@@ -3765,7 +3766,28 @@ public class BrokerService implements Closeable {
                     // sometimes, some brokers don't receive policies-update watch and miss to remove
                     // replication-cluster and still own the bundle. That can cause data-loss for TODO: git-issue
                     unloadDeletedReplNamespace(policies, namespace);
+
+                    topicListServices.forEach(topicListService ->
+                            topicListService.onNamespacePoliciesUpdate(namespace, policies));
                 }, pulsar.getExecutor());
+    }
+
+    void registerTopicListService(TopicListService topicListService) {
+        topicListServices.add(topicListService);
+    }
+
+    void deregisterTopicListService(TopicListService topicListService) {
+        topicListServices.remove(topicListService);
+    }
+
+    @VisibleForTesting
+    public boolean hasActiveTopicListWatchers(NamespaceName namespace) {
+        for (TopicListService topicListService : topicListServices) {
+            if (topicListService.hasActiveWatchers(namespace)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void runOnTopicPoliciesNotifyThread(Topic t, Runnable runnable) {

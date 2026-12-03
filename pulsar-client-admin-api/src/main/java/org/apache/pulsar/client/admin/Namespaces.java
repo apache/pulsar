@@ -4955,6 +4955,10 @@ public interface Namespaces {
      * Set the broker-side subscription pattern evaluation setting for a namespace.
      * Requires super-user access.
      *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
      * @param namespace Namespace name
      * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
      * @throws PulsarAdminException Unexpected error
@@ -4964,6 +4968,10 @@ public interface Namespaces {
     /**
      * Set the broker-side subscription pattern evaluation setting for a namespace asynchronously.
      * Requires super-user access.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
      *
      * @param namespace Namespace name
      * @param enabled   Whether to enable broker-side subscription pattern evaluation for this namespace
@@ -5007,6 +5015,10 @@ public interface Namespaces {
      * Set the maximum subscription pattern length for a namespace.
      * Requires super-user access.
      *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
+     *
      * @param namespace Namespace name
      * @param maxLength Maximum pattern length (must be &gt;= 0)
      * @throws PulsarAdminException Unexpected error
@@ -5016,6 +5028,10 @@ public interface Namespaces {
     /**
      * Set the maximum subscription pattern length for a namespace asynchronously.
      * Requires super-user access.
+     *
+     * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
+     * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
+     * for an unrelated update (such as a TTL change) may quietly drop this override.
      *
      * @param namespace Namespace name
      * @param maxLength Maximum pattern length (must be &gt;= 0)

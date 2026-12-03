@@ -449,6 +449,7 @@ public class TopicListService {
     private final ConcurrentLongHashMap<WatcherFuture> watchers;
     private final TopicsPatternCache topicsPatternCache;
     private final Backoff retryBackoff;
+    private volatile boolean inactive = false;
 
     public TopicListService(PulsarService pulsar, ServerCnx connection,
                             boolean enableSubscriptionPatternEvaluation, int maxSubscriptionPatternLength) {
@@ -478,9 +479,54 @@ public class TopicListService {
     }
 
     public void inactivate() {
+        inactive = true;
+        BrokerService brokerService = pulsar.getBrokerService();
+        if (brokerService != null) {
+            brokerService.deregisterTopicListService(this);
+        }
         for (Long watcherId : new HashSet<>(watchers.keys())) {
             deleteTopicListWatcher(watcherId);
         }
+    }
+
+    private record WatcherToClose(long watcherId, WatcherFuture watcherFuture) {
+    }
+
+    public void onNamespacePoliciesUpdate(NamespaceName namespace, Policies policies) {
+        if (namespace == null || policies == null || watchers.isEmpty()) {
+            return;
+        }
+        boolean effectiveEvaluation = policies.enableBrokerSideSubscriptionPatternEvaluation != null
+                ? policies.enableBrokerSideSubscriptionPatternEvaluation
+                : enableSubscriptionPatternEvaluation;
+        int effectiveMaxLength = policies.subscriptionPatternMaxLength != null
+                ? policies.subscriptionPatternMaxLength
+                : maxSubscriptionPatternLength;
+
+        List<WatcherToClose> toClose = new ArrayList<>();
+        watchers.forEach((watcherId, watcherFuture) -> {
+            NamespaceName watcherNamespace = watcherFuture.getNamespace();
+            if (namespace.equals(watcherNamespace)
+                    && (!effectiveEvaluation || watcherFuture.getPatternLength() > effectiveMaxLength)) {
+                toClose.add(new WatcherToClose(watcherId, watcherFuture));
+            }
+        });
+        for (WatcherToClose entry : toClose) {
+            if (watchers.remove(entry.watcherId(), entry.watcherFuture())) {
+                closeTopicListWatcher(entry.watcherId(), entry.watcherFuture());
+            }
+        }
+    }
+
+    @VisibleForTesting
+    boolean hasActiveWatchers(NamespaceName namespace) {
+        boolean[] found = {false};
+        watchers.forEach((watcherId, watcherFuture) -> {
+            if (namespace.equals(watcherFuture.getNamespace())) {
+                found[0] = true;
+            }
+        });
+        return found[0];
     }
 
     static final class WatcherFuture extends CompletableFuture<TopicListWatcher> {
@@ -491,6 +537,8 @@ public class TopicListService {
         }
 
         private final AtomicReference<State> state = new AtomicReference<>(State.AUTHORIZING);
+        private volatile NamespaceName namespace;
+        private volatile int patternLength;
 
         boolean tryInitialize() {
             return state.compareAndSet(State.AUTHORIZING, State.INITIALIZING);
@@ -498,6 +546,19 @@ public class TopicListService {
 
         boolean failBeforeInitialization() {
             return state.compareAndSet(State.AUTHORIZING, State.FAILED);
+        }
+
+        void setMetadata(NamespaceName namespace, int patternLength) {
+            this.namespace = namespace;
+            this.patternLength = patternLength;
+        }
+
+        NamespaceName getNamespace() {
+            return namespace;
+        }
+
+        int getPatternLength() {
+            return patternLength;
         }
     }
 
@@ -594,7 +655,16 @@ public class TopicListService {
                     .attr("maxSubscriptionPatternLength", effectiveMaxLength)
                     .attr("namespace", namespaceName)
                     .log(msg);
-            failWatchTopicListRequest(request, new IllegalArgumentException(msg));
+            IllegalArgumentException error = new IllegalArgumentException(msg);
+            if (request != null && request.created() && request.watcherFuture().failBeforeInitialization()) {
+                watchers.remove(request.watcherId(), request.watcherFuture());
+                request.watcherFuture().completeExceptionally(error);
+            } else {
+                WatcherFuture existingFuture = request != null ? request.watcherFuture() : watchers.get(watcherId);
+                if (existingFuture != null && watchers.remove(watcherId, existingFuture)) {
+                    closeTopicListWatcher(watcherId, existingFuture);
+                }
+            }
             if (connection.isActive()) {
                 connection.getCommandSender().sendErrorResponse(requestId, ServerError.NotAllowedError, msg);
             }
@@ -665,6 +735,16 @@ public class TopicListService {
                 return future;
             });
         } else {
+            admitted.watcherFuture().setMetadata(namespaceName, topicsPatternString.length());
+            if (!inactive) {
+                BrokerService brokerService = pulsar.getBrokerService();
+                if (brokerService != null) {
+                    brokerService.registerTopicListService(this);
+                    if (inactive) {
+                        brokerService.deregisterTopicListService(this);
+                    }
+                }
+            }
             initializeTopicsListWatcher(watcherFuture, namespaceName, watcherId, topicsPattern);
             watcherTopicsFuture = watcherFuture.thenCompose(watcher -> {
                 CompletableFuture<WatcherTopics> future = new CompletableFuture<>();

@@ -25,10 +25,12 @@ import io.jsonwebtoken.Jwts;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -313,6 +315,55 @@ public class SubscriptionPatternNamespacePolicyTest extends AuthZTest {
                     .get(10, TimeUnit.SECONDS);
         } finally {
             getPulsarService().getConfiguration().setEnableBrokerSideSubscriptionPatternEvaluation(origBrokerEval);
+        }
+    }
+
+    @Test
+    public void testActiveWatcherClosedWhenNamespacePolicyTightens() throws Exception {
+        String ns = newNamespace();
+        NamespaceName namespaceName = NamespaceName.get(ns);
+        String topic1 = "persistent://" + ns + "/topic-1";
+        superUserAdmin.topics().createNonPartitionedTopic(topic1);
+
+        String pattern = ns + "/topic-.*";
+        @Cleanup
+        PulsarClient client = PulsarClient.builder()
+                .serviceUrl(getPulsarService().getBrokerServiceUrl())
+                .authentication(new AuthenticationToken(SUPER_USER_TOKEN))
+                .build();
+
+        // 1. Open a pattern consumer with an active topic list watcher
+        try (Consumer<byte[]> consumer = client.newConsumer()
+                .topicsPattern(Pattern.compile("persistent://" + pattern))
+                .subscriptionName("sub-disable")
+                .patternAutoDiscoveryPeriod(600, TimeUnit.SECONDS)
+                .subscribe()) {
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
+                            .isTrue());
+
+            // Disable broker-side evaluation -> broker immediately closes the active watcher
+            superUserAdmin.namespaces().setBrokerSideSubscriptionPatternEvaluation(ns, false);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
+                            .isFalse());
+        }
+
+        // 2. Re-enable evaluation, open a new watcher, then drop subscriptionPatternMaxLength below pattern length
+        superUserAdmin.namespaces().setBrokerSideSubscriptionPatternEvaluation(ns, true);
+        try (Consumer<byte[]> consumer = client.newConsumer()
+                .topicsPattern(Pattern.compile("persistent://" + pattern))
+                .subscriptionName("sub-cap")
+                .patternAutoDiscoveryPeriod(600, TimeUnit.SECONDS)
+                .subscribe()) {
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
+                            .isTrue());
+
+            superUserAdmin.namespaces().setSubscriptionPatternMaxLength(ns, 10);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
+                            .isFalse());
         }
     }
 }
