@@ -279,11 +279,16 @@ public class PulsarByteBufAllocatorTest {
         }
         String ignoredCacheExit = String.valueOf(!expectedExit);
         properties.setProperty("pulsar.allocator.ml-cache.exit_on_oom", ignoredCacheExit);
+        // Like the listener of the broker with skipBrokerShutdownOnOOM=true, this listener does not end the process
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        OutOfMemoryError failure = new OutOfMemoryError("test buffer growth failure");
         try (MockedStatic<ShutdownUtil> shutdown = Mockito.mockStatic(ShutdownUtil.class)) {
             AllocatorRegistry registry = new AllocatorRegistry(properties::getProperty);
 
-            registry.notifyOutOfMemory(new OutOfMemoryError("test buffer growth failure"));
+            registry.notifyOutOfMemory(failure);
 
+            assertThat(notified).as("errors that the OOM listener received").containsExactly(failure);
             if (expectedExit) {
                 shutdown.verify(ShutdownUtil::triggerImmediateForcefulShutdown);
             } else {
