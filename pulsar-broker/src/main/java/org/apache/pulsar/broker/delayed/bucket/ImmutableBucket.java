@@ -451,12 +451,19 @@ class ImmutableBucket {
             return FutureUtil.failedFuture(wrapPublicationFailure(ex));
         }
         CompletionException failure = wrapPublicationFailure(ex);
-        return storeRecordReferences(bucketKey, newBucketId)
-                .thenCompose(referenced -> {
-                    if (referenced) {
-                        // The durable record proves the publication landed through a retry whose
+        return confirmStoreRecordState(bucketKey, newBucketId)
+                .thenCompose(state -> {
+                    if (state == StoreRecordState.CONFIRMED_REFERENCED) {
+                        // The store record proves the publication landed through a retry whose
                         // reply was lost: complete the save with the published id.
                         return CompletableFuture.<Long>completedFuture(newBucketId);
+                    }
+                    if (state == StoreRecordState.UNKNOWN) {
+                        // The record could not be confirmed: keep the replacement (nothing may be
+                        // reclaimed or retired on an unconfirmed state) and fail the save, so a
+                        // merge keeps its source snapshots and the deferred cleanup stays
+                        // retriable.
+                        return FutureUtil.failedFuture(failure);
                     }
                     // The durable record proves the replacement is unreferenced: reclaim it.
                     unreferencedConfirmed = true;
@@ -484,32 +491,39 @@ class ImmutableBucket {
                                     setBucketId(null);
                                 }
                             });
-                    throw failure;
-                })
-                .exceptionally(readEx -> {
-                    // A failed confirmation leaves the write's outcome ambiguous: keep the ledger
-                    // for the deferred cleanup, which retries the confirmation.
-                    throw failure;
+                    return FutureUtil.failedFuture(failure);
                 });
     }
 
     /**
-     * Confirms through the store whether the cursor record still references the given bucket id,
+     * The outcome of confirming the cursor record through the store: the record references the
+     * bucket id, it provably does not, or the confirmation could not complete and the truth is
+     * unknown. An unknown publication must stay distinct from a confirmed one: reporting it as
+     * successful would let a merge retire its source snapshots while the replacement has no
+     * durable reference, leaving a reload able to recover none of them.
+     */
+    private enum StoreRecordState {
+        CONFIRMED_REFERENCED, CONFIRMED_UNREFERENCED, UNKNOWN
+    }
+
+    /**
+     * Confirms through the store whether the cursor record references the given bucket id,
      * without depending on the cached properties. A no-change conditional update probes the
      * record; when the cached snapshot is stale the compare-and-swap fails with a version
      * conflict and the cursor's failure refresh runs, so the single retry re-evaluates the probe
-     * against the refreshed snapshot. A probe that still fails is treated as referenced — the
-     * conservative outcome — so a ledger the record may point at is never reclaimed on an
+     * against the refreshed snapshot. A probe that still fails reports UNKNOWN: the caller keeps
+     * the ledger and treats the publication as failed, so nothing is deleted or retired on an
      * unconfirmed state.
      */
-    private CompletableFuture<Boolean> storeRecordReferences(String bucketKey, long bucketId) {
+    private CompletableFuture<StoreRecordState> confirmStoreRecordState(String bucketKey, long bucketId) {
         AtomicBoolean referenced = new AtomicBoolean();
         return executeWithRetry(() ->
                         ctx.cursor().updateCursorProperties(properties -> {
                             referenced.set(String.valueOf(bucketId).equals(properties.get(bucketKey)));
                             return properties;
                         }), ManagedLedgerException.BadVersionException.class, 1)
-                .thenApply(ignored -> referenced.get())
+                .thenApply(ignored -> referenced.get()
+                        ? StoreRecordState.CONFIRMED_REFERENCED : StoreRecordState.CONFIRMED_UNREFERENCED)
                 .exceptionally(ex -> {
                     log.warn()
                             .attr("dispatcher", ctx.dispatcherName())
@@ -517,8 +531,8 @@ class ImmutableBucket {
                             .attr("bucketId", bucketId)
                             .exception(ex)
                             .log("Failed to confirm the cursor record before settling a failed"
-                                    + " snapshot publication; treating the ledger as referenced");
-                    return true;
+                                    + " snapshot publication; the publication stays unconfirmed");
+                    return StoreRecordState.UNKNOWN;
                 });
     }
 
@@ -546,9 +560,22 @@ class ImmutableBucket {
                     // The save's failure path already confirmed it against the durable record.
                     return CompletableFuture.completedFuture(Optional.of(cached));
                 }
-                return storeRecordReferences(bucketKey(), cached)
-                        .thenApply(referenced -> referenced
-                                ? Optional.<Long>empty() : Optional.of(cached));
+                return confirmStoreRecordState(bucketKey(), cached)
+                        .thenCompose(state -> {
+                            if (state == StoreRecordState.CONFIRMED_REFERENCED) {
+                                // The record references the ledger: nothing to delete.
+                                return CompletableFuture.completedFuture(Optional.<Long>empty());
+                            }
+                            if (state == StoreRecordState.UNKNOWN) {
+                                // The record could not be confirmed: fail the resolution so the
+                                // bucket stays queued in the cleanup and the next clear() retries,
+                                // instead of reporting the cleanup complete on an unknown state.
+                                return FutureUtil.failedFuture(new ManagedLedgerException(
+                                        "The cursor record for bucket " + bucketKey()
+                                                + " could not be confirmed"));
+                            }
+                            return CompletableFuture.completedFuture(Optional.of(cached));
+                        });
             }).thenCompose(future -> future);
         }
         try {

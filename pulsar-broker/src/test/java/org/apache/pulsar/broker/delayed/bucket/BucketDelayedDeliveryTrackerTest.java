@@ -64,6 +64,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -2236,12 +2237,108 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
-    public void testUnconfirmableRecordKeepsTheReplacementLedger() throws Exception {
+    public void testUnconfirmedMergePublicationKeepsTheSourceSnapshots() throws Exception {
+        // A merge allocates the merged snapshot, its cursor publication conflicts on version, and
+        // the confirmation probe cannot complete either. The unconfirmed publication must fail
+        // the merge, so the source snapshots are retained — reporting the merge as successful
+        // would retire them while the merged ledger has no durable reference, leaving a reload
+        // able to recover none of them.
+        String mergedKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX
+                + "_1" + ImmutableBucket.DELIMITER + "10";
+        MockManagedCursor cursor = new MockManagedCursor("unconfirmed-merge-cursor") {
+            @Override
+            public CompletableFuture<Void> putCursorProperty(String key, String value) {
+                if (mergedKey.equals(key)) {
+                    // The merged snapshot's publication conflicts on version, every attempt.
+                    return CompletableFuture.failedFuture(
+                            new ManagedLedgerException.BadVersionException("version conflict"));
+                }
+                return super.putCursorProperty(key, value);
+            }
+
+            @Override
+            public CompletableFuture<Void> updateCursorProperties(
+                    Function<Map<String, String>, Map<String, String>> updateFunction) {
+                // Only the merged bucket's no-change confirmation is blocked; the source buckets'
+                // conditional property removals still go through, so a failing clear() can only
+                // come from the unconfirmed merged bucket being retried.
+                Map<String, String> before = new HashMap<>(getCursorProperties());
+                if (updateFunction.apply(new HashMap<>(before)).equals(before)) {
+                    return CompletableFuture.failedFuture(
+                            new ManagedLedgerException.BadVersionException("confirmation conflicted"));
+                }
+                return super.updateCursorProperties(updateFunction);
+            }
+        };
+        AtomicReference<Long> mergedLedgerId = new AtomicReference<>();
+        List<Long> sourceLedgerIds = new CopyOnWriteArrayList<>();
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
+            @Override
+            public CompletableFuture<Long> createBucketSnapshot(SnapshotMetadata snapshotMetadata,
+                                                                List<SnapshotSegment> bucketSnapshotSegments,
+                                                                String bucketKey, String topicName,
+                                                                String cursorName) {
+                return super.createBucketSnapshot(snapshotMetadata, bucketSnapshotSegments, bucketKey,
+                        topicName, cursorName).whenComplete((bucketId, ex) -> {
+                    if (ex != null) {
+                        return;
+                    }
+                    if (mergedKey.equals(bucketKey)) {
+                        mergedLedgerId.set(bucketId);
+                    } else {
+                        sourceLedgerIds.add(bucketId);
+                    }
+                });
+            }
+        };
+        // maxNumBuckets=1: sealing the second bucket triggers the merge of the two.
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 1, storage, -1, cursor);
+        try {
+            for (int i = 1; i <= 11; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            // The merge allocates the merged replacement, and its publication stays
+            // unconfirmed: the save fails, the merge settles without deleting the sources, and
+            // both source snapshots and the unconfirmed replacement stay recoverable.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(mergedLedgerId.get()).as("the merged replacement was allocated").isNotNull();
+                assertThat(ts.tracker.getTrimFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+            });
+            assertThat(sourceLedgerIds).as("both source snapshots were created").hasSize(2);
+            for (long sourceId : sourceLedgerIds) {
+                assertThat(storage.getBucketSnapshotMetadata(sourceId))
+                        .as("source snapshot %d stays recoverable", sourceId)
+                        .succeedsWithin(5, TimeUnit.SECONDS);
+            }
+            assertThat(storage.getBucketSnapshotMetadata(mergedLedgerId.get()))
+                    .as("the unconfirmed merged ledger is kept for the deferred cleanup")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            // The unconfirmed merged bucket stays queued: clear() deletes the source snapshots
+            // but fails on the merged confirmation instead of dropping the replacement.
+            assertThat(ts.tracker.clear())
+                    .as("clear() fails on the unconfirmed merged bucket").failsWithin(5, TimeUnit.SECONDS);
+            for (long sourceId : sourceLedgerIds) {
+                assertThat(storage.getBucketSnapshotMetadata(sourceId))
+                        .as("clear() deleted source snapshot %d", sourceId)
+                        .failsWithin(5, TimeUnit.SECONDS);
+            }
+            assertThat(storage.getBucketSnapshotMetadata(mergedLedgerId.get()))
+                    .as("clear() kept the unconfirmed merged ledger")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testUnconfirmablePublicationFailsTheSaveAndKeepsEverythingRetriable() throws Exception {
         // The publication conflicts on version and the confirmation probe itself keeps
-        // conflicting — the refresh behind it cannot complete: the conservative outcome treats
-        // the replacement as referenced, so neither the immediate path nor clear() reclaims the
-        // ledger.
+        // conflicting — the refresh behind it cannot complete. An unconfirmed publication must
+        // stay distinct from a successful one: the save fails (so a merge would keep its source
+        // snapshots), the replacement ledger is kept, and clear() does not report the cleanup
+        // complete — the bucket stays retriable.
         AtomicBoolean publicationStarted = new AtomicBoolean();
+        AtomicInteger probeAttempts = new AtomicInteger();
         CompletableFuture<Void> releasePublication = new CompletableFuture<>();
         MockManagedCursor cursor = new MockManagedCursor("unconfirmable-record-cursor") {
             @Override
@@ -2254,6 +2351,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> updateCursorProperties(
                     Function<Map<String, String>, Map<String, String>> updateFunction) {
+                probeAttempts.incrementAndGet();
                 updateFunction.apply(Map.of());
                 return CompletableFuture.failedFuture(
                         new ManagedLedgerException.BadVersionException("confirmation conflicted"));
@@ -2266,18 +2364,35 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 ts.tracker.addMessage(i, i, 10L * i);
             }
             Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> publicationStarted.get());
+            // Capture the bucket while the publication is gated, before the failure removes it.
             ImmutableBucket bucket = ts.tracker.getImmutableBuckets().asMapOfRanges().values().iterator().next();
             releasePublication.complete(null);
 
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                     assertThat(bucket.getSnapshotCreateFuture().orElseThrow())
-                            .as("the conservative outcome completes the save with the published id")
-                            .isNotCompletedExceptionally());
+                            .as("an unconfirmed publication fails the save").isCompletedExceptionally());
             long published = bucket.getBucketId().orElseThrow();
-            // The immediate path did not reclaim the replacement on the unconfirmed state.
+            // The replacement ledger was neither reclaimed nor retired.
             assertThat(storage.getBucketSnapshotMetadata(published))
-                    .as("an unconfirmable record keeps the ledger for the residual cleanup")
+                    .as("an unconfirmed publication keeps the replacement ledger")
                     .succeedsWithin(5, TimeUnit.SECONDS);
+
+            // clear() cannot confirm the record either: the cleanup is not reported complete and
+            // the bucket stays retriable instead of being dropped from the pending set.
+            assertThat(ts.tracker.clear())
+                    .as("clear() reports the unconfirmable cleanup as failed").failsWithin(5, TimeUnit.SECONDS);
+            assertThat(storage.getBucketSnapshotMetadata(published))
+                    .as("the replacement ledger stays for the next cleanup retry")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            // The failed cleanup must keep the bucket queued: the next clear() retries the
+            // confirmation instead of dropping the bucket from the pending set.
+            int attemptsAfterFirstClear = probeAttempts.get();
+            assertThat(ts.tracker.clear())
+                    .as("the next cleanup still fails on the same unconfirmed bucket").failsWithin(5,
+                            TimeUnit.SECONDS);
+            assertThat(probeAttempts.get())
+                    .as("the retry re-confirmed the record through the store")
+                    .isGreaterThan(attemptsAfterFirstClear);
         } finally {
             ts.close();
         }
