@@ -156,13 +156,20 @@ public class TxnMetadataStore {
                                 opOptions(record.txnId(), replacement.op(), false))
                         .thenAccept(stat -> onReplaced.accept(new OpImage(
                                 new OpRecord(record.path(), record.txnId(), stat.getVersion()), replacement.op())))
-                        .exceptionally(ex -> {
+                        .exceptionallyCompose(ex -> {
                             Throwable cause = FutureUtil.unwrapCompletionException(ex);
                             if (cause instanceof MetadataStoreException.NotFoundException
                                     || !failOnConflict && cause instanceof MetadataStoreException.BadVersionException) {
-                                return null;
+                                return CompletableFuture.completedFuture(null);
                             }
-                            throw FutureUtil.wrapToCompletionException(cause);
+                            if (cause instanceof MetadataStoreException.BadVersionException) {
+                                // Some stores report a versioned write to a key deleted since as a version conflict.
+                                return store.get(record.path(), Set.of(new Option.PartitionKey(record.txnId())))
+                                        .thenCompose(current -> current.isEmpty()
+                                                ? CompletableFuture.<Void>completedFuture(null)
+                                                : CompletableFuture.<Void>failedFuture(cause));
+                            }
+                            return CompletableFuture.<Void>failedFuture(cause);
                         }));
             }
             return FutureUtil.waitForAll(puts);

@@ -425,6 +425,27 @@ public class TxnMetadataStoreTest {
                 .satisfies(options -> assertThat(options).contains(Option.VerifyPublication.INSTANCE));
     }
 
+    @Test
+    public void replaceOpsLeavesARecordDeletedSinceAloneWhenFailingOnConflicts() throws Exception {
+        @Cleanup MetadataStore store = newMemoryStore();
+        TxnMetadataStore txn = new TxnMetadataStore(store);
+        String segment = "segment://public/default/topic/0000-ffff-0";
+        Stat appended = txn.appendOp("tx-1", new TxnOp(TxnOpKind.ACK, segment, "sub", 3L, 5L, null)).get();
+        TxnMetadataStore.OpRecord record = new TxnMetadataStore.OpRecord(appended.getPath(), "tx-1",
+                appended.getVersion());
+        txn.deleteOps(List.of(record)).get();
+        TxnOp marked = new TxnOp(TxnOpKind.ACK, segment, "sub", 3L, 5L, null);
+        marked.setResetPending(true);
+        List<TxnMetadataStore.OpImage> replaced = new CopyOnWriteArrayList<>();
+
+        // A store reports a versioned write to an absent key as a version conflict.
+        txn.replaceOps(List.of(new TxnMetadataStore.OpImage(record, marked)), true, replaced::add).get();
+        assertThat(replaced).isEmpty();
+        List<TxnOp> remaining = new ArrayList<>();
+        txn.listOpsByTxn("tx-1", collectOps(remaining)).get();
+        assertThat(remaining).as("the deleted record is not recreated").isEmpty();
+    }
+
     // ---- helpers -----------------------------------------------------------
 
     private static ScanConsumer collectHeaders(List<TxnHeader> out) {

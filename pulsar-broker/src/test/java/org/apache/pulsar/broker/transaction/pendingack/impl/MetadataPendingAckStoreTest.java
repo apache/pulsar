@@ -49,6 +49,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -889,6 +890,84 @@ public class MetadataPendingAckStoreTest {
         commitApplied.complete(null);
         reset.get(5, TimeUnit.SECONDS);
         verify(handle, times(1)).commitTxn(eq(txnId), any(), anyLong());
+    }
+
+    @Test
+    public void cursorResetWaitsForAnApplyThatHasNotReachedTheHandleYet() throws Exception {
+        ExecutorService eventThread = Executors.newSingleThreadExecutor();
+        CountDownLatch inHandle = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            TxnMetadataStore offloading = spy(txnStore);
+            AtomicBoolean offloadNextHeaderRead = new AtomicBoolean();
+            doAnswer(invocation -> {
+                CompletableFuture<?> read = (CompletableFuture<?>) invocation.callRealMethod();
+                // Run the reconcile that follows this read on a thread the test can hold.
+                return offloadNextHeaderRead.getAndSet(false) ? read.thenApplyAsync(value -> value, eventThread) : read;
+            }).when(offloading).getHeader(any());
+            when(handle.commitTxn(any(), any(), anyLong())).thenAnswer(invocation -> {
+                inHandle.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                return CompletableFuture.completedFuture(null);
+            });
+            MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, offloading);
+            ackStore.replayAsync(handle, replayExecutor);
+            ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+            TxnID txnId = new TxnID(1, 1);
+            createOpenHeader(txnId);
+            ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                    MutablePair.of(PositionFactory.create(200, 1), 1))).get();
+            commitHeader(txnId);
+            offloadNextHeaderRead.set(true);
+            publishDecision(txnId);
+            // The event's apply took the transaction out of the open set and is calling the handle.
+            assertThat(inHandle.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<Void> reset = ackStore.beforeCursorReset();
+            // Its ACK could otherwise land after the cursor write.
+            Awaitility.await().during(300, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS)
+                    .until(() -> !reset.isDone());
+            release.countDown();
+            reset.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            eventThread.shutdownNow();
+        }
+    }
+
+    @Test
+    public void cursorResetSucceedsWhenTheCommitItAppliesCleansUpTheRecord() throws Exception {
+        // The durable cursor covers the record, so the commit's cleanup deletes it.
+        when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(200, 1));
+        ExecutorService waiter = Executors.newSingleThreadExecutor();
+        try {
+            TxnMetadataStore racing = spy(txnStore);
+            doAnswer(invocation -> {
+                List<OpImage> images = invocation.getArgument(0);
+                if (images.isEmpty() || !Boolean.TRUE.equals(images.get(0).op().getResetPending())) {
+                    return invocation.callRealMethod();
+                }
+                // Let the cleanup delete the record before the marking lands.
+                return CompletableFuture.runAsync(() -> Awaitility.await().until(() -> ackOps().isEmpty()), waiter)
+                        .thenCompose(__ -> txnStore.replaceOps(images, invocation.getArgument(1),
+                                invocation.getArgument(2)));
+            }).when(racing).replaceOps(any(), anyBoolean(), any());
+            MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, racing);
+            ackStore.replayAsync(handle, replayExecutor);
+            ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+            TxnID txnId = new TxnID(1, 1);
+            createOpenHeader(txnId);
+            ackStore.appendIndividualAck(txnId, Collections.singletonList(
+                    MutablePair.of(PositionFactory.create(200, 1), 1))).get();
+            commitHeader(txnId);
+
+            // A record deleted since the reset read it holds nothing for recovery to reapply.
+            ackStore.beforeCursorReset().get(5, TimeUnit.SECONDS);
+            ackStore.afterCursorReset(true).get(5, TimeUnit.SECONDS);
+            assertThat(ackOps()).isEmpty();
+        } finally {
+            waiter.shutdownNow();
+        }
     }
 
     @Test

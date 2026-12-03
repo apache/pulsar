@@ -113,8 +113,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
      */
     private final TreeMap<Position, Set<String>> retainedCommits = new TreeMap<>();
     private final Map<String, Position> retainedCommitPositions = new HashMap<>();
-    /** The handle calls applying terminal outcomes, which a cursor reset waits for. Guarded by {@link #lock}. */
-    private final Set<CompletableFuture<Void>> appliesInProgress = new HashSet<>();
+    /** The terminal outcomes being applied, by transaction, which a reset waits for. Guarded by {@link #lock}. */
+    private final Map<String, CompletableFuture<Void>> applying = new HashMap<>();
     /**
      * The ack appends in progress, which {@link #closeAsync()} waits for: the ack records of a deleted subscription
      * are deleted once it is closed, and none must land after that. Guarded by {@link #lock}, like the
@@ -531,56 +531,58 @@ public class MetadataPendingAckStore implements PendingAckStore {
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
      */
     private void applyTerminal(String txnIdKey, TxnState state) {
-        synchronized (lock) {
-            if (resetInProgress) {
-                // The reset left the records of the transactions that were OPEN when it read them unmarked. An outcome
-                // applied to the cursor before the reset lands would be discarded by it while its record survives,
-                // and recovery would reapply it: the message would be skipped. The reset applies the outcomes it
-                // read as terminal itself, before the cursor write; afterCursorReset applies the others.
-                return;
-            }
-        }
-        applyTerminalNow(txnIdKey, state);
+        applyTerminal(txnIdKey, state, false);
     }
 
     /**
-     * Applies a terminal state unless it is applied already or being applied. The returned future completes once the
-     * handle has applied it, and fails if the handle failed to; the transaction is then tracked again for a retry.
+     * Applies a terminal state unless it is applied already, and returns the future of the apply already in progress
+     * if there is one. The future completes once the handle has applied the state, and fails if the handle failed to;
+     * the transaction is then tracked again for a retry. While a cursor reset is in progress, only the reset applies
+     * outcomes ({@code forReset}): the reset left the records of the transactions that were OPEN when it read them
+     * unmarked, and an outcome applied to the cursor before the reset lands would be discarded by it while its record
+     * survives, so recovery would reapply it and the message would be skipped. The reset applies the outcomes it read
+     * as terminal itself, before the cursor write; afterCursorReset applies the others.
      */
-    private CompletableFuture<Void> applyTerminalNow(String txnIdKey, TxnState state) {
-        boolean removed;
+    private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state, boolean forReset) {
+        CompletableFuture<Void> applied;
         synchronized (lock) {
-            removed = openTxns.remove(txnIdKey);
-        }
-        if (!removed) {
-            return CompletableFuture.completedFuture(null);
+            // One critical section, so that a reset either holds this apply or finds it in applying.
+            if (resetInProgress && !forReset) {
+                return CompletableFuture.completedFuture(null);
+            }
+            CompletableFuture<Void> inProgress = applying.get(txnIdKey);
+            if (inProgress != null) {
+                return inProgress;
+            }
+            if (!openTxns.remove(txnIdKey)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            applied = new CompletableFuture<>();
+            applying.put(txnIdKey, applied);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);
         PendingAckHandleImpl h = handle;
-        CompletableFuture<Void> handleCall;
-        if (h == null) {
-            handleCall = CompletableFuture.completedFuture(null);
-        } else if (state == TxnState.COMMITTED) {
-            handleCall = h.commitTxn(txnID, Map.of(), 0L);
-        } else {
-            handleCall = h.abortTxn(txnID, null, 0L);
-        }
-        synchronized (lock) {
-            appliesInProgress.add(handleCall);
-        }
+        CompletableFuture<Void> handleCall = FutureUtil.supplySafely(() -> {
+            if (h == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return state == TxnState.COMMITTED ? h.commitTxn(txnID, Map.of(), 0L) : h.abortTxn(txnID, null, 0L);
+        });
         handleCall.whenComplete((__, err) -> {
             synchronized (lock) {
-                appliesInProgress.remove(handleCall);
+                applying.remove(txnIdKey, applied);
+                if (err != null) {
+                    // Tracked again in the same critical section, so that a reset sees either the apply or the retry.
+                    openTxns.add(txnIdKey);
+                }
             }
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("sub", subscriptionName).attr("txn", txnID)
                         .exception(err).log("Handle terminal-callback failed; will retry on next reconcile");
-                // Re-add so a future event can retry.
-                synchronized (lock) {
-                    openTxns.add(txnIdKey);
-                }
+                applied.completeExceptionally(err);
                 return;
             }
+            applied.complete(null);
             // A successful cursor ACK can still be only in memory (partial batches and rate
             // limiting). Keep its recovery record until the durable whole-entry prefix covers it.
             if (state == TxnState.COMMITTED) {
@@ -598,7 +600,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         return null;
                     });
         });
-        return handleCall;
+        return applied;
     }
 
     /** Cleans up the applied committed transactions whose records the persisted mark-delete position now covers. */
@@ -785,9 +787,9 @@ public class MetadataPendingAckStore implements PendingAckStore {
      */
     private CompletableFuture<Void> applyOutcomesBeforeReset(Map<String, TxnState> terminal) {
         List<CompletableFuture<Void>> applies = new ArrayList<>();
-        terminal.forEach((txnIdKey, state) -> applies.add(applyTerminalNow(txnIdKey, state)));
+        terminal.forEach((txnIdKey, state) -> applies.add(applyTerminal(txnIdKey, state, true)));
         synchronized (lock) {
-            applies.addAll(appliesInProgress);
+            applies.addAll(applying.values());
         }
         return FutureUtil.waitForAll(applies);
     }
