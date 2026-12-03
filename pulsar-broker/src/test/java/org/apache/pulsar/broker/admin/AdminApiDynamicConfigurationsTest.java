@@ -260,6 +260,9 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
                             "subscriptionPatternMaxLength", "-1"));
             assertThrows(PulsarAdminException.PreconditionFailedException.class,
                     () -> admin.brokers().updateDynamicConfiguration(
+                            "subscriptionPatternMaxLength", " -1 "));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
                             "subscriptionPatternMaxLength", "abc"));
             assertThrows(PulsarAdminException.PreconditionFailedException.class,
                     () -> admin.brokers().updateDynamicConfiguration(
@@ -281,6 +284,11 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
                 assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(0);
                 assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
                         .isEqualTo(TopicsPattern.RegexImplementation.RE2J);
+            });
+
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", " 50 ");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(50);
             });
 
             admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", "128");

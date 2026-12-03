@@ -3989,7 +3989,8 @@ public class BrokerService implements Closeable {
                 return true;
             }
             try {
-                return Integer.parseInt(value) >= 0;
+                Integer parsed = FieldParser.stringToInteger(value);
+                return parsed == null || parsed >= 0;
             } catch (NumberFormatException e) {
                 return false;
             }
