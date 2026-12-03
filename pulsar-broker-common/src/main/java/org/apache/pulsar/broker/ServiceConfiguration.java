@@ -1931,6 +1931,13 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int maxMessageSize = Commands.DEFAULT_MAX_MESSAGE_SIZE;
 
     @FieldContext(
+        category = CATEGORY_SERVER,
+        doc = "Max uncompressed size of a message payload that the broker decompresses, for example when returning"
+            + " messages through the admin API or when compacting a topic. A compressed message whose uncompressed"
+            + " size is larger is rejected. Setting this to 0 or a negative value disables the limit.")
+    private int maxMessageUncompressedSize = Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE;
+
+    @FieldContext(
             category = CATEGORY_SERVER,
         doc = "Enable tracking of replicated subscriptions state across clusters.")
     private boolean enableReplicatedSubscriptions = true;

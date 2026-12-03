@@ -1865,4 +1865,27 @@ public class ConsumerImplTest {
                 .isZero();
     }
 
+
+    @Test
+    public void testResolveMaxMessageUncompressedSize() {
+        long maxDirectMemory = 4L * 1024 * 1024 * 1024;
+        ClientConfigurationData conf = new ClientConfigurationData();
+        // not set: 50% of the memory limit
+        conf.setMemoryLimitBytes(64 * 1024 * 1024);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                .isEqualTo(32 * 1024 * 1024);
+        // not set and no memory limit: the default limit or 50% of the max direct memory, whichever is lower
+        conf.setMemoryLimitBytes(0);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                .isEqualTo(256 * 1024 * 1024);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, 128 * 1024 * 1024))
+                .isEqualTo(64 * 1024 * 1024);
+        // set: the configured value, including a value that disables the limit
+        conf.setMemoryLimitBytes(64 * 1024 * 1024);
+        conf.setMaxMessageUncompressedSize(100L * 1024 * 1024);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                .isEqualTo(100 * 1024 * 1024);
+        conf.setMaxMessageUncompressedSize(0L);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory)).isZero();
+    }
 }

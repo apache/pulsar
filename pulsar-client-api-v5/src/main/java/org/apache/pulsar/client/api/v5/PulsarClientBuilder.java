@@ -211,6 +211,22 @@ public interface PulsarClientBuilder {
      */
     PulsarClientBuilder memoryLimit(MemorySize size);
 
+    /**
+     * Maximum uncompressed size of a received message payload.
+     *
+     * <p>A compressed message whose uncompressed size is larger is discarded by the consumer, the same way as
+     * a message that cannot be decompressed. For a batch, the limit applies to the uncompressed payload of the
+     * whole batch. A chunked message may be up to this size for each of its chunks. A size of 0 disables the limit.
+     *
+     * <p>When this is not set, the limit is 50% of the {@link #memoryLimit(MemorySize) memory limit}, or, when
+     * the memory limit is 0, 256 MB or 50% of the JVM's max direct memory, whichever is lower.
+     *
+     * @param size the maximum uncompressed size of a message payload
+     * @return this builder instance for chaining
+     * @see MemorySize#ofMegabytes(long)
+     */
+    PulsarClientBuilder maxMessageUncompressedSize(MemorySize size);
+
     // --- Misc ---
 
     /**

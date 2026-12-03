@@ -20,6 +20,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_CONSUMABLE;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -37,6 +38,8 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import jakarta.servlet.ServletContext;
 import jakarta.ws.rs.InternalServerErrorException;
 import jakarta.ws.rs.WebApplicationException;
@@ -102,6 +105,9 @@ import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerBase;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.ResetCursorData;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodec;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
@@ -114,6 +120,7 @@ import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.zookeeper.KeeperException;
@@ -1386,6 +1393,67 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(CompressionType.LZ4.ordinal(), message.getMessageBuilder().getCompression().ordinal());
 
         Assert.assertEquals("data", new String(message.getData()));
+    }
+
+    @Test
+    public void testExamineCompressedMessageChecksUncompressedSize() throws Exception {
+        TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("role1", "role2"), Set.of("test"));
+        admin.tenants().createTenant("tenant-uncompressed-size", tenantInfo);
+        admin.namespaces().createNamespace("tenant-uncompressed-size/ns", Set.of("test"));
+        final String topicName = "persistent://tenant-uncompressed-size/ns/topic";
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).get()
+                .orElseThrow();
+        byte[] data = "data".repeat(100).getBytes();
+
+        // an uncompressed size larger than the payload decompresses to
+        publishLz4Message(topic, data, data.length + 100);
+        assertThatThrownBy(() -> admin.topics().examineMessage(topicName, "latest", 1))
+                .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+
+        // an uncompressed size that matches the payload
+        publishLz4Message(topic, data, data.length);
+        assertEquals(admin.topics().examineMessage(topicName, "latest", 1).getData(), data);
+
+        // an uncompressed size above maxMessageUncompressedSize
+        int maxMessageUncompressedSize = pulsar.getConfiguration().getMaxMessageUncompressedSize();
+        pulsar.getConfiguration().setMaxMessageUncompressedSize(data.length - 1);
+        try {
+            assertThatThrownBy(() -> admin.topics().examineMessage(topicName, "latest", 1))
+                    .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+        } finally {
+            pulsar.getConfiguration().setMaxMessageUncompressedSize(maxMessageUncompressedSize);
+        }
+    }
+
+    private static void publishLz4Message(PersistentTopic topic, byte[] data, int uncompressedSize)
+            throws Exception {
+        CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(CompressionType.LZ4);
+        ByteBuf payload = codec.encode(Unpooled.wrappedBuffer(data));
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(0)
+                .setPublishTime(System.currentTimeMillis())
+                .setCompression(CompressionCodecProvider.convertToWireProtocol(CompressionType.LZ4))
+                .setUncompressedSize(uncompressedSize);
+        ByteBuf entry = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+        payload.release();
+        CompletableFuture<Void> published = new CompletableFuture<>();
+        topic.publishMessage(entry, new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                if (e == null) {
+                    published.complete(null);
+                } else {
+                    published.completeExceptionally(e);
+                }
+            }
+        });
+        try {
+            published.get(10, TimeUnit.SECONDS);
+        } finally {
+            entry.release();
+        }
     }
 
     @Test

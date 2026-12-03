@@ -104,6 +104,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.apache.pulsar.client.impl.metrics.Counter;
@@ -140,6 +141,7 @@ import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
@@ -179,6 +181,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
 
     private final long lookupDeadline;
+    private final long maxMessageUncompressedSize;
 
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerImpl> SUBSCRIBE_DEADLINE_UPDATER = AtomicLongFieldUpdater
@@ -370,6 +373,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
+        this.maxMessageUncompressedSize = resolveMaxMessageUncompressedSize(client.getConfiguration(),
+                DirectMemoryUtils.jvmMaxDirectMemory());
         this.partitionIndex = partitionIndex;
         this.hasParentConsumer = hasParentConsumer;
         this.parentConsumerHasListener = parentConsumerHasListener;
@@ -1697,7 +1702,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // uncompress decryptedPayload and release decryptedPayload-ByteBuf
         ByteBuf uncompressedPayload = (isMessageUndecryptable || isChunkedMessage) ? decryptedPayload.retain()
-                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true);
+                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true, 1,
+                        ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages);
         decryptedPayload.release();
         if (uncompressedPayload == null) {
             // Message was discarded on decompression error
@@ -1771,7 +1777,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 try {
                     uncompressedPayload = uncompressPayloadIfNeeded(messageId, msgMetadata, compressedAssembledPayload,
-                            cnx, false);
+                            cnx, false, chunkedMessageIds.length, 1);
                 } finally {
                     // The assembled buffer is detached from any ctx, so nothing else can release it: do so here even
                     // if decompression throws, or it would leak together with the message ids acked below.
@@ -2532,8 +2538,29 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload: the configured value when it is set, otherwise 50% of
+     * the memory limit, or, when the memory limit is disabled, the lower of the default limit and 50% of the max
+     * direct memory. A value less than or equal to 0 means no limit.
+     */
+    @VisibleForTesting
+    static long resolveMaxMessageUncompressedSize(ClientConfigurationData conf, long maxDirectMemory) {
+        if (conf.getMaxMessageUncompressedSize() != null) {
+            return conf.getMaxMessageUncompressedSize();
+        }
+        if (conf.getMemoryLimitBytes() > 0) {
+            return conf.getMemoryLimitBytes() / 2;
+        }
+        return Math.min(Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE, maxDirectMemory / 2);
+    }
+
+    /**
+     * @param numChunks the number of chunks the payload was assembled from, 1 for a message that isn't chunked; the
+     *                  max uncompressed size applies to each chunk
+     * @param chargedPermits the permits the broker charged for the message, returned when it is discarded
+     */
     private ByteBuf uncompressPayloadIfNeeded(MessageIdData messageId, MessageMetadata msgMetadata, ByteBuf payload,
-            ClientCnx currentCnx, boolean checkMaxMessageSize) {
+            ClientCnx currentCnx, boolean checkMaxMessageSize, int numChunks, int chargedPermits) {
         CompressionType compressionType = msgMetadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = msgMetadata.getUncompressedSize();
@@ -2546,19 +2573,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
             return null;
         }
+        long maxUncompressedSize = this.maxMessageUncompressedSize;
+        if (maxUncompressedSize > 0 && numChunks > 1) {
+            maxUncompressedSize = maxUncompressedSize > Long.MAX_VALUE / numChunks
+                    ? Long.MAX_VALUE : maxUncompressedSize * numChunks;
+        }
         try {
-            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
             return uncompressedPayload;
         } catch (IOException | RuntimeException e) {
-            // A codec reports a corrupt payload either as an IOException or, like ZLib on a decoded size that differs
-            // from the advertised one, as an unchecked exception. Both mean the message cannot be decoded and must be
+            // A codec reports a corrupt payload either as an IOException or, like the Airlift decompressors on
+            // malformed input, as an unchecked exception. Both mean the message cannot be decoded and must be
             // discarded the same way rather than escaping the IO thread.
             log.error().attr("compressionType", compressionType)
                     .attr("messageId", messageId)
                     .exceptionMessage(e)
                     .exception(e)
                     .log("Failed to decompress message with at");
-            discardCorruptedMessage(messageId, currentCnx, ValidationError.DecompressionError);
+            discardMessage(messageId, currentCnx, ValidationError.DecompressionError, chargedPermits);
             return null;
         }
     }

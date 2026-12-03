@@ -457,6 +457,17 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     private long memoryLimitBytes = 64 * 1024 * 1024;
 
     @Schema(
+            name = "maxMessageUncompressedSize",
+            description = "Max uncompressed size (in bytes) of a received message payload. A compressed message"
+                    + " whose uncompressed size is larger is discarded. For a batch, the limit applies to the"
+                    + " uncompressed payload of the whole batch. A chunked message may be up to this size"
+                    + " for each of its chunks. Setting this to 0 or a negative value disables the limit. When it"
+                    + " is not set, the limit is 50% of memoryLimitBytes, or, when memoryLimitBytes is 0, 256 MB or"
+                    + " 50% of the JVM's max direct memory, whichever is lower."
+    )
+    private Long maxMessageUncompressedSize = null;
+
+    @Schema(
             name = "proxyServiceUrl",
             description = "URL of proxy service. proxyServiceUrl and proxyProtocol must be mutually inclusive."
     )

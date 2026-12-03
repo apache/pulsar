@@ -24,23 +24,32 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.AssertJUnit.fail;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.client.api.CompressionType;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.compaction.TopicCompactionService.MessagePosition;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -169,5 +178,49 @@ public class TopicCompactionServiceTest extends MockedPulsarServiceBaseTest {
 
         List<Entry> entries2 = service.readCompactedEntries(PositionFactory.EARLIEST, 1).join();
         assertEquals(entries2.size(), 1);
+    }
+
+    /**
+     * Compaction keeps a batch whose uncompressed size is above maxMessageUncompressedSize as it is, and its last
+     * message is the last message of the compacted topic.
+     */
+    @Test
+    public void testBatchAboveMaxUncompressedSizeIsKept() throws Exception {
+        String topic = "persistent://prop-xyz/ns1/batch-above-max-uncompressed-size";
+        conf.setMaxMessageUncompressedSize(1000);
+        PulsarTopicCompactionService service = new PulsarTopicCompactionService(topic, bk, () -> compactor,
+                conf.getMaxMessageUncompressedSize());
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .compressionType(CompressionType.LZ4)
+                .compressionMinMsgBodySize(0)
+                .batchingMaxMessages(20)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            sends.add(producer.newMessage().key("k" + (i % 2)).value(new byte[100]).sendAsync());
+        }
+        FutureUtil.waitForAll(sends).get();
+
+        service.compact().join();
+        Long compactedLedger = admin.topics().getInternalStats(topic).cursors.get(COMPACTION_SUBSCRIPTION)
+                .properties.get(COMPACTED_TOPIC_LEDGER_PROPERTY);
+        String[] markDeletePosition = admin.topics().getInternalStats(topic).cursors.get(COMPACTION_SUBSCRIPTION)
+                .markDeletePosition.split(":");
+        service.getCompactedTopic().newCompactedLedger(PositionFactory.create(Long.parseLong(markDeletePosition[0]),
+                Long.parseLong(markDeletePosition[1])), compactedLedger).join();
+
+        List<Entry> entries = service.readCompactedEntries(PositionFactory.EARLIEST, 2).join();
+        assertEquals(entries.size(), 1);
+        MessageMetadata metadata = Commands.parseMessageMetadata(entries.get(0).getDataBuffer());
+        assertEquals(metadata.getNumMessagesInBatch(), 20);
+        assertEquals(metadata.getCompactedBatchIndexesCount(), 0, "the batch is kept as it is");
+        entries.forEach(Entry::release);
+
+        MessagePosition lastMessagePosition = service.getLastMessagePosition().join();
+        assertEquals(lastMessagePosition.batchIndex(), 19);
     }
 }
