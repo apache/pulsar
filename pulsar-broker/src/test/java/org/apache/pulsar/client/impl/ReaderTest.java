@@ -19,13 +19,16 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -69,6 +72,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
+import org.apache.pulsar.client.api.ReaderInterceptor;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.common.naming.TopicName;
@@ -415,8 +419,9 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     @Test(dataProvider = "batchReaderCases", timeOut = 30000)
     public void testBatchReadNextWithListenerOrClosed(BatchReaderTopology topology, boolean async) throws Exception {
         BatchReaderTopics topics = createBatchReaderTopics(topology);
-        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
-                .startMessageId(MessageId.earliest).readerListener((r, message) -> { }).create()) {
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
+                .startMessageId(MessageId.earliest).readerListener((r, message) -> { }).create();
+        try (reader) {
             if (async) {
                 assertThatThrownBy(() -> batchRead(reader, true))
                         .hasCauseInstanceOf(PulsarClientException.InvalidConfigurationException.class);
@@ -425,9 +430,6 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                         .isInstanceOf(PulsarClientException.InvalidConfigurationException.class);
             }
         }
-        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
-                .startMessageId(MessageId.earliest).create();
-        reader.close();
         if (async) {
             assertThatThrownBy(() -> batchRead(reader, true))
                     .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
@@ -489,6 +491,83 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(dataProvider = "batchReaderCases", timeOut = 30000)
+    @SuppressWarnings("unchecked")
+    public void testBatchReadAsyncAfterClaim(BatchReaderTopology topology, boolean timeout) throws Exception {
+        BatchReaderTopics topics = createBatchReaderTopics(topology);
+        CountDownLatch assembling = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        ReaderInterceptor<String> interceptor = new ReaderInterceptor<>() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public Message<String> beforeRead(Reader<String> reader, Message<String> message) {
+                assembling.countDown();
+                Uninterruptibles.awaitUninterruptibly(resume, 5, TimeUnit.SECONDS);
+                return message;
+            }
+        };
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
+                     .startMessageId(MessageId.earliest).intercept(interceptor)
+                     .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(1).build()).create();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topics.sourceTopics().get(0)).enableBatching(false).create()) {
+            CompletableFuture<Messages<String>> pending = reader.readNextBatchAsync();
+            try {
+                producer.send("claimed");
+                assertTrue(assembling.await(5, TimeUnit.SECONDS));
+                if (timeout) {
+                    pending.orTimeout(0, TimeUnit.MILLISECONDS);
+                    // This timeout runs on the JDK timeout scheduler after the reader timeout.
+                    CompletableFuture<Void> timerBarrier = new CompletableFuture<>();
+                    assertThatThrownBy(() -> timerBarrier.orTimeout(0, TimeUnit.MILLISECONDS)
+                            .get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TimeoutException.class);
+                    assertFalse(pending.isDone());
+                } else {
+                    assertFalse(pending.cancel(false));
+                }
+            } finally {
+                resume.countDown();
+            }
+            Messages<String> batch = pending.get(5, TimeUnit.SECONDS);
+            assertEquals(batch.size(), 1);
+            assertEquals(batch.iterator().next().getValue(), "claimed");
+        }
+    }
+
+    @Test(dataProvider = "batchReaderCases", timeOut = 30000)
+    public void testBatchReadAsyncBeforeClaim(BatchReaderTopology topology, boolean timeout) throws Exception {
+        BatchReaderTopics topics = createBatchReaderTopics(topology);
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topics(topics.readerTopics())
+                     .startMessageId(MessageId.earliest)
+                     .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(2).build()).create();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topics.sourceTopics().get(0)).enableBatching(false).create()) {
+            ConsumerBase<?> consumer = reader instanceof ReaderImpl<?> singleReader
+                    ? singleReader.getConsumer() : ((MultiTopicsReaderImpl<?>) reader).getMultiTopicsConsumer();
+            producer.send("queued");
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> consumer.getTotalIncomingMessages() == 1);
+            CompletableFuture<Messages<String>> pending = reader.readNextBatchAsync();
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(consumer::hasPendingBatchReceive);
+            if (timeout) {
+                assertThatThrownBy(() -> pending.orTimeout(0, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(TimeoutException.class);
+            } else {
+                assertTrue(pending.cancel(false));
+            }
+            assertFalse(consumer.hasPendingBatchReceive());
+            assertEquals(consumer.getTotalIncomingMessages(), 1);
+            producer.send("after");
+            Messages<String> batch = batchRead(reader, true);
+            assertEquals(batch.size(), 2);
+            var messages = batch.iterator();
+            assertEquals(messages.next().getValue(), "queued");
+            assertEquals(messages.next().getValue(), "after");
+        }
+    }
+
     @DataProvider
     public static Object[] batchReaderTopologies() {
         return BatchReaderTopology.values();
@@ -526,6 +605,28 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
                 read.cancel(true);
             }
         }
+    }
+
+    @Test(timeOut = 30000)
+    public void testInterruptedBatchReadAfterClaim() throws Exception {
+        ConsumerBase<String> consumer = mock();
+        ReaderBatchReceiveFuture<String> request = ReaderBatchReceiveFuture.start(consumer, batch -> { });
+        assertTrue(request.claimDelivery());
+        Messages<String> batch = new MessagesImpl<>(0, 0);
+        FutureTask<Messages<String>> read = new FutureTask<>(() -> {
+            Thread.currentThread().interrupt();
+            Messages<String> result = request.awaitResult();
+            assertTrue(Thread.currentThread().isInterrupted());
+            return result;
+        });
+        Thread reader = new Thread(read, "batch-reader");
+        reader.start();
+        try {
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> reader.getState() == Thread.State.WAITING);
+        } finally {
+            request.deliver(batch);
+        }
+        assertSame(read.get(5, TimeUnit.SECONDS), batch);
     }
 
     @Test

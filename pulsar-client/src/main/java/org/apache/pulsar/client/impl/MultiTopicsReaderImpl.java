@@ -46,10 +46,12 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
+import org.apache.pulsar.client.impl.ReaderImpl.BatchAcknowledgment;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class MultiTopicsReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(MultiTopicsReaderImpl.class);
@@ -189,12 +191,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
 
     @Override
     public Messages<T> readNextBatch() throws PulsarClientException {
-        Messages<T> messages = multiTopicsConsumer.batchReceive();
-        if (messages == null) {
-            throw new PulsarClientException.AlreadyClosedException("Reader already closed");
-        }
-        acknowledgeBatch(messages);
-        return messages;
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch).awaitResult();
     }
 
     @Override
@@ -227,30 +224,50 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
 
     @Override
     public CompletableFuture<Messages<T>> readNextBatchAsync() {
-        CompletableFuture<Messages<T>> originalFuture = multiTopicsConsumer.batchReceiveAsync();
-        CompletableFuture<Messages<T>> result = originalFuture.thenApply(messages -> {
-            acknowledgeBatch(messages);
-            return messages;
-        });
-        CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
-        handler.attachToFuture(result);
-        handler.setCancelAction(() -> originalFuture.cancel(false));
-        return result;
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch);
     }
 
     private void acknowledgeBatch(Messages<T> messages) {
-        if (messages == null) {
+        if (messages.size() == 0) {
             return;
         }
-        Map<String, Message<T>> lastMessages = new HashMap<>();
+        Map<String, BatchAcknowledgment<T>> acknowledgments = new HashMap<>();
         for (Message<T> message : messages) {
-            if (message.getMessageId() instanceof TopicMessageId messageId) {
-                lastMessages.put(messageId.getOwnerTopic(), message);
+            String owner = message.getMessageId() instanceof TopicMessageId id ? id.getOwnerTopic() : null;
+            if (owner != null) {
+                acknowledgments.computeIfAbsent(owner, ignored -> new BatchAcknowledgment<>())
+                        .add(message);
             } else {
-                multiTopicsConsumer.tryAcknowledgeMessage(message);
+                acknowledgeMessage(message);
             }
         }
-        lastMessages.values().forEach(multiTopicsConsumer::tryAcknowledgeMessage);
+        acknowledgments.forEach((topic, acknowledgment) -> {
+            Message<T> lastMessage = acknowledgment.lastMessage;
+            if (acknowledgment.chunkedIds == null) {
+                acknowledgeMessage(lastMessage);
+            } else {
+                ConsumerImpl<T> owner = multiTopicsConsumer.getConsumerForBatchAcknowledgment(topic);
+                MessageId lastId = lastMessage.getMessageId();
+                CompletableFuture<Void> ack = owner == null
+                        ? FutureUtil.failedFuture(new PulsarClientException.NotConnectedException())
+                        : owner.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
+                logAcknowledgmentFailure(ack, lastId);
+            }
+        });
+    }
+
+    private void acknowledgeMessage(Message<T> message) {
+        logAcknowledgmentFailure(FutureUtil.supplySafely(() -> multiTopicsConsumer.acknowledgeCumulativeAsync(message)),
+                message.getMessageId());
+    }
+
+    private void logAcknowledgmentFailure(CompletableFuture<Void> ack, MessageId messageId) {
+        ack.exceptionally(ex -> {
+            log.warn().attr("messageId", messageId)
+                    .exception(ex)
+                    .log("acknowledge message cumulative fail");
+            return null;
+        });
     }
 
     @Override

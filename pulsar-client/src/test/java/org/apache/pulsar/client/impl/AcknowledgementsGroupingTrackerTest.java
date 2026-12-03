@@ -290,6 +290,41 @@ public class AcknowledgementsGroupingTrackerTest {
         tracker.close();
     }
 
+    @Test
+    public void testCumulativeBatchChunkMappingsFollowGroupedPosition() {
+        ConsumerImpl<?> batchConsumer = mock(ConsumerImpl.class);
+        batchConsumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
+        doReturn(new ConsumerStatsRecorderImpl()).when(batchConsumer).getStats();
+        doReturn(UnAckedMessageTracker.UNACKED_MESSAGE_TRACKER_DISABLED).when(batchConsumer).getUnAckedMessageTracker();
+        ClientCnx batchCnx = mock(ClientCnx.class);
+        ChannelHandlerContext context = ClientTestFixtures.mockChannelHandlerContext();
+        doReturn(context).when(batchCnx).ctx();
+        doReturn(batchCnx).when(batchConsumer).getClientCnx();
+
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        MessageIdImpl firstChunk = new MessageIdImpl(5, 1, 0);
+        MessageIdImpl lastChunk = new MessageIdImpl(5, 2, 0);
+        ChunkMessageIdImpl chunked = new ChunkMessageIdImpl(firstChunk, lastChunk);
+        MessageIdImpl batchLast = new MessageIdImpl(5, 3, 0);
+        MessageIdImpl laterAck = new MessageIdImpl(5, 4, 0);
+        MessageIdImpl unrelated = new MessageIdImpl(5, 0, 0);
+        batchConsumer.unAckedChunkedMessageIdSequenceMap.put(chunked, new MessageIdImpl[]{firstChunk, lastChunk});
+        batchConsumer.unAckedChunkedMessageIdSequenceMap.put(unrelated, new MessageIdImpl[]{unrelated});
+
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(batchConsumer, conf, eventLoopGroup)) {
+            tracker.addCumulativeBatchAcknowledgment(batchLast, List.of(chunked));
+            tracker.addAcknowledgment(laterAck, AckType.Cumulative, Collections.emptyMap());
+            assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
+
+            tracker.flush();
+
+            assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(unrelated);
+            verify(context, times(1)).write(any(), any());
+            verify(context, times(1)).flush();
+        }
+    }
+
     // Mockito.clearInvocations(T...) is not @SafeVarargs.
     @SuppressWarnings("unchecked")
     @Test

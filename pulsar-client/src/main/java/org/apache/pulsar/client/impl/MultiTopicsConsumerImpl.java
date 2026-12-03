@@ -481,14 +481,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     @Override
     protected Messages<T> internalBatchReceive() throws PulsarClientException {
         try {
-            return awaitBatchReceive();
+            return internalBatchReceiveAsync().get();
         } catch (InterruptedException | ExecutionException e) {
             ExceptionHandler.handleInterruptedException(e);
             State state = getState();
             if (state != State.Closing && state != State.Closed) {
-                if (stats != null) {
-                    stats.incrementNumBatchReceiveFailed();
-                }
+                stats.incrementNumBatchReceiveFailed();
                 throw PulsarClientException.unwrap(e);
             } else {
                 return null;
@@ -497,18 +495,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     @Override
-    protected BatchReceiveFuture<T> internalBatchReceiveAsync() {
-        BatchReceiveFuture<T> result = new BatchReceiveFuture<>();
-        internalPinnedExecutor.execute(() -> {
-            if (hasEnoughMessagesForBatchReceive()) {
-                notifyPendingBatchReceivedCallBack(result);
-            } else {
-                expectMoreIncomingMessages();
-                enqueueBatchReceive(result);
-            }
-            resumeReceivingFromPausedConsumersIfNeeded();
-        });
-        return result;
+    protected void receiveBatchOnPinnedExecutor(CompletableFuture<Messages<T>> future) {
+        super.receiveBatchOnPinnedExecutor(future);
+        resumeReceivingFromPausedConsumersIfNeeded();
     }
 
     @Override
@@ -1486,6 +1475,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // get partitioned topics name
     public List<String> getPartitions() {
         return consumers.keySet().stream().collect(Collectors.toList());
+    }
+
+    ConsumerImpl<T> getConsumerForBatchAcknowledgment(String ownerTopic) {
+        return getState() == State.Ready ? consumers.get(ownerTopic) : null;
     }
 
     // get partitioned consumers

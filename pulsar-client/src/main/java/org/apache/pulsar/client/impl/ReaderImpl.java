@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import io.github.merlimat.slog.Logger;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,7 @@ import org.apache.pulsar.client.api.DecryptFailListener;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -47,6 +49,7 @@ import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class ReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(ReaderImpl.class);
@@ -204,12 +207,7 @@ public class ReaderImpl<T> implements Reader<T> {
 
     @Override
     public Messages<T> readNextBatch() throws PulsarClientException {
-        Messages<T> messages = consumer.batchReceive();
-        if (messages == null) {
-            throw new PulsarClientException.AlreadyClosedException("Reader already closed");
-        }
-        acknowledgeBatch(messages);
-        return messages;
+        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch).awaitResult();
     }
 
     @Override
@@ -250,33 +248,41 @@ public class ReaderImpl<T> implements Reader<T> {
 
     @Override
     public CompletableFuture<Messages<T>> readNextBatchAsync() {
-        CompletableFuture<Messages<T>> originalFuture = consumer.batchReceiveAsync();
-        CompletableFuture<Messages<T>> result = originalFuture.thenApply(messages -> {
-            acknowledgeBatch(messages);
-            return messages;
-        });
-        CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
-        handler.attachToFuture(result);
-        handler.setCancelAction(() -> originalFuture.cancel(false));
-        return result;
+        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch);
     }
 
     private void acknowledgeBatch(Messages<T> messages) {
-        if (messages == null) {
+        if (messages.size() == 0) {
             return;
         }
-        Message<T> last = null;
+        BatchAcknowledgment<T> acknowledgment = new BatchAcknowledgment<>();
         for (Message<T> message : messages) {
-            last = message;
+            acknowledgment.add(message);
         }
-        if (last != null) {
-            Message<T> lastMessage = last;
-            consumer.acknowledgeCumulativeAsync(lastMessage).exceptionally(ex -> {
-                log.warn().attr("messageId", lastMessage.getMessageId())
-                        .exception(ex)
-                        .log("acknowledge message cumulative fail");
-                return null;
-            });
+        MessageId lastId = acknowledgment.lastMessage.getMessageId();
+        CompletableFuture<Void> future = acknowledgment.chunkedIds == null
+                ? FutureUtil.supplySafely(() -> consumer.acknowledgeCumulativeAsync(acknowledgment.lastMessage))
+                : consumer.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
+        future.exceptionally(ex -> {
+            log.warn().attr("messageId", lastId)
+                    .exception(ex)
+                    .log("acknowledge message cumulative fail");
+            return null;
+        });
+    }
+
+    static final class BatchAcknowledgment<T> {
+        Message<T> lastMessage;
+        List<MessageIdAdv> chunkedIds;
+
+        void add(Message<T> message) {
+            lastMessage = message;
+            if (message.getMessageId() instanceof MessageIdAdv id && id.getFirstChunkMessageId() != null) {
+                if (chunkedIds == null) {
+                    chunkedIds = new ArrayList<>();
+                }
+                chunkedIds.add(id);
+            }
         }
     }
 

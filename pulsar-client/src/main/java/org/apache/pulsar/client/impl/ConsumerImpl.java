@@ -639,7 +639,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     protected Messages<T> internalBatchReceive() throws PulsarClientException {
         try {
-            return awaitBatchReceive();
+            return internalBatchReceiveAsync().get();
         } catch (InterruptedException | ExecutionException e) {
             ExceptionHandler.handleInterruptedException(e);
             State state = getState();
@@ -653,23 +653,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    protected BatchReceiveFuture<T> internalBatchReceiveAsync() {
-        BatchReceiveFuture<T> result = new BatchReceiveFuture<>();
-        internalPinnedExecutor.execute(() -> {
-            if (hasEnoughMessagesForBatchReceive()) {
-                notifyPendingBatchReceivedCallBack(result);
-            } else {
-                expectMoreIncomingMessages();
-                enqueueBatchReceive(result);
-            }
-        });
-        return result;
-    }
-
-    @Override
     protected CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
                                                     Map<String, Long> properties,
                                                     TransactionImpl txn) {
+        return doAcknowledge(messageId, ackType, properties, txn, List.of());
+    }
+
+    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId, List<MessageIdAdv> chunkedIds) {
+        return FutureUtil.supplySafely(() ->
+                doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null, chunkedIds));
+    }
+
+    private CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
+                                                  Map<String, Long> properties, TransactionImpl txn,
+                                                  List<MessageIdAdv> chunkedIds) {
         consumerAcksCounter.increment();
 
         if (getState() != State.Ready && getState() != State.Connecting) {
@@ -689,6 +686,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageId, ackType, null,
                     properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
             return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+        }
+        if (!chunkedIds.isEmpty()
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
+            return tracker.addCumulativeBatchAcknowledgment(messageId, chunkedIds);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }

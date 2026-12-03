@@ -954,7 +954,7 @@ public class ConsumerImplTest {
             return 100;
         });
 
-        ConsumerBase.BatchReceiveFuture<byte[]> future = new ConsumerBase.BatchReceiveFuture<>();
+        CompletableFuture<Messages<byte[]>> future = new CompletableFuture<>();
         consumer.notifyPendingBatchReceivedCallBack(future);
         clearThread.join();
 

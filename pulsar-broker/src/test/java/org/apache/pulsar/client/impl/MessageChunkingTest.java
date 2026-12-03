@@ -48,10 +48,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -59,6 +61,7 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageRoutingMode;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -71,6 +74,7 @@ import org.apache.pulsar.client.impl.MessageImpl.SchemaState;
 import org.apache.pulsar.client.impl.ProducerImpl.OpSendMsg;
 import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.PublisherStats;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
@@ -1204,6 +1208,45 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
             assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(outstandingId);
             consumer.acknowledge(outstanding);
             assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @DataProvider
+    public Object[] batchReaderPartitioned() {
+        return new Object[]{false, true};
+    }
+
+    @Test(dataProvider = "batchReaderPartitioned", timeOut = 30000)
+    public void testReaderBatchCumulativeAckRetiresCoveredChunkMapping(boolean partitioned) throws Exception {
+        String topic = newTopicName();
+        if (partitioned) {
+            admin.topics().createPartitionedTopic(topic, 1);
+        }
+        String ownerTopic = partitioned ? TopicName.get(topic).getPartition(0).toString() : topic;
+        try (Producer<String> producer = client.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(100).create();
+             Reader<String> reader = client.newReader(Schema.STRING).topic(topic).startMessageId(MessageId.earliest)
+                     .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(2).build()).create()) {
+            String chunked = "chunked".repeat(30);
+            MessageIdAdv first = (MessageIdAdv) producer.send(chunked);
+            MessageIdAdv last = (MessageIdAdv) producer.send("ordinary");
+            MessageIdAdv outstanding = (MessageIdAdv) producer.send(chunked);
+            ConsumerImpl<String> owner = reader instanceof ReaderImpl<String> single
+                    ? single.getConsumer() : ((MultiTopicsReaderImpl<String>) reader)
+                            .getMultiTopicsConsumer().getConsumers().get(0);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(owner.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(first, outstanding));
+
+            Messages<String> batch = reader.readNextBatchAsync().get(5, TimeUnit.SECONDS);
+            assertThat(batch).extracting(Message::getValue).containsExactly(chunked, "ordinary");
+            PersistentTopic brokerTopic = (PersistentTopic) getTopicIfExists(ownerTopic)
+                    .get(5, TimeUnit.SECONDS).orElseThrow();
+            var cursor = brokerTopic.getSubscription(owner.getSubscription()).getCursor();
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(cursor.getMarkDeletedPosition())
+                        .isEqualTo(PositionFactory.create(last.getLedgerId(), last.getEntryId()));
+                assertThat(owner.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(outstanding);
+            });
         }
     }
 
