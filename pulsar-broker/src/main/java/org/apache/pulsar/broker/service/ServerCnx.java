@@ -208,7 +208,6 @@ import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterUtil;
 import org.apache.pulsar.common.topics.TopicList;
-import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.StringInterner;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
@@ -234,6 +233,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private static final Logger PAUSE_RECEIVING_LOG = Logger.get(ServerCnx.class.getName() + ".pauseReceiving");
     private final BrokerService service;
+    private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
     private final Map<Long, Long> recentlyClosedProducers;
@@ -242,10 +242,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     // Confined to the channel event loop. A consumer notification can itself trigger a write.
     private boolean notifyingConsumersWritable;
     private boolean consumerWritableNotificationScheduled;
-    private final boolean enableSubscriptionPatternEvaluation;
-    private final boolean enableTopicListWatcher;
     private final boolean scalableTopicsEnabled;
-    private final int maxSubscriptionPatternLength;
     private final TopicListService topicListService;
     private final BrokerInterceptor brokerInterceptor;
     private State state;
@@ -296,7 +293,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final long resumeThresholdPendingBytesPerThread;
 
     private final long connectionLivenessCheckTimeoutMillis;
-    private final TopicsPattern.RegexImplementation topicsPatternImplementation;
     private final boolean pauseReceivingRequestsIfUnwritable;
     private final TimedSingleThreadRateLimiter requestRateLimiter;
     private final int pauseReceivingCooldownMilliSeconds;
@@ -380,7 +376,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.schemaService = pulsar.getSchemaRegistryService();
         this.listenerName = listenerName;
         this.state = State.Start;
-        ServiceConfiguration conf = pulsar.getConfiguration();
+        this.conf = pulsar.getConfiguration();
 
         this.connectionLivenessCheckTimeoutMillis = conf.getConnectionLivenessCheckTimeoutMillis();
 
@@ -410,15 +406,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
         this.maxTopicListInFlightLimiter = pulsar.getBrokerService().getMaxTopicListInFlightLimiter();
-        this.enableSubscriptionPatternEvaluation = conf.isEnableBrokerSideSubscriptionPatternEvaluation();
-        this.enableTopicListWatcher = conf.isEnableBrokerTopicListWatcher();
         this.scalableTopicsEnabled = conf.isScalableTopicsEnabled();
-        this.maxSubscriptionPatternLength = conf.getSubscriptionPatternMaxLength();
-        this.topicListService = new TopicListService(pulsar, this,
-                enableSubscriptionPatternEvaluation, maxSubscriptionPatternLength);
+        this.topicListService = new TopicListService(pulsar, this);
         this.brokerInterceptor = this.service != null ? this.service.getInterceptor() : null;
         this.throttleTracker = new ServerCnxThrottleTracker(this);
-        topicsPatternImplementation = conf.getTopicsPatternRegexImplementation();
         this.authenticationRoleLoggingAnonymizer = new DefaultAuthenticationRoleLoggingAnonymizer(
                 conf.getAuthenticationRoleLoggingAnonymizer());
     }
@@ -1875,7 +1866,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             }
             maybeScheduleAuthenticationCredentialsRefresh();
         }
-        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize, enableTopicListWatcher,
+        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize,
+                conf.isEnableBrokerTopicListWatcher(),
                 scalableTopicsEnabled,
                 scalableTopicsEnabled
                         && service.getPulsar().getConfig().isTransactionCoordinatorScalableTopicsEnabled()));
@@ -3870,13 +3862,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                 // filter system topic
                                                 List<String> filteredTopics = topics;
 
+                                                boolean enableSubscriptionPatternEvaluation =
+                                                        conf.isEnableBrokerSideSubscriptionPatternEvaluation();
+                                                int maxSubscriptionPatternLength =
+                                                        conf.getSubscriptionPatternMaxLength();
                                                 if (enableSubscriptionPatternEvaluation && topicsPattern.isPresent()) {
                                                     if (topicsPattern.get().length() <= maxSubscriptionPatternLength) {
                                                         filterTopics = true;
                                                         filteredTopics = TopicList.filterTopics(filteredTopics,
                                                                 service.getTopicsPatternCache().get(
                                                                         topicsPattern.get(),
-                                                                        topicsPatternImplementation));
+                                                                        conf.getTopicsPatternRegexImplementation()));
                                                     } else {
                                                         log.info()
                                                                 .attr("get", topicsPattern.get())
@@ -4858,7 +4854,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     String topicsHash = commandWatchTopicList.hasTopicsHash()
                             ? commandWatchTopicList.getTopicsHash() : null;
                     topicListService.handleWatchTopicList(namespaceName, watcherId, requestId, topicsPatternString,
-                            topicsPatternImplementation, topicsHash, lookupSemaphore, request);
+                            conf.getTopicsPatternRegexImplementation(), topicsHash, lookupSemaphore, request);
                 } else {
                     final String msg = "Proxy Client is not authorized to watchTopicList";
                     log.warn()

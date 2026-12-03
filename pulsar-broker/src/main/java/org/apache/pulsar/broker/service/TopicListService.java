@@ -44,6 +44,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -439,16 +440,28 @@ public class TopicListService {
     private final TopicResources topicResources;
     private final PulsarService pulsar;
     private final ServerCnx connection;
-    private final boolean enableSubscriptionPatternEvaluation;
-    private final int maxSubscriptionPatternLength;
+    private final BooleanSupplier enableSubscriptionPatternEvaluation;
+    private final BooleanSupplier enableTopicListWatcher;
+    private final IntSupplier maxSubscriptionPatternLength;
     private final int topicListUpdateMaxQueueSize;
     private final ConcurrentLongHashMap<WatcherFuture> watchers;
     private final TopicsPatternCache topicsPatternCache;
     private final Backoff retryBackoff;
 
+    public TopicListService(PulsarService pulsar, ServerCnx connection) {
+        this(pulsar, connection,
+                () -> pulsar.getConfiguration().isEnableBrokerSideSubscriptionPatternEvaluation(),
+                () -> pulsar.getConfiguration().isEnableBrokerTopicListWatcher(),
+                () -> pulsar.getConfiguration().getSubscriptionPatternMaxLength(),
+                TopicListWatcher.DEFAULT_TOPIC_LIST_UPDATE_MAX_QUEUE_SIZE);
+    }
+
     public TopicListService(PulsarService pulsar, ServerCnx connection,
                             boolean enableSubscriptionPatternEvaluation, int maxSubscriptionPatternLength) {
-        this(pulsar, connection, enableSubscriptionPatternEvaluation, maxSubscriptionPatternLength,
+        this(pulsar, connection,
+                () -> enableSubscriptionPatternEvaluation,
+                () -> true,
+                () -> maxSubscriptionPatternLength,
                 TopicListWatcher.DEFAULT_TOPIC_LIST_UPDATE_MAX_QUEUE_SIZE);
     }
 
@@ -456,10 +469,24 @@ public class TopicListService {
     public TopicListService(PulsarService pulsar, ServerCnx connection,
                             boolean enableSubscriptionPatternEvaluation, int maxSubscriptionPatternLength,
                             int topicListUpdateMaxQueueSize) {
+        this(pulsar, connection,
+                () -> enableSubscriptionPatternEvaluation,
+                () -> true,
+                () -> maxSubscriptionPatternLength,
+                topicListUpdateMaxQueueSize);
+    }
+
+    @VisibleForTesting
+    TopicListService(PulsarService pulsar, ServerCnx connection,
+                     BooleanSupplier enableSubscriptionPatternEvaluation,
+                     BooleanSupplier enableTopicListWatcher,
+                     IntSupplier maxSubscriptionPatternLength,
+                     int topicListUpdateMaxQueueSize) {
         this.namespaceService = pulsar.getNamespaceService();
         this.pulsar = pulsar;
         this.connection = connection;
         this.enableSubscriptionPatternEvaluation = enableSubscriptionPatternEvaluation;
+        this.enableTopicListWatcher = enableTopicListWatcher;
         this.maxSubscriptionPatternLength = maxSubscriptionPatternLength;
         this.topicListUpdateMaxQueueSize = topicListUpdateMaxQueueSize;
         this.watchers = ConcurrentLongHashMap.<WatcherFuture>newBuilder()
@@ -535,16 +562,21 @@ public class TopicListService {
         // remove the domain scheme from the topic pattern
         topicsPatternString = TopicList.removeTopicDomainScheme(topicsPatternString);
 
-        if (!enableSubscriptionPatternEvaluation || topicsPatternString.length() > maxSubscriptionPatternLength) {
+        boolean watcherEnabled = enableTopicListWatcher.getAsBoolean();
+        boolean evaluationEnabled = enableSubscriptionPatternEvaluation.getAsBoolean();
+        int maxPatternLength = maxSubscriptionPatternLength.getAsInt();
+        if (!watcherEnabled || !evaluationEnabled || topicsPatternString.length() > maxPatternLength) {
             String msg = "Unable to create topic list watcher: ";
-            if (!enableSubscriptionPatternEvaluation) {
+            if (!watcherEnabled) {
+                msg += "Topic list watcher is disabled.";
+            } else if (!evaluationEnabled) {
                 msg += "Evaluating subscription patterns is disabled.";
             } else {
-                msg += "Pattern longer than maximum: " + maxSubscriptionPatternLength;
+                msg += "Pattern longer than maximum: " + maxPatternLength;
             }
             log.warn()
                     .attr("connection", connection)
-                    .attr("maxSubscriptionPatternLength", maxSubscriptionPatternLength)
+                    .attr("maxSubscriptionPatternLength", maxPatternLength)
                     .attr("namespace", namespaceName)
                     .log(msg);
             failWatchTopicListRequest(request, new IllegalArgumentException(msg));
