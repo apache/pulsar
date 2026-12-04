@@ -895,14 +895,20 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     @Override
     public TransactionInBufferStats getTransactionInBufferStats(TxnID txnID) {
-        TransactionInBufferStats transactionInBufferStats = new TransactionInBufferStats();
+        TransactionInBufferStats stats = new TransactionInBufferStats();
+        // A lookup that starts during replay must not label partially recovered flags as Ready.
+        stats.tbState = getState().name();
         synchronized (this) {
-            transactionInBufferStats.aborted = isTxnAborted(txnID, null);
-            if (ongoingTxns.containsKey(txnID)) {
-                transactionInBufferStats.startPosition = ongoingTxns.get(txnID).toString();
+            Position startPosition = ongoingTxns.get(txnID);
+            stats.ongoing = startPosition != null;
+            if (stats.ongoing) {
+                stats.startPosition = startPosition.toString();
             }
+            stats.aborted = isTxnAborted(txnID, null);
         }
-        return transactionInBufferStats;
+        var firstLedger = topic.getManagedLedger().getLedgersInfo().firstEntry();
+        stats.firstLedgerId = firstLedger == null ? null : firstLedger.getKey();
+        return stats;
     }
 
     @Override

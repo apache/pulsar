@@ -43,11 +43,13 @@ import org.apache.http.HttpStatus;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
@@ -69,6 +71,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TransactionBufferInternalStats;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
@@ -167,7 +170,6 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
     @Test(timeOut = 20000)
     public void testGetTransactionInBufferStats() throws Exception {
         initTransaction(2);
-        TransactionImpl transaction = (TransactionImpl) getTransaction();
         final String topic = "persistent://public/default/testGetTransactionInBufferStats";
         try {
             admin.transactions()
@@ -189,25 +191,89 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
             assertTrue(cause.getMessage().contains("Topic not found"));
         }
         admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES).topic(topic)
                 .sendTimeout(0, TimeUnit.SECONDS).create();
-        MessageId messageId = producer.newMessage(transaction).value("Hello pulsar!".getBytes()).send();
-        TransactionInBufferStats transactionInBufferStats = admin.transactions()
-                .getTransactionInBufferStatsAsync(new TxnID(transaction.getTxnIdMostBits(),
-                        transaction.getTxnIdLeastBits()), topic).get();
-        Position position =
-                PositionFactory.create(((MessageIdImpl) messageId).getLedgerId(), ((MessageIdImpl) messageId)
-                        .getEntryId());
-        assertEquals(transactionInBufferStats.startPosition, position.toString());
-        assertFalse(transactionInBufferStats.aborted);
-
+        Transaction transaction = getTransaction();
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic).tbState, "NoSnapshot"));
+        MessageIdAdv messageId = (MessageIdAdv) producer.newMessage(transaction).value(new byte[]{1}).send();
+        var stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
+        assertEquals(stats.tbState, "Ready");
+        assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
+        assertTrue(stats.ongoing);
+        assertEquals(stats.startPosition, PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId())
+                .toString());
+        assertFalse(stats.aborted);
         transaction.abort().get();
+        stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
+        assertEquals(stats.tbState, "Ready");
+        assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
+        assertFalse(stats.ongoing);
+        assertNull(stats.startPosition);
+        assertTrue(stats.aborted);
 
-        transactionInBufferStats = admin.transactions()
-                .getTransactionInBufferStatsAsync(new TxnID(transaction.getTxnIdMostBits(),
-                        transaction.getTxnIdLeastBits()), topic).get();
-        assertNull(transactionInBufferStats.startPosition);
-        assertTrue(transactionInBufferStats.aborted);
+        Transaction committed = getTransaction();
+        MessageIdAdv committedMessage = (MessageIdAdv) producer.newMessage(committed).value(new byte[]{2}).send();
+        committed.commit().get();
+        stats = admin.transactions().getTransactionInBufferStats(committed.getTxnID(), topic);
+        assertEquals(stats.tbState, "Ready");
+        assertEquals(stats.firstLedgerId, Long.valueOf(committedMessage.getLedgerId()));
+        assertFalse(stats.ongoing);
+        assertNull(stats.startPosition);
+        assertFalse(stats.aborted);
+    }
+
+    @Test(dataProvider = "trueFalse", timeOut = 60_000)
+    public void testTransactionInBufferStatsAcrossRecoveryAndTrim(boolean segmentedSnapshot) throws Exception {
+        pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedSnapshot);
+        initTransaction(1);
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/txn-stats");
+        String namespace = TopicName.get(topic).getNamespace();
+        admin.namespaces().setRetention(namespace, new RetentionPolicies(60, 100));
+        TxnID txnId;
+        long messageLedgerId;
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).sendTimeout(0, TimeUnit.SECONDS)
+                .create()) {
+            Transaction txn = getTransaction();
+            txnId = txn.getTxnID();
+            messageLedgerId = ((MessageIdAdv) producer.newMessage(txn).value(new byte[]{1}).send()).getLedgerId();
+            txn.abort().get();
+        }
+        admin.topics().unload(topic);
+
+        // Hold the namespace's snapshot reader until the reloaded topic has served an admin request.
+        CompletableFuture<Void> resumeRecovery = new CompletableFuture<>();
+        pulsar.getTransactionSnapshotRecoverExecutorProvider().chooseThread(namespace)
+                .submit(() -> resumeRecovery.get(30, TimeUnit.SECONDS));
+        PersistentTopic reloaded;
+        try {
+            reloaded = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).get().orElseThrow();
+            Awaitility.await().untilAsserted(() -> {
+                var stats = admin.transactions().getTransactionInBufferStats(txnId, topic);
+                assertEquals(stats.tbState, "Initializing");
+                assertFalse(stats.ongoing);
+                assertFalse(stats.aborted);
+            });
+        } finally {
+            resumeRecovery.complete(null);
+        }
+        reloaded.checkIfTransactionBufferRecoverCompletely().get();
+        var recovered = admin.transactions().getTransactionInBufferStats(txnId, topic);
+        assertEquals(recovered.tbState, "Ready");
+        assertFalse(recovered.ongoing);
+        assertTrue(recovered.aborted);
+        assertEquals(recovered.firstLedgerId, Long.valueOf(messageLedgerId));
+
+        admin.namespaces().setRetention(namespace, new RetentionPolicies(0, 0));
+        var ledger = reloaded.getManagedLedger();
+        Awaitility.await().until(() -> ledger.getConfig().getRetentionTimeMillis() == 0);
+        var trimmed = new CompletableFuture<Void>();
+        ledger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get();
+        var afterTrim = admin.transactions().getTransactionInBufferStats(txnId, topic);
+        assertEquals(afterTrim.tbState, "Ready");
+        assertTrue(messageLedgerId < afterTrim.firstLedgerId);
     }
 
     @Test(timeOut = 20000)

@@ -103,7 +103,11 @@ public class Transactions extends TransactionsBase {
 
     @GET
     @Path("/transactionInBufferStats/{tenant}/{namespace}/{topic}/{mostSigBits}/{leastSigBits}")
-    @Operation(summary = "Get transaction state in transaction buffer.")
+    @Operation(summary = "Get transaction state in transaction buffer.",
+            description = "Use a message ID successfully written by this transaction to this partition. "
+                    + "During buffer recovery, retry. Interpret ongoing and aborted only when tbState is Ready "
+                    + "and the message ledger ID is at or above firstLedgerId. Under these conditions two false flags "
+                    + "mean committed on this partition. Retry if both are true.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Get transaction state in transaction buffer.",
                     content = @Content(schema = @Schema(implementation = TransactionInBufferStats.class))),
