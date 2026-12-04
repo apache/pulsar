@@ -4911,11 +4911,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         try {
-            boolean completionDelegated = tryTrimLedgers(isTruncate, promise);
-            if (!completionDelegated) {
+            boolean nothingToTrim = !tryTrimLedgers(isTruncate, promise);
+            if (nothingToTrim) {
                 promise.complete(null);
             }
-        } catch (ManagedLedgerException e) {
+        } catch (Exception e) {
             promise.completeExceptionally(e);
         }
     }
@@ -5080,15 +5080,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             if (currentState == State.CreatingLedger // Give up now and schedule a new trimming
                     || !metadataMutex.tryLock()) { // Avoid deadlocks with other operations updating the ledgers list
-                scheduleDeferredTrimming(isTruncate, promise);
                 trimmerMutex.unlock();
+                scheduleDeferredTrimming(isTruncate, promise);
                 return true;
             }
 
             try {
                 advanceCursorsIfNecessary(ledgersToDelete);
-            } catch (LedgerNotExistException e) {
-                log.info("First non deleted Ledger is not found, stop trimming");
+            } catch (Exception e) {
+                log.info().exceptionMessage(e).log("Failed to advance cursors while trimming ledgers");
                 metadataMutex.unlock();
                 trimmerMutex.unlock();
                 throw e;
