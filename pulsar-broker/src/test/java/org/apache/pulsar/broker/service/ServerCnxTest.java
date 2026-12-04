@@ -200,6 +200,7 @@ import org.apache.pulsar.common.protocol.schema.EmptyVersion;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -3833,6 +3834,102 @@ public class ServerCnxTest {
         assertEquals(response.getTopicsList(), matchingTopics);
         assertEquals(response.getTopicsHash(), TopicList.calculateHash(matchingTopics));
         assertEquals(response.getWatcherId(), 3);
+
+        channel.finish();
+    }
+
+    @Test
+    public void testDynamicSubscriptionPatternConfigsOnExistingConnection() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.RE2J_WITH_JDK_FALLBACK);
+        resetChannel();
+        @Cleanup
+        BackGroundExecutor backGroundExecutor = startBackgroundExecutorForEmbeddedChannel(channel);
+        setChannelConnected();
+
+        String pattern = "use/ns-abc/topic-.*";
+        String jdkOnlyPattern = "use/ns-abc/topic-(?!2).*";
+
+        // 1. Dynamically disable and re-enable enableBrokerSideSubscriptionPatternEvaluation on existing connection
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null));
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(false);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 2, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(3, 10, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 3);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 4, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        // 2. Dynamically change subscriptionPatternMaxLength on existing connection
+        svcConfig.setSubscriptionPatternMaxLength(10);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 5, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(6, 11, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 6);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(7, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+
+        // 3. Dynamically change topicsPatternRegexImplementation on existing connection
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.RE2J);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(13, 15, "use/ns-abc", jdkOnlyPattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 13);
+            assertEquals(err.getError(), ServerError.InvalidTopicName);
+        });
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 14, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null));
+        assertThat(getResponse()).isInstanceOf(CommandError.class);
+
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.JDK);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(15, 16, "use/ns-abc", jdkOnlyPattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 16);
+            assertEquals(success.getTopicsList(), List.of("persistent://use/ns-abc/topic-1"));
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(16, 16)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 17, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), List.of("persistent://use/ns-abc/topic-1"));
 
         channel.finish();
     }
