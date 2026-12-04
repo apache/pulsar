@@ -67,7 +67,7 @@ public class MultiRolesTokenAuthorizationProvider extends PulsarAuthorizationPro
     // The token's claim that corresponds to the "role" string
     static final String CONF_TOKEN_AUTH_CLAIM = "tokenAuthClaim";
 
-    static final String DEFAULT_ROLE_CLAIM = "sub";
+    static final String DEFAULT_ROLE_CLAIM = "roles";
 
     private static final String HTTP_AUTHORIZATION_HEADER = "Authorization";
 
