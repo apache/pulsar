@@ -33,6 +33,7 @@ import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.policies.data.TransactionInBufferStats.TransactionStatus;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -68,6 +69,7 @@ public class AsyncGetRequestTest {
             var stats = admin.transactions().getTransactionInBufferStats(new TxnID(1, 2),
                     "persistent://public/default/test");
             assertThat(stats.tbState).isNull();
+            assertThat(stats.getTransactionStatus(7)).isEqualTo(TransactionStatus.UNKNOWN);
             assertThat(stats.firstLedgerId).isNull();
             assertThat(stats.startPosition).isNull();
             assertThat(stats.aborted).isFalse();

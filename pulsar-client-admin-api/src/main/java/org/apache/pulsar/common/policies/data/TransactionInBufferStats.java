@@ -45,10 +45,14 @@ public class TransactionInBufferStats {
         ONGOING,
         COMMITTED,
         ABORTED,
-        /** The message's ledger precedes the oldest retained ledger. Its transaction outcome is unknown. */
-        NOT_RETAINED,
-        /** Query the partition again because the buffer is transitioning or its observations conflict. */
-        RETRY,
+        /** The partition's log starts after the message's ledger, for example after retention or truncation. */
+        TRUNCATED,
+        /** The buffer is starting, replaying its state, or writing its first snapshot. Query again once ready. */
+        BUFFER_INITIALIZING,
+        /** This buffer instance is closed. Query the current owner of the partition again. */
+        BUFFER_CLOSED,
+        /** The response contains both a start position and an abort indication. Query the partition again. */
+        INCONSISTENT_STATS,
         /** The response provides insufficient information to determine an outcome. */
         UNKNOWN
     }
@@ -59,7 +63,7 @@ public class TransactionInBufferStats {
     /** Whether the buffer records this transaction as aborted. */
     public boolean aborted;
 
-    /** Transaction buffer state sampled before the start position and abort flag. */
+    /** Transaction buffer state sampled before the start position and abort flag. Null for older broker responses. */
     public String tbState;
 
     /** Oldest ledger ID sampled after the transaction lookup. Null for an empty ledger list. */
@@ -78,8 +82,8 @@ public class TransactionInBufferStats {
         }
         if (!"Ready".equals(tbState)) {
             return switch (tbState) {
-                case "None", "Initializing", "FirstSnapshotting", "Close", "ClosedAndCleared" ->
-                        TransactionStatus.RETRY;
+                case "None", "Initializing", "FirstSnapshotting" -> TransactionStatus.BUFFER_INITIALIZING;
+                case "Close", "ClosedAndCleared" -> TransactionStatus.BUFFER_CLOSED;
                 default -> TransactionStatus.UNKNOWN;
             };
         }
@@ -87,10 +91,10 @@ public class TransactionInBufferStats {
             return TransactionStatus.UNKNOWN;
         }
         if (messageLedgerId < firstLedgerId) {
-            return TransactionStatus.NOT_RETAINED;
+            return TransactionStatus.TRUNCATED;
         }
         if (startPosition != null) {
-            return aborted ? TransactionStatus.RETRY : TransactionStatus.ONGOING;
+            return aborted ? TransactionStatus.INCONSISTENT_STATS : TransactionStatus.ONGOING;
         }
         return aborted ? TransactionStatus.ABORTED : TransactionStatus.COMMITTED;
     }

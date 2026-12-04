@@ -255,7 +255,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(stats.tbState, "Initializing");
                 assertNull(stats.startPosition);
                 assertFalse(stats.aborted);
-                assertEquals(stats.getTransactionStatus(messageLedgerId), TransactionStatus.RETRY);
+                assertEquals(stats.getTransactionStatus(messageLedgerId), TransactionStatus.BUFFER_INITIALIZING);
             });
         } finally {
             resumeRecovery.complete(null);
@@ -277,7 +277,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         var afterTrim = admin.transactions().getTransactionInBufferStats(txnId, topic);
         assertEquals(afterTrim.tbState, "Ready");
         assertTrue(messageLedgerId < afterTrim.firstLedgerId);
-        assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.NOT_RETAINED);
+        assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.TRUNCATED);
     }
 
     @Test(timeOut = 20000)
