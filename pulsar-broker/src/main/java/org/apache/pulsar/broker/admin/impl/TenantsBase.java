@@ -41,6 +41,7 @@ import javax.ws.rs.container.Suspended;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.broker.resources.TenantResources.TenantHasActiveNamespacesException;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -222,7 +223,14 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .exceptionally(ex -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                    log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                    if (cause instanceof TenantHasActiveNamespacesException) {
+                        // Expected client error mapped to 409: the stack trace adds no diagnostic value.
+                        log.warn("[{}] Failed to delete tenant {}: {}", clientAppId, tenant, cause.getMessage());
+                    } else {
+                        // Anything else is unexpected, including an IllegalStateException raised by the metadata
+                        // store when it rejects a write during a migration, even if the tenant has no namespaces.
+                        log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                    }
                     if (cause instanceof IllegalStateException) {
                         asyncResponse.resume(new RestException(Status.CONFLICT, cause));
                     } else {
