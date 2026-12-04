@@ -1846,6 +1846,7 @@ public class TopicListServiceTest {
         when(pulsar.getPulsarResources().getNamespaceResources()).thenReturn(namespaceResources);
 
         NamespaceName ns = NamespaceName.get("tenant/ns");
+        NamespaceName otherNs = NamespaceName.get("tenant/other");
         String pattern = "tenant/ns/topic.*";
         List<String> topics = Collections.singletonList("persistent://tenant/ns/topic1");
         topicListFuture.complete(topics);
@@ -1857,100 +1858,146 @@ public class TopicListServiceTest {
         when(namespaceResources.getPoliciesAsync(ns))
                 .thenReturn(CompletableFuture.completedFuture(Optional.of(initialPolicies)));
 
-        TopicListService.WatchTopicListRequest req1 = topicListService.beginWatchTopicListRequest(1);
-        topicListService.handleWatchTopicList(ns, 1, 201, pattern, topicsPatternImplementation,
-                null, lookupSemaphore, req1);
-        TopicListService.TopicListWatcher watcher1 = req1.watcherFuture().join();
-        assertThat(watcher1.getMaxSubscriptionPatternLength()).isEqualTo(40);
-        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
-                eq(201L), eq(1L), anyString(), eq(topics), any(), any());
+        try (MockedStatic<TopicsPatternFactory> topicsPatternFactory =
+                     mockStatic(TopicsPatternFactory.class, CALLS_REAL_METHODS)) {
+            TopicListService.WatchTopicListRequest req1 = topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 201, pattern, topicsPatternImplementation,
+                    null, lookupSemaphore, req1);
+            TopicListService.TopicListWatcher watcher1 = req1.watcherFuture().join();
+            assertThat(watcher1.getMaxSubscriptionPatternLength()).isEqualTo(40);
+            verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
+                    eq(201L), eq(1L), anyString(), eq(topics), any(), any());
+            topicsPatternFactory.verify(() -> TopicsPatternFactory.create(anyString(),
+                    any(TopicsPattern.RegexImplementation.class)), times(1));
 
-        // 1. Disable evaluation and lower maxLength on the namespace policy
-        Policies tightenedPolicies = new Policies();
-        tightenedPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
-        tightenedPolicies.subscriptionPatternMaxLength = 5;
-        when(namespaceResources.getPoliciesAsync(ns))
-                .thenReturn(CompletableFuture.completedFuture(Optional.of(tightenedPolicies)));
+            // 1. Disable evaluation and lower maxLength on the namespace policy
+            Policies tightenedPolicies = new Policies();
+            tightenedPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+            tightenedPolicies.subscriptionPatternMaxLength = 5;
+            when(namespaceResources.getPoliciesAsync(ns))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(tightenedPolicies)));
+            when(namespaceResources.getPoliciesAsync(otherNs))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(tightenedPolicies)));
 
-        // Existing watcher 1 stays active and its reconciliation still succeeds using registration-time limit (40)
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest reconcileReq1 = topicListService.beginWatchTopicListRequest(1);
-        topicListService.handleWatchTopicList(ns, 1, 202, pattern, topicsPatternImplementation,
-                null, lookupSemaphore, reconcileReq1);
-        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
-                eq(202L), eq(1L), anyString(), eq(topics), any(), any());
-        assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
+            // Matching reconciliation (same watcherId, namespace, and pattern) succeeds without compiling a regex
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest reconcileReq1 = topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 202, pattern, topicsPatternImplementation,
+                    null, lookupSemaphore, reconcileReq1);
+            verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
+                    eq(202L), eq(1L), anyString(), eq(topics), any(), any());
+            assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
 
-        // Existing watcher 1 still pushes topic events while connected
-        notificationConsumer.accept(
-                new Notification(NotificationType.Created, "/managed-ledgers/tenant/ns/persistent/topic2"));
-        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListUpdate(
-                eq(1L), eq(List.of("persistent://tenant/ns/topic2")), eq(Collections.emptyList()),
-                anyString(), any(), any());
+            // Existing watcher 1 still pushes topic events while connected
+            notificationConsumer.accept(
+                    new Notification(NotificationType.Created, "/managed-ledgers/tenant/ns/persistent/topic2"));
+            verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListUpdate(
+                    eq(1L), eq(List.of("persistent://tenant/ns/topic2")), eq(Collections.emptyList()),
+                    anyString(), any(), any());
 
-        // An incoming request reusing watcherId 1 that exceeds its registration-time limit (40) is rejected
-        // without closing existing watcher 1
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest overLongReq1 = topicListService.beginWatchTopicListRequest(1);
-        topicListService.handleWatchTopicList(ns, 1, 203, "tenant/ns/" + "a".repeat(31),
-                topicsPatternImplementation, null, lookupSemaphore, overLongReq1);
-        assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
-        verify(topicResources, never()).deregisterPersistentTopicListener(watcher1);
-        verify(pulsarCommandSender).sendErrorResponse(eq(203L), eq(ServerError.NotAllowedError),
-                eq("Unable to create topic list watcher: Pattern longer than maximum: 40"));
-        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+            // Reusing watcherId 1 with a different pattern (even within the old cap 40) is rejected before
+            // compilation without closing watcher 1
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest mismatchedPatternReq =
+                    topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 203, "tenant/ns/other.*",
+                    topicsPatternImplementation, null, lookupSemaphore, mismatchedPatternReq);
+            assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
+            verify(topicResources, never()).deregisterPersistentTopicListener(watcher1);
+            verify(pulsarCommandSender).sendErrorResponse(eq(203L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
 
-        // Brand-new watcher 2 on the same namespace is rejected by the updated namespace policy
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest newReq2 = topicListService.beginWatchTopicListRequest(2);
-        topicListService.handleWatchTopicList(ns, 2, 204, pattern, topicsPatternImplementation,
-                null, lookupSemaphore, newReq2);
-        assertThat(newReq2.watcherFuture()).isCompletedExceptionally();
-        assertThat(topicListService.getWatcherFuture(2)).isNull();
-        verify(pulsarCommandSender).sendErrorResponse(eq(204L), eq(ServerError.NotAllowedError),
-                eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
-        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+            // Reusing watcherId 1 with a different namespace is also rejected before compilation
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest mismatchedNsReq = topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(otherNs, 1, 204, pattern,
+                    topicsPatternImplementation, null, lookupSemaphore, mismatchedNsReq);
+            assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
+            verify(topicResources, never()).deregisterPersistentTopicListener(watcher1);
+            verify(pulsarCommandSender).sendErrorResponse(eq(204L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
 
-        // 2. Re-enable evaluation with short maxLength=5 -> brand-new watcher 3 is rejected by cap,
-        //    while existing watcher 1 still reconciles with its registration-time limit (40)
-        Policies shortCapPolicies = new Policies();
-        shortCapPolicies.enableBrokerSideSubscriptionPatternEvaluation = true;
-        shortCapPolicies.subscriptionPatternMaxLength = 5;
-        when(namespaceResources.getPoliciesAsync(ns))
-                .thenReturn(CompletableFuture.completedFuture(Optional.of(shortCapPolicies)));
+            // Brand-new watcher 2 on the same namespace is rejected by the updated namespace policy
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest newReq2 = topicListService.beginWatchTopicListRequest(2);
+            topicListService.handleWatchTopicList(ns, 2, 205, pattern, topicsPatternImplementation,
+                    null, lookupSemaphore, newReq2);
+            assertThat(newReq2.watcherFuture()).isCompletedExceptionally();
+            assertThat(topicListService.getWatcherFuture(2)).isNull();
+            verify(pulsarCommandSender).sendErrorResponse(eq(205L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
 
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest newReq3 = topicListService.beginWatchTopicListRequest(3);
-        topicListService.handleWatchTopicList(ns, 3, 205, pattern, topicsPatternImplementation,
-                null, lookupSemaphore, newReq3);
-        assertThat(newReq3.watcherFuture()).isCompletedExceptionally();
-        assertThat(topicListService.getWatcherFuture(3)).isNull();
-        verify(pulsarCommandSender).sendErrorResponse(eq(205L), eq(ServerError.NotAllowedError),
-                eq("Unable to create topic list watcher: Pattern longer than maximum: 5"));
-        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+            // 2. Re-enable evaluation with short maxLength=5 -> mismatched pattern within old cap 40 is rejected
+            //    by live cap 5 without compiling, while original pattern still reconciles
+            Policies shortCapPolicies = new Policies();
+            shortCapPolicies.enableBrokerSideSubscriptionPatternEvaluation = true;
+            shortCapPolicies.subscriptionPatternMaxLength = 5;
+            when(namespaceResources.getPoliciesAsync(ns))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(shortCapPolicies)));
 
-        // 3. Removing namespace override and tightening broker dynamic configs also preserves existing watcher 1
-        when(namespaceResources.getPoliciesAsync(ns))
-                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
-        config.setEnableBrokerSideSubscriptionPatternEvaluation(false);
-        config.setSubscriptionPatternMaxLength(5);
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest mismatchUnderNewCap =
+                    topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 206, "tenant/ns/" + "b".repeat(25),
+                    topicsPatternImplementation, null, lookupSemaphore, mismatchUnderNewCap);
+            assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
+            verify(topicResources, never()).deregisterPersistentTopicListener(watcher1);
+            verify(pulsarCommandSender).sendErrorResponse(eq(206L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Pattern longer than maximum: 5"));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
 
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest reconcileReqAfterBrokerChange =
-                topicListService.beginWatchTopicListRequest(1);
-        topicListService.handleWatchTopicList(ns, 1, 206, "tenant/ns/" + "b".repeat(25),
-                topicsPatternImplementation, null, lookupSemaphore, reconcileReqAfterBrokerChange);
-        verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
-                eq(206L), eq(1L), anyString(), any(), any(), any());
-        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest newReq3 = topicListService.beginWatchTopicListRequest(3);
+            topicListService.handleWatchTopicList(ns, 3, 207, pattern, topicsPatternImplementation,
+                    null, lookupSemaphore, newReq3);
+            assertThat(newReq3.watcherFuture()).isCompletedExceptionally();
+            assertThat(topicListService.getWatcherFuture(3)).isNull();
+            verify(pulsarCommandSender).sendErrorResponse(eq(207L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Pattern longer than maximum: 5"));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
 
-        lookupSemaphore.acquireUninterruptibly();
-        TopicListService.WatchTopicListRequest newReq4 = topicListService.beginWatchTopicListRequest(4);
-        topicListService.handleWatchTopicList(ns, 4, 207, pattern, topicsPatternImplementation,
-                null, lookupSemaphore, newReq4);
-        assertThat(newReq4.watcherFuture()).isCompletedExceptionally();
-        verify(pulsarCommandSender).sendErrorResponse(eq(207L), eq(ServerError.NotAllowedError),
-                eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
-        assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+            // 3. Removing namespace override and tightening broker dynamic configs preserves original reconciliation
+            //    while rejecting replacement patterns and new watchers without compiling any new regex
+            when(namespaceResources.getPoliciesAsync(ns))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            config.setEnableBrokerSideSubscriptionPatternEvaluation(false);
+            config.setSubscriptionPatternMaxLength(5);
+
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest reconcileReqAfterBrokerChange =
+                    topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 208, pattern,
+                    topicsPatternImplementation, null, lookupSemaphore, reconcileReqAfterBrokerChange);
+            verify(pulsarCommandSender, timeout(2000L)).sendWatchTopicListSuccess(
+                    eq(208L), eq(1L), anyString(), any(), any(), any());
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest mismatchAfterBrokerChange =
+                    topicListService.beginWatchTopicListRequest(1);
+            topicListService.handleWatchTopicList(ns, 1, 209, "tenant/ns/replacement.*",
+                    topicsPatternImplementation, null, lookupSemaphore, mismatchAfterBrokerChange);
+            assertThat(topicListService.getWatcherFuture(1)).isSameAs(req1.watcherFuture());
+            verify(topicResources, never()).deregisterPersistentTopicListener(watcher1);
+            verify(pulsarCommandSender).sendErrorResponse(eq(209L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+            lookupSemaphore.acquireUninterruptibly();
+            TopicListService.WatchTopicListRequest newReq4 = topicListService.beginWatchTopicListRequest(4);
+            topicListService.handleWatchTopicList(ns, 4, 210, pattern, topicsPatternImplementation,
+                    null, lookupSemaphore, newReq4);
+            assertThat(newReq4.watcherFuture()).isCompletedExceptionally();
+            verify(pulsarCommandSender).sendErrorResponse(eq(210L), eq(ServerError.NotAllowedError),
+                    eq("Unable to create topic list watcher: Evaluating subscription patterns is disabled."));
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(1);
+
+            // Only the initial watcher registration compiled a regex; reconciliations and rejected mismatches did not
+            topicsPatternFactory.verify(() -> TopicsPatternFactory.create(anyString(),
+                    any(TopicsPattern.RegexImplementation.class)), times(1));
+        }
     }
 }

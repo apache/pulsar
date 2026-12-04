@@ -117,7 +117,9 @@ public class TopicListService {
                                 NamespaceName namespace, TopicsPattern topicsPattern,
                                 Executor executor, int topicListUpdateMaxQueueSize) {
             this(topicListService, id, namespace, topicsPattern, executor, topicListUpdateMaxQueueSize,
-                    topicListService.maxSubscriptionPatternLength.getAsInt());
+                    topicListService != null && topicListService.maxSubscriptionPatternLength != null
+                            ? topicListService.maxSubscriptionPatternLength.getAsInt()
+                            : (topicsPattern != null ? topicsPattern.inputPattern().length() : 0));
         }
 
         TopicListWatcher(TopicListService topicListService, long id,
@@ -525,26 +527,26 @@ public class TopicListService {
     }
 
     static final class WatcherFuture extends CompletableFuture<TopicListWatcher> {
-        private static final int STATE_AUTHORIZING = -1;
-        private static final int STATE_FAILED = -2;
+        private static final Object AUTHORIZING = new Object();
+        private static final Object FAILED = new Object();
 
-        // Non-negative value stores the effective subscriptionPatternMaxLength captured at registration.
-        private final AtomicInteger state = new AtomicInteger(STATE_AUTHORIZING);
-
-        boolean tryInitialize(int maxSubscriptionPatternLength) {
-            return state.compareAndSet(STATE_AUTHORIZING, Math.max(0, maxSubscriptionPatternLength));
+        record Registration(NamespaceName namespace, String pattern, int maxSubscriptionPatternLength) {
         }
 
-        boolean isInitialized() {
-            return state.get() >= 0;
+        private final AtomicReference<Object> state = new AtomicReference<>(AUTHORIZING);
+
+        boolean tryInitialize(NamespaceName namespace, String pattern, int maxSubscriptionPatternLength) {
+            return state.compareAndSet(AUTHORIZING,
+                    new Registration(namespace, pattern, Math.max(0, maxSubscriptionPatternLength)));
         }
 
-        int getMaxSubscriptionPatternLength() {
-            return state.get();
+        Registration getRegistration() {
+            Object current = state.get();
+            return current instanceof Registration registration ? registration : null;
         }
 
         boolean failBeforeInitialization() {
-            return state.compareAndSet(STATE_AUTHORIZING, STATE_FAILED);
+            return state.compareAndSet(AUTHORIZING, FAILED);
         }
     }
 
@@ -598,15 +600,16 @@ public class TopicListService {
         final String strippedPattern = TopicList.removeTopicDomainScheme(topicsPatternString);
 
         WatcherFuture existingFuture = request != null ? request.watcherFuture() : watchers.get(watcherId);
-        int existingMaxLength = getExistingWatcherMaxPatternLength(watcherId, existingFuture);
-        if (existingMaxLength >= 0) {
-            // Existing active watchers preserve their registration-time allowance and max pattern length so runtime
-            // policy or dynamic config changes do not disrupt already-registered consumers on reconciliation.
+        WatcherFuture.Registration matchingRegistration = getMatchingExistingWatcherRegistration(
+                watcherId, existingFuture, namespaceName, strippedPattern);
+        if (matchingRegistration != null) {
+            // Existing active watchers preserve their registration-time allowance and max pattern length only for
+            // reconciliation requests matching the registered namespace and pattern, reusing the compiled pattern.
             WatchTopicListRequest existingRequest =
                     request != null ? request : new WatchTopicListRequest(watcherId, existingFuture, false);
             handleWatchTopicListWithPolicies(namespaceName, watcherId, requestId, strippedPattern,
                     topicsPatternRegexImplementation, topicsHash, lookupSemaphore, existingRequest,
-                    existingMaxLength, Optional.empty());
+                    matchingRegistration, Optional.empty());
             return;
         }
 
@@ -627,7 +630,7 @@ public class TopicListService {
                 return;
             }
             handleWatchTopicListWithPolicies(namespaceName, watcherId, requestId, strippedPattern,
-                    topicsPatternRegexImplementation, topicsHash, lookupSemaphore, request, -1, policiesOpt);
+                    topicsPatternRegexImplementation, topicsHash, lookupSemaphore, request, null, policiesOpt);
         });
     }
 
@@ -659,17 +662,19 @@ public class TopicListService {
                                                   String topicsPatternString,
                                                   TopicsPattern.RegexImplementation topicsPatternRegexImplementation,
                                                   String topicsHash, Semaphore lookupSemaphore,
-                                                  WatchTopicListRequest request, int precheckedExistingMaxLength,
+                                                  WatchTopicListRequest request,
+                                                  WatcherFuture.Registration precheckedMatchingRegistration,
                                                   Optional<Policies> policiesOpt) {
-        int existingMaxLength = precheckedExistingMaxLength >= 0
-                ? precheckedExistingMaxLength
-                : getExistingWatcherMaxPatternLength(watcherId,
-                        request != null ? request.watcherFuture() : watchers.get(watcherId));
-        boolean existingWatcher = existingMaxLength >= 0;
-        boolean watcherAllowed = existingWatcher || enableTopicListWatcher.getAsBoolean();
-        boolean effectiveEvaluation = existingWatcher || isSubscriptionPatternEvaluationEnabled(policiesOpt);
-        int effectiveMaxLength = existingWatcher
-                ? existingMaxLength
+        WatcherFuture.Registration matchingRegistration = precheckedMatchingRegistration != null
+                ? precheckedMatchingRegistration
+                : getMatchingExistingWatcherRegistration(watcherId,
+                        request != null ? request.watcherFuture() : watchers.get(watcherId),
+                        namespaceName, topicsPatternString);
+        boolean matchingReconciliation = matchingRegistration != null;
+        boolean watcherAllowed = matchingReconciliation || enableTopicListWatcher.getAsBoolean();
+        boolean effectiveEvaluation = matchingReconciliation || isSubscriptionPatternEvaluationEnabled(policiesOpt);
+        int effectiveMaxLength = matchingReconciliation
+                ? matchingRegistration.maxSubscriptionPatternLength()
                 : getEffectiveSubscriptionPatternMaxLength(policiesOpt);
         if (!watcherAllowed || !effectiveEvaluation || topicsPatternString.length() > effectiveMaxLength) {
             String msg = subscriptionPatternNotAllowedMessage(watcherAllowed, effectiveEvaluation, effectiveMaxLength);
@@ -686,24 +691,27 @@ public class TopicListService {
             return;
         }
 
-        // Clients reconcile their watchers periodically with watch requests that have the watcher's id and pattern.
-        // Such a request reuses the pattern that the watcher was created with instead of compiling it again.
-        TopicsPattern topicsPattern = getCreatedWatcherTopicsPattern(
-                request != null ? request.watcherFuture() : watchers.get(watcherId), topicsPatternString);
-        if (topicsPattern == null) {
-            try {
-                topicsPattern = topicsPatternCache.get(topicsPatternString, topicsPatternRegexImplementation);
-            } catch (Exception e) {
-                log.warn()
-                        .attr("connection", connection)
-                        .attr("topicsPatternString", topicsPatternString)
-                        .attr("namespace", namespaceName)
-                        .log("Unable to create topic list watcher: Invalid pattern");
-                failWatchTopicListRequest(request, e);
-                connection.getCommandSender().sendErrorResponse(requestId, ServerError.InvalidTopicName,
-                        "Invalid topics pattern: " + e.getMessage());
-                lookupSemaphore.release();
-                return;
+        // Clients reconcile their watchers periodically with watch requests that have the watcher's id, namespace,
+        // and pattern. Matching reconciliations reuse the existing watcher directly without compiling a pattern.
+        TopicsPattern topicsPattern = null;
+        if (!matchingReconciliation) {
+            topicsPattern = getCreatedWatcherTopicsPattern(
+                    request != null ? request.watcherFuture() : watchers.get(watcherId), topicsPatternString);
+            if (topicsPattern == null) {
+                try {
+                    topicsPattern = topicsPatternCache.get(topicsPatternString, topicsPatternRegexImplementation);
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("connection", connection)
+                            .attr("topicsPatternString", topicsPatternString)
+                            .attr("namespace", namespaceName)
+                            .log("Unable to create topic list watcher: Invalid pattern");
+                    failWatchTopicListRequest(request, e);
+                    connection.getCommandSender().sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
             }
         }
 
@@ -723,7 +731,8 @@ public class TopicListService {
         }
         // The first successfully authorized request initializes the reservation. An older request's authorization
         // may never finish, so reserving the id must not make later authorized retries depend on that request.
-        boolean initialize = admitted.watcherFuture().tryInitialize(effectiveMaxLength);
+        boolean initialize = !matchingReconciliation
+                && admitted.watcherFuture().tryInitialize(namespaceName, topicsPatternString, effectiveMaxLength);
 
         // the watcher and the snapshot of its matching topics to respond with
         CompletableFuture<WatcherTopics> watcherTopicsFuture;
@@ -822,19 +831,30 @@ public class TopicListService {
     }
 
     /**
-     * Returns the registration-time max pattern length for an already-initialized watcher, or -1 if this request
-     * does not target an existing active watcher.
+     * Returns the registration metadata for an already-initialized watcher only when this request matches its
+     * registered namespace and pattern, otherwise null.
      */
-    private int getExistingWatcherMaxPatternLength(long watcherId, WatcherFuture existingFuture) {
+    private WatcherFuture.Registration getMatchingExistingWatcherRegistration(
+            long watcherId, WatcherFuture existingFuture, NamespaceName namespaceName, String strippedPattern) {
         if (existingFuture == null
                 || watchers.get(watcherId) != existingFuture
                 || existingFuture.isCompletedExceptionally()) {
-            return -1;
+            return null;
         }
+        WatcherFuture.Registration registration;
         if (existingFuture.state() == Future.State.SUCCESS) {
-            return existingFuture.resultNow().getMaxSubscriptionPatternLength();
+            TopicListWatcher watcher = existingFuture.resultNow();
+            registration = new WatcherFuture.Registration(watcher.namespace, watcher.topicsPattern.inputPattern(),
+                    watcher.getMaxSubscriptionPatternLength());
+        } else {
+            registration = existingFuture.getRegistration();
         }
-        return existingFuture.isInitialized() ? existingFuture.getMaxSubscriptionPatternLength() : -1;
+        if (registration != null
+                && registration.namespace().equals(namespaceName)
+                && registration.pattern().equals(strippedPattern)) {
+            return registration;
+        }
+        return null;
     }
 
     /**
