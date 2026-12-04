@@ -174,6 +174,21 @@ public class PersistentTopicsBase extends AdminResource {
     private static final String DEPRECATED_CLIENT_VERSION_PREFIX = "Pulsar-CPP-v";
     private static final Version LEAST_SUPPORTED_CLIENT_VERSION_PREFIX = Version.of(1, 21);
 
+    /**
+     * The reason a delete of a subscription is answered with when it is rejected because consumers are still
+     * connected to the subscription, together with {@code 412 Precondition Failed}.
+     *
+     * <p>The rejection is expected and retryable: the caller closes the consumers first, or repeats the delete with
+     * {@code force=true}. It says nothing about the health of the broker, so it is not reported at ERROR level.
+     *
+     * <p>The partitioned delete answers every one of the 412s it forwards with this reason, whether the partition
+     * rejected it because it is busy or for a reason of its own. The reason therefore identifies the response but not
+     * the cause behind it: the busy one is recognized from the reason the partition answered with before it is
+     * rewritten, and carried as the cause of the rebuilt exception for the logging only. The single topic delete
+     * answers the reason of the failure it hit instead, which is this one when it is busy.
+     */
+    public static final String SUBSCRIPTION_BUSY_MESSAGE = "Subscription has active connected consumers";
+
     protected CompletableFuture<List<String>> internalGetListAsync(Optional<String> bundle,
                                                                    @Nullable Map<String, String> properties) {
         return internalGetListAsync(null, bundle, properties);
@@ -1892,13 +1907,23 @@ public class PersistentTopicsBase extends AdminResource {
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
                                 } else if (t instanceof PreconditionFailedException) {
+                                    // The answer always carries the busy reason, whatever the partition rejected the
+                                    // delete for, as it did before this logging was introduced. The busy one is
+                                    // recognized from the reason the partition answered with, before that reason is
+                                    // replaced, and carried as the cause so that the REST layer can report it at
+                                    // DEBUG while any other 412 is still reported as an error. No log is produced
+                                    // here: the subscription logs the rejection once, where it is raised.
+                                    if (SUBSCRIPTION_BUSY_MESSAGE.equals(t.getMessage())) {
+                                        throw new RestException(Status.PRECONDITION_FAILED,
+                                                new SubscriptionBusyException(t.getMessage()));
+                                    }
                                     throw new RestException(Status.PRECONDITION_FAILED,
-                                            "Subscription has active connected consumers");
+                                            SUBSCRIPTION_BUSY_MESSAGE);
                                 } else {
                                     throw new RestException(t);
                                 }
@@ -2809,7 +2834,7 @@ public class PersistentTopicsBase extends AdminResource {
                                     return null;
                                 } else if (t instanceof PreconditionFailedException) {
                                     asyncResponse.resume(new RestException(Status.PRECONDITION_FAILED,
-                                            "Subscription has active connected consumers"));
+                                            SUBSCRIPTION_BUSY_MESSAGE));
                                     return null;
                                 } else {
                                     log.error()
