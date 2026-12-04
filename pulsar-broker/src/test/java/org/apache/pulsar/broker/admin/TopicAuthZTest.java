@@ -34,7 +34,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -336,15 +335,7 @@ public class TopicAuthZTest extends AuthZTest {
 
         // GET_STATS is checked on the partitioned topic itself, not only LOOKUP
         superUserAdmin.topics().grantPermission(topic, subject, Set.of(AuthAction.consume));
-        Mockito.doAnswer(invocationOnMock -> {
-            TopicOperation operation = invocationOnMock.getArgument(1);
-            String role = invocationOnMock.getArgument(2);
-            if (subject.equals(role) && operation == TopicOperation.GET_STATS) {
-                return CompletableFuture.completedFuture(false);
-            }
-            return invocationOnMock.callRealMethod();
-        }).when(authorizationService).allowTopicOperationAsync(Mockito.any(), Mockito.any(), Mockito.any(),
-                Mockito.any());
+        denyTopicOperation(topic, subject, TopicOperation.GET_STATS);
         try {
             subAdmin.lookups().lookupPartitionedTopic(topic);
             Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
@@ -352,8 +343,7 @@ public class TopicAuthZTest extends AuthZTest {
             superUserAdmin.topics().getPartitionedStats(topic, false);
             tenantManagerAdmin.topics().getPartitionedStats(topic, false);
         } finally {
-            Mockito.doCallRealMethod().when(authorizationService).allowTopicOperationAsync(Mockito.any(),
-                    Mockito.any(), Mockito.any(), Mockito.any());
+            clearTopicOperationDenial();
         }
         superUserAdmin.topics().deletePartitionedTopic(topic, true);
     }
