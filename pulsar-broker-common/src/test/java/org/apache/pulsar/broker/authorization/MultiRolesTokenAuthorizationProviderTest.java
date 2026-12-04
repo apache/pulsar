@@ -106,7 +106,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test(dataProvider = "validationSettings")
     public void testTokenValidation(String prefix) throws Exception {
-        SecretKey key = Jwts.SIG.HS256.key().build();
+        SecretKey key = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         ServiceConfiguration conf = tokenConfiguration(key);
         conf.setSuperUserRoles(Set.of("admin"));
         conf.getProperties().setProperty("tokenSettingPrefix", prefix);
@@ -115,12 +115,12 @@ public class MultiRolesTokenAuthorizationProviderTest {
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         initializeProvider(provider, conf, mock(PulsarResources.class));
 
-        String valid = Jwts.builder().claim("roles", List.of("user", "admin")).signWith(key).compact();
-        String otherKey = Jwts.builder().claim("roles", List.of("user", "admin"))
-                .signWith(Jwts.SIG.HS256.key().build()).compact();
-        String unsigned = Jwts.builder().claim("roles", List.of("user", "admin")).compact();
-        String expired = Jwts.builder().claim("roles", List.of("user", "admin"))
-                .expiration(new Date(0)).signWith(key).compact();
+        String valid = Jwts.builder().claim("sub", List.of("user", "admin")).signWith(key).compact();
+        String otherKey = Jwts.builder().claim("sub", List.of("user", "admin"))
+                .signWith(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256)).compact();
+        String unsigned = Jwts.builder().claim("sub", List.of("user", "admin")).compact();
+        String expired = Jwts.builder().claim("sub", List.of("user", "admin"))
+                .setExpiration(new Date(0)).signWith(key).compact();
 
         assertThat(provider.isSuperUser("user", new AuthenticationDataCommand(valid), conf).get()).isTrue();
         for (String token : List.of(otherKey, unsigned)) {
@@ -138,7 +138,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testRequiresSharedAuthenticationProvider() throws Exception {
-        ServiceConfiguration conf = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration conf = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         assertThatThrownBy(() -> provider.initialize(new AuthorizationProvider.InitialContext(
@@ -158,7 +158,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testCustomTokenProvider() throws Exception {
-        SecretKey key = Jwts.SIG.HS256.key().build();
+        SecretKey key = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         ServiceConfiguration conf = tokenConfiguration(key);
         conf.setAuthenticationProviders(Set.of(CustomTokenProvider.class.getName()));
         @Cleanup
@@ -166,14 +166,14 @@ public class MultiRolesTokenAuthorizationProviderTest {
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         provider.initialize(new AuthorizationProvider.InitialContext(conf, mock(PulsarResources.class), service));
-        String token = Jwts.builder().claim("roles", List.of("user", "other")).signWith(key).compact();
+        String token = Jwts.builder().claim("sub", List.of("user", "other")).signWith(key).compact();
         assertThat(provider.authorize("user", new AuthenticationDataCommand(token),
                 role -> CompletableFuture.completedFuture("other".equals(role))).get()).isTrue();
     }
 
     @Test(dataProvider = "unsupportedProviders")
     public void testRejectUnsupportedProviders(AuthenticationProvider authenticationProvider) throws IOException {
-        ServiceConfiguration conf = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration conf = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         assertThatThrownBy(() -> provider.initialize(new AuthorizationProvider.InitialContext(
@@ -183,7 +183,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testRejectDisabledAuthentication() throws IOException {
-        ServiceConfiguration conf = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration conf = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         conf.setAuthenticationEnabled(false);
@@ -225,9 +225,9 @@ public class MultiRolesTokenAuthorizationProviderTest {
     @Test(dataProvider = "topicChecks")
     public void testNestedTopicChecksValidateRolesOnce(TopicOperation operation, String subscription,
                                                       boolean allowed) throws Exception {
-        ServiceConfiguration config = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration config = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         TokenAuthenticationProvider authenticationProvider = mock(TokenAuthenticationProvider.class);
-        when(authenticationProvider.authenticateRolesAsync(any(), eq("roles")))
+        when(authenticationProvider.authenticateRolesAsync(any(), eq("sub")))
                 .thenReturn(CompletableFuture.completedFuture(Set.of("reader", "writer")));
         TenantResources tenants = mock(TenantResources.class);
         when(tenants.getTenantAsync("tenant"))
@@ -249,12 +249,12 @@ public class MultiRolesTokenAuthorizationProviderTest {
                     new AuthenticationDataCommand("token"), subscription);
             assertThat(provider.allowTopicOperationAsync(TopicName.get("persistent://tenant/ns/topic"),
                     "reader", operation, data).get()).isEqualTo(allowed);
-            verify(authenticationProvider).authenticateRolesAsync(data, "roles");
-            when(authenticationProvider.authenticateRolesAsync(data, "roles"))
+            verify(authenticationProvider).authenticateRolesAsync(data, "sub");
+            when(authenticationProvider.authenticateRolesAsync(data, "sub"))
                     .thenReturn(CompletableFuture.completedFuture(Set.of()));
             assertThat(provider.allowTopicOperationAsync(TopicName.get("persistent://tenant/ns/topic"),
                     "reader", operation, data).get()).isFalse();
-            verify(authenticationProvider, times(2)).authenticateRolesAsync(data, "roles");
+            verify(authenticationProvider, times(2)).authenticateRolesAsync(data, "sub");
         }
     }
 
@@ -276,7 +276,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test(dataProvider = "roleOnlyAuthenticationData")
     public void testNestedChecksWithRoleOnlyAuthenticationData(AuthenticationDataSource data) throws Exception {
-        ServiceConfiguration config = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration config = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         TokenAuthenticationProvider authenticationProvider = mock(TokenAuthenticationProvider.class);
         TenantResources tenants = mock(TenantResources.class);
         when(tenants.getTenantAsync("tenant"))
@@ -325,7 +325,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testProxiedHttpRequestUsesOnlyTheOriginalPrincipalToken() throws Exception {
-        SecretKey key = Jwts.SIG.HS256.key().build();
+        SecretKey key = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         ServiceConfiguration conf = tokenConfiguration(key);
         conf.setProxyRoles(Set.of("proxy"));
         conf.setSuperUserRoles(Set.of("proxy", "admin"));
@@ -345,13 +345,13 @@ public class MultiRolesTokenAuthorizationProviderTest {
         AuthorizationService service = new AuthorizationService(conf, resources,
                 authenticationService(authenticationProvider));
 
-        String clientToken = Jwts.builder().subject("user").claim("roles", List.of("user", "consumer"))
+        String clientToken = Jwts.builder().claim("sub", List.of("user", "consumer"))
                 .signWith(key).compact();
-        String clientAdminToken = Jwts.builder().subject("user").claim("roles", List.of("user", "admin"))
+        String clientAdminToken = Jwts.builder().claim("sub", List.of("user", "admin"))
                 .signWith(key).compact();
-        String proxyToken = Jwts.builder().subject("proxy").claim("roles", List.of("proxy", "consumer", "admin"))
+        String proxyToken = Jwts.builder().claim("sub", List.of("proxy", "consumer", "admin"))
                 .signWith(key).compact();
-        String otherToken = Jwts.builder().subject("other").claim("roles", List.of("other", "consumer", "admin"))
+        String otherToken = Jwts.builder().claim("sub", List.of("other", "consumer", "admin"))
                 .signWith(key).compact();
         TopicName topic = TopicName.get("persistent://tenant/ns/topic");
 
@@ -372,8 +372,8 @@ public class MultiRolesTokenAuthorizationProviderTest {
                     httpAuthData(token)).get()).isTrue();
         }
         // a token of the original principal that doesn't validate adds no roles
-        String invalidToken = Jwts.builder().subject("user").claim("roles", List.of("user", "consumer", "admin"))
-                .signWith(Jwts.SIG.HS256.key().build()).compact();
+        String invalidToken = Jwts.builder().claim("sub", List.of("user", "consumer", "admin"))
+                .signWith(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256)).compact();
         assertThat(service.allowTopicOperationAsync(topic, TopicOperation.LOOKUP, "user", "proxy",
                 httpAuthData(invalidToken)).get()).isFalse();
         assertThat(service.isSuperUser(AuthenticationParameters.builder().clientRole("proxy")
@@ -390,7 +390,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testTenantAdminRoleWithoutTokenIsRecognized() throws Exception {
-        SecretKey key = Jwts.SIG.HS256.key().build();
+        SecretKey key = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         ServiceConfiguration conf = tokenConfiguration(key);
         conf.setSuperUserRoles(Set.of("admin"));
         conf.setAuthorizationProvider(MultiRolesTokenAuthorizationProvider.class.getName());
@@ -416,16 +416,16 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test(dataProvider = "validationOutcomes")
     public void testSharedProviderValidationIsAsync(boolean succeeds) throws Exception {
-        ServiceConfiguration conf = tokenConfiguration(Jwts.SIG.HS256.key().build());
+        ServiceConfiguration conf = tokenConfiguration(AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256));
         conf.setSuperUserRoles(Set.of("admin"));
         TokenAuthenticationProvider authenticationProvider = mock(TokenAuthenticationProvider.class);
         CompletableFuture<Set<String>> validation = new CompletableFuture<>();
-        when(authenticationProvider.authenticateRolesAsync(any(), eq("roles"))).thenReturn(validation);
+        when(authenticationProvider.authenticateRolesAsync(any(), eq("sub"))).thenReturn(validation);
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         provider.initialize(new AuthorizationProvider.InitialContext(conf, mock(PulsarResources.class),
                 authenticationService(authenticationProvider)));
-        String token = Jwts.builder().claim("roles", List.of("user", "admin")).compact();
+        String token = Jwts.builder().claim("sub", List.of("user", "admin")).compact();
         CompletableFuture<Boolean> authorized = provider.authorize("user", new AuthenticationDataCommand(token),
                 role -> CompletableFuture.completedFuture(false));
         assertThat(authorized).isNotDone();
@@ -435,7 +435,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
             validation.completeExceptionally(new IllegalArgumentException("Token validation failed"));
         }
         assertThat(authorized.get()).isEqualTo(succeeds);
-        verify(authenticationProvider).authenticateRolesAsync(any(), eq("roles"));
+        verify(authenticationProvider).authenticateRolesAsync(any(), eq("sub"));
         provider.close();
         verify(authenticationProvider, never()).initialize(any(AuthenticationProvider.Context.class));
         verify(authenticationProvider, never()).close();
@@ -447,7 +447,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         String userA = "user-a";
         String userB = "user-b";
-        String token = Jwts.builder().claim("roles", new String[]{userA, userB}).signWith(secretKey).compact();
+        String token = Jwts.builder().claim("sub", new String[]{userA, userB}).signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         ServiceConfiguration conf = tokenConfiguration(secretKey);
@@ -488,7 +488,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
     @Test
     public void testMultiRolesAuthzWithEmptyRoles() throws Exception {
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
-        String token = Jwts.builder().claim("roles", new String[]{}).signWith(secretKey).compact();
+        String token = Jwts.builder().claim("sub", new String[]{}).signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         ServiceConfiguration conf = tokenConfiguration(secretKey);
@@ -517,7 +517,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
     public void testMultiRolesAuthzWithSingleRole() throws Exception {
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         String testRole = "test-role";
-        String token = Jwts.builder().claim("roles", testRole).signWith(secretKey).compact();
+        String token = Jwts.builder().claim("sub", testRole).signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         ServiceConfiguration conf = tokenConfiguration(secretKey);
@@ -551,7 +551,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
     public void testMultiRolesAuthzWithoutClaim() throws Exception {
         final SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         final String testRole = "test-role";
-        // broker will use "roles" as the claim by default.
+        // broker will use "sub" as the claim by default.
         final String token = Jwts.builder()
                 .claim("whatever", testRole).signWith(secretKey).compact();
         ServiceConfiguration conf = tokenConfiguration(secretKey);
@@ -583,7 +583,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testMultiRolesAuthzWithAnonymousUser() throws Exception {
-        SecretKey secretKey = Jwts.SIG.HS256.key().build();
+        SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         @Cleanup
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         ServiceConfiguration conf = tokenConfiguration(secretKey);
@@ -604,7 +604,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
 
     @Test
     public void testMultiRolesNotFailNonJWT() throws Exception {
-        SecretKey secretKey = Jwts.SIG.HS256.key().build();
+        SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         String token = "a-non-jwt-token";
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
@@ -675,7 +675,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
     public void testMultiRolesAuthzWithSuperUser() throws Exception {
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         String testAdminRole = "admin";
-        String token = Jwts.builder().claim("roles", testAdminRole).signWith(secretKey).compact();
+        String token = Jwts.builder().claim("sub", testAdminRole).signWith(secretKey).compact();
 
         ServiceConfiguration conf = tokenConfiguration(secretKey);
         conf.setSuperUserRoles(Set.of(testAdminRole));
@@ -725,7 +725,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
         String userA = "user-a";
         String userB = "user-b";
         String token = Jwts.builder()
-                .claim(MultiRolesTokenAuthorizationProvider.DEFAULT_ROLE_CLAIM, new String[]{userA, userB})
+                .claim("sub", new String[]{userA, userB})
                 .signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
@@ -779,7 +779,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
         String userA = "user-a";
         String token = Jwts.builder()
-                .claim(MultiRolesTokenAuthorizationProvider.DEFAULT_ROLE_CLAIM, userA)
+                .claim("sub", userA)
                 .signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
@@ -830,7 +830,7 @@ public class MultiRolesTokenAuthorizationProviderTest {
         when(pulsarResources.getTenantResources()).thenReturn(tenantResources);
 
         SecretKey secretKey = AuthTokenUtils.createSecretKey(SignatureAlgorithm.HS256);
-        String token = Jwts.builder().claim("roles", new String[]{"user-a"}).signWith(secretKey).compact();
+        String token = Jwts.builder().claim("sub", new String[]{"user-a"}).signWith(secretKey).compact();
 
         MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
         initializeProvider(provider, tokenConfiguration(secretKey), pulsarResources);
