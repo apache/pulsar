@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 
 /**
  * A transaction as observed on one physical topic partition. To interpret the result, the caller must have a
- * message ID from a successful write by this transaction to that partition.
+ * message ID from a successful write by this transaction to that partition. Pass its ledger ID to
+ * {@link #getTransactionStatus(long)}.
  *
  * <p>Check {@link #tbState} first. A missing state (older broker) gives no outcome. Retry during recovery.
  * {@code NoSnapshot} means recovery finished with no transaction record. For {@code Ready}, compare the known
@@ -34,7 +37,21 @@ import lombok.Data;
  * transaction on this partition. Retry if a response contains both a start position and an abort indication.
  */
 @Data
+@JsonIgnoreProperties("transactionStatus")
 public class TransactionInBufferStats {
+
+    /** Outcome of looking up a known transactional message on this partition. */
+    public enum TransactionStatus {
+        ONGOING,
+        COMMITTED,
+        ABORTED,
+        /** The message's ledger precedes the oldest retained ledger. Its transaction outcome is unknown. */
+        NOT_RETAINED,
+        /** Query the partition again because the buffer is transitioning or its observations conflict. */
+        RETRY,
+        /** The response provides insufficient information to determine an outcome. */
+        UNKNOWN
+    }
 
     /** First message position of an ongoing transaction. */
     public String startPosition;
@@ -47,4 +64,34 @@ public class TransactionInBufferStats {
 
     /** Oldest ledger ID sampled after the transaction lookup. Null for an empty ledger list. */
     public Long firstLedgerId;
+
+    /**
+     * Determines the transaction's status on the partition that accepted the message.
+     *
+     * @param messageLedgerId ledger ID of a message successfully written by this transaction to this partition
+     * @return the partition-local outcome or the reason it cannot be determined
+     */
+    @JsonIgnore
+    public TransactionStatus getTransactionStatus(long messageLedgerId) {
+        if (tbState == null) {
+            return TransactionStatus.UNKNOWN;
+        }
+        if (!"Ready".equals(tbState)) {
+            return switch (tbState) {
+                case "None", "Initializing", "FirstSnapshotting", "Close", "ClosedAndCleared" ->
+                        TransactionStatus.RETRY;
+                default -> TransactionStatus.UNKNOWN;
+            };
+        }
+        if (firstLedgerId == null || messageLedgerId < 0) {
+            return TransactionStatus.UNKNOWN;
+        }
+        if (messageLedgerId < firstLedgerId) {
+            return TransactionStatus.NOT_RETAINED;
+        }
+        if (startPosition != null) {
+            return aborted ? TransactionStatus.RETRY : TransactionStatus.ONGOING;
+        }
+        return aborted ? TransactionStatus.ABORTED : TransactionStatus.COMMITTED;
+    }
 }

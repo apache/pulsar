@@ -79,6 +79,7 @@ import org.apache.pulsar.common.policies.data.TransactionCoordinatorInfo;
 import org.apache.pulsar.common.policies.data.TransactionCoordinatorInternalStats;
 import org.apache.pulsar.common.policies.data.TransactionCoordinatorStats;
 import org.apache.pulsar.common.policies.data.TransactionInBufferStats;
+import org.apache.pulsar.common.policies.data.TransactionInBufferStats.TransactionStatus;
 import org.apache.pulsar.common.policies.data.TransactionInPendingAckStats;
 import org.apache.pulsar.common.policies.data.TransactionMetadata;
 import org.apache.pulsar.common.policies.data.TransactionPendingAckInternalStats;
@@ -204,12 +205,14 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(stats.startPosition, PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId())
                 .toString());
         assertFalse(stats.aborted);
+        assertEquals(stats.getTransactionStatus(messageId.getLedgerId()), TransactionStatus.ONGOING);
         transaction.abort().get();
         stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
         assertNull(stats.startPosition);
         assertTrue(stats.aborted);
+        assertEquals(stats.getTransactionStatus(messageId.getLedgerId()), TransactionStatus.ABORTED);
 
         Transaction committed = getTransaction();
         MessageIdAdv committedMessage = (MessageIdAdv) producer.newMessage(committed).value(new byte[]{2}).send();
@@ -219,6 +222,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(stats.firstLedgerId, Long.valueOf(committedMessage.getLedgerId()));
         assertNull(stats.startPosition);
         assertFalse(stats.aborted);
+        assertEquals(stats.getTransactionStatus(committedMessage.getLedgerId()), TransactionStatus.COMMITTED);
     }
 
     @Test(dataProvider = "trueFalse", timeOut = 60_000)
@@ -251,6 +255,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(stats.tbState, "Initializing");
                 assertNull(stats.startPosition);
                 assertFalse(stats.aborted);
+                assertEquals(stats.getTransactionStatus(messageLedgerId), TransactionStatus.RETRY);
             });
         } finally {
             resumeRecovery.complete(null);
@@ -261,6 +266,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertNull(recovered.startPosition);
         assertTrue(recovered.aborted);
         assertEquals(recovered.firstLedgerId, Long.valueOf(messageLedgerId));
+        assertEquals(recovered.getTransactionStatus(messageLedgerId), TransactionStatus.ABORTED);
 
         admin.namespaces().setRetention(namespace, new RetentionPolicies(0, 0));
         var ledger = reloaded.getManagedLedger();
@@ -271,6 +277,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         var afterTrim = admin.transactions().getTransactionInBufferStats(txnId, topic);
         assertEquals(afterTrim.tbState, "Ready");
         assertTrue(messageLedgerId < afterTrim.firstLedgerId);
+        assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.NOT_RETAINED);
     }
 
     @Test(timeOut = 20000)

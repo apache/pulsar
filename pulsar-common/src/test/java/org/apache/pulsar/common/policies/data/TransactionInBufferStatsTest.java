@@ -1,0 +1,83 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pulsar.common.policies.data;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.pulsar.common.policies.data.TransactionInBufferStats.TransactionStatus;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+public class TransactionInBufferStatsTest {
+
+    @DataProvider
+    public Object[][] partitionStatusCases() {
+        return new Object[][] {
+                // All queries use ledger 7, the ledger of the caller's known message.
+                {"Ready", 7L, "7:2", false, TransactionStatus.ONGOING},
+                {"Ready", 7L, null, false, TransactionStatus.COMMITTED},
+                {"Ready", 6L, null, true, TransactionStatus.ABORTED},
+                {"Ready", 7L, "7:2", true, TransactionStatus.RETRY},
+                {"Ready", 8L, null, false, TransactionStatus.NOT_RETAINED},
+                {"Ready", 8L, null, true, TransactionStatus.NOT_RETAINED},
+                {"Ready", null, "7:2", false, TransactionStatus.UNKNOWN},
+                {"None", null, null, false, TransactionStatus.RETRY},
+                {"Initializing", 8L, null, false, TransactionStatus.RETRY},
+                {"FirstSnapshotting", 7L, null, false, TransactionStatus.RETRY},
+                {"Close", 7L, null, true, TransactionStatus.RETRY},
+                {"ClosedAndCleared", 7L, null, false, TransactionStatus.RETRY},
+                {"NoSnapshot", 7L, null, false, TransactionStatus.UNKNOWN},
+                {"Unrecognized", 7L, null, false, TransactionStatus.UNKNOWN},
+                {null, null, null, false, TransactionStatus.UNKNOWN}
+        };
+    }
+
+    @Test(dataProvider = "partitionStatusCases")
+    public void testTransactionStatus(String state, Long firstLedgerId, String startPosition, boolean aborted,
+                                      TransactionStatus expected) {
+        var stats = new TransactionInBufferStats();
+        stats.tbState = state;
+        stats.firstLedgerId = firstLedgerId;
+        stats.startPosition = startPosition;
+        stats.aborted = aborted;
+        assertThat(stats.getTransactionStatus(7)).isEqualTo(expected);
+    }
+
+    @Test
+    public void testMissingMessageLedger() {
+        var stats = new TransactionInBufferStats();
+        stats.tbState = "Ready";
+        stats.firstLedgerId = 0L;
+        assertThat(stats.getTransactionStatus(-1)).isEqualTo(TransactionStatus.UNKNOWN);
+    }
+
+    @Test
+    public void testTransactionStatusIsIgnoredInJson() throws Exception {
+        ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();
+        TransactionInBufferStats stats = mapper.readerFor(TransactionInBufferStats.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .readValue("""
+                        {"tbState":"Ready","firstLedgerId":7,"aborted":true,"transactionStatus":"COMMITTED"}
+                        """);
+        assertThat(stats.getTransactionStatus(7)).isEqualTo(TransactionStatus.ABORTED);
+        assertThat(mapper.valueToTree(stats).has("transactionStatus")).isFalse();
+    }
+}
