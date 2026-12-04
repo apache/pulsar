@@ -4015,6 +4015,17 @@ public class BrokerService implements Closeable {
                 return false;
             }
         });
+        addDynamicConfigValidator("subscriptionPatternMaxLength", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
+            try {
+                Integer parsed = FieldParser.stringToInteger(value);
+                return parsed == null || parsed >= 0;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        });
 
         // (2) Listener Registration
         // add listener on "maxConcurrentLookupRequest" value change
