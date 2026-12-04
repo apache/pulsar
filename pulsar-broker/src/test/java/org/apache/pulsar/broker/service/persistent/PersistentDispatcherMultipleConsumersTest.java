@@ -740,6 +740,53 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
     }
 
     @Test
+    public void testBacklogClearPreservesPendingPositionsAboveMarkDelete() throws Exception {
+        // An ordinary backlog clear only drops positions at or below the mark-delete position.
+        // Positions published after the clear capture remain pending and are installed by the
+        // tracker-creation retry.
+        DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
+        CompletableFuture<DelayedDeliveryTracker> gatedRetry = new CompletableFuture<>();
+        AtomicInteger attempts = new AtomicInteger();
+        Mockito.doAnswer(invocation -> {
+            if (attempts.getAndIncrement() == 0) {
+                return FutureUtil.failedFuture(new RuntimeException("failed to create tracker"));
+            }
+            return gatedRetry;
+        }).when(factory).newTrackerAsync(Mockito.any());
+
+        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
+        Mockito.doNothing().when(tracker).resetTickTime(Mockito.anyLong());
+        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFactory(factory);
+        ManagedCursor dispatcherCursor = dispatcher.getCursor();
+        Mockito.doReturn(PositionFactory.create(1L, 0L)).when(dispatcherCursor).getMarkDeletedPosition();
+        long deliverAtTime = System.currentTimeMillis() + 5_000;
+        try {
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 0, newDelayedMessageMetadata(deliverAtTime)));
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(2, 1, newDelayedMessageMetadata(deliverAtTime)));
+            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
+
+            dispatcher.clearDelayedMessagesAfterBacklogClear();
+            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1,
+                    "Only the position above mark-delete should remain pending");
+
+            gatedRetry.complete(tracker);
+            // The pending field clears before the map drains, so the install checks must be part
+            // of the same wait.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
+                Mockito.verify(tracker, Mockito.never()).addMessage(1L, 0L, deliverAtTime);
+                Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
+                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
+            });
+        } finally {
+            // Stop any further retry
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
+        }
+    }
+
+    @Test
     public void testBacklogClearInstallsPendingPositionsAfterCreationSuccess() throws Exception {
         // If the tracker creation succeeds during the backlog clear, the old tracker state is
         // cleared first and the preserved positions are installed exactly once afterwards.
@@ -961,11 +1008,53 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         }
     }
 
-    private PersistentDispatcherMultipleConsumers newDispatcherWithDelayedTrackerFuture(
-            CompletableFuture<DelayedDeliveryTracker> trackerFuture) {
+    @Test
+    public void testTrackerInstallDropsPendingPositionsAtOrBelowMarkDeletePosition() throws Exception {
+        // Even if a stale pending position arrives after the backlog clear, installing the tracker
+        // must drop it using the current mark-delete position instead of delivering skipped entries.
         DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
-        Mockito.doReturn(trackerFuture).when(factory).newTrackerAsync(Mockito.any());
-        return newDispatcherWithDelayedTrackerFactory(factory);
+        CompletableFuture<DelayedDeliveryTracker> gatedRetry = new CompletableFuture<>();
+        AtomicInteger attempts = new AtomicInteger();
+        Mockito.doAnswer(invocation -> {
+            if (attempts.getAndIncrement() == 0) {
+                return FutureUtil.failedFuture(new RuntimeException("failed to create tracker"));
+            }
+            return gatedRetry;
+        }).when(factory).newTrackerAsync(Mockito.any());
+
+        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
+        Mockito.doNothing().when(tracker).resetTickTime(Mockito.anyLong());
+        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFactory(factory);
+        ManagedCursor dispatcherCursor = dispatcher.getCursor();
+        Mockito.doReturn(PositionFactory.create(0L, -1L)).when(dispatcherCursor).getMarkDeletedPosition();
+        long deliverAtTime = System.currentTimeMillis() + 5_000;
+        try {
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
+            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
+
+            dispatcher.clearDelayedMessagesAfterBacklogClear();
+            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1);
+
+            // The cursor has moved while the creation retry is still pending. The stale position
+            // at/below the new mark-delete position must be dropped at install time; the live
+            // position after it must still be installed.
+            Mockito.doReturn(PositionFactory.create(1L, 1L)).when(dispatcherCursor).getMarkDeletedPosition();
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(1L, 1L, newDelayedMessageMetadata(deliverAtTime)));
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(2L, 1L, newDelayedMessageMetadata(deliverAtTime)));
+
+            gatedRetry.complete(tracker);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
+                Mockito.verify(tracker, Mockito.never()).addMessage(1L, 1L, deliverAtTime);
+                Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
+                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
+            });
+        } finally {
+            // Stop any further retry
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
+        }
     }
 
     @Test
@@ -1033,102 +1122,6 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
     }
 
     @Test
-    public void testBacklogClearPreservesPendingPositionsAboveMarkDelete() throws Exception {
-        // An ordinary backlog clear only drops positions at or below the mark-delete position.
-        // Positions published after the clear capture remain pending and are installed by the
-        // tracker-creation retry.
-        DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
-        CompletableFuture<DelayedDeliveryTracker> gatedRetry = new CompletableFuture<>();
-        AtomicInteger attempts = new AtomicInteger();
-        Mockito.doAnswer(invocation -> {
-            if (attempts.getAndIncrement() == 0) {
-                return FutureUtil.failedFuture(new RuntimeException("failed to create tracker"));
-            }
-            return gatedRetry;
-        }).when(factory).newTrackerAsync(Mockito.any());
-
-        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
-        Mockito.doNothing().when(tracker).resetTickTime(Mockito.anyLong());
-        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
-
-        PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFactory(factory);
-        ManagedCursor dispatcherCursor = dispatcher.getCursor();
-        Mockito.doReturn(PositionFactory.create(1L, 0L)).when(dispatcherCursor).getMarkDeletedPosition();
-        long deliverAtTime = System.currentTimeMillis() + 5_000;
-        try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 0, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(2, 1, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
-
-            dispatcher.clearDelayedMessagesAfterBacklogClear();
-            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1,
-                    "Only the position above mark-delete should remain pending");
-
-            gatedRetry.complete(tracker);
-            // The pending field clears before the map drains, so the install checks must be part
-            // of the same wait.
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
-                assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
-                Mockito.verify(tracker, Mockito.never()).addMessage(1L, 0L, deliverAtTime);
-                Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
-                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
-            });
-        } finally {
-            // Stop any further retry
-            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
-        }
-    }
-
-    @Test
-    public void testTrackerInstallDropsPendingPositionsAtOrBelowMarkDeletePosition() throws Exception {
-        // Even if a stale pending position arrives after the backlog clear, installing the tracker
-        // must drop it using the current mark-delete position instead of delivering skipped entries.
-        DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
-        CompletableFuture<DelayedDeliveryTracker> gatedRetry = new CompletableFuture<>();
-        AtomicInteger attempts = new AtomicInteger();
-        Mockito.doAnswer(invocation -> {
-            if (attempts.getAndIncrement() == 0) {
-                return FutureUtil.failedFuture(new RuntimeException("failed to create tracker"));
-            }
-            return gatedRetry;
-        }).when(factory).newTrackerAsync(Mockito.any());
-
-        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
-        Mockito.doNothing().when(tracker).resetTickTime(Mockito.anyLong());
-        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
-
-        PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFactory(factory);
-        ManagedCursor dispatcherCursor = dispatcher.getCursor();
-        Mockito.doReturn(PositionFactory.create(0L, -1L)).when(dispatcherCursor).getMarkDeletedPosition();
-        long deliverAtTime = System.currentTimeMillis() + 5_000;
-        try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
-
-            dispatcher.clearDelayedMessagesAfterBacklogClear();
-            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1);
-
-            // The cursor has moved while the creation retry is still pending. The stale position
-            // at/below the new mark-delete position must be dropped at install time; the live
-            // position after it must still be installed.
-            Mockito.doReturn(PositionFactory.create(1L, 1L)).when(dispatcherCursor).getMarkDeletedPosition();
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1L, 1L, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(2L, 1L, newDelayedMessageMetadata(deliverAtTime)));
-
-            gatedRetry.complete(tracker);
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
-                assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
-                Mockito.verify(tracker, Mockito.never()).addMessage(1L, 1L, deliverAtTime);
-                Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
-                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
-            });
-        } finally {
-            // Stop any further retry
-            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
-        }
-    }
-
-    @Test
     public void testCursorResetInvalidationFailsWaitingBacklogClear() throws Exception {
         // A reset invalidates the creation a backlog clear is waiting on. The waiting clear must
         // fail instead of running a second residual cleanup that could race the reset.
@@ -1154,6 +1147,43 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             // Stop any further retry
             assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
+    }
+
+    @Test
+    public void testCursorResetClearIgnoresDisabledDelayedDeliveryPolicy() throws Exception {
+        // A tracker can be installed before the delayed-delivery policy is disabled. The
+        // reset-path clear must still drop that state: the policy change does not clean it, and
+        // the post-reset replay re-derives the tracker from the new baseline only if it is gone.
+        CompletableFuture<DelayedDeliveryTracker> trackerFuture = new CompletableFuture<>();
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFuture(trackerFuture);
+        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
+        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(tracker).clear();
+        long deliverAtTime = System.currentTimeMillis() + 5_000;
+        try {
+            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
+            trackerFuture.complete(tracker);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
+
+            // The policy flips to disabled after the tracker was installed and populated. Fetch the
+            // topic first: calling getTopic() on the spy inside the doReturn(...).when(...) chain
+            // would start an unfinished stubbing.
+            PersistentTopic topic = dispatcher.getTopic();
+            Mockito.doReturn(false).when(topic).isDelayedDeliveryEnabled();
+
+            assertThat(dispatcher.clearDelayedMessagesAfterCursorReset()).succeedsWithin(1, TimeUnit.MINUTES);
+            Mockito.verify(tracker).clear();
+        } finally {
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
+        }
+    }
+
+    private PersistentDispatcherMultipleConsumers newDispatcherWithDelayedTrackerFuture(
+            CompletableFuture<DelayedDeliveryTracker> trackerFuture) {
+        DelayedDeliveryTrackerFactory factory = Mockito.mock(DelayedDeliveryTrackerFactory.class);
+        Mockito.doReturn(trackerFuture).when(factory).newTrackerAsync(Mockito.any());
+        return newDispatcherWithDelayedTrackerFactory(factory);
     }
 
     private PersistentDispatcherMultipleConsumers newDispatcherWithDelayedTrackerFactory(

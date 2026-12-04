@@ -1881,11 +1881,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     @Override
     public CompletableFuture<Void> clearDelayedMessagesAfterCursorReset() {
         CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> createFailureFuture;
         CompletableFuture<Void> skipRecovery;
         synchronized (this) {
-            if (!topic.isDelayedDeliveryEnabled()) {
-                return CompletableFuture.completedFuture(null);
-            }
             // Invalidate any in-flight tracker creation. The reset is fenced and may delete the
             // snapshots that a late creation retry recovered, so the retry must close instead of
             // installing pre-reset state. Post-reset replay starts a fresh creation.
@@ -1893,6 +1891,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             delayedDeliveryTrackerCreateFuture = null;
             skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
             delayedDeliveryTrackerRecoverySkipFuture = null;
+            createFailureFuture = delayedDeliveryTrackerCreateFailureFuture;
             delayedDeliveryTrackerCreateFailureFuture = null;
             // Drop every pre-reset pending position: a forward reset skips them, and a backward
             // reset re-derives them from the replay at the new cursor position.
@@ -1901,13 +1900,22 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         if (createFuture != null) {
             // Fail the old creation so any clear waiting on it does not run a second residual
             // cleanup while the reset is deleting and republishing the same bucket keys.
-            createFuture.completeExceptionally(
-                    new IllegalStateException("Tracker creation invalidated by cursor reset"));
+            IllegalStateException invalidated =
+                    new IllegalStateException("Tracker creation invalidated by cursor reset");
+            createFuture.completeExceptionally(invalidated);
+            if (createFailureFuture != null) {
+                // Complete the separate failure signal too: it must not outlive the creation it
+                // reports on.
+                createFailureFuture.completeExceptionally(invalidated);
+            }
         }
         if (skipRecovery != null) {
             skipRecovery.complete(null);
         }
-        return clearDelayedMessages();
+        // A reset must clear regardless of the current delayed-delivery policy: an installed
+        // tracker or the residual bucket cursor properties can predate a policy change, and the
+        // replay re-derives the tracker from the new baseline only if the old state is gone.
+        return clearDelayedMessagesInternal();
     }
 
     @Override
@@ -1915,9 +1923,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         if (!topic.isDelayedDeliveryEnabled()) {
             return CompletableFuture.completedFuture(null);
         }
+        return clearDelayedMessagesInternal();
+    }
 
+    /**
+     * Clears the delayed state without consulting the current delayed-delivery policy. The
+     * cursor-reset path uses it because it has to drop state derived from the pre-reset backlog
+     * even if the policy has been disabled since that state was created.
+     */
+    private synchronized CompletableFuture<Void> clearDelayedMessagesInternal() {
         if (delayedDeliveryTrackerCreateFuture != null) {
-            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessages());
+            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessagesInternal());
         }
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();

@@ -1254,9 +1254,18 @@ public class PersistentSubscription extends AbstractSubscription {
      * it propagates to the caller as {@link SubscriptionBusyException}.
      */
     private CompletableFuture<Void> clearDelayedStateForReset() {
-        CompletableFuture<Void> clearFuture = dispatcher != null
-                ? dispatcher.clearDelayedMessagesAfterCursorReset()
-                : CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> clearFuture;
+        if (dispatcher != null) {
+            try {
+                clearFuture = dispatcher.clearDelayedMessagesAfterCursorReset();
+            } catch (RuntimeException e) {
+                // The cleanup failure policy below must not depend on the dispatcher not throwing
+                // synchronously; normalize it into the failed future that handler observes.
+                clearFuture = FutureUtil.failedFuture(e);
+            }
+        } else {
+            clearFuture = CompletableFuture.completedFuture(null);
+        }
         return clearFuture
                 .handle((ignore, throwable) -> {
                     if (throwable != null) {
@@ -1271,9 +1280,9 @@ public class PersistentSubscription extends AbstractSubscription {
                     // Exclusive/Failover, or a tracker that fell back to the in-memory
                     // implementation) leaves the bucket cursor properties behind even on a
                     // successful clear, and a bucket tracker that already removed them makes this
-                    // a no-op.
-                    if (topic.isDelayedDeliveryEnabled()
-                            && topic.getBrokerService().getDelayedDeliveryTrackerFactory()
+                    // a no-op. This is gated only on the factory type: the properties can predate a
+                    // delayed-delivery policy change, so a reset must clean them either way.
+                    if (topic.getBrokerService().getDelayedDeliveryTrackerFactory()
                             instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory) {
                         return bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor)
                                 .handle((ignore, throwable) -> {

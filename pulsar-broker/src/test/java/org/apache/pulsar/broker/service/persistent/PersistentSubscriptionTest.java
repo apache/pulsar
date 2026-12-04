@@ -56,6 +56,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.resources.NamespaceResources;
@@ -207,6 +208,33 @@ public class PersistentSubscriptionTest {
         Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(1));
         resetCallbacks.get(0).resetComplete(null);
         assertThat(retryFuture).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorCleansResidualSnapshotsWhenDelayedDeliveryDisabled() throws Exception {
+        // A bucket cursor property can predate a delayed-delivery policy change: disabling the
+        // policy does not remove the state created while it was enabled. A reset without a
+        // dispatcher must still clean the residual snapshots.
+        BrokerService brokerService = pulsarTestContext.getBrokerService();
+        BucketDelayedDeliveryTrackerFactory bucketFactory = mock(BucketDelayedDeliveryTrackerFactory.class);
+        doReturn(bucketFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+        doReturn(CompletableFuture.completedFuture(null)).when(bucketFactory).cleanResidualSnapshots(cursorMock);
+
+        topic.getHierarchyTopicPolicies().getDelayedDeliveryEnabled().updateBrokerValue(false);
+        assertThat(topic.isDelayedDeliveryEnabled()).isFalse();
+
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> resetCallback = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            resetCallback.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> resetFuture = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallback).isCompleted());
+        resetCallback.join().resetComplete(null);
+        assertThat(resetFuture).succeedsWithin(5, TimeUnit.SECONDS);
+
+        verify(bucketFactory).cleanResidualSnapshots(cursorMock);
     }
 
     @Test
