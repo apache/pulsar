@@ -29,10 +29,11 @@ import lombok.Data;
  *
  * <p>Check {@link #tbState} first. Older brokers omit it, giving {@link TransactionStatus#BROKER_UNSUPPORTED}.
  * Retry during recovery.
- * {@code NoSnapshot} means recovery finished with no transaction record. For {@code Ready}, compare the known
- * message's ledger ID with {@link #firstLedgerId}. An empty ledger list or a message ledger ID strictly below
- * the boundary gives {@link TransactionStatus#EXPIRED_OR_TRUNCATED}.
- * Equality is within the retained range.
+ * For {@code Ready} and {@code NoSnapshot}, compare the known message's ledger ID with {@link #firstLedgerId}.
+ * An empty ledger list or a message ledger ID strictly below the boundary gives
+ * {@link TransactionStatus#EXPIRED_OR_TRUNCATED}. Equality is within the retained range.
+ * For a retained message, {@code NoSnapshot} gives {@link TransactionStatus#UNKNOWN} because recovery
+ * skipped transaction replay when it found no snapshot.
  *
  * <p>Within that range on a ready buffer, a non-null {@link #startPosition} indicates an ongoing transaction.
  * When the start position is absent, {@link #aborted} is true for an aborted transaction and false for a committed
@@ -93,7 +94,8 @@ public class TransactionInBufferStats {
         if (tbState == null) {
             return TransactionStatus.BROKER_UNSUPPORTED;
         }
-        if (!"Ready".equals(tbState)) {
+        boolean noSnapshot = "NoSnapshot".equals(tbState);
+        if (!"Ready".equals(tbState) && !noSnapshot) {
             return switch (tbState) {
                 case "None", "Initializing", "FirstSnapshotting" -> TransactionStatus.BUFFER_INITIALIZING;
                 case "Close", "ClosedAndCleared" -> TransactionStatus.BUFFER_CLOSED;
@@ -102,6 +104,9 @@ public class TransactionInBufferStats {
         }
         if (firstLedgerId == null || messageLedgerId < firstLedgerId) {
             return TransactionStatus.EXPIRED_OR_TRUNCATED;
+        }
+        if (noSnapshot) {
+            return TransactionStatus.UNKNOWN;
         }
         if (startPosition != null) {
             return TransactionStatus.ONGOING;

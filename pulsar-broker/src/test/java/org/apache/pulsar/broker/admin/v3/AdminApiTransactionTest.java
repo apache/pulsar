@@ -229,8 +229,19 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(stats.getTransactionStatus(committedMessage.getLedgerId()), TransactionStatus.COMMITTED);
     }
 
-    @Test(dataProvider = "trueFalse", timeOut = 60_000)
-    public void testTransactionInBufferStatsAcrossRecoveryAndTrim(boolean segmentedSnapshot) throws Exception {
+    @DataProvider
+    public Object[][] snapshotFormatsAcrossReload() {
+        return new Object[][] {
+                {false, false, "Ready"},
+                {true, true, "Ready"},
+                // The single-snapshot reader cannot recover a segmented snapshot.
+                {true, false, "NoSnapshot"}
+        };
+    }
+
+    @Test(dataProvider = "snapshotFormatsAcrossReload", timeOut = 60_000)
+    public void testTransactionInBufferStatsAcrossRecoveryAndTrim(boolean segmentedSnapshot,
+            boolean segmentedSnapshotOnReload, String expectedState) throws Exception {
         pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedSnapshot);
         initTransaction(1);
         String topic = BrokerTestUtil.newUniqueName("persistent://public/default/txn-stats");
@@ -244,8 +255,11 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
             txnId = txn.getTxnID();
             messageLedgerId = ((MessageIdAdv) producer.newMessage(txn).value(new byte[]{1}).send()).getLedgerId();
             txn.abort().get();
+            assertEquals(admin.transactions().getTransactionInBufferStats(txnId, topic)
+                    .getTransactionStatus(messageLedgerId), TransactionStatus.ABORTED);
         }
         admin.topics().unload(topic);
+        pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(segmentedSnapshotOnReload);
 
         // Hold the namespace's snapshot reader until the reloaded topic has served an admin request.
         CompletableFuture<Void> resumeRecovery = new CompletableFuture<>();
@@ -266,11 +280,13 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         }
         reloaded.checkIfTransactionBufferRecoverCompletely().get();
         var recovered = admin.transactions().getTransactionInBufferStats(txnId, topic);
-        assertEquals(recovered.tbState, "Ready");
+        assertEquals(recovered.tbState, expectedState);
         assertNull(recovered.startPosition);
-        assertTrue(recovered.aborted);
+        boolean snapshotRecovered = expectedState.equals("Ready");
+        assertEquals(recovered.aborted, snapshotRecovered);
         assertEquals(recovered.firstLedgerId, Long.valueOf(messageLedgerId));
-        assertEquals(recovered.getTransactionStatus(messageLedgerId), TransactionStatus.ABORTED);
+        assertEquals(recovered.getTransactionStatus(messageLedgerId),
+                snapshotRecovered ? TransactionStatus.ABORTED : TransactionStatus.UNKNOWN);
 
         admin.namespaces().setRetention(namespace, new RetentionPolicies(0, 0));
         var ledger = reloaded.getManagedLedger();
@@ -279,7 +295,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         ledger.trimConsumedLedgersInBackground(trimmed);
         trimmed.get();
         var afterTrim = admin.transactions().getTransactionInBufferStats(txnId, topic);
-        assertEquals(afterTrim.tbState, "Ready");
+        assertEquals(afterTrim.tbState, expectedState);
         assertTrue(messageLedgerId < afterTrim.firstLedgerId);
         assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.EXPIRED_OR_TRUNCATED);
     }

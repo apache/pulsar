@@ -46,6 +46,8 @@ public class TransactionInBufferStatsTest {
                 {"Close", 7L, null, true, TransactionStatus.BUFFER_CLOSED},
                 {"ClosedAndCleared", 7L, null, false, TransactionStatus.BUFFER_CLOSED},
                 {"NoSnapshot", 7L, null, false, TransactionStatus.UNKNOWN},
+                {"NoSnapshot", 8L, null, false, TransactionStatus.EXPIRED_OR_TRUNCATED},
+                {"NoSnapshot", null, null, false, TransactionStatus.EXPIRED_OR_TRUNCATED},
                 {"Unrecognized", 7L, null, false, TransactionStatus.UNKNOWN},
                 {null, null, null, false, TransactionStatus.BROKER_UNSUPPORTED},
                 {null, null, null, true, TransactionStatus.BROKER_UNSUPPORTED}
