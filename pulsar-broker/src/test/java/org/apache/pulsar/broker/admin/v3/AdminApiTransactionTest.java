@@ -281,7 +281,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         var afterTrim = admin.transactions().getTransactionInBufferStats(txnId, topic);
         assertEquals(afterTrim.tbState, "Ready");
         assertTrue(messageLedgerId < afterTrim.firstLedgerId);
-        assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.TRUNCATED);
+        assertEquals(afterTrim.getTransactionStatus(messageLedgerId), TransactionStatus.EXPIRED_OR_TRUNCATED);
     }
 
     @Test(timeOut = 20000)

@@ -30,8 +30,9 @@ import lombok.Data;
  * <p>Check {@link #tbState} first. Older brokers omit it, giving {@link TransactionStatus#UNSUPPORTED_BROKER}.
  * Retry during recovery.
  * {@code NoSnapshot} means recovery finished with no transaction record. For {@code Ready}, compare the known
- * message's ledger ID with {@link #firstLedgerId}. An absent first ledger or a message ledger below it gives an
- * unknown outcome. Equality is within the retained range.
+ * message's ledger ID with {@link #firstLedgerId}. A missing boundary gives {@link TransactionStatus#UNKNOWN}.
+ * A ledger ID strictly below the boundary gives {@link TransactionStatus#EXPIRED_OR_TRUNCATED}.
+ * Equality is within the retained range.
  *
  * <p>Within that range on a ready buffer, a non-null {@link #startPosition} indicates an ongoing transaction.
  * When the start position is absent, {@link #aborted} is true for an aborted transaction and false for a committed
@@ -47,7 +48,7 @@ public class TransactionInBufferStats {
         COMMITTED,
         ABORTED,
         /** The partition's log starts after the message's ledger, for example after retention or truncation. */
-        TRUNCATED,
+        EXPIRED_OR_TRUNCATED,
         /** The buffer is starting, replaying its state, or writing its first snapshot. Query again once ready. */
         BUFFER_INITIALIZING,
         /**
@@ -95,7 +96,7 @@ public class TransactionInBufferStats {
             return TransactionStatus.UNKNOWN;
         }
         if (messageLedgerId < firstLedgerId) {
-            return TransactionStatus.TRUNCATED;
+            return TransactionStatus.EXPIRED_OR_TRUNCATED;
         }
         if (startPosition != null) {
             return aborted ? TransactionStatus.UNKNOWN : TransactionStatus.ONGOING;
