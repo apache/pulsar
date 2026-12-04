@@ -107,8 +107,7 @@ public class Transactions extends TransactionsBase {
             description = "Use a message ID successfully written by this transaction to this partition. "
                     + "Retry during recovery. When tbState is Ready and the message ledger ID is at or above "
                     + "firstLedgerId, a startPosition indicates an ongoing transaction. With no startPosition, "
-                    + "aborted is true for an aborted transaction and false for a committed one on this partition. "
-                    + "Retry if both a startPosition and an abort indication are present.")
+                    + "aborted is true for an aborted transaction and false for a committed one on this partition.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Get transaction state in transaction buffer.",
                     content = @Content(schema = @Schema(implementation = TransactionInBufferStats.class))),

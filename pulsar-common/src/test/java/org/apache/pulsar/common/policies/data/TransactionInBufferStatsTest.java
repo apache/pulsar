@@ -35,7 +35,7 @@ public class TransactionInBufferStatsTest {
                 {"Ready", 7L, "7:2", false, TransactionStatus.ONGOING},
                 {"Ready", 7L, null, false, TransactionStatus.COMMITTED},
                 {"Ready", 6L, null, true, TransactionStatus.ABORTED},
-                {"Ready", 7L, "7:2", true, TransactionStatus.INCONSISTENT_STATS},
+                {"Ready", 7L, "7:2", true, TransactionStatus.UNKNOWN},
                 {"Ready", 8L, null, false, TransactionStatus.TRUNCATED},
                 {"Ready", 8L, null, true, TransactionStatus.TRUNCATED},
                 {"Ready", null, "7:2", false, TransactionStatus.UNKNOWN},

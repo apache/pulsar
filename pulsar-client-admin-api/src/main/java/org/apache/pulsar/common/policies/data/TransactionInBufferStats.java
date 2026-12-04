@@ -35,7 +35,7 @@ import lombok.Data;
  *
  * <p>Within that range on a ready buffer, a non-null {@link #startPosition} indicates an ongoing transaction.
  * When the start position is absent, {@link #aborted} is true for an aborted transaction and false for a committed
- * transaction on this partition. Retry if a response contains both a start position and an abort indication.
+ * transaction on this partition. The broker reports a start position and an abort indication as mutually exclusive.
  */
 @Data
 @JsonIgnoreProperties("transactionStatus")
@@ -55,8 +55,6 @@ public class TransactionInBufferStats {
          * If the partition still exists, query its current owner again.
          */
         BUFFER_CLOSED,
-        /** The response contains both a start position and an abort indication. Query the partition again. */
-        INCONSISTENT_STATS,
         /** The broker response lacks the buffer state needed to support partition-local status lookup. */
         UNSUPPORTED_BROKER,
         /** The response provides insufficient information to determine an outcome. */
@@ -100,7 +98,7 @@ public class TransactionInBufferStats {
             return TransactionStatus.TRUNCATED;
         }
         if (startPosition != null) {
-            return aborted ? TransactionStatus.INCONSISTENT_STATS : TransactionStatus.ONGOING;
+            return aborted ? TransactionStatus.UNKNOWN : TransactionStatus.ONGOING;
         }
         return aborted ? TransactionStatus.ABORTED : TransactionStatus.COMMITTED;
     }

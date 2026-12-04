@@ -899,11 +899,13 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         // Sample readiness before reading transaction data that may still be recovering.
         stats.tbState = getState().name();
         synchronized (this) {
+            // Abort records the marker and removes the ongoing transaction under this same lock.
             Position startPosition = ongoingTxns.get(txnID);
             if (startPosition != null) {
                 stats.startPosition = startPosition.toString();
+            } else {
+                stats.aborted = isTxnAborted(txnID, null);
             }
-            stats.aborted = isTxnAborted(txnID, null);
         }
         var firstLedger = topic.getManagedLedger().getLedgersInfo().firstEntry();
         stats.firstLedgerId = firstLedger == null ? null : firstLedger.getKey();

@@ -202,11 +202,15 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         var stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
-        assertEquals(stats.startPosition, PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId())
-                .toString());
+        String startPosition = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId()).toString();
+        assertEquals(stats.startPosition, startPosition);
         assertFalse(stats.aborted);
         assertEquals(stats.getTransactionStatus(messageId.getLedgerId()), TransactionStatus.ONGOING);
+        var queryDuringAbort = admin.transactions().getTransactionInBufferStatsAsync(transaction.getTxnID(), topic);
         transaction.abort().get();
+        var duringAbort = queryDuringAbort.get();
+        assertEquals(duringAbort.tbState, "Ready");
+        assertEquals(duringAbort.startPosition, duringAbort.aborted ? null : startPosition);
         stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
