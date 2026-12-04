@@ -3368,6 +3368,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        try {
+            boolean nothingToTrim = !tryTrimLedgers(isTruncate, promise);
+            if (nothingToTrim) {
+                promise.complete(null);
+            }
+        } catch (Exception e) {
+            promise.completeExceptionally(e);
+        }
+    }
+
+    /**
+     * Attempts to trim after the caller has acquired the trimmer mutex.
+     *
+     * @return true if a retry or metadata callback will complete the promise, false if there is nothing to trim
+     */
+    private boolean tryTrimLedgers(boolean isTruncate, CompletableFuture<?> promise) throws ManagedLedgerException {
         List<LedgerInfo> ledgersToDelete = new ArrayList<>();
         List<LedgerInfo> offloadedLedgersToDelete = new ArrayList<>();
         Optional<OffloadPolicies> optionalOffloadPolicies = getOffloadPoliciesIfAppendable();
@@ -3380,15 +3396,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (currentState == State.Closed) {
                 log.debug("[{}] Ignoring trimming request since the managed ledger was already closed", name);
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerAlreadyClosedException("Can't trim closed ledger"));
-                return;
+                throw new ManagedLedgerAlreadyClosedException("Can't trim closed ledger");
             }
             // Allow for FencedForDeletion
             if (currentState == State.Fenced) {
                 log.debug("[{}] Ignoring trimming request since the managed ledger was already fenced", name);
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerFencedException("Can't trim fenced ledger"));
-                return;
+                throw new ManagedLedgerFencedException("Can't trim fenced ledger");
             }
             // The slowest position below only covers the cursors in the container: a cursor that is still being
             // recovered (or created) isn't there yet, and its mark-delete position may be in any ledger
@@ -3399,7 +3413,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
                 trimmerMutex.unlock();
                 scheduleDeferredTrimming(isTruncate, promise);
-                return;
+                return true;
             }
             if (!failedLazyRecoveryCursors.isEmpty()) {
                 if (log.isDebugEnabled()) {
@@ -3407,9 +3421,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             failedLazyRecoveryCursors);
                 }
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerException(
-                        "Can't trim ledger until cursors are recovered: " + failedLazyRecoveryCursors));
-                return;
+                throw new ManagedLedgerException(
+                        "Can't trim ledger until cursors are recovered: " + failedLazyRecoveryCursors);
             }
 
             long slowestReaderLedgerId = -1;
@@ -3437,9 +3450,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         slowestReaderLedgerId = slowestReaderPosition.getLedgerId();
                     }
                 } else {
-                    promise.completeExceptionally(new ManagedLedgerException("Couldn't find reader position"));
                     trimmerMutex.unlock();
-                    return;
+                    throw new ManagedLedgerException("Couldn't find reader position");
                 }
             }
 
@@ -3518,25 +3530,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             if (ledgersToDelete.isEmpty() && offloadedLedgersToDelete.isEmpty()) {
                 trimmerMutex.unlock();
-                promise.complete(null);
-                return;
+                return false;
             }
 
             if (currentState == State.CreatingLedger // Give up now and schedule a new trimming
                     || !metadataMutex.tryLock()) { // Avoid deadlocks with other operations updating the ledgers list
-                scheduleDeferredTrimming(isTruncate, promise);
                 trimmerMutex.unlock();
-                return;
+                scheduleDeferredTrimming(isTruncate, promise);
+                return true;
             }
 
             try {
                 advanceCursorsIfNecessary(ledgersToDelete);
-            } catch (LedgerNotExistException e) {
-                log.info("First non deleted Ledger is not found, stop trimming");
+            } catch (Exception e) {
+                log.info("[{}] Failed to advance cursors while trimming ledgers: {}", name, e.getMessage());
                 metadataMutex.unlock();
                 trimmerMutex.unlock();
-                promise.completeExceptionally(e);
-                return;
+                throw e;
             }
 
             doDeleteLedgers(ledgersToDelete);
@@ -3596,6 +3606,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
             });
         }
+        return true;
     }
 
     @Override
