@@ -157,7 +157,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                     }
                 });
                 releaseDispatch.countDown();
-                blockedDispatch.get(5, TimeUnit.SECONDS);
+                assertThat(blockedDispatch).succeedsWithin(5, TimeUnit.SECONDS);
                 if (overlappingNormalRead) {
                     assertThat(firstDispatchFinished.await(5, TimeUnit.SECONDS)).isTrue();
                     synchronized (dispatcher) {
@@ -166,7 +166,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                                 .as("rewind must wait for both queued dispatches").isTrue();
                     }
                     releaseSecondDispatch.countDown();
-                    blockedSecondDispatch.get(5, TimeUnit.SECONDS);
+                    assertThat(blockedSecondDispatch).succeedsWithin(5, TimeUnit.SECONDS);
                 }
                 expectedIds.add(producer.newMessage().key("same-key").value(3).send());
                 List<Message<Integer>> received = new ArrayList<>();
@@ -197,10 +197,10 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             releaseSecondDispatch.countDown();
             try {
                 if (blockedDispatch != null) {
-                    blockedDispatch.get(5, TimeUnit.SECONDS);
+                    assertThat(blockedDispatch).succeedsWithin(5, TimeUnit.SECONDS);
                 }
                 if (blockedSecondDispatch != null) {
-                    blockedSecondDispatch.get(5, TimeUnit.SECONDS);
+                    assertThat(blockedSecondDispatch).succeedsWithin(5, TimeUnit.SECONDS);
                 }
             } finally {
                 getConfig().setDispatcherDispatchMessagesInSubscriptionThread(originalDispatchMode);
@@ -256,15 +256,15 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             for (int pass = 0; pass < passStarted.length; pass++) {
                 assertThat(passStarted[pass].await(10, TimeUnit.SECONDS)).isTrue();
                 // All callers must return while the owner still holds the dispatcher monitor.
-                executor.submit(() -> {
+                assertThat(executor.submit(() -> {
                     for (int request = 0; request < 100; request++) {
                         dispatcher.readMoreEntries();
                     }
-                }).get(10, TimeUnit.SECONDS);
+                })).succeedsWithin(10, TimeUnit.SECONDS);
                 assertThat(passes.get()).isEqualTo(pass + 1);
                 releasePass[pass].countDown();
             }
-            owner.get(10, TimeUnit.SECONDS);
+            assertThat(owner).succeedsWithin(10, TimeUnit.SECONDS);
             assertThat(passes.get()).isEqualTo(3);
             dispatcher.readMoreEntries();
             assertThat(passes.get()).isEqualTo(4);
@@ -359,9 +359,10 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         try {
             Future<?> owner = executor.submit(dispatcher::readMoreEntries);
             assertThat(passStarted.await(10, TimeUnit.SECONDS)).isTrue();
-            executor.submit(dispatcher::readMoreEntries).get(10, TimeUnit.SECONDS);
+            assertThat(executor.submit(dispatcher::readMoreEntries)).succeedsWithin(10, TimeUnit.SECONDS);
             releasePass.countDown();
-            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
+            assertThat(owner).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableThat().withCause(failure);
             assertThat(passes.get()).as("The registered follow-up runs without a new caller").isEqualTo(2);
             dispatcher.readMoreEntries();
             assertThat(passes.get()).isEqualTo(3);
@@ -567,10 +568,10 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         CompletableFuture<Void> clearFuture = dispatcher.clearDelayedMessages();
         Assert.assertFalse(clearFuture.isDone());
 
-        dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+        assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         Assert.assertFalse(dispatcher.isDelayedDeliveryTrackerCreatePending());
         Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
-        clearFuture.get(1, TimeUnit.MINUTES);
+        assertThat(clearFuture).succeedsWithin(1, TimeUnit.MINUTES);
 
         DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
         trackerFuture.complete(tracker);
@@ -585,14 +586,14 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         // Verify a delayed message read after close doesn't start a tracker creation that is never cleaned up.
         CompletableFuture<DelayedDeliveryTracker> trackerFuture = new CompletableFuture<>();
         PersistentDispatcherMultipleConsumers dispatcher = newDispatcherWithDelayedTrackerFuture(trackerFuture);
-        dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+        assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
 
         Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1,
                 newDelayedMessageMetadata(System.currentTimeMillis() + 5_000)));
         Assert.assertFalse(dispatcher.isDelayedDeliveryTrackerCreatePending());
         Assert.assertFalse(dispatcher.shouldPauseDeliveryForDelayTracker());
         Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
-        dispatcher.clearDelayedMessages().get(1, TimeUnit.MINUTES);
+        assertThat(dispatcher.clearDelayedMessages()).succeedsWithin(1, TimeUnit.MINUTES);
     }
 
     @Test
@@ -675,7 +676,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Assert.assertFalse(dispatcher.shouldPauseDeliveryForDelayTracker());
         Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         Assert.assertEquals(dispatcher.getNumberOfMessagesInReplay(), 1);
-        clearFuture.get(1, TimeUnit.MINUTES);
+        assertThat(clearFuture).succeedsWithin(1, TimeUnit.MINUTES);
         Mockito.verify(dispatcher).readMoreEntriesAsync();
     }
 
@@ -695,7 +696,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.doReturn(CompletableFuture.completedFuture(null)).when(tracker).clear();
         trackerFuture.complete(tracker);
 
-        clearFuture.get(1, TimeUnit.MINUTES);
+        assertThat(clearFuture).succeedsWithin(1, TimeUnit.MINUTES);
         Mockito.verify(tracker).clear();
         Mockito.verify(dispatcher).readMoreEntriesAsync();
     }
@@ -734,7 +735,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Mockito.verify(dispatcher).readMoreEntriesAsync();
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -771,13 +772,13 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                     Mockito.anyLong());
             gatedClear.complete(null);
 
-            backlogClear.get(5, TimeUnit.SECONDS);
+            assertThat(backlogClear).succeedsWithin(5, TimeUnit.SECONDS);
             Mockito.verify(tracker, Mockito.never()).addMessage(1L, 0L, deliverAtTime);
             Mockito.verify(tracker, Mockito.times(1)).addMessage(2L, 1L, deliverAtTime);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -813,13 +814,13 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                     Mockito.anyLong());
             gatedClear.complete(null);
 
-            backlogClear.get(5, TimeUnit.SECONDS);
+            assertThat(backlogClear).succeedsWithin(5, TimeUnit.SECONDS);
             Mockito.verify(tracker, Mockito.times(1)).addMessage(1L, 1L, deliverAtTime);
             Mockito.verify(tracker, Mockito.times(1)).addMessage(2L, 1L, deliverAtTime);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -849,13 +850,13 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1,
                     "A post-tail entry must be buffered before the cursor callback starts cleanup");
 
-            dispatcher.clearDelayedMessagesAfterBacklogClear().get(5, TimeUnit.SECONDS);
+            assertThat(dispatcher.clearDelayedMessagesAfterBacklogClear()).succeedsWithin(5, TimeUnit.SECONDS);
             Mockito.verify(tracker, Mockito.times(1)).clear();
             Mockito.verify(tracker, Mockito.times(1)).addMessage(2L, 1L, deliverAtTime);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -887,7 +888,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -915,12 +916,12 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             CompletableFuture<Void> backlogClear = dispatcher.clearDelayedMessagesAfterBacklogClear();
             gatedCreation.complete(tracker);
 
-            backlogClear.get(5, TimeUnit.SECONDS);
+            assertThat(backlogClear).succeedsWithin(5, TimeUnit.SECONDS);
             Mockito.verify(tracker, Mockito.times(1)).addMessage(1L, 1L, deliverAtTime);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -956,7 +957,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -982,7 +983,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
             Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
 
-            dispatcher.clearDelayedMessagesAfterCursorReset().get(3, TimeUnit.SECONDS);
+            assertThat(dispatcher.clearDelayedMessagesAfterCursorReset()).succeedsWithin(3, TimeUnit.SECONDS);
 
             // The reset-path clear dropped the pending positions and invalidated the creation.
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
@@ -990,7 +991,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                     assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -1014,7 +1015,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
             Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
 
-            dispatcher.clearDelayedMessagesAfterCursorReset().get(3, TimeUnit.SECONDS);
+            assertThat(dispatcher.clearDelayedMessagesAfterCursorReset()).succeedsWithin(3, TimeUnit.SECONDS);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
             assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
 
@@ -1027,7 +1028,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             assertThat(dispatcher.getNumberOfDelayedMessages()).isZero();
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -1074,7 +1075,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             });
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -1123,7 +1124,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             });
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
@@ -1144,14 +1145,14 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
 
             CompletableFuture<Void> backlogClear = dispatcher.clearDelayedMessagesAfterBacklogClear();
-            dispatcher.clearDelayedMessagesAfterCursorReset().get(3, TimeUnit.SECONDS);
+            assertThat(dispatcher.clearDelayedMessagesAfterCursorReset()).succeedsWithin(3, TimeUnit.SECONDS);
 
             assertThat(backlogClear).failsWithin(5, TimeUnit.SECONDS);
             Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
             assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
         } finally {
             // Stop any further retry
-            dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            assertThat(dispatcher.close(false, Optional.empty())).succeedsWithin(1, TimeUnit.MINUTES);
         }
     }
 
