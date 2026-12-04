@@ -1709,21 +1709,33 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalDeleteSubscriptionAsync(subName, authoritative, force)
                 .thenRun(() -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
+                    // A delete rejected because consumers are still connected is an expected precondition: the
+                    // subscription logs it as a warning where it is raised, on the broker that owns it, and this
+                    // stage only forwards the answer, so it logs it at debug level to avoid reporting the same
+                    // client-side mistake twice. Nothing is logged for it on the partitions the delete was fanned
+                    // out to. Any other failure is still an error.
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-
-                    // If the exception is not redirect exception we need to log it.
+                    boolean busy = isSubscriptionBusyException(cause);
                     if (!isRedirectException(cause)) {
-                        log.error()
-                                .attr("subscription", subName)
-                                .attr("topic", topicName)
-                                .exception(cause)
-                                .log("Failed to delete subscription from topic");
+                        if (busy) {
+                            log.debug()
+                                    .attr("subscription", subName)
+                                    .attr("topic", topicName)
+                                    .exceptionMessage(cause)
+                                    .log("Failed to delete subscription from topic");
+                        } else {
+                            log.error()
+                                    .attr("subscription", subName)
+                                    .attr("topic", topicName)
+                                    .exception(cause)
+                                    .log("Failed to delete subscription from topic");
+                        }
                     }
 
-                    if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
+                    if (busy) {
                         resumeAsyncResponseExceptionally(asyncResponse,
                                 new RestException(Response.Status.PRECONDITION_FAILED,
-                                        "Subscription has active connected consumers"));
+                                        SUBSCRIPTION_BUSY_MESSAGE));
                     } else {
                         resumeAsyncResponseExceptionally(asyncResponse, cause);
                     }

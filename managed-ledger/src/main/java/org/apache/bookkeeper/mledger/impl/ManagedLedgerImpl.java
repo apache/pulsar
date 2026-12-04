@@ -128,6 +128,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundExce
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.ManagedLedgerMXBean;
+import org.apache.bookkeeper.mledger.OffloadReadHandle;
 import org.apache.bookkeeper.mledger.OffloadedLedgerHandle;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
@@ -152,6 +153,7 @@ import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.qos.AsyncTokenBucket;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
@@ -3163,6 +3165,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return ledgerHandle;
         }
 
+        return openLedgerHandleOnCacheMiss(ledgerId);
+    }
+
+    @VisibleForTesting
+    CompletableFuture<ReadHandle> openLedgerHandleOnCacheMiss(long ledgerId) {
         // If not present try again and create if necessary
         return ledgerCache.computeIfAbsent(ledgerId, lid -> {
             // Open the ledger for reading if it was not already opened
@@ -3377,7 +3384,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return null;
             });
         } else {
-            log.error().attr("ledgerId", position.getLedgerId())
+            // Not an error of this managed ledger: the entry is either already removed by
+            // TTL/retention/truncation, or the caller passed a ledgerId of another topic. Callers get the
+            // failure through LedgerNotExistException and handle it themselves, so don't log it at ERROR.
+            log.warn().attr("ledgerId", position.getLedgerId())
                     .attr("entryId", position.getEntryId())
                     .log("Failed to get message with ledger:"
                             + " the ledgerId does not belong to this topic or has been deleted");
@@ -4903,6 +4913,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        try {
+            boolean nothingToTrim = !tryTrimLedgers(isTruncate, promise);
+            if (nothingToTrim) {
+                promise.complete(null);
+            }
+        } catch (Exception e) {
+            promise.completeExceptionally(e);
+        }
+    }
+
+    /**
+     * Attempts to trim after the caller has acquired the trimmer mutex.
+     *
+     * @return true if a retry or metadata callback will complete the promise, false if there is nothing to trim
+     */
+    private boolean tryTrimLedgers(boolean isTruncate, CompletableFuture<?> promise) throws ManagedLedgerException {
         List<LedgerInfo> ledgersToDelete = new ArrayList<>();
         List<LedgerInfo> offloadedLedgersToDelete = new ArrayList<>();
         Optional<OffloadPolicies> optionalOffloadPolicies = getOffloadPoliciesIfAppendable();
@@ -4914,15 +4940,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (currentState == State.Closed) {
                 log.debug("Ignoring trimming request since the managed ledger was already closed");
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerAlreadyClosedException("Can't trim closed ledger"));
-                return;
+                throw new ManagedLedgerAlreadyClosedException("Can't trim closed ledger");
             }
             // Allow for FencedForDeletion
             if (currentState == State.Fenced) {
                 log.debug("Ignoring trimming request since the managed ledger was already fenced");
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerFencedException("Can't trim fenced ledger"));
-                return;
+                throw new ManagedLedgerFencedException("Can't trim fenced ledger");
             }
             // The slowest position below only covers the cursors in the container: a cursor that is still being
             // recovered (or created) isn't there yet, and its mark-delete position may be in any ledger
@@ -4931,15 +4955,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         .log("Deferring trimming until the cursors are initialized");
                 trimmerMutex.unlock();
                 scheduleDeferredTrimming(isTruncate, promise);
-                return;
+                return true;
             }
             if (!failedLazyRecoveryCursors.isEmpty()) {
                 log.debug().attr("cursors", failedLazyRecoveryCursors)
                         .log("Ignoring trimming request since cursors failed to recover");
                 trimmerMutex.unlock();
-                promise.completeExceptionally(new ManagedLedgerException(
-                        "Can't trim ledger until cursors are recovered: " + failedLazyRecoveryCursors));
-                return;
+                throw new ManagedLedgerException(
+                        "Can't trim ledger until cursors are recovered: " + failedLazyRecoveryCursors);
             }
 
             // A terminated managed ledger has no current ledger once its final ledger was deleted from BookKeeper,
@@ -4971,9 +4994,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         slowestReaderLedgerId = slowestReaderPosition.getLedgerId();
                     }
                 } else {
-                    promise.completeExceptionally(new ManagedLedgerException("Couldn't find reader position"));
                     trimmerMutex.unlock();
-                    return;
+                    throw new ManagedLedgerException("Couldn't find reader position");
                 }
             }
 
@@ -5056,24 +5078,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             if (ledgersToDelete.isEmpty() && offloadedLedgersToDelete.isEmpty()) {
                 trimmerMutex.unlock();
-                promise.complete(null);
-                return;
+                return false;
             }
 
             if (currentState == State.CreatingLedger // Give up now and schedule a new trimming
                     || !metadataMutex.tryLock()) { // Avoid deadlocks with other operations updating the ledgers list
-                scheduleDeferredTrimming(isTruncate, promise);
                 trimmerMutex.unlock();
-                return;
+                scheduleDeferredTrimming(isTruncate, promise);
+                return true;
             }
 
             try {
                 advanceCursorsIfNecessary(ledgersToDelete);
-            } catch (LedgerNotExistException e) {
-                log.info("First non deleted Ledger is not found, stop trimming");
+            } catch (Exception e) {
+                log.info().exceptionMessage(e).log("Failed to advance cursors while trimming ledgers");
                 metadataMutex.unlock();
                 trimmerMutex.unlock();
-                return;
+                throw e;
             }
 
             doDeleteLedgers(ledgersToDelete);
@@ -5136,6 +5157,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
             });
         }
+        return true;
     }
 
     @Override
@@ -5682,6 +5704,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             prepareLedgerInfoForOffloaded(ledgerId, uuid, driverName, driverMetadata)
                 .thenCompose((ignore) -> getLedgerHandle(ledgerId))
+                .thenCompose(h -> {
+                    // only wrap the handle when the offload read throttling is enabled, so that
+                    // the offloader receives the raw handle with the default configuration
+                    AsyncTokenBucket offloadTokenBucket = factory.getOffloadTokenBucket();
+                    return offloadTokenBucket != null
+                            ? OffloadReadHandle.create(h, offloadTokenBucket, scheduledExecutor)
+                            : CompletableFuture.completedFuture(h);
+                })
                 .thenCompose(readHandle -> config.getLedgerOffloader().offload(readHandle, uuid, extraMetadata))
                 .thenCompose((ignore) -> {
                         return Retries.run(Backoff.exponentialJittered(TimeUnit.SECONDS.toMillis(1),
