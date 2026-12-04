@@ -105,8 +105,9 @@ public class Transactions extends TransactionsBase {
     @Path("/transactionInBufferStats/{tenant}/{namespace}/{topic}/{mostSigBits}/{leastSigBits}")
     @Operation(summary = "Get transaction state in transaction buffer.",
             description = "Use a message ID successfully written by this transaction to this partition. "
-                    + "Retry during recovery. When tbState is Ready and the message ledger ID is at or above "
-                    + "firstLedgerId, a startPosition indicates an ongoing transaction. With no startPosition, "
+                    + "Retry during recovery. When tbState is Ready, a missing firstLedgerId or a message ledger ID "
+                    + "below firstLedgerId means the message is outside the retained range. Within that range, "
+                    + "a startPosition indicates an ongoing transaction. With no startPosition, "
                     + "aborted is true for an aborted transaction and false for a committed one on this partition.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Get transaction state in transaction buffer.",
