@@ -108,17 +108,6 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 @SuppressWarnings("deprecation")
 public class PersistentTopics extends PersistentTopicsBase {
 
-    /**
-     * The message a delete of a subscription answers with when it is rejected because consumers are still connected
-     * to the subscription, together with {@code 412 Precondition Failed}.
-     *
-     * <p>The rejection is expected and retryable: the caller closes the consumers first, or repeats the delete with
-     * {@code force=true}. It is not a broker failure, so it is not reported at ERROR level. A partitioned topic fans
-     * the delete out per partition through the admin client, which maps the child's answer to an exception carrying
-     * only the status and this message: this message is what identifies the rejection on every path.
-     */
-    public static final String SUBSCRIPTION_BUSY_MESSAGE = "Subscription has active connected consumers";
-
     @GET
     @Path("/{tenant}/{namespace}")
     @Operation(summary = "Get the list of topics under a namespace.")
@@ -1720,13 +1709,15 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalDeleteSubscriptionAsync(subName, authoritative, force)
                 .thenRun(() -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    // A delete rejected because consumers are still connected is an expected precondition, reported
-                    // once at WARN where it is detected, either by the subscription or by the fan-out over the
-                    // partitions. This stage only forwards it to the caller, so it logs it at debug level to avoid
-                    // reporting the same client-side mistake twice. Any other failure is still an error.
+                    // A delete rejected because consumers are still connected is an expected precondition: the
+                    // subscription logs it as a warning where it is raised, on the broker that owns it, and this
+                    // stage only forwards the answer, so it logs it at debug level to avoid reporting the same
+                    // client-side mistake twice. Nothing is logged for it on the partitions the delete was fanned
+                    // out to. Any other failure is still an error.
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    boolean busy = isSubscriptionBusyException(cause);
                     if (!isRedirectException(cause)) {
-                        if (isSubscriptionBusyException(cause)) {
+                        if (busy) {
                             log.debug()
                                     .attr("subscription", subName)
                                     .attr("topic", topicName)
@@ -1741,7 +1732,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                         }
                     }
 
-                    if (isSubscriptionBusyException(cause)) {
+                    if (busy) {
                         resumeAsyncResponseExceptionally(asyncResponse,
                                 new RestException(Response.Status.PRECONDITION_FAILED,
                                         SUBSCRIPTION_BUSY_MESSAGE));
