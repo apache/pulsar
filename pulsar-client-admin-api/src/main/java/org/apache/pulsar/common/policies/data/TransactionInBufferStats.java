@@ -71,17 +71,22 @@ public class TransactionInBufferStats {
     /** Transaction buffer state sampled before the start position and abort flag. Null for older broker responses. */
     public String tbState;
 
-    /** Oldest ledger ID sampled after the transaction lookup. Null for an empty ledger list. */
+    /** Oldest ledger ID sampled after the transaction lookup. Null for an empty ledger list or an older broker. */
     public Long firstLedgerId;
 
     /**
      * Determines the transaction's status on the partition that accepted the message.
      *
-     * @param messageLedgerId ledger ID of a message successfully written by this transaction to this partition
+     * @param messageLedgerId non-negative ledger ID of a message successfully written by this transaction
+     *                        to this partition
      * @return the partition-local outcome or the reason it cannot be determined
+     * @throws IllegalArgumentException if {@code messageLedgerId} is negative
      */
     @JsonIgnore
     public TransactionStatus getTransactionStatus(long messageLedgerId) {
+        if (messageLedgerId < 0) {
+            throw new IllegalArgumentException("messageLedgerId must be non-negative: " + messageLedgerId);
+        }
         if (tbState == null) {
             return TransactionStatus.UNSUPPORTED_BROKER;
         }
@@ -92,14 +97,14 @@ public class TransactionInBufferStats {
                 default -> TransactionStatus.UNKNOWN;
             };
         }
-        if (firstLedgerId == null || messageLedgerId < 0) {
+        if (firstLedgerId == null) {
             return TransactionStatus.UNKNOWN;
         }
         if (messageLedgerId < firstLedgerId) {
             return TransactionStatus.EXPIRED_OR_TRUNCATED;
         }
         if (startPosition != null) {
-            return aborted ? TransactionStatus.UNKNOWN : TransactionStatus.ONGOING;
+            return TransactionStatus.ONGOING;
         }
         return aborted ? TransactionStatus.ABORTED : TransactionStatus.COMMITTED;
     }

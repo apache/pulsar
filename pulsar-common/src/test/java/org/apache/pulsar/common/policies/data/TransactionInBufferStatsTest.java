@@ -35,7 +35,6 @@ public class TransactionInBufferStatsTest {
                 {"Ready", 7L, "7:2", false, TransactionStatus.ONGOING},
                 {"Ready", 7L, null, false, TransactionStatus.COMMITTED},
                 {"Ready", 6L, null, true, TransactionStatus.ABORTED},
-                {"Ready", 7L, "7:2", true, TransactionStatus.UNKNOWN},
                 {"Ready", 8L, null, false, TransactionStatus.EXPIRED_OR_TRUNCATED},
                 {"Ready", 8L, null, true, TransactionStatus.EXPIRED_OR_TRUNCATED},
                 {"Ready", null, "7:2", false, TransactionStatus.UNKNOWN},
@@ -62,12 +61,25 @@ public class TransactionInBufferStatsTest {
         assertThat(stats.getTransactionStatus(7)).isEqualTo(expected);
     }
 
+    @DataProvider
+    public Object[][] negativeLedgerIdCases() {
+        return new Object[][] {{null, null}, {"Initializing", 7L}, {"Ready", null}, {"Ready", 7L}};
+    }
+
+    @Test(dataProvider = "negativeLedgerIdCases", expectedExceptions = IllegalArgumentException.class)
+    public void testRejectsNegativeMessageLedgerId(String state, Long firstLedgerId) {
+        var stats = new TransactionInBufferStats();
+        stats.tbState = state;
+        stats.firstLedgerId = firstLedgerId;
+        stats.getTransactionStatus(-1);
+    }
+
     @Test
-    public void testMissingMessageLedger() {
+    public void testZeroMessageLedgerId() {
         var stats = new TransactionInBufferStats();
         stats.tbState = "Ready";
         stats.firstLedgerId = 0L;
-        assertThat(stats.getTransactionStatus(-1)).isEqualTo(TransactionStatus.UNKNOWN);
+        assertThat(stats.getTransactionStatus(0)).isEqualTo(TransactionStatus.COMMITTED);
     }
 
     @Test
