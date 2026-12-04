@@ -4955,7 +4955,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // failures. The delete truncate handles these ledgers.
                 log.debug("Skipping ordinary retention trim since the managed ledger is fenced for deletion");
                 trimmerMutex.unlock();
-                promise.complete(null);
                 return false;
             }
             // The slowest position below only covers the cursors in the container: a cursor that is still being

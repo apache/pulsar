@@ -4651,6 +4651,8 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // Queue an ordinary retention trim while the cursor is still recovering: it defers
         // until the recovery finishes, so it is still queued when the delete fences the ledger.
         CompletableFuture<Void> ordinaryTrim = new CompletableFuture<>();
+        CompletableFuture<Boolean> callbackHeldLedgerLock =
+                ordinaryTrim.thenApply(ignored -> Thread.holdsLock(reopened));
         reopened.trimConsumedLedgersInBackground(ordinaryTrim);
         // Let the trim queue (its deferred tick is 100 ms out) before fencing the ledger.
         Thread.sleep(50);
@@ -4676,6 +4678,8 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // The queued trim ran but must have skipped: it leaves the expired ledgers for the
         // delete truncate instead of dropping their references ahead of it.
         assertNull(ordinaryTrim.get(10, TimeUnit.SECONDS));
+        assertThat(callbackHeldLedgerLock.get(10, TimeUnit.SECONDS))
+                .as("skipped retention trim callback holds the ledger lock").isFalse();
         assertTrue(deleteDone.await(30, TimeUnit.SECONDS),
                 "Delete should report the failed BookKeeper delete");
         assertNotNull(deleteError.get(),
