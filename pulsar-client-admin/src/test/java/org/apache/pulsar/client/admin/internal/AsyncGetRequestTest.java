@@ -69,7 +69,7 @@ public class AsyncGetRequestTest {
             var stats = admin.transactions().getTransactionInBufferStats(new TxnID(1, 2),
                     "persistent://public/default/test");
             assertThat(stats.tbState).isNull();
-            assertThat(stats.getTransactionStatus(7)).isEqualTo(TransactionStatus.UNKNOWN);
+            assertThat(stats.getTransactionStatus(7)).isEqualTo(TransactionStatus.UNSUPPORTED_BROKER);
             assertThat(stats.firstLedgerId).isNull();
             assertThat(stats.startPosition).isNull();
             assertThat(stats.aborted).isFalse();

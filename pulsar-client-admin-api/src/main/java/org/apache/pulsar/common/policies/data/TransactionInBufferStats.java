@@ -27,7 +27,8 @@ import lombok.Data;
  * message ID from a successful write by this transaction to that partition. Pass its ledger ID to
  * {@link #getTransactionStatus(long)}.
  *
- * <p>Check {@link #tbState} first. A missing state (older broker) gives no outcome. Retry during recovery.
+ * <p>Check {@link #tbState} first. Older brokers omit it, giving {@link TransactionStatus#UNSUPPORTED_BROKER}.
+ * Retry during recovery.
  * {@code NoSnapshot} means recovery finished with no transaction record. For {@code Ready}, compare the known
  * message's ledger ID with {@link #firstLedgerId}. An absent first ledger or a message ledger below it gives an
  * unknown outcome. Equality is within the retained range.
@@ -49,10 +50,15 @@ public class TransactionInBufferStats {
         TRUNCATED,
         /** The buffer is starting, replaying its state, or writing its first snapshot. Query again once ready. */
         BUFFER_INITIALIZING,
-        /** This buffer instance is closed. Query the current owner of the partition again. */
+        /**
+         * This buffer instance is closed, for example during topic transfer, unload, or deletion.
+         * If the partition still exists, query its current owner again.
+         */
         BUFFER_CLOSED,
         /** The response contains both a start position and an abort indication. Query the partition again. */
         INCONSISTENT_STATS,
+        /** The broker response lacks the buffer state needed to support partition-local status lookup. */
+        UNSUPPORTED_BROKER,
         /** The response provides insufficient information to determine an outcome. */
         UNKNOWN
     }
@@ -78,7 +84,7 @@ public class TransactionInBufferStats {
     @JsonIgnore
     public TransactionStatus getTransactionStatus(long messageLedgerId) {
         if (tbState == null) {
-            return TransactionStatus.UNKNOWN;
+            return TransactionStatus.UNSUPPORTED_BROKER;
         }
         if (!"Ready".equals(tbState)) {
             return switch (tbState) {
