@@ -763,13 +763,13 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.doReturn(PositionFactory.create(1L, 0L)).when(dispatcherCursor).getMarkDeletedPosition();
         long deliverAtTime = System.currentTimeMillis() + 5_000;
         try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 0, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(2, 1, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
+            assertThat(dispatcher.trackDelayedDelivery(1, 0, newDelayedMessageMetadata(deliverAtTime))).isTrue();
+            assertThat(dispatcher.trackDelayedDelivery(2, 1, newDelayedMessageMetadata(deliverAtTime))).isTrue();
+            assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isTrue();
 
             dispatcher.clearDelayedMessagesAfterBacklogClear();
-            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1,
-                    "Only the position above mark-delete should remain pending");
+            assertThat(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages())
+                    .as("Only the position above mark-delete should remain pending").isEqualTo(1);
 
             gatedRetry.complete(tracker);
             // The pending field clears before the map drains, so the install checks must be part
@@ -778,7 +778,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
                 assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
                 Mockito.verify(tracker, Mockito.never()).addMessage(1L, 0L, deliverAtTime);
                 Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
-                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
+                assertThat(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isEqualTo(0);
             });
         } finally {
             // Stop any further retry
@@ -1031,25 +1031,25 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.doReturn(PositionFactory.create(0L, -1L)).when(dispatcherCursor).getMarkDeletedPosition();
         long deliverAtTime = System.currentTimeMillis() + 5_000;
         try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
+            assertThat(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime))).isTrue();
+            assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isTrue();
 
             dispatcher.clearDelayedMessagesAfterBacklogClear();
-            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 1);
+            assertThat(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isEqualTo(1);
 
             // The cursor has moved while the creation retry is still pending. The stale position
             // at/below the new mark-delete position must be dropped at install time; the live
             // position after it must still be installed.
             Mockito.doReturn(PositionFactory.create(1L, 1L)).when(dispatcherCursor).getMarkDeletedPosition();
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1L, 1L, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(2L, 1L, newDelayedMessageMetadata(deliverAtTime)));
+            assertThat(dispatcher.trackDelayedDelivery(1L, 1L, newDelayedMessageMetadata(deliverAtTime))).isTrue();
+            assertThat(dispatcher.trackDelayedDelivery(2L, 1L, newDelayedMessageMetadata(deliverAtTime))).isTrue();
 
             gatedRetry.complete(tracker);
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
                 Mockito.verify(tracker, Mockito.never()).addMessage(1L, 1L, deliverAtTime);
                 Mockito.verify(tracker).addMessage(2L, 1L, deliverAtTime);
-                Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
+                assertThat(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isEqualTo(0);
             });
         } finally {
             // Stop any further retry
@@ -1134,14 +1134,14 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.doReturn(PositionFactory.create(0L, -1L)).when(dispatcherCursor).getMarkDeletedPosition();
         long deliverAtTime = System.currentTimeMillis() + 5_000;
         try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
-            Assert.assertTrue(dispatcher.isDelayedDeliveryTrackerCreatePending());
+            assertThat(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime))).isTrue();
+            assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isTrue();
 
             CompletableFuture<Void> backlogClear = dispatcher.clearDelayedMessagesAfterBacklogClear();
             assertThat(dispatcher.clearDelayedMessagesAfterCursorReset()).succeedsWithin(3, TimeUnit.SECONDS);
 
             assertThat(backlogClear).failsWithin(5, TimeUnit.SECONDS);
-            Assert.assertEquals(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages(), 0);
+            assertThat(dispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isEqualTo(0);
             assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse();
         } finally {
             // Stop any further retry
@@ -1161,7 +1161,7 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.doReturn(CompletableFuture.completedFuture(null)).when(tracker).clear();
         long deliverAtTime = System.currentTimeMillis() + 5_000;
         try {
-            Assert.assertTrue(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime)));
+            assertThat(dispatcher.trackDelayedDelivery(1, 1, newDelayedMessageMetadata(deliverAtTime))).isTrue();
             trackerFuture.complete(tracker);
             Awaitility.await().untilAsserted(() ->
                     assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
