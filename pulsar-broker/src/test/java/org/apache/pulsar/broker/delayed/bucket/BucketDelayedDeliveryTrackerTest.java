@@ -2178,16 +2178,18 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
-    public void testClearDoesNotReclaimLedgerTheDurableRecordReferences() throws Exception {
+    public void testExplicitClearDeletesAConfirmedReferencedSnapshotLedger() throws Exception {
         // The publication commits durably but fails back with a connection error — an ambiguous
-        // failure, so the immediate path keeps the ledger. The deferred reclaim through clear()
-        // must not infer from the cached map, which still shows the pre-write value: the durable
-        // record proves the replacement is referenced and the ledger is kept. The publication is
-        // gated so the bucket is captured deterministically before its failure removes it.
+        // failure, so the immediate path keeps the ledger and fails the save. The deferred
+        // confirmation through clear() then confirms the durable record references the ledger:
+        // unlike the failed-save path, an explicit clear must remove that state — the snapshot
+        // and its cursor property are deleted together, and clear() cannot silently skip it and
+        // report the delayed-state cleanup complete. The publication is gated so the bucket is
+        // captured deterministically before its failure removes it.
         Map<String, String> committedByStoreRetry = new ConcurrentHashMap<>();
         AtomicBoolean publicationStarted = new AtomicBoolean();
         CompletableFuture<Void> releasePublication = new CompletableFuture<>();
-        MockManagedCursor cursor = new MockManagedCursor("ambiguous-clear-cursor") {
+        MockManagedCursor cursor = new MockManagedCursor("confirmed-reference-clear-cursor") {
             @Override
             public CompletableFuture<Void> putCursorProperty(String key, String value) {
                 publicationStarted.set(true);
@@ -2201,8 +2203,11 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             @Override
             public CompletableFuture<Void> updateCursorProperties(
                     Function<Map<String, String>, Map<String, String>> updateFunction) {
-                // The deferred confirmation probes the refreshed snapshot.
-                updateFunction.apply(committedByStoreRetry);
+                // The deferred confirmation probes the refreshed snapshot; the conditional
+                // property removal that follows the delete goes through the store-side view too.
+                Map<String, String> updated = updateFunction.apply(new HashMap<>(committedByStoreRetry));
+                committedByStoreRetry.keySet().retainAll(updated.keySet());
+                committedByStoreRetry.putAll(updated);
                 return CompletableFuture.completedFuture(null);
             }
         };
@@ -2227,10 +2232,15 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             assertThat(committedByStoreRetry)
                     .containsEntry(bucket.bucketKey(), String.valueOf(published));
 
+            // The explicit clear deletes the confirmed state: the snapshot is gone and the
+            // durable reference is removed with it.
             assertThat(ts.tracker.clear()).succeedsWithin(10, TimeUnit.SECONDS);
             assertThat(storage.getBucketSnapshotMetadata(published))
-                    .as("clear() must not reclaim the ledger the durable record references")
-                    .succeedsWithin(5, TimeUnit.SECONDS);
+                    .as("clear() deletes the ledger the durable record references")
+                    .failsWithin(5, TimeUnit.SECONDS);
+            assertThat(committedByStoreRetry)
+                    .as("clear() removes the cursor property with the snapshot")
+                    .doesNotContainKey(bucket.bucketKey());
         } finally {
             ts.close();
         }

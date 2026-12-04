@@ -562,10 +562,6 @@ class ImmutableBucket {
                 }
                 return confirmStoreRecordState(bucketKey(), cached)
                         .thenCompose(state -> {
-                            if (state == StoreRecordState.CONFIRMED_REFERENCED) {
-                                // The record references the ledger: nothing to delete.
-                                return CompletableFuture.completedFuture(Optional.<Long>empty());
-                            }
                             if (state == StoreRecordState.UNKNOWN) {
                                 // The record could not be confirmed: fail the resolution so the
                                 // bucket stays queued in the cleanup and the next clear() retries,
@@ -574,6 +570,11 @@ class ImmutableBucket {
                                         "The cursor record for bucket " + bucketKey()
                                                 + " could not be confirmed"));
                             }
+                            // Both confirmed outcomes delete: an unreferenced ledger is reclaimed,
+                            // and a referenced one is exactly the durable state this cleanup is
+                            // asked to remove — the normal delete path removes the snapshot and
+                            // its cursor property together, so clear() cannot report the cleanup
+                            // complete while the referenced state survives it.
                             return CompletableFuture.completedFuture(Optional.of(cached));
                         });
             }).thenCompose(future -> future);
