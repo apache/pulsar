@@ -27,7 +27,7 @@ import lombok.Data;
  * message ID from a successful write by this transaction to that partition. Pass its ledger ID to
  * {@link #getTransactionStatus(long)}.
  *
- * <p>Check {@link #tbState} first. Older brokers omit it, giving {@link TransactionStatus#UNSUPPORTED_BROKER}.
+ * <p>Check {@link #tbState} first. Older brokers omit it, giving {@link TransactionStatus#BROKER_UNSUPPORTED}.
  * Retry during recovery.
  * {@code NoSnapshot} means recovery finished with no transaction record. For {@code Ready}, compare the known
  * message's ledger ID with {@link #firstLedgerId}. A missing boundary gives {@link TransactionStatus#UNKNOWN}.
@@ -56,8 +56,11 @@ public class TransactionInBufferStats {
          * If the partition still exists, query its current owner again.
          */
         BUFFER_CLOSED,
-        /** The broker response lacks the buffer state needed to support partition-local status lookup. */
-        UNSUPPORTED_BROKER,
+        /**
+         * The broker version is too old to support partition-local transaction status lookup.
+         * Its stats response omits {@link TransactionInBufferStats#tbState}.
+         */
+        BROKER_UNSUPPORTED,
         /** The response provides insufficient information to determine an outcome. */
         UNKNOWN
     }
@@ -88,7 +91,7 @@ public class TransactionInBufferStats {
             throw new IllegalArgumentException("messageLedgerId must be non-negative: " + messageLedgerId);
         }
         if (tbState == null) {
-            return TransactionStatus.UNSUPPORTED_BROKER;
+            return TransactionStatus.BROKER_UNSUPPORTED;
         }
         if (!"Ready".equals(tbState)) {
             return switch (tbState) {
