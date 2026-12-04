@@ -86,7 +86,7 @@ public class TopicTransactionBufferCloseTest {
             context.awaitExecutorsIdle();
             TxnID txnId = new TxnID(0, 1);
             when(context.processor.checkAbortedTransaction(txnId)).thenAnswer(__ -> recovery.isDone());
-            // Complete snapshot recovery after the query has sampled the flags but before it returns.
+            // Complete snapshot recovery after the transaction lookup but before the query returns.
             when(context.managedLedger.getLedgersInfo()).thenAnswer(__ -> {
                 recovery.complete(snapshotPosition);
                 context.transactionBuffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
@@ -95,7 +95,7 @@ public class TopicTransactionBufferCloseTest {
 
             var during = context.transactionBuffer.getTransactionInBufferStats(txnId);
             assertThat(during.tbState).isEqualTo("Initializing");
-            assertThat(during.ongoing).isFalse();
+            assertThat(during.startPosition).isNull();
             assertThat(during.aborted).isFalse();
             assertThat(during.firstLedgerId).isNull();
 

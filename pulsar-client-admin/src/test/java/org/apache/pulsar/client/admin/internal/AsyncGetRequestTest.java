@@ -69,7 +69,7 @@ public class AsyncGetRequestTest {
                     "persistent://public/default/test");
             assertThat(stats.tbState).isNull();
             assertThat(stats.firstLedgerId).isNull();
-            assertThat(stats.ongoing).isFalse();
+            assertThat(stats.startPosition).isNull();
             assertThat(stats.aborted).isFalse();
         }
     }

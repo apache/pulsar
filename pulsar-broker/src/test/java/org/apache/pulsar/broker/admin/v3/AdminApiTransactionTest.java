@@ -201,7 +201,6 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         var stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
-        assertTrue(stats.ongoing);
         assertEquals(stats.startPosition, PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId())
                 .toString());
         assertFalse(stats.aborted);
@@ -209,7 +208,6 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         stats = admin.transactions().getTransactionInBufferStats(transaction.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(messageId.getLedgerId()));
-        assertFalse(stats.ongoing);
         assertNull(stats.startPosition);
         assertTrue(stats.aborted);
 
@@ -219,7 +217,6 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         stats = admin.transactions().getTransactionInBufferStats(committed.getTxnID(), topic);
         assertEquals(stats.tbState, "Ready");
         assertEquals(stats.firstLedgerId, Long.valueOf(committedMessage.getLedgerId()));
-        assertFalse(stats.ongoing);
         assertNull(stats.startPosition);
         assertFalse(stats.aborted);
     }
@@ -252,7 +249,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
             Awaitility.await().untilAsserted(() -> {
                 var stats = admin.transactions().getTransactionInBufferStats(txnId, topic);
                 assertEquals(stats.tbState, "Initializing");
-                assertFalse(stats.ongoing);
+                assertNull(stats.startPosition);
                 assertFalse(stats.aborted);
             });
         } finally {
@@ -261,7 +258,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         reloaded.checkIfTransactionBufferRecoverCompletely().get();
         var recovered = admin.transactions().getTransactionInBufferStats(txnId, topic);
         assertEquals(recovered.tbState, "Ready");
-        assertFalse(recovered.ongoing);
+        assertNull(recovered.startPosition);
         assertTrue(recovered.aborted);
         assertEquals(recovered.firstLedgerId, Long.valueOf(messageLedgerId));
 

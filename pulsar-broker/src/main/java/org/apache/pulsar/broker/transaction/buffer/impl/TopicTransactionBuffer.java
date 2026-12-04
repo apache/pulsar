@@ -896,12 +896,11 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     @Override
     public TransactionInBufferStats getTransactionInBufferStats(TxnID txnID) {
         TransactionInBufferStats stats = new TransactionInBufferStats();
-        // A lookup that starts during replay must not label partially recovered flags as Ready.
+        // Sample readiness before reading transaction data that may still be recovering.
         stats.tbState = getState().name();
         synchronized (this) {
             Position startPosition = ongoingTxns.get(txnID);
-            stats.ongoing = startPosition != null;
-            if (stats.ongoing) {
+            if (startPosition != null) {
                 stats.startPosition = startPosition.toString();
             }
             stats.aborted = isTxnAborted(txnID, null);
