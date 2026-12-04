@@ -31,6 +31,8 @@ import lombok.SneakyThrows;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -319,51 +321,80 @@ public class SubscriptionPatternNamespacePolicyTest extends AuthZTest {
     }
 
     @Test
-    public void testActiveWatcherClosedWhenNamespacePolicyTightens() throws Exception {
+    public void testActiveWatcherPreservedWhileNewWatchersFollowUpdatedNamespacePolicy() throws Exception {
         String ns = newNamespace();
-        NamespaceName namespaceName = NamespaceName.get(ns);
         String topic1 = "persistent://" + ns + "/topic-1";
+        String topicInit = "persistent://" + ns + "/topic-init";
+        String topic2 = "persistent://" + ns + "/topic-2";
         superUserAdmin.topics().createNonPartitionedTopic(topic1);
 
         String pattern = ns + "/topic-.*";
         @Cleanup
-        PulsarClient client = PulsarClient.builder()
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
                 .serviceUrl(getPulsarService().getBrokerServiceUrl())
                 .authentication(new AuthenticationToken(SUPER_USER_TOKEN))
                 .build();
+        ClientCnx cnx = client.getConnectionToServiceUrl().get(10, TimeUnit.SECONDS);
 
-        // 1. Open a pattern consumer with an active topic list watcher
+        // Register an existing watcher (watcherId=201) and a pattern consumer with a 1-hour polling interval
+        CommandWatchTopicListSuccess initialWatch =
+                cnx.newWatchTopicList(20001L, 201L, ns, pattern, null).get(10, TimeUnit.SECONDS);
+        assertThat(initialWatch.getTopicsList()).containsExactly(topic1);
+
         try (Consumer<byte[]> consumer = client.newConsumer()
                 .topicsPattern(Pattern.compile("persistent://" + pattern))
-                .subscriptionName("sub-disable")
-                .patternAutoDiscoveryPeriod(600, TimeUnit.SECONDS)
+                .subscriptionName("sub-preserve")
+                .patternAutoDiscoveryPeriod(3600, TimeUnit.SECONDS)
                 .subscribe()) {
-            Awaitility.await().untilAsserted(() ->
-                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
-                            .isTrue());
+            // Confirm the consumer's watcher is registered before changing namespace policies
+            superUserAdmin.topics().createNonPartitionedTopic(topicInit);
+            try (Producer<byte[]> initProducer = client.newProducer().topic(topicInit).create()) {
+                initProducer.send("init".getBytes());
+            }
+            Message<byte[]> initMsg = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(initMsg).isNotNull();
+            assertThat(new String(initMsg.getData())).isEqualTo("init");
 
-            // Disable broker-side evaluation -> broker immediately closes the active watcher
+            // 1. Disable evaluation on the namespace -> new watchers are rejected,
+            //    while existing watcher reconciliation and active consumer push continue to work
             superUserAdmin.namespaces().setBrokerSideSubscriptionPatternEvaluation(ns, false);
-            Awaitility.await().untilAsserted(() ->
-                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
-                            .isFalse());
-        }
+            Awaitility.await().untilAsserted(() -> {
+                ExecutionException newWatchErr = expectThrows(ExecutionException.class, () ->
+                        cnx.newWatchTopicList(20002L, 202L, ns, pattern, null).get(10, TimeUnit.SECONDS));
+                assertThat(newWatchErr.getCause().getMessage())
+                        .contains("Evaluating subscription patterns is disabled");
+            });
 
-        // 2. Re-enable evaluation, open a new watcher, then drop subscriptionPatternMaxLength below pattern length
-        superUserAdmin.namespaces().setBrokerSideSubscriptionPatternEvaluation(ns, true);
-        try (Consumer<byte[]> consumer = client.newConsumer()
-                .topicsPattern(Pattern.compile("persistent://" + pattern))
-                .subscriptionName("sub-cap")
-                .patternAutoDiscoveryPeriod(600, TimeUnit.SECONDS)
-                .subscribe()) {
-            Awaitility.await().untilAsserted(() ->
-                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
-                            .isTrue());
+            CommandWatchTopicListSuccess reconcileAfterDisable =
+                    cnx.newWatchTopicList(20003L, 201L, ns, pattern, null).get(10, TimeUnit.SECONDS);
+            assertThat(reconcileAfterDisable.getTopicsList()).containsExactlyInAnyOrder(topic1, topicInit);
 
+            // Newly created topic is still pushed to the already-subscribed pattern consumer
+            superUserAdmin.topics().createNonPartitionedTopic(topic2);
+            try (Producer<byte[]> producer = client.newProducer().topic(topic2).create()) {
+                producer.send("hello".getBytes());
+            }
+            Message<byte[]> msg = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(msg).isNotNull();
+            assertThat(new String(msg.getData())).isEqualTo("hello");
+
+            // 2. Re-enable evaluation and lower subscriptionPatternMaxLength below pattern length ->
+            //    new watchers are rejected by the new cap, while existing watcher 201 reconciles with its snapshot
+            superUserAdmin.namespaces().setBrokerSideSubscriptionPatternEvaluation(ns, true);
             superUserAdmin.namespaces().setSubscriptionPatternMaxLength(ns, 10);
-            Awaitility.await().untilAsserted(() ->
-                    assertThat(getPulsarService().getBrokerService().hasActiveTopicListWatchers(namespaceName))
-                            .isFalse());
+            Awaitility.await().untilAsserted(() -> {
+                ExecutionException newWatchCapErr = expectThrows(ExecutionException.class, () ->
+                        cnx.newWatchTopicList(20004L, 203L, ns, pattern, null).get(10, TimeUnit.SECONDS));
+                assertThat(newWatchCapErr.getCause().getMessage())
+                        .contains("Pattern longer than maximum: 10");
+            });
+
+            CommandWatchTopicListSuccess reconcileAfterCap =
+                    cnx.newWatchTopicList(20005L, 201L, ns, pattern, null).get(10, TimeUnit.SECONDS);
+            assertThat(reconcileAfterCap.getTopicsList()).containsExactlyInAnyOrder(topic1, topicInit, topic2);
+        } finally {
+            cnx.newWatchTopicListClose(Commands.newWatchTopicListClose(201L, 20006L), 20006L)
+                    .get(10, TimeUnit.SECONDS);
         }
     }
 }

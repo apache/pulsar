@@ -157,6 +157,12 @@ public class Policies {
     /**
      * If set, overrides the broker's {@code enableBrokerSideSubscriptionPatternEvaluation} setting for this namespace.
      *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections so existing consumers are not disrupted.
+     * Note that disabling evaluation can still prevent older clients (e.g. Java 4.0.0 prior to periodic polling
+     * fallback) from re-establishing watchers after a reconnect without falling back to polling, the same as
+     * disabling it in {@code broker.conf} and restarting brokers.
+     *
      * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
      * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers
      * ignore unknown fields when deserializing {@code Policies}, so an unrelated policy update (such as changing TTL)
@@ -166,6 +172,11 @@ public class Policies {
 
     /**
      * If set, overrides the broker's {@code subscriptionPatternMaxLength} setting for this namespace.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * each registered watcher snapshots its registration-time limit so existing watchers and their reconciliation
+     * remain unaffected while connected. Note that lowering this cap below an existing consumer's pattern can still
+     * cause re-registration on reconnect to be rejected for older clients without polling fallback.
      *
      * <p><b>Mixed-version rollout note:</b> Only set this override after all brokers that may write the shared
      * namespace {@code Policies} record have been upgraded to a version that recognizes this field. Older brokers

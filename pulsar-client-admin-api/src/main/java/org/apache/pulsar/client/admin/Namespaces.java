@@ -4955,6 +4955,11 @@ public interface Namespaces {
      * Set the broker-side subscription pattern evaluation setting for a namespace.
      * Requires super-user access.
      *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections. Disabling evaluation can still prevent
+     * older clients (such as Java 4.0.0) from re-establishing watchers after a reconnect without falling back to
+     * polling.
+     *
      * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
      * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
      * for an unrelated update (such as a TTL change) may quietly drop this override.
@@ -4968,6 +4973,11 @@ public interface Namespaces {
     /**
      * Set the broker-side subscription pattern evaluation setting for a namespace asynchronously.
      * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers stay open on their existing connections. Disabling evaluation can still prevent
+     * older clients (such as Java 4.0.0) from re-establishing watchers after a reconnect without falling back to
+     * polling.
      *
      * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
      * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
@@ -5015,6 +5025,10 @@ public interface Namespaces {
      * Set the maximum subscription pattern length for a namespace.
      * Requires super-user access.
      *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers keep their registration-time limit while connected. Lowering the cap below an
+     * existing consumer's pattern can still reject watcher re-registration after a reconnect.
+     *
      * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
      * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
      * for an unrelated update (such as a TTL change) may quietly drop this override.
@@ -5028,6 +5042,10 @@ public interface Namespaces {
     /**
      * Set the maximum subscription pattern length for a namespace asynchronously.
      * Requires super-user access.
+     *
+     * <p>Runtime changes apply to {@code GetTopicsOfNamespace} requests and newly registered topic list watchers;
+     * already-active watchers keep their registration-time limit while connected. Lowering the cap below an
+     * existing consumer's pattern can still reject watcher re-registration after a reconnect.
      *
      * <p>Note: Only set this override after all brokers that write the shared namespace policies have been
      * upgraded to a version supporting this field; otherwise an older broker rewriting the namespace policies
