@@ -148,7 +148,12 @@ public class BlobStoreManagedLedgerOffloaderStreamingTest extends BlobStoreManag
         for (int i = 0; i < 10; i++) {
             final byte[] data = new byte[100];
             random.nextBytes(data);
-            offloadHandle.offerEntry(EntryImpl.create(0, i, data));
+            final EntryImpl entry = EntryImpl.create(0, i, data);
+            try {
+                offloadHandle.offerEntry(entry);
+            } finally {
+                entry.release();
+            }
         }
 
         assertThatThrownBy(() -> offloadHandle.getOffloadResultAsync().get(60, TimeUnit.SECONDS))
