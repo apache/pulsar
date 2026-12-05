@@ -40,8 +40,10 @@ import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
+import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.glassfish.jersey.uri.UriComponent;
 
 public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     private final WebTarget adminScalable;
@@ -58,7 +60,26 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     }
 
     private WebTarget topicPath(TopicName tn) {
-        return adminScalable.path(tn.getTenant()).path(tn.getNamespacePortion()).path(tn.getLocalName());
+        return topicPath(adminScalable, tn, false);
+    }
+
+    private static WebTarget topicPath(WebTarget root, TopicName tn, boolean formDecoded) {
+        String encoded = UriComponent.encode(tn.getLocalName(), UriComponent.Type.PATH_SEGMENT);
+        WebTarget target = root.path(tn.getTenant()).path(tn.getNamespacePortion())
+                .path(formDecoded ? encoded.replace("+", "%2B") : encoded);
+        // Legacy create, migrate and permissions already percent-decode. Other v2 handlers use the raw spelling.
+        // An old owner must reject the opted-in request (406) before it can operate on that literal spelling.
+        return encoded.indexOf('%') >= 0 ? target.queryParam(ScalableTopicConstants.ENCODED_TOPIC_PARAM, true) : target;
+    }
+
+    @Override
+    protected String requestMediaType(WebTarget target) {
+        return UriComponent.decodeQuery(target.getUri(), false).containsKey(ScalableTopicConstants.ENCODED_TOPIC_PARAM)
+                ? ScalableTopicConstants.ENCODED_TOPIC_JSON : MediaType.APPLICATION_JSON;
+    }
+
+    private WebTarget segmentPath(TopicName tn) {
+        return topicPath(adminSegments, tn, false).path(tn.getSegmentDescriptor());
     }
 
     // --- List ---
@@ -123,7 +144,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
             return FutureUtil.failedFuture(
                     new PreconditionFailedException(e, e.getMessage(), Status.PRECONDITION_FAILED.getStatusCode()));
         }
-        WebTarget path = topicPath(tn).queryParam("numInitialSegments", numInitialSegments);
+        WebTarget path = topicPath(adminScalable, tn, true).queryParam("numInitialSegments", numInitialSegments);
         Entity<?> entity = (properties != null && !properties.isEmpty())
                 ? Entity.entity(properties, MediaType.APPLICATION_JSON)
                 : Entity.entity("", MediaType.APPLICATION_JSON);
@@ -140,7 +161,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> migrateToScalableAsync(String topic, boolean force) {
         TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("migrate").queryParam("force", force);
+        WebTarget path = topicPath(adminScalable, tn, true).path("migrate").queryParam("force", force);
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
 
@@ -205,7 +226,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Map<String, Set<AuthAction>>> getPermissionsAsync(String topic) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = validateTopic(topic);
-            return asyncGetRequest(topicPath(tn).path("permissions"),
+            return asyncGetRequest(topicPath(adminScalable, tn, true).path("permissions"),
                     new GenericType<Map<String, Set<AuthAction>>>() {});
         });
     }
@@ -242,7 +263,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
      */
     private WebTarget permissionsPath(TopicName tn, String role) {
         String encodedRole = URLEncoder.encode(role, StandardCharsets.UTF_8).replace("+", "%20");
-        return topicPath(tn).path("permissions").path(encodedRole);
+        return topicPath(adminScalable, tn, true).path("permissions").path(encodedRole);
     }
 
     // --- Delete ---
@@ -417,9 +438,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> createSegmentAsync(String segmentTopic, List<String> subscriptions) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor());
+        WebTarget path = segmentPath(tn);
         Entity<?> entity = (subscriptions != null && !subscriptions.isEmpty())
                 ? Entity.entity(subscriptions, MediaType.APPLICATION_JSON)
                 : Entity.entity("", MediaType.APPLICATION_JSON);
@@ -434,9 +453,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> terminateSegmentAsync(String segmentTopic) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("terminate");
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
@@ -449,9 +466,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> deleteSegmentAsync(String segmentTopic, boolean force) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .queryParam("force", force);
         return asyncDeleteRequest(path);
     }
@@ -466,9 +481,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Void> createSegmentSubscriptionAsync(String segmentTopic, String subscription,
                                                                    Map<String, String> subscriptionProperties) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("subscription").path("{subscription}")
                 .resolveTemplate("subscription", subscription, true);
         Entity<?> entity = (subscriptionProperties != null && !subscriptionProperties.isEmpty())
@@ -481,9 +494,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Void> deleteSegmentSubscriptionAsync(String segmentTopic,
                                                                    String subscription) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("subscription").path("{subscription}")
                 .resolveTemplate("subscription", subscription, true);
         return asyncDeleteRequest(path);
@@ -493,9 +504,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Long> getSegmentSubscriptionBacklogAsync(String segmentTopic,
                                                                       String subscription) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("subscription").path("{subscription}")
                 .resolveTemplate("subscription", subscription, true)
                 .path("backlog");
@@ -507,9 +516,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                  String subscription,
                                                                  long timestampMs) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("subscription").path("{subscription}")
                 .resolveTemplate("subscription", subscription, true)
                 .path("seek")
@@ -521,9 +528,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Void> clearSegmentSubscriptionBacklogAsync(String segmentTopic,
                                                                         String subscription) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = adminSegments
-                .path(tn.getTenant()).path(tn.getNamespacePortion())
-                .path(tn.getLocalName()).path(tn.getSegmentDescriptor())
+        WebTarget path = segmentPath(tn)
                 .path("subscription").path("{subscription}")
                 .resolveTemplate("subscription", subscription, true)
                 .path("skip-all");

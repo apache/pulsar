@@ -52,8 +52,10 @@ import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.glassfish.jersey.uri.UriComponent;
 
 /**
  * Admin REST API for segment topic operations.
@@ -69,14 +71,19 @@ import org.apache.pulsar.common.util.FutureUtil;
  */
 @CustomLog
 @Path("/segments")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, ScalableTopicConstants.ENCODED_TOPIC_JSON})
 @Tag(name = "segments", description = "Segment topic admin APIs")
 public class Segments extends AdminResource {
 
+    @QueryParam(ScalableTopicConstants.ENCODED_TOPIC_PARAM)
+    private boolean percentDecodeTopic;
+
     private TopicName segmentTopicName(String tenant, String namespace,
                                        String encodedTopic, String descriptor) {
+        String localName = percentDecodeTopic
+                ? UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT) : encodedTopic;
         return TopicName.get(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
-                + encodedTopic + "/" + descriptor);
+                + localName + "/" + descriptor);
     }
 
     @PUT
