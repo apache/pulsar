@@ -1980,7 +1980,7 @@ public class ClientCnx extends PulsarHandler {
      */
     private void checkServerError(ServerError error, String errMsg) {
         if (ServerError.ServiceNotReady.equals(error)) {
-            log.error().attr("error", errMsg)
+            log.warn().attr("error", errMsg)
                     .log("Close connection because received internal-server error");
             ctx.close();
         } else if (ServerError.TooManyRequests.equals(error)) {
