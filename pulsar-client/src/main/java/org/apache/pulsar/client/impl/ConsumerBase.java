@@ -36,12 +36,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import lombok.Getter;
 import lombok.Setter;
@@ -95,6 +99,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     protected final Supplier<ExecutorService> externalPinnedExecutor;
     protected final ExecutorService internalPinnedExecutor;
     private final ListenerTaskScheduler listenerTaskScheduler;
+    private final AtomicReference<ListenerRetry> listenerRetry = new AtomicReference<>();
+    // Only accessed on the internal pinned executor.
+    private long lastListenerPauseLogNanos;
+    private final AtomicInteger listenerQueueGeneration = new AtomicInteger();
     protected final UnAckedMessageTracker unAckedMessageTracker;
     final GrowableArrayBlockingQueue<Message<T>> incomingMessages;
     protected Map<MessageIdAdv, MessageIdImpl[]> unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
@@ -1252,18 +1260,36 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         try {
             Message<T> msg;
             do {
+                // A rejected message keeps its place ahead of subsequent messages until submission succeeds.
+                if (listenerRetry.get() != null) {
+                    return;
+                }
+                int generation = listenerQueueGeneration.get();
                 msg = internalReceive(0, TimeUnit.MILLISECONDS);
                 if (msg != null) {
                     // Trigger the notification on the message listener in a separate thread to avoid blocking the
                     // internal pinned executor thread while the message processing happens
                     final Message<T> finalMsg = msg;
                     MESSAGE_LISTENER_QUEUE_SIZE_UPDATER.incrementAndGet(this);
+                    Runnable task = () -> callMessageListener(finalMsg);
                     try {
-                        messageListenerExecutor.execute(msg, () -> callMessageListener(finalMsg));
+                        messageListenerExecutor.execute(msg, task);
+                    } catch (RejectedExecutionException error) {
+                        ListenerRetry retry = new ListenerRetry(msg, task);
+                        listenerRetry.set(retry);
+                        if (generation != listenerQueueGeneration.get()
+                                || getState() == State.Closing || getState() == State.Closed) {
+                            retry.cancel();
+                        } else {
+                            retry.logPause(error);
+                            retry.schedule();
+                        }
+                        return;
                     } catch (RuntimeException | Error error) {
                         // A failed submission has dequeued a message, but may leave more messages to drain.
                         // Preserve a later turn even when earlier failures consumed the coalesced notification.
                         // Retrying here makes progress; retrying a failed dequeue could loop indefinitely.
+                        discardFailedListenerSubmission(msg);
                         listenerTaskScheduler.trigger();
                         throw error;
                     }
@@ -1274,6 +1300,166 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         } catch (PulsarClientException e) {
             log.warn().exception(e)
                     .log("Failed to dequeue the message for listener");
+        }
+    }
+
+    /** Only the exceptional submission path allocates a retry; normal listener dispatch is unchanged. */
+    private final class ListenerRetry implements Runnable {
+        private static final int WAITING = 0;
+        private static final int SUBMITTING = 1;
+        private static final int FINISHED = 2;
+        private static final int CANCELLED = 3;
+
+        private final Message<T> message;
+        private final Runnable task;
+        private final MessageId messageId;
+        private final ConsumerImpl<?> owner;
+        private final AtomicInteger state = new AtomicInteger(WAITING);
+        private boolean loggedPause;
+        private volatile Timeout timeout;
+        private long delayMillis = 100;
+
+        private ListenerRetry(Message<T> message, Runnable task) {
+            this.message = message;
+            this.task = task;
+            this.messageId = message.getMessageId();
+            this.owner = message instanceof TopicMessageImpl<?> m ? m.receivedByconsumer : null;
+        }
+
+        private void logPause(RejectedExecutionException error) {
+            long now = System.nanoTime();
+            if (lastListenerPauseLogNanos == 0 || now - lastListenerPauseLogNanos >= TimeUnit.MINUTES.toNanos(1)) {
+                lastListenerPauseLogNanos = now;
+                loggedPause = true;
+                log.warn().attr("messageId", messageId).exceptionMessage(error)
+                        .log("Listener delivery paused after executor rejection");
+            }
+        }
+
+        private void schedule() {
+            try {
+                Timeout next = client.timer().newTimeout(ignored -> {
+                    try {
+                        internalPinnedExecutor.execute(this);
+                    } catch (RejectedExecutionException e) {
+                        cancel();
+                    }
+                }, delayMillis, TimeUnit.MILLISECONDS);
+                timeout = next;
+                // Cancellation may race with the timer registration.
+                if (state.get() != WAITING) {
+                    next.cancel();
+                }
+                delayMillis = Math.min(delayMillis * 2, 1000);
+            } catch (RuntimeException e) {
+                cancel();
+                log.debug().exception(e).log("Unable to schedule rejected listener task during shutdown");
+            }
+        }
+
+        @Override
+        public void run() {
+            if (!state.compareAndSet(WAITING, SUBMITTING)) {
+                return;
+            }
+            if (ConsumerBase.this instanceof MultiTopicsConsumerImpl<?> multi
+                    && message instanceof TopicMessageImpl<?> topicMessage
+                    && multi.shouldDiscardListenerRetry(topicMessage)) {
+                // The child was removed or sought while this submission was waiting to retry.
+                listenerRetry.compareAndSet(this, null);
+                releaseListenerMessage(message);
+                listenerTaskScheduler.trigger();
+                return;
+            }
+            try {
+                messageListenerExecutor.execute(message, () -> {
+                    if (state.get() == CANCELLED) {
+                        releaseListenerMessage(message);
+                    } else {
+                        task.run();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                if (state.compareAndSet(SUBMITTING, WAITING)) {
+                    if (!loggedPause) {
+                        logPause(e);
+                    }
+                    schedule();
+                } else {
+                    // Cancellation leaves an in-flight submission responsible for its message.
+                    releaseListenerMessage(message);
+                }
+                return;
+            } catch (RuntimeException | Error e) {
+                state.set(FINISHED);
+                listenerRetry.compareAndSet(this, null);
+                discardFailedListenerSubmission(message);
+                listenerTaskScheduler.trigger();
+                throw e;
+            }
+            // An accepted task owns the message even if cancellation raced with execute().
+            if (state.compareAndSet(SUBMITTING, FINISHED) && loggedPause) {
+                log.info().attr("messageId", messageId).log("Listener delivery resumed after executor rejection");
+            }
+            listenerRetry.compareAndSet(this, null);
+            listenerTaskScheduler.trigger();
+        }
+
+        private void cancel() {
+            int previous = state.getAndSet(CANCELLED);
+            Timeout current = timeout;
+            if (current != null) {
+                current.cancel();
+            }
+            listenerRetry.compareAndSet(this, null);
+            if (previous == WAITING) {
+                releaseListenerMessage(message);
+            }
+        }
+    }
+
+    private void discardFailedListenerSubmission(Message<T> message) {
+        try {
+            if (message instanceof TopicMessageImpl<T> topicMessage) {
+                topicMessage.receivedByconsumer.increaseAvailablePermits((MessageImpl<?>) topicMessage.getMessage());
+            } else {
+                ((ConsumerImpl<?>) this).increaseAvailablePermits((MessageImpl<?>) message);
+            }
+        } finally {
+            releaseListenerMessage(message);
+        }
+    }
+
+    private void releaseListenerMessage(Message<T> message) {
+        try {
+            message.release();
+        } finally {
+            MESSAGE_LISTENER_QUEUE_SIZE_UPDATER.decrementAndGet(this);
+        }
+    }
+
+    final void clearIncomingMessagesAndListenerRetry() {
+        // A concurrent drain can still reject the old queue head until the queue has been cleared.
+        clearIncomingMessages();
+        clearListenerRetry();
+    }
+
+    final void clearListenerRetryFrom(BiPredicate<String, ConsumerImpl<?>> discardFrom) {
+        ListenerRetry retry = listenerRetry.get();
+        if (retry != null && retry.messageId instanceof TopicMessageId id
+                && discardFrom.test(id.getOwnerTopic(), retry.owner)) {
+            retry.cancel();
+            // A drain may already have returned while this retry was pending.
+            listenerTaskScheduler.trigger();
+        }
+    }
+
+    // Invalidate both a published retry and a first submission that has not reported rejection yet.
+    final void clearListenerRetry() {
+        listenerQueueGeneration.incrementAndGet();
+        ListenerRetry retry = listenerRetry.getAndSet(null);
+        if (retry != null) {
+            retry.cancel();
         }
     }
 
