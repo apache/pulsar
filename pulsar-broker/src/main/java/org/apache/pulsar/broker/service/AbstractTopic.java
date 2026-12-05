@@ -33,6 +33,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1210,6 +1211,40 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
             handleProducerRemoved(producer);
         }
+    }
+
+    /**
+     * Removes the producer from the {@code WaitForExclusive} queue and fails its pending admission, but only if it is
+     * still queued. Holds the same lock as promotion, so a producer that was already promoted (its epoch write in
+     * flight) is left alone: the admission completion path cleans it up.
+     *
+     * @return true if the producer was still queued and has been removed
+     */
+    public boolean removeWaitingExclusiveProducer(Producer producer, Throwable cause) {
+        // Fast path: most disconnects (e.g. mass disconnects on unload) involve no waiting producers
+        if (waitingExclusiveProducers.isEmpty()) {
+            return false;
+        }
+        CompletableFuture<Optional<Long>> waitingFuture = null;
+        lock.writeLock().lock();
+        try {
+            Iterator<Pair<Producer, CompletableFuture<Optional<Long>>>> it = waitingExclusiveProducers.iterator();
+            while (it.hasNext()) {
+                Pair<Producer, CompletableFuture<Optional<Long>>> pair = it.next();
+                if (pair.getKey() == producer) {
+                    it.remove();
+                    waitingFuture = pair.getValue();
+                    break;
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+        if (waitingFuture == null) {
+            return false;
+        }
+        waitingFuture.completeExceptionally(cause);
+        return true;
     }
 
     protected void handleProducerRemoved(Producer producer) {
