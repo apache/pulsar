@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createDelayedCompletedFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createExceptionFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.mockClientCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -29,6 +30,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -42,6 +44,7 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Sets;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
@@ -64,7 +67,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.Cleanup;
 import org.apache.commons.lang3.tuple.Pair;
@@ -80,6 +85,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
@@ -233,6 +239,9 @@ public class MultiTopicsConsumerImplTest {
         CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
         MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
                 client, conf, executorProvider, subscription, 2, schema, null);
+        // Child creation is deferred to the pinned executor: wait for publication
+        // before reading the child, or the map lookup returns null.
+        parent.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
         Timeout timeout = parent.getPartitionsAutoUpdateTimeout();
         ConsumerImpl<byte[]> failedChild = parent.consumers.get(failedPartition);
         assertTrue(failedChild.subscribeFuture().isCompletedExceptionally());
@@ -368,6 +377,9 @@ public class MultiTopicsConsumerImplTest {
         verify(clientMock, times(1)).getPartitionsForTopic(topic, false);
         assertEquals(scheduled.size(), 3);
         healthyLookup.complete(List.of(partition));
+        // The refresh admission now runs on the pinned executor (subscribeIncreasedTopicPartitions),
+        // so drain it before asserting on the update future.
+        impl.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
         assertTrue(impl.partitionsAutoUpdateFuture.isDone());
 
         // A failed child schedules one short delay, and further ticks cannot overlap it.
@@ -389,6 +401,8 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(scheduled.size(), 7);
         impl.setState(HandlerState.State.Closed);
         failedLookup.complete(List.of(partition));
+        // Same async admission as above: drain the pinned executor before asserting.
+        impl.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
         assertTrue(impl.partitionsAutoUpdateFuture.isDone());
     }
 
@@ -637,6 +651,1381 @@ public class MultiTopicsConsumerImplTest {
         assertTrue(impl.getUnAckedMessageTracker().remove(otherTopicMessageId));
         verify(partitionConsumer0).closeAsync();
         verify(partitionConsumer1).closeAsync();
+    }
+
+    @Test
+    public void testNewPartitionConsumerInheritsParentEpochAfterRedeliver() {
+        String topicName = "persistent://public/default/epoch-inherit-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The mocked connection reports protocol version 0 by default, which makes the child
+        // redeliver bail out before bumping its epoch. Report a modern broker instead.
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Redeliver once: the parent epoch moves 0 -> 1 and the existing child follows.
+        impl.redeliverUnacknowledgedMessages();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(impl.consumers.get(topicPartition0).getConsumerEpoch(), 1));
+
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+
+        // The new partition must start from the parent's current epoch, otherwise the parent
+        // drops its messages as stale: it checks incoming messages against its own epoch.
+        // On master this fails, the new child starts at epoch 0 while the parent is at 1.
+        assertTrue(impl.consumers.containsKey(topicPartition1));
+        assertEquals(impl.consumers.get(topicPartition1).getConsumerEpoch(), 1);
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewPartitionConsumerEpochSurvivesOverlappingRedeliver() throws Exception {
+        String topicName = "persistent://public/default/epoch-overlap-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The mocked connection reports protocol version 0 by default, which makes the child
+        // redeliver bail out before bumping its epoch. Report a modern broker instead.
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Occupy the pinned executor, then trigger growth: the creation task queues behind the
+        // occupier, so the redeliver below is guaranteed to run before the child is created.
+        // Calling onTopicsExtended on this thread queues the creation synchronously (the mocked
+        // metadata future is already complete), so no sleep or thread race is involved.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+
+        // Redeliver while creation is still queued: the parent moves 0 -> 1 and the fan-out queues
+        // behind the creation task. The child must end at the parent epoch, not one ahead of it.
+        impl.redeliverUnacknowledgedMessages();
+
+        releaseOccupier.countDown();
+        growth.get(15, TimeUnit.SECONDS);
+        // Let the creation task and the redelivery fan-out drain.
+        impl.internalPinnedExecutor.submit(() -> { }).get(15, TimeUnit.SECONDS);
+
+        assertTrue(impl.consumers.containsKey(topicPartition1));
+        assertEquals(impl.consumers.get(topicPartition1).getConsumerEpoch(), impl.getConsumerEpoch());
+    }
+
+    @Test(timeOut = 20000)
+    public void testNewPartitionConsumerEpochSurvivesTwoQueuedRedeliveries() throws Exception {
+        String topicName = "persistent://public/default/epoch-two-fanouts-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The mocked connection reports protocol version 0 by default, which makes the child
+        // redeliver bail out before bumping its epoch. Report a modern broker instead.
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Install a single metadata answer before the first child starts: the child's
+        // receive loop calls methods on the shared client mock, so re-stubbing after it
+        // starts can fail inside Mockito before either redelivery is queued.
+        List<String> partitions = new ArrayList<>(Collections.singletonList(topicPartition0));
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenAnswer(invocation -> CompletableFuture.completedFuture(new ArrayList<>(partitions)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // The second refresh must see the new partition: grow the backing list instead of
+        // re-stubbing, so no Mockito stubbing happens while receives are running.
+        partitions.add(topicPartition1);
+
+        // Occupy the pinned executor, then queue redelivery A, partition creation and
+        // redelivery B in that order: both redeliveries bump the caller-side counter before
+        // any queued work runs. The child must end at the parent epoch, not one ahead of it.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        impl.redeliverUnacknowledgedMessages();
+        CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+        impl.redeliverUnacknowledgedMessages();
+
+        releaseOccupier.countDown();
+        growth.get(15, TimeUnit.SECONDS);
+        // Let the creation task and both redelivery fan-outs drain.
+        impl.internalPinnedExecutor.submit(() -> { }).get(15, TimeUnit.SECONDS);
+
+        assertTrue(impl.consumers.containsKey(topicPartition1));
+        assertEquals(impl.consumers.get(topicPartition1).getConsumerEpoch(), impl.getConsumerEpoch());
+    }
+
+    @Test(timeOut = 20000)
+    public void testQueuedChildCreationSkippedOnParentClose() throws Exception {
+        String topicName = "persistent://public/default/epoch-close-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Occupy the pinned executor, then trigger growth: the creation task is queued but has
+        // not started when the parent closes, so it must fail instead of subscribing a child
+        // the close never sees.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+        CompletableFuture<Void> closeFuture = impl.closeAsync();
+
+        releaseOccupier.countDown();
+        // The refresh logs the creation failure and completes normally, so the growth future
+        // settles without throwing: wait for it and the close, then assert no child was
+        // created or published.
+        growth.get(15, TimeUnit.SECONDS);
+        closeFuture.get(15, TimeUnit.SECONDS);
+        assertFalse(impl.consumers.containsKey(topicPartition1));
+    }
+
+    @Test(timeOut = 20000)
+    public void testQueuedChildCreationSkippedAfterUnsubscribe() throws Exception {
+        String topicName = "persistent://public/default/epoch-unsubscribe-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the child's receive loop calls methods on the shared client mock, so
+        // re-stubbing after it starts can fail inside Mockito.
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Collections.singletonList(topicPartition0)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Occupy the pinned executor, then trigger growth and unsubscribe while it is
+        // occupied: the creation task is queued ahead of the unsubscribe task, so it
+        // publishes the child first and the unsubscribe snapshot must include it instead
+        // of leaving an orphan behind or cleaning it up twice.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+
+        releaseOccupier.countDown();
+        // The creation ran before the unsubscribe snapshot, so the child was published
+        // and then unsubscribed by it; the refresh completes normally. Wait for both,
+        // then assert no child remains and the reservation was released.
+        unsubscribeFuture.get(15, TimeUnit.SECONDS);
+        growth.get(15, TimeUnit.SECONDS);
+        assertFalse(impl.consumers.containsKey(topicPartition0));
+        assertFalse(impl.consumers.containsKey(topicPartition1));
+        assertFalse(impl.partitionedTopics.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
+    }
+
+    @Test(timeOut = 20000)
+    public void testDuplicateUnsubscribeAsyncDoesNotFailParent() throws Exception {
+        String topicName = "persistent://public/default/duplicate-unsubscribe-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(topicPartition0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Occupy the pinned executor, then queue two unsubscribes for the same topic
+        // while it is occupied: both tasks run before the first cleanup, so the second
+        // call's snapshot still includes children whose unsubscribe already succeeded.
+        // The duplicate must be rejected without failing the whole parent.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> firstUnsubscribe = impl.unsubscribeAsync(topicName);
+        CompletableFuture<Void> secondUnsubscribe = impl.unsubscribeAsync(topicName);
+
+        releaseOccupier.countDown();
+        firstUnsubscribe.get(15, TimeUnit.SECONDS);
+        ExecutionException duplicateFailure = expectThrows(ExecutionException.class,
+                () -> secondUnsubscribe.get(15, TimeUnit.SECONDS));
+        assertTrue(duplicateFailure.getCause() instanceof IllegalStateException);
+        assertEquals(impl.getState(), HandlerState.State.Ready);
+        assertFalse(impl.consumers.containsKey(topicPartition0));
+        assertFalse(impl.partitionedTopics.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
+    }
+
+    @Test(timeOut = 30000)
+    public void testPartitionRefreshDoesNotReviveUnsubscribedTopic() throws Exception {
+        String topicName = "persistent://public/default/refresh-unsubscribe-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+        String topicPartition2 = topicName + "-partition-2";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Hold the child unsubscribe RPCs on test-controlled futures: completing them
+        // from the test thread stands in for the broker reply arriving on the RPC thread.
+        AtomicBoolean controlRpcs = new AtomicBoolean(false);
+        List<CompletableFuture<ProducerResponse>> recordedRpcs = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf buf = invocation.getArgument(0);
+            buf.release();
+            if (controlRpcs.get()) {
+                CompletableFuture<ProducerResponse> pending = new CompletableFuture<>();
+                recordedRpcs.add(pending);
+                return pending;
+            }
+            return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+        }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
+
+        // Install both lookup answers before the first refresh starts receiving:
+        // the children's receive loops call methods on the shared client mock, so
+        // re-stubbing after they start can fail inside Mockito.
+        CompletableFuture<List<String>> lookupFuture = new CompletableFuture<>();
+        when(clientMock.getPartitionsForTopic(topicName, false))
+                .thenReturn(CompletableFuture.completedFuture(
+                        Arrays.asList(topicPartition0, topicPartition1)))
+                .thenReturn(lookupFuture);
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+        assertTrue(impl.consumers.containsKey(topicPartition1));
+
+        // Run the per-topic unsubscribe up to its child RPCs, then hold the pinned
+        // executor: the RPCs are still in flight, so the membership cleanup has not
+        // run yet and cannot run until the executor is released.
+        controlRpcs.set(true);
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+        Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 2);
+
+        CountDownLatch executorBlocked = new CountDownLatch(1);
+        CountDownLatch releaseExecutor = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            executorBlocked.countDown();
+            try {
+                releaseExecutor.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(executorBlocked.await(15, TimeUnit.SECONDS));
+
+        // The broker replies arrive while the pinned executor is blocked: the cleanup
+        // must wait on the executor instead of running inline on this thread, so the
+        // topic is still subscribed here.
+        recordedRpcs.forEach(rpc -> rpc.complete(mock(ProducerResponse.class)));
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+        assertTrue(impl.partitionedTopics.containsKey(topicName));
+        assertFalse(unsubscribeFuture.isDone());
+
+        // Queue the refresh admission behind the cleanup, then let the executor drain:
+        // the cleanup removes the topic first, so the admission must refuse it.
+        CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+        CompletableFuture.runAsync(() -> lookupFuture.complete(
+                Arrays.asList(topicPartition0, topicPartition1, topicPartition2)));
+        releaseExecutor.countDown();
+
+        unsubscribeFuture.get(15, TimeUnit.SECONDS);
+        growth.get(15, TimeUnit.SECONDS);
+        assertFalse(impl.consumers.containsKey(topicPartition2));
+        assertFalse(impl.partitionedTopics.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseCallbackOnUnsubscribeFutureDoesNotDeadlock() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-close-callback-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(topicPartition0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // A non-async callback on the per-topic unsubscribe future that blocks closing:
+        // if the future completes on the pinned executor, close() blocks the thread its
+        // own finalizer is queued on. Completing the outward future off the pinned
+        // executor lets the close run through.
+        CompletableFuture<Void> chained = impl.unsubscribeAsync(topicName).thenRun(() -> {
+            try {
+                impl.close();
+            } catch (PulsarClientException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        chained.get(15, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeFailureDuringParentCloseClosesChild() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-fails-during-close-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(topicPartition0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+        ConsumerImpl<byte[]> child = impl.consumers.get(topicPartition0);
+
+        // Hold the child unsubscribe RPC on a test-controlled future: completing it
+        // exceptionally from the test thread stands in for the broker rejecting it.
+        AtomicBoolean controlRpcs = new AtomicBoolean(false);
+        List<CompletableFuture<ProducerResponse>> recordedRpcs = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf buf = invocation.getArgument(0);
+            buf.release();
+            if (controlRpcs.get()) {
+                CompletableFuture<ProducerResponse> pending = new CompletableFuture<>();
+                recordedRpcs.add(pending);
+                return pending;
+            }
+            return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+        }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
+
+        controlRpcs.set(true);
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+        Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 1);
+
+        // Close the parent while the unsubscribe RPC is still in flight: the parent's
+        // close snapshots the child while it is Closing and must stay pending until the
+        // child is detached from the broker.
+        CompletableFuture<Void> closeFuture = impl.closeAsync();
+        assertFalse(closeFuture.isDone());
+
+        // The broker now rejects the unsubscribe. The child goes back to Ready and the
+        // fallback child close starts, but the parent's close still must not report
+        // success while that close is waiting on its broker reply.
+        recordedRpcs.forEach(rpc -> rpc.completeExceptionally(new RuntimeException("broker rejected unsubscribe")));
+        Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 2);
+        assertFalse(closeFuture.isDone());
+
+        // Release the fallback child close: only now may the parent close succeed.
+        recordedRpcs.get(1).complete(mock(ProducerResponse.class));
+        closeFuture.get(15, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+
+        ExecutionException thrown = expectThrows(ExecutionException.class,
+                () -> unsubscribeFuture.get(15, TimeUnit.SECONDS));
+        assertTrue(thrown.getCause() instanceof PulsarClientException.AlreadyClosedException);
+        Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                .until(() -> child.getState() == HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeFailureCallbackDuringShutdownDoesNotDeadlock() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-callback-during-shutdown-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The pinned executor must be an ExecutorProvider: shutting it down replays the
+        // queued unsubscribe CleanupTask on the shutdown thread instead of discarding it.
+        // Daemon threads, so a stuck run cannot hold the test JVM open.
+        ExecutorProvider pinnedProvider = new ExecutorProvider(1, "test-unsubscribe-shutdown-pinned", true);
+        try {
+            ClientCnx clientCnxMock = mockClientCnx();
+            when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+            PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider,
+                    pinnedProvider.getExecutor(), clientCnxMock);
+            when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                    .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+            Schema<byte[]> schema = Schema.BYTES;
+
+            MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                    clientMock, consumerConfData, executorProvider,
+                    new CompletableFuture<>(), schema, null, true);
+
+            impl.partitionedTopics.put(topicName, 0);
+            impl.topicsForPartitionUpdate.add(topicName);
+            impl.allTopicPartitionsNumber.set(0);
+
+            when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                    Collections.singletonList(topicPartition0)));
+
+            PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+            listener.onTopicsExtended(Collections.singleton(topicName)).join();
+            assertTrue(impl.consumers.containsKey(topicPartition0));
+            ConsumerImpl<byte[]> child = impl.consumers.get(topicPartition0);
+
+            // Hold the child unsubscribe RPC on a test-controlled future: completing it
+            // exceptionally from the test thread stands in for the broker rejecting it
+            // after the child was disconnected.
+            AtomicBoolean controlRpcs = new AtomicBoolean(false);
+            List<CompletableFuture<ProducerResponse>> recordedRpcs = new CopyOnWriteArrayList<>();
+            doAnswer(invocation -> {
+                ByteBuf buf = invocation.getArgument(0);
+                buf.release();
+                if (controlRpcs.get()) {
+                    CompletableFuture<ProducerResponse> pending = new CompletableFuture<>();
+                    recordedRpcs.add(pending);
+                    return pending;
+                }
+                return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+            }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
+
+            // Occupy the pinned executor so the unsubscribe task stays queued, then queue
+            // the unsubscribe and attach a non-async failure callback that closes the
+            // parent: on the old ordering the callback's blocking close joins the
+            // unsettled settlement and the test thread hangs in the callback.
+            CountDownLatch occupierRunning = new CountDownLatch(1);
+            CountDownLatch releaseOccupier = new CountDownLatch(1);
+            pinnedProvider.getExecutor().execute(() -> {
+                occupierRunning.countDown();
+                try {
+                    releaseOccupier.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+            controlRpcs.set(true);
+            CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+            AtomicReference<String> closeOutcome = new AtomicReference<>();
+            CompletableFuture<Void> chained = unsubscribeFuture.whenComplete((r, ex) -> {
+                if (ex != null) {
+                    try {
+                        impl.close();
+                        closeOutcome.set("closed");
+                    } catch (PulsarClientException e) {
+                        // The close finalizer runs on the pinned executor, which is
+                        // stopped by now: a prompt failure is fine, a hang is not.
+                        closeOutcome.set("close threw: " + e);
+                    }
+                }
+            });
+
+            // Force client shutdown before the queued task runs: stop the external
+            // executor first, then the pinned one. The pinned shutdown replays the
+            // queued unsubscribe on this thread, after the child is disconnected and
+            // both executors have stopped accepting work.
+            executorProvider.shutdownNow();
+            pinnedProvider.shutdownNow();
+            releaseOccupier.countDown();
+
+            // The broker now rejects the unsubscribe. The cleanup runs inline on this
+            // thread and the failure callback's close must not hang on the settlement.
+            Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 1);
+            controlRpcs.set(false);
+            recordedRpcs.forEach(rpc -> rpc.completeExceptionally(new RuntimeException("broker rejected unsubscribe")));
+
+            expectThrows(ExecutionException.class, () -> unsubscribeFuture.get(15, TimeUnit.SECONDS));
+            // whenComplete mirrors the unsubscribe failure, so awaiting chained must
+            // observe that same failure: it proves the callback ran to completion (its
+            // blocking close returned instead of hanging on the settlement).
+            expectThrows(ExecutionException.class, () -> chained.get(15, TimeUnit.SECONDS));
+            assertTrue(closeOutcome.get() != null);
+            Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                    .until(() -> child.getState() == HandlerState.State.Closed);
+        } finally {
+            pinnedProvider.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeSuccessCallbackDuringShutdownDoesNotDeadlock() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-success-callback-during-shutdown-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // The pinned executor must be an ExecutorProvider: shutting it down replays the
+        // queued unsubscribe CleanupTask on the shutdown thread instead of discarding it.
+        // Daemon threads, so a stuck run cannot hold the test JVM open.
+        ExecutorProvider pinnedProvider = new ExecutorProvider(1, "test-unsubscribe-shutdown-pinned", true);
+        try {
+            ClientCnx clientCnxMock = mockClientCnx();
+            when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+            PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider,
+                    pinnedProvider.getExecutor(), clientCnxMock);
+            when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                    .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+            Schema<byte[]> schema = Schema.BYTES;
+
+            MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                    clientMock, consumerConfData, executorProvider,
+                    new CompletableFuture<>(), schema, null, true);
+
+            impl.partitionedTopics.put(topicName, 0);
+            impl.topicsForPartitionUpdate.add(topicName);
+            impl.allTopicPartitionsNumber.set(0);
+
+            when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                    Collections.singletonList(topicPartition0)));
+
+            PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+            listener.onTopicsExtended(Collections.singleton(topicName)).join();
+            assertTrue(impl.consumers.containsKey(topicPartition0));
+            ConsumerImpl<byte[]> child = impl.consumers.get(topicPartition0);
+
+            // Hold the child unsubscribe RPC on a test-controlled future: completing it
+            // from the test thread stands in for the broker accepting it after the child
+            // was disconnected.
+            AtomicBoolean controlRpcs = new AtomicBoolean(false);
+            List<CompletableFuture<ProducerResponse>> recordedRpcs = new CopyOnWriteArrayList<>();
+            doAnswer(invocation -> {
+                ByteBuf buf = invocation.getArgument(0);
+                buf.release();
+                if (controlRpcs.get()) {
+                    CompletableFuture<ProducerResponse> pending = new CompletableFuture<>();
+                    recordedRpcs.add(pending);
+                    return pending;
+                }
+                return CompletableFuture.completedFuture(mock(ProducerResponse.class));
+            }).when(clientCnxMock).sendRequestWithId(any(), anyLong());
+
+            // Occupy the pinned executor so the unsubscribe task stays queued, then queue
+            // the unsubscribe and attach a non-async success callback that closes the
+            // parent. The cleanup removes the child from `consumers` before completing
+            // the future, so a close started only by the callback would never join the
+            // settlement: the deadlock needs a parent close already in flight, which
+            // snapshotted the child and the pending settlement before the cleanup ran.
+            CountDownLatch occupierRunning = new CountDownLatch(1);
+            CountDownLatch releaseOccupier = new CountDownLatch(1);
+            pinnedProvider.getExecutor().execute(() -> {
+                occupierRunning.countDown();
+                try {
+                    releaseOccupier.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+            controlRpcs.set(true);
+            CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+            AtomicReference<String> closeOutcome = new AtomicReference<>();
+            CompletableFuture<Void> chained = unsubscribeFuture.whenComplete((r, ex) -> {
+                if (ex == null) {
+                    try {
+                        impl.close();
+                        closeOutcome.set("closed");
+                    } catch (PulsarClientException e) {
+                        // The close finalizer runs on the pinned executor, which is
+                        // stopped by now: a prompt failure is fine, a hang is not.
+                        closeOutcome.set("close threw: " + e);
+                    }
+                }
+            });
+
+            // Let the queued unsubscribe task run so it registers the settlement and
+            // issues the held child RPC, then start a parent close: it snapshots the
+            // child and joins the pending settlement. Only now force client shutdown.
+            releaseOccupier.countDown();
+            Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> recordedRpcs.size() >= 1);
+            CompletableFuture<Void> closeFuture = impl.closeAsync();
+            assertFalse(closeFuture.isDone());
+
+            // Drain the child's local close task before stopping the test executor:
+            // the in-flight parent close made the already-Closing child queue
+            // failPendingReceive() as a plain task on the pinned executor, and
+            // shutdownNow() would discard it instead of replaying it, leaving the
+            // parent close waiting on a task that never runs. The barrier runs after
+            // that task, so only the held unsubscribe settlement can still hold the
+            // parent close pending.
+            pinnedProvider.getExecutor().submit(() -> {}).get(15, TimeUnit.SECONDS);
+            assertFalse(closeFuture.isDone());
+
+            executorProvider.shutdownNow();
+            pinnedProvider.shutdownNow();
+
+            // The broker now accepts the unsubscribe. The cleanup runs inline on this
+            // thread and the success callback's close must not hang on the settlement
+            // the in-flight parent close is already waiting for.
+            controlRpcs.set(false);
+            recordedRpcs.forEach(rpc -> rpc.complete(mock(ProducerResponse.class)));
+
+            unsubscribeFuture.get(15, TimeUnit.SECONDS);
+            // whenComplete mirrors the unsubscribe outcome, so awaiting chained must
+            // return normally too: it proves the callback ran to completion (its
+            // blocking close returned instead of hanging on the settlement).
+            chained.get(15, TimeUnit.SECONDS);
+            assertTrue(closeOutcome.get() != null);
+            assertTrue(closeFuture.isDone());
+            Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                    .until(() -> child.getState() == HandlerState.State.Closed);
+        } finally {
+            pinnedProvider.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeFutureSurvivesExternalExecutorShutdownNow() throws Exception {
+        String topicName = "persistent://public/default/unsubscribe-external-shutdown-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(topicPartition0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Hold the external executor's only worker: the unsubscribe completion
+        // dispatched after the child RPCs succeed is accepted and queued behind it,
+        // instead of being rejected.
+        CountDownLatch externalWorkerRunning = new CountDownLatch(1);
+        CountDownLatch releaseExternalWorker = new CountDownLatch(1);
+        executorProvider.getExecutor().execute(() -> {
+            externalWorkerRunning.countDown();
+            try {
+                releaseExternalWorker.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(externalWorkerRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(topicName);
+
+        // Wait until the membership cleanup has run on the pinned executor: the cleanup
+        // removes the topic before it submits the completion, so the removal proves the
+        // cleanup ran, and the marker queued behind it proves the submission happened.
+        // A marker alone is not a gate: the cleanup is submitted from a callback, so a
+        // marker submitted right after unsubscribeAsync can run before the cleanup.
+        Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                .until(() -> !impl.partitionedTopics.containsKey(topicName));
+        impl.internalPinnedExecutor.submit(() -> { }).get(15, TimeUnit.SECONDS);
+
+        // Shut the external provider down while the completion is still queued:
+        // shutdownNow() interrupts the held worker, then runs the discarded completion
+        // as a CleanupTask on the shutdown thread once the executor terminates. Without
+        // the CleanupTask the outward unsubscribe future would never complete and the
+        // get below would hang.
+        executorProvider.shutdownNow();
+
+        unsubscribeFuture.get(15, TimeUnit.SECONDS);
+        assertFalse(impl.consumers.containsKey(topicPartition0));
+        assertFalse(impl.partitionedTopics.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
+    }
+
+    @Test(timeOut = 30000)
+    public void testDuplicateUnsubscribeFailureCallbackDoesNotDeadlock() throws Exception {
+        String topicName = "persistent://public/default/duplicate-unsubscribe-callback-topic";
+        String topicPartition0 = topicName + "-partition-0";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicName, 0);
+        impl.topicsForPartitionUpdate.add(topicName);
+        impl.allTopicPartitionsNumber.set(0);
+
+        when(clientMock.getPartitionsForTopic(topicName, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(topicPartition0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicName)).join();
+        assertTrue(impl.consumers.containsKey(topicPartition0));
+
+        // Occupy the pinned executor, then queue two unsubscribes for the same topic
+        // while it is occupied, and attach a blocking close to the duplicate's failure
+        // before the duplicate is processed: if the duplicate completes on the pinned
+        // executor, the callback blocks the thread its own close finalizer is queued on.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> firstUnsubscribe = impl.unsubscribeAsync(topicName);
+        CompletableFuture<Void> secondUnsubscribe = impl.unsubscribeAsync(topicName);
+        CompletableFuture<Void> closeDone = secondUnsubscribe.whenComplete((r, ex) -> {
+            if (ex != null) {
+                try {
+                    impl.close();
+                } catch (PulsarClientException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
+
+        releaseOccupier.countDown();
+        firstUnsubscribe.get(15, TimeUnit.SECONDS);
+        ExecutionException duplicateFailure = expectThrows(ExecutionException.class,
+                () -> secondUnsubscribe.get(15, TimeUnit.SECONDS));
+        assertTrue(duplicateFailure.getCause() instanceof IllegalStateException);
+        // whenComplete mirrors the duplicate's failure, so awaiting closeDone must
+        // observe that same failure: it proves the callback ran to completion (its
+        // blocking close returned) instead of deadlocking on the pinned executor.
+        ExecutionException closeDoneFailure = expectThrows(ExecutionException.class,
+                () -> closeDone.get(15, TimeUnit.SECONDS));
+        assertTrue(closeDoneFailure.getCause() instanceof IllegalStateException);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+        assertFalse(impl.consumers.containsKey(topicPartition0));
+    }
+
+    @Test(timeOut = 30000)
+    public void testWholeConsumerUnsubscribeWaitsForInitialChildPublication() throws Exception {
+        String topicA = "persistent://public/default/unsubscribe-waits-topic";
+        String partitionA0 = topicA + "-partition-0";
+        String topicB = "persistent://public/default/unsubscribe-waits-new-topic";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicA, 0);
+        impl.topicsForPartitionUpdate.add(topicA);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Stall the new topic's connection: its creation task passes the pre-check
+        // and then blocks inside the child constructor, before publication.
+        // Installed before the first refresh starts receiving: the topic-A child's
+        // receive loop calls methods on the shared client mock, so re-stubbing after
+        // it starts can fail inside Mockito.
+        CountDownLatch creationStalled = new CountDownLatch(1);
+        CountDownLatch releaseCreation = new CountDownLatch(1);
+        AtomicBoolean firstConnection = new AtomicBoolean(true);
+        when(clientMock.getConnection(eq(topicB), anyInt())).thenAnswer(invocation -> {
+            if (firstConnection.getAndSet(false)) {
+                creationStalled.countDown();
+                try {
+                    releaseCreation.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return CompletableFuture.completedFuture(Pair.of(clientCnxMock, false));
+        });
+
+        when(clientMock.getPartitionsForTopic(topicA, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(partitionA0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicA)).join();
+        assertTrue(impl.consumers.containsKey(partitionA0));
+
+        CompletableFuture<Void> subscribeB = impl.subscribeAsync(topicB, PartitionedTopicMetadata.NON_PARTITIONED);
+        assertTrue(creationStalled.await(15, TimeUnit.SECONDS));
+
+        // Whole-consumer unsubscribe while the new child is still being constructed:
+        // the snapshot must wait for the publication and cover the new child.
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(false);
+        releaseCreation.countDown();
+
+        subscribeB.get(15, TimeUnit.SECONDS);
+        unsubscribeFuture.get(15, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> newChild = impl.consumers.get(topicB);
+        assertTrue(newChild != null);
+        assertEquals(newChild.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30000)
+    public void testWholeConsumerUnsubscribeWaitsForInitialChildPublicationFromFailedParent() throws Exception {
+        String topicA = "persistent://public/default/unsubscribe-waits-failed-topic";
+        String partitionA0 = topicA + "-partition-0";
+        String topicB = "persistent://public/default/unsubscribe-waits-failed-new-topic";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        impl.partitionedTopics.put(topicA, 0);
+        impl.topicsForPartitionUpdate.add(topicA);
+        impl.allTopicPartitionsNumber.set(0);
+
+        // Stall the new topic's connection: its creation task passes the pre-check
+        // and then blocks inside the child constructor, before publication.
+        // Installed before the first refresh starts receiving: the topic-A child's
+        // receive loop calls methods on the shared client mock, so re-stubbing after
+        // it starts can fail inside Mockito.
+        CountDownLatch creationStalled = new CountDownLatch(1);
+        CountDownLatch releaseCreation = new CountDownLatch(1);
+        AtomicBoolean firstConnection = new AtomicBoolean(true);
+        when(clientMock.getConnection(eq(topicB), anyInt())).thenAnswer(invocation -> {
+            if (firstConnection.getAndSet(false)) {
+                creationStalled.countDown();
+                try {
+                    releaseCreation.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return CompletableFuture.completedFuture(Pair.of(clientCnxMock, false));
+        });
+
+        when(clientMock.getPartitionsForTopic(topicA, false)).thenReturn(CompletableFuture.completedFuture(
+                Collections.singletonList(partitionA0)));
+
+        PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+        listener.onTopicsExtended(Collections.singleton(topicA)).join();
+        assertTrue(impl.consumers.containsKey(partitionA0));
+
+        // The parent is Failed, as after a per-topic unsubscribe the cleanup reports:
+        // a Failed parent still accepts the new subscription, so its creation must be
+        // registered for the whole-consumer unsubscribe below.
+        impl.setState(HandlerState.State.Failed);
+
+        CompletableFuture<Void> subscribeB = impl.subscribeAsync(topicB, PartitionedTopicMetadata.NON_PARTITIONED);
+        assertTrue(creationStalled.await(15, TimeUnit.SECONDS));
+
+        // Whole-consumer unsubscribe while the new child is still being constructed:
+        // the snapshot must wait for the publication and cover the new child.
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(false);
+        releaseCreation.countDown();
+
+        subscribeB.get(15, TimeUnit.SECONDS);
+        unsubscribeFuture.get(15, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> newChild = impl.consumers.get(topicB);
+        assertTrue(newChild != null);
+        assertEquals(newChild.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30000)
+    public void testQueuedChildCreationFailsOnExecutorShutdownNow() throws Exception {
+        String topicName = "persistent://public/default/epoch-shutdown-topic";
+        String topicPartition0 = topicName + "-partition-0";
+        String topicPartition1 = topicName + "-partition-1";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+        consumerConfData.setAutoUpdatePartitions(true);
+        consumerConfData.setAutoUpdatePartitionsIntervalSeconds(60);
+
+        // Use a real ExecutorProvider for the internal executor: its shutdownNow() runs a
+        // queued CleanupTask on the calling thread once the executor terminates, which is the
+        // production path. The shared plain internalExecutor cannot do that: its shutdownNow()
+        // just discards the queued creation task.
+        ExecutorProvider internalProvider = new ExecutorProvider(1, "test-internal-shutdown");
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider,
+                internalProvider.getExecutor(), clientCnxMock);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        try {
+            impl.partitionedTopics.put(topicName, 0);
+            impl.topicsForPartitionUpdate.add(topicName);
+            impl.allTopicPartitionsNumber.set(0);
+
+            // Install both lookup answers before the first refresh starts receiving:
+            // the child's receive loop calls methods on the shared client mock, so
+            // re-stubbing after it starts can fail inside Mockito.
+            when(clientMock.getPartitionsForTopic(topicName, false))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            Collections.singletonList(topicPartition0)))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            Arrays.asList(topicPartition0, topicPartition1)));
+
+            PartitionsChangedListener listener = impl.topicsPartitionChangedListener;
+            listener.onTopicsExtended(Collections.singleton(topicName)).join();
+            assertTrue(impl.consumers.containsKey(topicPartition0));
+
+            // Occupy the pinned executor, then trigger growth: the creation task is queued but has
+            // not started when the parent closes.
+            CountDownLatch occupierRunning = new CountDownLatch(1);
+            CountDownLatch releaseOccupier = new CountDownLatch(1);
+            impl.internalPinnedExecutor.execute(() -> {
+                occupierRunning.countDown();
+                try {
+                    releaseOccupier.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+            CompletableFuture<Void> growth = listener.onTopicsExtended(Collections.singleton(topicName));
+            impl.closeAsync();
+
+            // Shut the internal provider down while the creation task is still queued: shutdownNow()
+            // discards it from the queue, then runs it as a CleanupTask on the shutdown thread once
+            // the executor terminates, where the pre-check fails the creation future. Without the
+            // CleanupTask the future would never complete and the growth below would hang.
+            // The parent close future is intentionally not joined here: its finalization step is
+            // a plain task queued behind the creation task, so shutdownNow() discards it too.
+            Thread shutdownThread = new Thread(() -> internalProvider.shutdownNow(), "test-shutdown");
+            shutdownThread.start();
+            releaseOccupier.countDown();
+            shutdownThread.join(15_000);
+            assertFalse(shutdownThread.isAlive());
+
+            // The refresh logs the creation failure and completes normally, so the growth future
+            // settles without throwing: wait for it, then assert no child was created or published.
+            growth.get(15, TimeUnit.SECONDS);
+            assertFalse(impl.consumers.containsKey(topicPartition1));
+        } finally {
+            internalProvider.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testQueuedChildCreationFailsOnClientShutdown() throws Exception {
+        String topicName = "persistent://public/default/epoch-client-shutdown-topic";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        // Occupy the pinned executor, then subscribe: the creation task is queued but has
+        // not started when the client starts shutting down.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> subscription = impl.subscribeAsync(topicName, 0);
+
+        // The client starts shutting down while the parent is still open and creation is queued:
+        // it stops the external executor before draining the internal cleanup tasks.
+        when(clientMock.isClosed()).thenReturn(true);
+        executorProvider.shutdownNow();
+
+        releaseOccupier.countDown();
+        // The creation pre-check fails the futures, and the error handler settles the outward
+        // future even though the external executor is stopped: the subscription must fail
+        // instead of hanging, and no child may be published.
+        ExecutionException thrown = expectThrows(ExecutionException.class,
+                () -> subscription.get(15, TimeUnit.SECONDS));
+        Throwable cause = thrown.getCause();
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertTrue(cause instanceof PulsarClientException.AlreadyClosedException);
+        assertFalse(impl.consumers.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
+    }
+
+    @Test(timeOut = 30000)
+    public void testSubscribeErrorCleanupSurvivesExternalExecutorShutdownNow() throws Exception {
+        String topicName = "persistent://public/default/epoch-external-shutdown-topic";
+
+        ConsumerConfigurationData<byte[]> consumerConfData = new ConsumerConfigurationData<>();
+        consumerConfData.setSubscriptionName("subscriptionName");
+
+        ClientCnx clientCnxMock = mockClientCnx();
+        when(clientCnxMock.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor,
+                clientCnxMock);
+        Schema<byte[]> schema = Schema.BYTES;
+
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(
+                clientMock, consumerConfData, executorProvider,
+                new CompletableFuture<>(), schema, null, true);
+
+        // Hold the external executor's only worker: the error cleanup dispatched after the
+        // failed creation is accepted and queued behind it, instead of being rejected.
+        CountDownLatch externalWorkerRunning = new CountDownLatch(1);
+        CountDownLatch releaseExternalWorker = new CountDownLatch(1);
+        executorProvider.getExecutor().execute(() -> {
+            externalWorkerRunning.countDown();
+            try {
+                releaseExternalWorker.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(externalWorkerRunning.await(15, TimeUnit.SECONDS));
+
+        // Occupy the pinned executor, then subscribe: the creation task is queued but has
+        // not started when the client starts shutting down.
+        CountDownLatch occupierRunning = new CountDownLatch(1);
+        CountDownLatch releaseOccupier = new CountDownLatch(1);
+        impl.internalPinnedExecutor.execute(() -> {
+            occupierRunning.countDown();
+            try {
+                releaseOccupier.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(occupierRunning.await(15, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> subscription = impl.subscribeAsync(topicName, 0);
+
+        // The client starts shutting down while the parent is still open and creation is queued.
+        when(clientMock.isClosed()).thenReturn(true);
+
+        // Let the creation task run: its pre-check fails the futures, and the error handler
+        // dispatches the cleanup to the external executor, where it queues behind the held
+        // worker. The marker runs after the creation task on the pinned executor, so by the
+        // time it completes the dispatch has happened.
+        releaseOccupier.countDown();
+        impl.internalPinnedExecutor.submit(() -> { }).get(15, TimeUnit.SECONDS);
+
+        // Shut the external provider down while the cleanup is still queued: shutdownNow()
+        // interrupts the held worker, then runs the discarded cleanup as a CleanupTask on
+        // the shutdown thread once the executor terminates. Without the CleanupTask the
+        // outward subscribe future would never complete and the get below would hang.
+        executorProvider.shutdownNow();
+
+        // The cleanup completes the outward future exceptionally even though the external
+        // executor is gone: the subscription must fail instead of hanging, and no child
+        // may be published.
+        ExecutionException thrown = expectThrows(ExecutionException.class,
+                () -> subscription.get(15, TimeUnit.SECONDS));
+        Throwable cause = thrown.getCause();
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertTrue(cause instanceof PulsarClientException.AlreadyClosedException);
+        assertFalse(impl.consumers.containsKey(topicName));
+        assertEquals(impl.allTopicPartitionsNumber.get(), 0);
     }
 
     @DataProvider
