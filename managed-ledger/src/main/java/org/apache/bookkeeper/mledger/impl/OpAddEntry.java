@@ -291,7 +291,9 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
 
         ml.updateLastPositionAndCounter(lastEntry);
 
-        if (closeWhenDone) {
+        // A closed managed ledger closes the current ledger itself. Its close waits for this completion, and not for
+        // the callback of another close of the ledger
+        if (closeWhenDone && ml.state != ManagedLedgerImpl.State.Closed) {
             log.info().attr("managedLedger", ml.getName())
                     .attr("ledgerId", ledgerId)
                     .log("Closing ledger for being full");
