@@ -934,11 +934,29 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int activeConsumerFailoverDelayTimeMillis = 1000;
     @FieldContext(
             category = CATEGORY_POLICIES,
-            doc = "Enable consistent hashing for selecting the active consumer in partitioned "
-                    + "topics with Failover subscription type."
-                    + "For non-partitioned topics, consistent hashing is used by default."
+            doc = "On partitioned topics, Failover selects among the highest-priority consumers."
+                    + " By default (false), sort them by name and use the partition index modulo their count."
+                    + " When true, use consistent hashing to balance partitions and limit reassignment as consumers"
+                    + " join or leave. For non-partitioned topics, see"
+                    + " activeConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics."
     )
     private boolean activeConsumerFailoverConsistentHashing = false;
+    @FieldContext(
+            category = CATEGORY_POLICIES,
+            doc = "Select the active consumer for each non-partitioned Failover subscription on this broker."
+                    + " By default (false), consistent hashing of the topic name spreads topics across the"
+                    + " highest-priority consumers."
+                    + " When true, the first connected consumer to subscribe at the highest priority is active."
+                    + " A higher-priority consumer takes over when it joins. A reconnecting consumer joins last"
+                    + " at its priority."
+                    + " A multi-topic or regex consumer that subscribes first at the highest priority can receive"
+                    + " traffic for all its topics."
+                    + " On persistent topics, a seek or cursor reset can move replay to the next standby."
+                    + " If the active connection is lost silently, standbys at the same or a lower priority"
+                    + " wait for the broker to detect the disconnect."
+                    + " For partitioned topics, see activeConsumerFailoverConsistentHashing."
+    )
+    private boolean activeConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics = false;
     @FieldContext(
             category = CATEGORY_POLICIES,
             doc = "Maximum time to spend while scanning a subscription to calculate the accurate backlog"
