@@ -57,6 +57,7 @@ import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -223,6 +224,90 @@ public class DefaultNamespaceBundleSplitStrategyTest {
         var actual = strategy.findBundlesToSplit(loadManagerContext, pulsar);
         var expected = Set.of();
         assertEquals(actual, expected);
+        verify(counter, times(0)).update(eq(SplitDecision.Label.Failure), eq(Unknown));
+    }
+
+    @DataProvider
+    public Object[][] multipleSplitBoundaries() {
+        // splitBoundary1 is the middle boundary of each list; for an even count, the lower of the two middle ones
+        return new Object[][] {
+                {List.of(splitBoundary1, 0xbfffffffL)},
+                {List.of(0x3fffffffL, splitBoundary1, 0xbfffffffL)},
+                {List.of(0x3fffffffL, splitBoundary1, 0xbfffffffL, 0xdfffffffL)},
+        };
+    }
+
+    @Test(dataProvider = "multipleSplitBoundaries")
+    public void testMultipleSplitBoundaries(List<Long> boundaries) {
+        var counter = spy(new SplitCounter());
+        config.setLoadBalancerNamespaceBundleSplitConditionHitCountThreshold(0);
+        bundleStats.values().forEach(v -> v.msgRateIn = config.getLoadBalancerNamespaceBundleMaxMsgRate() + 1);
+        var namespaceBundle1 = namespaceBundleFactory.getBundle(
+                LoadManagerShared.getNamespaceNameFromBundleName(bundle1),
+                LoadManagerShared.getBundleRangeFromBundleName(bundle1));
+        doReturn(CompletableFuture.completedFuture(boundaries)).when(namespaceService)
+                .getSplitBoundary(eq(namespaceBundle1), eq((List<Long>) null), any());
+        var strategy = new DefaultNamespaceBundleSplitStrategyImpl(counter);
+        var actual = strategy.findBundlesToSplit(loadManagerContext, pulsar);
+
+        SplitDecision decision1 = new SplitDecision();
+        Split split = new Split(bundle1, broker, Map.of(
+                childBundle11, Optional.empty(), childBundle12, Optional.empty()));
+        decision1.setSplit(split);
+        decision1.succeed(SplitDecision.Reason.MsgRate);
+        assertEquals(actual, Set.of(decision1));
+        verify(counter, times(0)).update(eq(SplitDecision.Label.Failure), eq(Unknown));
+    }
+
+    @DataProvider
+    public Object[][] noValidSplitBoundaries() {
+        return new Object[][] {
+                {List.of()},
+                {List.of(0xffffffffL, 0xffffffffL)},
+        };
+    }
+
+    @Test(dataProvider = "noValidSplitBoundaries")
+    public void testNoValidSplitBoundaries(List<Long> boundaries) {
+        var counter = spy(new SplitCounter());
+        config.setLoadBalancerNamespaceBundleSplitConditionHitCountThreshold(0);
+        bundleStats.values().forEach(v -> v.msgRateIn = config.getLoadBalancerNamespaceBundleMaxMsgRate() + 1);
+        var namespaceBundle1 = namespaceBundleFactory.getBundle(
+                LoadManagerShared.getNamespaceNameFromBundleName(bundle1),
+                LoadManagerShared.getBundleRangeFromBundleName(bundle1));
+        doReturn(CompletableFuture.completedFuture(boundaries)).when(namespaceService).getSplitBoundary(
+                eq(namespaceBundle1), eq((List<Long>) null), any());
+        var strategy = new DefaultNamespaceBundleSplitStrategyImpl(counter);
+        var actual = strategy.findBundlesToSplit(loadManagerContext, pulsar);
+
+        SplitDecision decision1 = new SplitDecision();
+        Split split = new Split(bundle2, broker, Map.of(
+                childBundle21, Optional.empty(), childBundle22, Optional.empty()));
+        decision1.setSplit(split);
+        decision1.succeed(SplitDecision.Reason.MsgRate);
+        assertEquals(actual, Set.of(decision1));
+        verify(counter, times(1)).update(eq(SplitDecision.Label.Failure), eq(Unknown));
+    }
+
+    public void testSplitBoundariesOnUpperEndpoint() {
+        var counter = spy(new SplitCounter());
+        config.setLoadBalancerNamespaceBundleSplitConditionHitCountThreshold(0);
+        bundleStats.get(bundle2).msgRateIn = config.getLoadBalancerNamespaceBundleMaxMsgRate() + 1;
+        var namespaceBundle2 = namespaceBundleFactory.getBundle(
+                LoadManagerShared.getNamespaceNameFromBundleName(bundle2),
+                LoadManagerShared.getBundleRangeFromBundleName(bundle2));
+        // topics that share the last hash make the algorithm return the upper endpoint more than once
+        doReturn(CompletableFuture.completedFuture(List.of(splitBoundary2, 0x0fffffffL, 0x0fffffffL)))
+                .when(namespaceService).getSplitBoundary(eq(namespaceBundle2), eq((List<Long>) null), any());
+        var strategy = new DefaultNamespaceBundleSplitStrategyImpl(counter);
+        var actual = strategy.findBundlesToSplit(loadManagerContext, pulsar);
+
+        SplitDecision decision2 = new SplitDecision();
+        Split split = new Split(bundle2, broker, Map.of(
+                childBundle21, Optional.empty(), childBundle22, Optional.empty()));
+        decision2.setSplit(split);
+        decision2.succeed(SplitDecision.Reason.MsgRate);
+        assertEquals(actual, Set.of(decision2));
         verify(counter, times(0)).update(eq(SplitDecision.Label.Failure), eq(Unknown));
     }
 
