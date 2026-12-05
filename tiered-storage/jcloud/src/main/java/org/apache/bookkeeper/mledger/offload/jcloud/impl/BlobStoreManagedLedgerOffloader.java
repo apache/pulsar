@@ -386,6 +386,10 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
      * the multipart upload as completed. A blob store can report a failed completion as a success. S3 can answer
      * CompleteMultipartUpload with 200 OK and an error document in the body, and jclouds does not parse that
      * body for an error. A data object for which the blob store reports no length passes the check.
+     *
+     * <p>The check is correct only for a blob store with read-after-write consistency. A blob store without it
+     * can report an existing data object as missing, and the offload then fails. The next offload attempt uses
+     * a new key, so the blob store can report the data object of that attempt as missing too.
      */
     private void verifyUploadedDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts,
                                           String etag) throws IOException {
