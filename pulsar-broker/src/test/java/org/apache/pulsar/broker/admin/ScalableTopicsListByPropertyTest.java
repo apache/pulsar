@@ -66,6 +66,50 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
         return new Object[][] {{"a b"}, {"a+b"}, {"café"}, {"x%20y"}, {"nested/topic"}, {"orders;eu"}, {"{id}"}};
     }
 
+    @Test
+    public void testLegacyDeleteKeepsSpaceTopicAndItsSegment() throws Exception {
+        String space = topicName("orders eu");
+        String literal = space.replace(" ", "%20");
+        admin.scalableTopics().createScalableTopic(space, 1);
+        admin.scalableTopics().createScalableTopic(literal, 1);
+        String spaceSegment = SegmentTopicName.fromParent(TopicName.get(space), HashRange.full(), 0).toString();
+        String literalSegment = SegmentTopicName.fromParent(TopicName.get(literal), HashRange.full(), 0).toString();
+
+        // A 5.0.x client passes the raw local name to path(), preserving an existing percent triplet.
+        @Cleanup
+        Client client = ClientBuilder.newClient();
+        try (Response response = client.target(getWebServiceUrl()).path("/admin/v2/scalable").path(namespace())
+                .path(TopicName.get(literal).getLocalName()).queryParam("force", true)
+                .request(MediaType.APPLICATION_JSON).delete()) {
+            assertEquals(response.getStatus(), 204);
+        }
+        var resources = getPulsar().getPulsarResources().getScalableTopicResources();
+        assertThat(resources.getScalableTopicMetadataAsync(TopicName.get(space), true).get()).isPresent();
+        assertThat(getTopicIfExists(spaceSegment).get()).isPresent();
+        assertThat(resources.getScalableTopicMetadataAsync(TopicName.get(literal), true).get()).isEmpty();
+        assertThat(getTopicIfExists(literalSegment).get()).isEmpty();
+    }
+
+    @Test
+    public void testLegacySegmentDeleteKeepsSpaceParent() throws Exception {
+        TopicName space = TopicName.get(topicName("orders eu"));
+        TopicName literal = TopicName.get(space.toString().replace(" ", "%20"));
+        TopicName spaceSegment = SegmentTopicName.fromParent(space, HashRange.full(), 0);
+        TopicName literalSegment = SegmentTopicName.fromParent(literal, HashRange.full(), 0);
+        admin.scalableTopics().createSegment(spaceSegment.toString(), List.of());
+        admin.scalableTopics().createSegment(literalSegment.toString(), List.of());
+        @Cleanup
+        Client client = ClientBuilder.newClient();
+        try (Response response = client.target(getWebServiceUrl()).path("/admin/v2/segments").path(namespace())
+                .path(literal.getLocalName()).path(literalSegment.getSegmentDescriptor()).queryParam("force", true)
+                .request(MediaType.APPLICATION_JSON).delete()) {
+            assertEquals(response.getStatus(), 204);
+        }
+        assertThat(getTopicIfExists(spaceSegment.toString()).get()).isPresent();
+        assertThat(getTopicIfExists(literalSegment.toString()).get()).isEmpty();
+        admin.scalableTopics().deleteSegment(spaceSegment.toString(), true);
+    }
+
     @Test(dataProvider = "encodedTopicNames")
     public void testEncodedTopicNameRoundTrip(String localName) throws Exception {
         String topic = topicName(localName);

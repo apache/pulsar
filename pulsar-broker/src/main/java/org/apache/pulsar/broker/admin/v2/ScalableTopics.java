@@ -80,6 +80,7 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.glassfish.jersey.uri.UriComponent;
@@ -92,16 +93,20 @@ import org.glassfish.jersey.uri.UriComponent;
  */
 @CustomLog
 @Path("/scalable")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces({MediaType.APPLICATION_JSON, ScalableTopicConstants.ENCODED_TOPIC_JSON})
 @Tag(name = "scalable topic", description = "Scalable topic admin APIs")
 public class ScalableTopics extends AdminResource {
+
+    @QueryParam(ScalableTopicConstants.ENCODED_TOPIC_PARAM)
+    private boolean percentDecodeTopic;
 
     private ScalableTopicResources resources() {
         return pulsar().getPulsarResources().getScalableTopicResources();
     }
 
-    private static String decodeTopic(String encodedTopic) {
-        return UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT);
+    private String decodeTopic(String encodedTopic) {
+        return percentDecodeTopic
+                ? UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT) : encodedTopic;
     }
 
     // --- List ---
@@ -199,7 +204,7 @@ public class ScalableTopics extends AdminResource {
             @RequestBody(description = "Key value pair properties for the topic metadata")
             Map<String, String> properties) {
         validateNamespaceName(tenant, namespace);
-        String decodedTopic = decodeTopic(encodedTopic);
+        String decodedTopic = Codec.decode(encodedTopic);
         TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
         validateCreateTopic(tn);
         try {
@@ -304,7 +309,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Migrate even if legacy v4 clients are still connected to the topic")
             @QueryParam("force") @DefaultValue("false") boolean force) {
         validateNamespaceName(tenant, namespace);
-        String decodedTopic = decodeTopic(encodedTopic);
+        String decodedTopic = Codec.decode(encodedTopic);
         // The scalable topic's canonical identity uses the topic:// domain; the migration
         // source is the same name in the persistent:// domain.
         TopicName scalableName = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
@@ -732,7 +737,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
+        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> checkTopicExistsForPermissionsAsync(tn))
@@ -774,7 +779,7 @@ public class ScalableTopics extends AdminResource {
                     content = @Content(schema = @Schema(allowableValues = {"produce", "functions", "consume"})))
                     Set<AuthAction> actions) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
+        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
@@ -815,7 +820,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Client role to which revoke permissions", required = true)
             @PathParam("role") String role) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
+        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())

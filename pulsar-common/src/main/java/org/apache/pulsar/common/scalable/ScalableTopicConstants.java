@@ -23,6 +23,12 @@ package org.apache.pulsar.common.scalable;
  */
 public final class ScalableTopicConstants {
 
+    /** Exclusive Accept value that makes an old owner reject an encoded-topic request before dispatch. */
+    public static final String ENCODED_TOPIC_JSON = "application/vnd.apache.pulsar.encoded-topic+json";
+
+    /** Selects percent-decoding for v2 handlers that historically used the raw path spelling. */
+    public static final String ENCODED_TOPIC_PARAM = "encodedTopic";
+
     private ScalableTopicConstants() {
     }
 

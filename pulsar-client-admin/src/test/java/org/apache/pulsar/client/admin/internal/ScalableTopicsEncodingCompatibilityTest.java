@@ -19,12 +19,14 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.put;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -42,9 +44,12 @@ public class ScalableTopicsEncodingCompatibilityTest {
         WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
         server.start();
         try {
-            server.stubFor(put(urlPathEqualTo("/admin/v2/scalable/t/ns/" + expectedPath))
+            String accept = expectedPath.contains("%") ? ScalableTopicConstants.ENCODED_TOPIC_JSON : "application/json";
+            server.stubFor(put(urlPathEqualTo("/admin/v2/scalable/t/ns/" + expectedPath.replace("+", "%2B")))
+                    .withHeader("Accept", equalTo(accept))
                     .willReturn(aResponse().withStatus(204)));
             server.stubFor(put(urlPathEqualTo("/admin/v2/segments/t/ns/" + expectedPath + "/0000-ffff-0"))
+                    .withHeader("Accept", equalTo(accept))
                     .willReturn(aResponse().withStatus(204)));
             @Cleanup
             PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(server.baseUrl()).build();
