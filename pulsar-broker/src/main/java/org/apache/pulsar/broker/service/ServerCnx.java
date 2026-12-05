@@ -233,6 +233,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private Logger log = LOG;
 
     private static final Logger PAUSE_RECEIVING_LOG = Logger.get(ServerCnx.class.getName() + ".pauseReceiving");
+
+    // How long to keep ignoring messages of a recently closed producer when keep-alive is disabled
+    // (keepAliveIntervalSeconds=0). Matches the default keep-alive interval.
+    private static final int DEFAULT_KEEP_ALIVE_INTERVAL_SECONDS = 30;
+
     private final BrokerService service;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
@@ -4962,9 +4967,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             // CloseProducer command and should not send any additional messages until it sends a create Producer
             // command.
             recentlyClosedProducers.put(producerId, epoch);
+            // With keep-alive disabled, there is no keep-alive interval to wait out, so fall back to the
+            // default interval. Otherwise a message that was already in flight when the producer was closed
+            // would close the connection instead of being ignored.
+            long keepAliveIntervalSeconds = service.getKeepAliveIntervalSeconds();
+            if (keepAliveIntervalSeconds <= 0) {
+                keepAliveIntervalSeconds = DEFAULT_KEEP_ALIVE_INTERVAL_SECONDS;
+            }
             ctx.executor().schedule(() -> {
                 recentlyClosedProducers.remove(producerId, epoch);
-            }, service.getKeepAliveIntervalSeconds(), TimeUnit.SECONDS);
+            }, keepAliveIntervalSeconds, TimeUnit.SECONDS);
         } else {
             close();
         }
