@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -35,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
@@ -92,6 +94,85 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         assertThat(cursorInfo.getMarkDeleteEntryId()).isEqualTo(acknowledged.getEntryId());
         assertThat(cursorInfo.getCursorsLedgerId()).isEqualTo(-1);
         ledger.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseAfterLostPublicationResponseWritesFinalAckToNewLedger() throws Exception {
+        String ledgerName = "close-after-lost-cursor-ledger-publication";
+        String cursorName = "cursor";
+        String cursorPath = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        ManagedLedgerConfig config = defaultConfig();
+
+        // Drop the metadata-write response for the rollover publication only, after it commits, and hold
+        // the verification read that follows it.
+        AtomicBoolean interceptNextPublish = new AtomicBoolean();
+        AtomicBoolean holdVerificationRead = new AtomicBoolean();
+        CountDownLatch verificationReadStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseVerificationRead = new CompletableFuture<>();
+        FaultInjectionMetadataStore gatedStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (!interceptNextPublish.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            Set<Option> options = invocation.getArgument(3);
+            holdVerificationRead.set(true);
+            return metadataStore.put(cursorPath, value, expectedVersion, options)
+                    .thenCompose(stat -> CompletableFuture.<Optional<Stat>>failedFuture(
+                            new MetaStoreException("injected lost cursor publication response")));
+        }).when(gatedStore).put(eq(cursorPath), any(byte[].class), any(),
+                org.mockito.ArgumentMatchers.<Set<Option>>any());
+        doAnswer(invocation -> {
+            if (!holdVerificationRead.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            verificationReadStarted.countDown();
+            return releaseVerificationRead.thenCompose(ignored -> metadataStore.get(cursorPath));
+        }).when(gatedStore).get(eq(cursorPath));
+
+        ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(gatedStore, bkc);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) gatedFactory.open(ledgerName, config);
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+            ledger.addEntry("first".getBytes());
+            Position second = ledger.addEntry("second".getBytes());
+            ledger.addEntry("third".getBytes());
+            Position fourth = ledger.addEntry("fourth".getBytes());
+
+            // A non-contiguous individual ACK forces the ACK ranges onto a cursor ledger.
+            delete(cursor, second).get(10, TimeUnit.SECONDS);
+
+            interceptNextPublish.set(true);
+            cursor.startCreatingNewMetadataLedger();
+            assertThat(verificationReadStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<Void> secondAck = delete(cursor, fourth);
+            CompletableFuture<Void> closeFuture = close(cursor);
+            assertThat(completesWithinOneSecond(closeFuture))
+                    .as("close must wait for the ledger-switch verification")
+                    .isFalse();
+
+            releaseVerificationRead.complete(null);
+            closeFuture.get(10, TimeUnit.SECONDS);
+            secondAck.get(10, TimeUnit.SECONDS);
+            ledger.close();
+
+            ManagedLedgerImpl reopenedLedger = (ManagedLedgerImpl) factory.open(ledgerName, defaultConfig());
+            ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor(cursorName);
+            List<Entry> entries = reopenedCursor.readEntries(10);
+            try {
+                assertThat(entries.stream().map(Entry::getPosition).toList())
+                        .as("the individually-acknowledged entry must not be replayed after recovery")
+                        .doesNotContain(fourth);
+            } finally {
+                entries.forEach(Entry::release);
+                reopenedLedger.close();
+            }
+        } finally {
+            releaseVerificationRead.complete(null);
+            gatedFactory.shutdown();
+        }
     }
 
     @Test(timeOut = 30000)
@@ -350,6 +431,22 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         oldLedgerWrite.get(10, TimeUnit.SECONDS);
         assertThat(queuedMarkDelete.handle((ignored, error) -> error).get(10, TimeUnit.SECONDS)).isNotNull();
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
+    }
+
+    private CompletableFuture<Void> delete(ManagedCursorImpl cursor, Position position) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        cursor.asyncDelete(position, new AsyncCallbacks.DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                future.complete(null);
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, null);
+        return future;
     }
 
     private CompletableFuture<Void> markDelete(ManagedCursorImpl cursor, Position position) {
