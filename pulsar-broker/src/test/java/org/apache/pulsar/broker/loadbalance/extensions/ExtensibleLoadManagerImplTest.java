@@ -1037,6 +1037,73 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
     }
 
     @Test(timeOut = 30 * 1000)
+    public void testSplitBundleWithMultipleSpecificPositionsAdminAPI() throws Exception {
+        String namespace = "public/test-split-multi-positions";
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/test-split-multi-positions";
+        admin.topics().createPartitionedTopic(topic, 1024);
+        BundlesData bundles = admin.namespaces().getBundles(namespace);
+        int numBundles = bundles.getNumBundles();
+
+        var bundleRanges = bundles.getBoundaries().stream().map(Long::decode).sorted().toList();
+
+        String firstBundle = bundleRanges.get(0) + "_" + bundleRanges.get(1);
+
+        long range = bundleRanges.get(1) - bundleRanges.get(0);
+        long firstPosition = bundleRanges.get(0) + range / 3;
+        long secondPosition = bundleRanges.get(0) + 2 * range / 3;
+
+        admin.namespaces().splitNamespaceBundle(namespace, firstBundle, true,
+                "specified_positions_divide", List.of(firstPosition, secondPosition));
+
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> {
+                    BundlesData bundlesData = admin.namespaces().getBundles(namespace);
+                    assertEquals(bundlesData.getNumBundles(), numBundles + 2);
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", firstPosition)));
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", secondPosition)));
+                });
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testSplitBundleWithThreeSpecificPositionsAdminAPI() throws Exception {
+        String namespace = "public/test-split-three-positions";
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/test-split-three-positions";
+        admin.topics().createPartitionedTopic(topic, 1024);
+        BundlesData bundles = admin.namespaces().getBundles(namespace);
+        int numBundles = bundles.getNumBundles();
+
+        var bundleRanges = bundles.getBoundaries().stream().map(Long::decode).sorted().toList();
+
+        String firstBundle = bundleRanges.get(0) + "_" + bundleRanges.get(1);
+
+        long range = bundleRanges.get(1) - bundleRanges.get(0);
+        long firstPosition = bundleRanges.get(0) + range / 4;
+        long secondPosition = bundleRanges.get(0) + 2 * range / 4;
+        long thirdPosition = bundleRanges.get(0) + 3 * range / 4;
+
+        admin.namespaces().splitNamespaceBundle(namespace, firstBundle, true,
+                "specified_positions_divide", List.of(firstPosition, secondPosition, thirdPosition));
+
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> {
+                    BundlesData bundlesData = admin.namespaces().getBundles(namespace);
+                    assertEquals(bundlesData.getNumBundles(), numBundles + 3);
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", firstPosition)));
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", secondPosition)));
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", thirdPosition)));
+                });
+    }
+
+    @Test(timeOut = 30 * 1000)
     public void testSplitBundleWithFlowOrQpsAdminAPINoValidBoundary() throws Exception {
         String namespace = "public/test-split-with-flow-or-qps";
         String topic = "persistent://" + namespace + "/test-split-with-flow-or-qps";
