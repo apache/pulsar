@@ -408,6 +408,36 @@ git merge <apache-pulsar-remote>/master
 (Rebasing onto an updated `master` is fine *before* the PR is opened — see the Personal CI loop above
 — but not after.)
 
+### Limit on open pull requests
+
+A contributor without write access to `apache/pulsar` can have at most **5 pull requests open** at the
+same time, draft pull requests included. GitHub blocks opening a new pull request when the limit is
+reached; close or finish one of your open pull requests first. Committers are not affected. The limit
+is configured with `creation_cap` in [`.asf.yaml`](.asf.yaml) (see the
+[`.asf.yaml` documentation](https://github.com/apache/infrastructure-asfyaml#pr_creation_cap)).
+
+The limit keeps the review queue manageable and prevents AI bots from opening pull requests to
+`apache/pulsar` on their own, which would violate the
+[ASF Generative Tooling guidance](https://www.apache.org/legal/generative-tooling.html): a human
+contributor must submit each change and take responsibility for it (see
+[`AGENTS.md`](AGENTS.md#licensing-and-provenance-read-first) and [AI coding agents](#ai-coding-agents)).
+
+The GitHub logins listed in `bypass_users` are exempt from the limit. An exemption is generally
+granted to contributors who
+
+- have had at least 5 pull requests merged in the last 12 months,
+- have contributed to Pulsar for more than 24 months, or for a shorter time with most of their pull
+  requests merged and with timely responses to review feedback,
+- have a GitHub account that is more than 24 months old and shows public activity, and
+- focus on Pulsar rather than contributing to a very high number of public repositories.
+
+To request an exemption, send an email to dev@pulsar.apache.org with your GitHub login and a short
+description of your contributions. If your GitHub account is new, your profile doesn't show your real
+name, or your activity is private, explain why in the request: these make it hard to tell a person
+from an automated account. If there are no objections, a committer adds the login to `bypass_users`
+with a pull request. The limit and the exemption list can be changed with a pull request to
+`.asf.yaml`.
+
 ### Reviewing pull requests
 
 At the beginning of a review, check the related issue and search for other PRs addressing the same
