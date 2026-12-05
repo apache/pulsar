@@ -46,6 +46,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -66,11 +68,124 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.awaitility.Awaitility;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class TopicTransactionBufferCloseTest {
+
+    @DataProvider
+    public Object[][] endActions() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /**
+     * Low-water-mark cleanup triggered by commit or abort must submit outside the buffer monitor.
+     * Inline completions must keep draining the range without recursive stack growth.
+     */
+    @Test(dataProvider = "endActions", timeOut = 10_000)
+    public void testLowWaterMarkAbortDoesNotSubmitWhileHoldingBufferLock(boolean abort) throws Exception {
+        CompletableFuture<Position> recovery = new CompletableFuture<>();
+        Position position = PositionFactory.create(1, 1);
+        try (TestContext context = new TestContext(recovery, position)) {
+            recovery.complete(position);
+            context.transactionBuffer.getTransactionBufferFuture().get(5, TimeUnit.SECONDS);
+            when(context.processor.takeAbortedTxnsSnapshot(any()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+            when(context.managedLedger.getPreviousPosition(any())).thenReturn(PositionFactory.create(1, 0));
+            AtomicBoolean submittedUnderBufferLock = new AtomicBoolean();
+            AtomicInteger maxScanDepth = new AtomicInteger();
+            Answer<Void> addEntry = invocation -> {
+                int scanDepth = StackWalker.getInstance().walk(frames -> (int) frames.filter(frame ->
+                        frame.getClassName().equals(TopicTransactionBuffer.class.getName())
+                                && frame.getMethodName().equals("handleLowWaterMark")).count());
+                maxScanDepth.accumulateAndGet(scanDepth, Math::max);
+                if (Thread.holdsLock(context.transactionBuffer)) {
+                    submittedUnderBufferLock.set(true);
+                }
+                int callbackIndex = invocation.getArguments().length == 3 ? 1 : 2;
+                AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(callbackIndex);
+                callback.addComplete(position, invocation.getArgument(0), null);
+                return null;
+            };
+            doAnswer(addEntry).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+            doAnswer(addEntry).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+            int transactionCount = 128;
+            TxnID ongoing = new TxnID(1, transactionCount);
+            ByteBuf entry = Unpooled.buffer().writeByte(1);
+            try {
+                for (int i = 1; i <= transactionCount; i++) {
+                    context.transactionBuffer.appendBufferToTxn(new TxnID(1, i), 0, entry)
+                            .get(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                entry.release();
+            }
+            TxnID completed = new TxnID(1, transactionCount + 1);
+            CompletableFuture<Void> end = abort
+                    ? context.transactionBuffer.abortTxn(completed, transactionCount)
+                    : context.transactionBuffer.commitTxn(completed, transactionCount);
+            end.get(5, TimeUnit.SECONDS);
+
+            // Inline completions must drain the entire range without growing the caller's stack or losing a permit.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(context.transactionBuffer.isTxnOngoing(ongoing)).isFalse());
+            assertThat(submittedUnderBufferLock)
+                    .as("low-water-mark abort must not acquire the publish queue lock under the buffer monitor")
+                    .isFalse();
+            assertThat(maxScanDepth.get())
+                    .as("immediately completed aborts must not recursively scan the entire low-water-mark range")
+                    .isLessThanOrEqualTo(2);
+        }
+    }
+
+    /**
+     * A failed low-water-mark abort must release its permit so a later completion can retry cleanup.
+     */
+    @Test(timeOut = 10_000)
+    public void testFailedLowWaterMarkAbortReleasesPermitForNextCompletion() throws Exception {
+        CompletableFuture<Position> recovery = new CompletableFuture<>();
+        Position position = PositionFactory.create(1, 1);
+        try (TestContext context = new TestContext(recovery, position)) {
+            recovery.complete(position);
+            context.transactionBuffer.getTransactionBufferFuture().get(5, TimeUnit.SECONDS);
+            when(context.processor.takeAbortedTxnsSnapshot(any()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+            when(context.managedLedger.getPreviousPosition(any())).thenReturn(PositionFactory.create(1, 0));
+            doAnswer(invocation -> {
+                AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(1);
+                callback.addComplete(position, invocation.getArgument(0), null);
+                return null;
+            }).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+            AtomicInteger abortAttempts = new AtomicInteger();
+            doAnswer(invocation -> {
+                AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(2);
+                if (abortAttempts.incrementAndGet() == 1) {
+                    callback.addFailed(new ManagedLedgerException("abort write failed"), null);
+                } else {
+                    callback.addComplete(position, invocation.getArgument(0), null);
+                }
+                return null;
+            }).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+            TxnID ongoing = new TxnID(1, 1);
+            ByteBuf entry = Unpooled.buffer().writeByte(1);
+            try {
+                context.transactionBuffer.appendBufferToTxn(ongoing, 0, entry).get(5, TimeUnit.SECONDS);
+            } finally {
+                entry.release();
+            }
+            context.transactionBuffer.commitTxn(new TxnID(1, 2), 1).get(5, TimeUnit.SECONDS);
+            assertThat(context.transactionBuffer.isTxnOngoing(ongoing)).isTrue();
+
+            // A later completion must be able to acquire the permit and retry the failed low-water-mark abort.
+            context.transactionBuffer.commitTxn(new TxnID(1, 3), 1).get(5, TimeUnit.SECONDS);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(context.transactionBuffer.isTxnOngoing(ongoing)).isFalse());
+            assertThat(abortAttempts.get()).isEqualTo(2);
+        }
+    }
 
     @DataProvider
     public Object[][] transactionCompletionModes() {
@@ -117,6 +232,11 @@ public class TopicTransactionBufferCloseTest {
                     callback.addComplete(position, invocation.getArgument(0), null);
                     return null;
                 }).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+                doAnswer(invocation -> {
+                    AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(2);
+                    callback.addComplete(position, invocation.getArgument(0), null);
+                    return null;
+                }).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
 
                 CompletableFuture<Void> completion = abort
                         ? context.transactionBuffer.abortTxn(txnID, 0)
@@ -302,6 +422,8 @@ public class TopicTransactionBufferCloseTest {
             when(topic.getName()).thenReturn("persistent://public/default/test-close-during-recovery");
             when(topic.getBrokerService()).thenReturn(brokerService);
             when(topic.getManagedLedger()).thenReturn(managedLedger);
+            when(topic.getMaxReadPositionCallBack())
+                    .thenReturn(mock(TopicTransactionBuffer.MaxReadPositionCallBack.class));
             when(brokerService.getPulsar()).thenReturn(pulsar);
             when(pulsar.getConfiguration()).thenReturn(configuration);
             when(pulsar.getTransactionTimer()).thenReturn(mock(HashedWheelTimer.class));

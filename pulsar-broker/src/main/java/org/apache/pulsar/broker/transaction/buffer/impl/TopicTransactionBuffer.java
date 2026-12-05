@@ -572,10 +572,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     public void addComplete(Position position, ByteBuf entryData, Object ctx) {
                         synchronized (TopicTransactionBuffer.this) {
                             removeTxnAndUpdateMaxReadPosition(txnID);
-                            handleLowWaterMark(txnID, lowWaterMark);
                             snapshotAbortedTxnProcessor.trimExpiredAbortedTxns();
                             takeSnapshotByChangeTimes();
                         }
+                        handleLowWaterMark(txnID, lowWaterMark);
                         updateLastDispatchablePosition(null);
                         txnCommittedCounter.increment();
                         completableFuture.complete(null);
@@ -610,14 +610,27 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         //Wait TB recover completely.
         getTransactionBufferFuture().thenRun(() -> {
-            //no message sent, need not to add abort mark by txn timeout.
-            if (!checkIfReady()) {
+            boolean noMessages;
+            boolean closed;
+            synchronized (pendingAppendingTxnBufferTasks) {
+                closed = checkIfClosed();
+                // Recovery can complete before the queued append starts its first snapshot. Check under the
+                // same lock as enqueueing, rather than treating NoSnapshot as proof that no publish was received.
+                noMessages = checkIfNoSnapshot() && pendingAppendingTxnBufferTasks.isEmpty();
+            }
+            if (closed) {
+                completableFuture.completeExceptionally(
+                        new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
+                return;
+            }
+            if (noMessages) {
                 completableFuture.complete(null);
                 return;
             }
             ByteBuf abortMarker = Markers.newTxnAbortMarker(-1L, txnID.getMostSigBits(), txnID.getLeastSigBits());
             try {
-                topic.getManagedLedger().asyncAddEntry(abortMarker, new AsyncCallbacks.AddEntryCallback() {
+                // Ready can be observed before the first-snapshot queue is flushed: always preserve its order.
+                addEntryInPublishOrder(topic.getManagedLedger(), abortMarker, 1, new AsyncCallbacks.AddEntryCallback() {
                     @Override
                     public void addComplete(Position position, ByteBuf entryData, Object ctx) {
                         synchronized (TopicTransactionBuffer.this) {
@@ -628,12 +641,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                         }
                         updateLastDispatchablePosition(null);
                         txnAbortedCounter.increment();
+                        // A low-water-mark abort still holds its permit here. Let its completion continuation
+                        // release the permit and schedule the next scan, rather than also scanning on this stack.
+                        handleLowWaterMark(txnID, lowWaterMark);
                         completableFuture.complete(null);
-                        // Complete first so the low-water-mark abort continuation releases its permit before
-                        // we scan for the next transaction. Completion must remain outside the buffer monitor.
-                        synchronized (TopicTransactionBuffer.this) {
-                            handleLowWaterMark(txnID, lowWaterMark);
-                        }
                     }
 
                     @Override
@@ -649,9 +660,9 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         }).exceptionally(exception -> {
             log.error()
                     .attr("transaction", txnID.toString())
-                    .exception(exception.getCause())
+                    .exception(exception)
                     .log("Transaction abort on topic .");
-            completableFuture.completeExceptionally(exception.getCause());
+            completableFuture.completeExceptionally(exception);
             return null;
         });
         return completableFuture;
@@ -664,41 +675,46 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     }
 
     private void handleLowWaterMark(TxnID txnID, long lowWaterMark) {
-        lowWaterMarks.compute(txnID.getMostSigBits(), (tcId, oldLowWaterMark) -> {
-            if (oldLowWaterMark == null || oldLowWaterMark < lowWaterMark) {
-                return lowWaterMark;
+        final TxnID firstTxn;
+        final long firstLowWaterMark;
+        synchronized (this) {
+            lowWaterMarks.merge(txnID.getMostSigBits(), lowWaterMark, Math::max);
+            if (!handleLowWaterMark.tryAcquire()) {
+                return;
+            }
+            if (ongoingTxns.isEmpty()) {
+                handleLowWaterMark.release();
+                return;
+            }
+            firstTxn = ongoingTxns.firstKey();
+            Long candidateLowWaterMark = lowWaterMarks.get(firstTxn.getMostSigBits());
+            if (candidateLowWaterMark == null || firstTxn.getLeastSigBits() > candidateLowWaterMark) {
+                handleLowWaterMark.release();
+                return;
+            }
+            firstLowWaterMark = candidateLowWaterMark;
+        }
+        // abortTxn acquires the publish queue lock. Never call it under the buffer monitor: failing a queued
+        // publish can close the topic and acquire the buffer monitor in the opposite order.
+        abortTxn(firstTxn, firstLowWaterMark).whenComplete((ignored, error) -> {
+            handleLowWaterMark.release();
+            if (error != null) {
+                log.warn()
+                        .attr("txn", firstTxn)
+                        .attr("lowWatermark", firstLowWaterMark)
+                        .exception(error)
+                        .log("Failed to abort low water mark for txn");
             } else {
-                return oldLowWaterMark;
+                log.warn()
+                        .attr("txn", firstTxn)
+                        .attr("lowWatermark", firstLowWaterMark)
+                        .log("Successfully aborted low water mark for txn");
+                // Continue even if abort completed before this continuation was attached, without recursing
+                // through a range of immediately completed aborts on the caller's stack.
+                topic.getBrokerService().getPulsar().getTransactionExecutorProvider().getExecutor(this)
+                        .execute(() -> handleLowWaterMark(firstTxn, firstLowWaterMark));
             }
         });
-        if (handleLowWaterMark.tryAcquire()) {
-            if (!ongoingTxns.isEmpty()) {
-                TxnID firstTxn = ongoingTxns.firstKey();
-                long tCId = firstTxn.getMostSigBits();
-                Long lowWaterMarkOfFirstTxnId = lowWaterMarks.get(tCId);
-                if (lowWaterMarkOfFirstTxnId != null && firstTxn.getLeastSigBits() <= lowWaterMarkOfFirstTxnId) {
-                    abortTxn(firstTxn, lowWaterMarkOfFirstTxnId)
-                            .thenRun(() -> {
-                                log.warn()
-                                        .attr("txn", firstTxn)
-                                        .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
-                                        .log("Successfully aborted low water mark for txn");
-                                handleLowWaterMark.release();
-                            })
-                            .exceptionally(ex -> {
-                                log.warn()
-                                        .attr("txn", firstTxn)
-                                        .attr("lowWatermark", lowWaterMarkOfFirstTxnId)
-                                        .exception(ex)
-                                        .log("Failed to abort low water mark for txn");
-                                handleLowWaterMark.release();
-                                return null;
-                            });
-                    return;
-                }
-            }
-            handleLowWaterMark.release();
-        }
     }
 
     private void takeSnapshotByChangeTimes() {
