@@ -80,6 +80,7 @@ import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.collections.ConcurrentLongPairSet;
 
 /**
  *
@@ -120,6 +121,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected volatile boolean havePendingRead = false;
     protected volatile boolean havePendingReplayRead = false;
+    // Positions removed from the replay queue while a yielded normal read is in flight, recorded so
+    // that the read's skip predicate still excludes a position that a concurrent replay dispatch
+    // drained after the read started. Null unless a yielded read is pending. Volatile so a replay
+    // dispatch thread observes the tracker even when it does not hold the dispatcher monitor.
+    private volatile ConcurrentLongPairSet replayRemovedDuringYieldedRead;
+    // The bound on how long replay priority may postpone the normal read, 0 when disabled.
+    private volatile long maxReplayPriorityDurationNanos;
+    // Whether the normal read is currently being postponed by replays, and since when (System.nanoTime
+    // scale). Written on the dispatch thread.
+    private volatile boolean normalReadStarved = false;
+    private volatile long normalReadStarvedSinceNanos;
     protected volatile Position minReplayedPosition = null;
     protected boolean shouldRewindBeforeReadingOrReplaying = false;
     protected final String name;
@@ -193,6 +205,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 ? new InMemoryRedeliveryTracker()
                 : RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
         this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        this.maxReplayPriorityDurationNanos =
+                TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
         this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay, subscription);
         ServiceConfiguration serviceConfiguration = topic.getBrokerService().pulsar().getConfiguration();
@@ -426,6 +440,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // Count executed passes, not conflated requests, for pending-read rescheduling.
         readMoreEntriesCallCount++;
 
+        if (normalReadStarved && redeliveryMessages.isEmpty()
+                && !delayedDeliveryTracker.map(DelayedDeliveryTracker::hasMessageAvailable).orElse(false)) {
+            // Nothing left to replay, before the permit check below can skip the round: the
+            // postponement by replays has ended, and the next storm gets the full bound.
+            normalReadStarved = false;
+        }
+
         // totalAvailablePermits may be updated by other threads
         int firstAvailableConsumerPermits = getFirstAvailableConsumerPermits();
         int currentTotalAvailablePermits = Math.max(totalAvailablePermits, firstAvailableConsumerPermits);
@@ -441,46 +462,45 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
             Set<Position> messagesToReplayNow =
                     canReplayMessages() ? getMessagesToReplayNow(messagesToRead, bytesToRead) : Collections.emptySet();
-            if (!messagesToReplayNow.isEmpty()) {
+            // The replays a yield gives up, to run instead when a normal-read guard then refuses.
+            Set<Position> yieldedReplays = Collections.emptySet();
+            if (!messagesToReplayNow.isEmpty() && shouldYieldToNormalRead()) {
+                // Replays have postponed the normal read for longer than the configured bound while
+                // entries are waiting: this round reads from the cursor instead (the branch below), and
+                // the replays that are due now stay queued for the next rounds.
                 log.debug()
                         .attr("messagesToReplay", messagesToReplayNow.size())
-                        .attr("consumerCount", consumerList.size())
-                        .log("Schedule replay of messages for consumers");
-                havePendingReplayRead = true;
-                Set<? extends Position> deletedMessages;
-                boolean readStarted = false;
-                try {
-                    updateMinReplayedPosition();
-                    onReadStarted(ReadType.Replay);
-                    readStarted = true;
-                    deletedMessages = topic.isDelayedDeliveryEnabled()
-                            ? asyncReplayEntriesInOrder(messagesToReplayNow)
-                            : asyncReplayEntries(messagesToReplayNow);
-                } catch (Throwable failure) {
-                    // Nothing else would ever clear the flag after this failure (issue #26454).
-                    handleReadSchedulingFailure(failure, ReadType.Replay, readStarted);
-                    return;
-                }
-                // clear already acked positions from replay bucket
-                deletedMessages.forEach(position -> redeliveryMessages.remove(position.getLedgerId(),
-                        position.getEntryId()));
-                if ((messagesToReplayNow.size() - deletedMessages.size()) == 0) {
-                    // The completion of an empty replay goes through the backoff path, because no entry
-                    // was processed; the next read is scheduled here instead, without a delay
-                    readMoreEntriesAsync();
-                }
+                        .log("Yield to the normal read postponed by replays");
+                // Keep the capped selection for the fallback that runs when a normal-read guard
+                // refuses after the yield decision. Running all replay positions there would bypass
+                // the read batch/size caps and the Key_Shared replay filter.
+                yieldedReplays = messagesToReplayNow;
+                messagesToReplayNow = Collections.emptySet();
+            } else if (messagesToReplayNow.isEmpty()) {
+                // A round without replays ends the postponement by replays, whether or not the
+                // normal read can be scheduled now: the next storm gets the full bound again.
+                normalReadStarved = false;
+            }
+            if (!messagesToReplayNow.isEmpty()) {
+                scheduleReplayRead(messagesToReplayNow);
             } else if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.get(this) == TRUE) {
-                log.debug()
-                        .attr("totalUnackedMessages", totalUnackedMessages)
-                        .attr("maxUnackedMessagesOnSubscription", topic.getMaxUnackedMessagesOnSubscription())
-                        .log("Dispatcher read is blocked due to unackMessages reached to max");
+                if (!scheduleYieldedReplays(yieldedReplays)) {
+                    log.debug()
+                            .attr("totalUnackedMessages", totalUnackedMessages)
+                            .attr("maxUnackedMessagesOnSubscription", topic.getMaxUnackedMessagesOnSubscription())
+                            .log("Dispatcher read is blocked due to unackMessages reached to max");
+                }
             } else if (doesntHavePendingRead()) {
                 if (!isNormalReadAllowed()) {
-                    handleNormalReadNotAllowed();
+                    if (!scheduleYieldedReplays(yieldedReplays)) {
+                        handleNormalReadNotAllowed();
+                    }
                     return;
                 }
                 if (shouldPauseOnAckStatePersist(ReadType.Normal)) {
-                    log.debug("Skipping read due to blocked on ack state persistent");
+                    if (!scheduleYieldedReplays(yieldedReplays)) {
+                        log.debug("Skipping read due to blocked on ack state persistent");
+                    }
                     return;
                 }
                 log.debug()
@@ -488,25 +508,90 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                         .attr("consumersCount", consumerList.size())
                         .log("Schedule read of messages");
                 havePendingRead = true;
+                normalReadStarved = false;
                 boolean readStarted = false;
                 try {
+                    // Building and composing the skip predicate runs inside the guarded block:
+                    // it can throw (a subclass's predicate construction, for example), and a
+                    // failure after havePendingRead was set would otherwise leave the flag set
+                    // forever with no read submitted and no callback to clear it.
+                    Predicate<Position> skipCondition = createReadEntriesSkipConditionForNormalRead();
+                    if (!yieldedReplays.isEmpty()) {
+                        // The replays this round gave up keep ownership of their positions for this
+                        // read. A due delayed entry drained from the tracker into the replay queue is
+                        // no longer in the tracker, and a concurrent replay dispatch can remove it
+                        // from the queue before the read's skip predicate sees it: checking the live
+                        // queue and the positions removed since the read started covers both, while
+                        // avoiding a snapshot of the whole replay queue at yield time.
+                        ConcurrentLongPairSet replayRemoved = ConcurrentLongPairSet.newBuilder()
+                                .expectedItems(Math.max(yieldedReplays.size(), 16))
+                                .concurrencyLevel(2)
+                                .build();
+                        replayRemovedDuringYieldedRead = replayRemoved;
+                        Predicate<Position> replayOwned = position ->
+                                redeliveryMessages.contains(position.getLedgerId(), position.getEntryId())
+                                || replayRemoved.contains(position.getLedgerId(), position.getEntryId());
+                        skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
+                    }
                     updateMinReplayedPosition();
                     onReadStarted(ReadType.Normal);
                     readStarted = true;
 
                     messagesToRead = Math.min(messagesToRead, getMaxEntriesReadLimit());
                     cursor.asyncReadEntriesWithSkipOrWait(messagesToRead, bytesToRead, this, ReadType.Normal,
-                            topic.getMaxReadPosition(), createReadEntriesSkipConditionForNormalRead());
+                            topic.getMaxReadPosition(), skipCondition);
                 } catch (Throwable failure) {
                     // Nothing else would ever clear the flag after this failure (issue #26454).
                     handleReadSchedulingFailure(failure, ReadType.Normal, readStarted);
                 }
-            } else {
+            } else if (!scheduleYieldedReplays(yieldedReplays)) {
                 log.debug("Cannot schedule next read until previous one is done");
             }
         } else {
             log.debug("Consumer buffer is full, pause reading");
         }
+    }
+
+    private void scheduleReplayRead(Set<Position> messagesToReplayNow) {
+        log.debug()
+                .attr("messagesToReplay", messagesToReplayNow.size())
+                .attr("consumerCount", consumerList.size())
+                .log("Schedule replay of messages for consumers");
+        markNormalReadStarved();
+        havePendingReplayRead = true;
+        Set<? extends Position> deletedMessages;
+        boolean readStarted = false;
+        try {
+            updateMinReplayedPosition();
+            onReadStarted(ReadType.Replay);
+            readStarted = true;
+            deletedMessages = topic.isDelayedDeliveryEnabled()
+                    ? asyncReplayEntriesInOrder(messagesToReplayNow)
+                    : asyncReplayEntries(messagesToReplayNow);
+        } catch (Throwable failure) {
+            // Nothing else would ever clear the flag after this failure (issue #26454).
+            handleReadSchedulingFailure(failure, ReadType.Replay, readStarted);
+            return;
+        }
+        // clear already acked positions from replay bucket
+        deletedMessages.forEach(position -> removeFromReplayQueue(position.getLedgerId(), position.getEntryId()));
+        if ((messagesToReplayNow.size() - deletedMessages.size()) == 0) {
+            // The completion of an empty replay goes through the backoff path, because no entry
+            // was processed; the next read is scheduled here instead, without a delay
+            readMoreEntriesAsync();
+        }
+    }
+
+    /**
+     * Runs the replays a yield gave up when a normal-read guard refused after the yield decision,
+     * so the round still reads; false when there were none.
+     */
+    private boolean scheduleYieldedReplays(Set<Position> yieldedReplays) {
+        if (yieldedReplays.isEmpty()) {
+            return false;
+        }
+        scheduleReplayRead(yieldedReplays);
+        return true;
     }
 
     /**
@@ -523,6 +608,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     private void handleReadSchedulingFailure(Throwable failure, ReadType readType, boolean readStarted) {
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
             // The failure may have happened after the read was already registered inside the
             // managed cursor to wait for new entries: cancel it so the cleared flag cannot leave
             // the cursor waiting.
@@ -589,6 +675,63 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      */
     protected boolean canReplayMessages() {
         return true;
+    }
+
+    /** The current time of the postponement bound; overridable so tests control it. */
+    protected long currentTimeNanos() {
+        return System.nanoTime();
+    }
+
+    /** Overrides the bound for tests that enable it on a dispatcher created from the default config. */
+    @VisibleForTesting
+    void setMaxReplayPriorityDurationInMillisForTesting(int maxReplayPriorityDurationInMillis) {
+        this.maxReplayPriorityDurationNanos = TimeUnit.MILLISECONDS.toNanos(maxReplayPriorityDurationInMillis);
+    }
+
+    /**
+     * Whether replays have postponed the normal read for longer than
+     * {@code dispatcherMaxReplayPriorityDurationInMillis} while readable entries are waiting. The
+     * postponement is only counted while a normal read would deliver entries: a read issued
+     * without any would only park a waiting read.
+     */
+    private boolean shouldYieldToNormalRead() {
+        if (maxReplayPriorityDurationNanos == 0 || !normalReadStarved) {
+            return false;
+        }
+        if (!hasReadableEntries()) {
+            // The postponement ended at the tail: the next entry starts a fresh clock.
+            normalReadStarved = false;
+            return false;
+        }
+        // Yield only to a normal read that will really be scheduled. Otherwise the replays must
+        // keep running: for Key_Shared they are what brings the look-ahead queue back under its
+        // limit, and a pending normal read lets replays run alongside it.
+        if (!canScheduleNormalReadNow()) {
+            return false;
+        }
+        return currentTimeNanos() - normalReadStarvedSinceNanos >= maxReplayPriorityDurationNanos;
+    }
+
+    private boolean canScheduleNormalReadNow() {
+        return BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.get(this) != TRUE
+                && doesntHavePendingRead()
+                && isNormalReadAllowed()
+                && !shouldPauseOnAckStatePersist(ReadType.Normal);
+    }
+
+    private boolean hasReadableEntries() {
+        // hasMoreEntries() ignores the transaction max read position, which can hold the entries
+        // behind the cursor back from a normal read.
+        return cursor.hasMoreEntries() && cursor.getReadPosition().compareTo(topic.getMaxReadPosition()) <= 0;
+    }
+
+    /** Starts the clock of the normal read's postponement, on the first replay round that postpones it. */
+    private void markNormalReadStarved() {
+        if (maxReplayPriorityDurationNanos == 0 || normalReadStarved || !hasReadableEntries()) {
+            return;
+        }
+        normalReadStarved = true;
+        normalReadStarvedSinceNanos = currentTimeNanos();
     }
 
     private void updateMinReplayedPosition() {
@@ -799,6 +942,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected synchronized void cancelPendingRead() {
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
             onReadEnded(ReadType.Normal);
         }
     }
@@ -829,6 +973,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         ReadType readType = (ReadType) ctx;
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
         } else {
             havePendingReplayRead = false;
         }
@@ -1026,7 +1171,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             // remove positions first from replay list first : sendMessages recycles entries
             if (readType == ReadType.Replay) {
                 entriesForThisConsumer.forEach(entry -> {
-                    redeliveryMessages.remove(entry.getLedgerId(), entry.getEntryId());
+                    removeFromReplayQueue(entry.getLedgerId(), entry.getEntryId());
                 });
             }
 
@@ -1143,7 +1288,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             }
             if (readType == ReadType.Replay) {
                 entryAndMetadataList.stream().limit(messagesForC)
-                        .forEach(e -> redeliveryMessages.remove(e.getLedgerId(), e.getEntryId()));
+                        .forEach(e -> removeFromReplayQueue(e.getLedgerId(), e.getEntryId()));
             }
             final SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             final EntryBatchSizes batchSizes = EntryBatchSizes.get(messagesForC);
@@ -1184,6 +1329,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // would stall until the topic is unloaded (issue #26454).
         if (readType == ReadType.Normal) {
             havePendingRead = false;
+            replayRemovedDuringYieldedRead = null;
         } else {
             havePendingReplayRead = false;
         }
@@ -1922,6 +2068,20 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      */
     private void notifyRedeliveryMessageAdded() {
         readMoreEntriesAsync();
+    }
+
+    /**
+     * Removes a position from the replay queue. All replay-dispatch removals must go through this
+     * method rather than {@link MessageRedeliveryController#remove(long, long)} directly: while a
+     * yielded normal read is in flight it records the position first, so that the read's skip
+     * predicate keeps excluding it after the removal.
+     */
+    protected void removeFromReplayQueue(long ledgerId, long entryId) {
+        ConcurrentLongPairSet removed = replayRemovedDuringYieldedRead;
+        if (removed != null) {
+            removed.add(ledgerId, entryId);
+        }
+        redeliveryMessages.remove(ledgerId, entryId);
     }
 
     protected boolean addMessageToReplay(long ledgerId, long entryId) {
