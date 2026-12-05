@@ -1092,25 +1092,32 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private void removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
-        Message<T> peek = incomingMessages.peek();
-        if (peek != null) {
-            if (!messageIds.contains(peek.getMessageId())) {
-                // first message is not expired, then no message is expired in queue.
-                return;
+        // The broker redelivers whole entries, so the other messages of an entry with an expired message come again
+        // with it. A non-persistent topic gives all its messages the same position and never redelivers them.
+        Set<EntryKey> redeliveredEntries = new HashSet<>();
+        for (MessageId messageId : messageIds) {
+            TopicMessageIdImpl topicMessageId = (TopicMessageIdImpl) messageId;
+            if (TopicName.get(topicMessageId.getOwnerTopic()).isPersistent()) {
+                redeliveredEntries.add(EntryKey.of(topicMessageId));
             }
-
-            // try not to remove elements that are added while we remove
-            Message<T> message = incomingMessages.poll();
+        }
+        // Only remove messages at the head of the queue, so that the messages behind them keep their order. Apart
+        // from the expired messages, a message of a redelivered entry is removed if the tracker still holds its id.
+        // The tracker normally holds an id from the time the application receives the message until it acknowledges
+        // it, so the queued one is then a second copy. Any other message stays, because the application may not
+        // have received it yet.
+        Message<T> message;
+        while ((message = incomingMessages.pollIf(msg -> messageIds.contains(msg.getMessageId())
+                || (redeliveredEntries.contains(EntryKey.of((TopicMessageIdImpl) msg.getMessageId()))
+                        && unAckedMessageTracker.contains(msg.getMessageId())))) != null) {
             checkState(message instanceof TopicMessageImpl);
-            while (message != null) {
-                MessageId messageId = message.getMessageId();
-                discardIncomingMessage(message);
-                if (!messageIds.contains(messageId)) {
-                    messageIds.add(messageId);
-                    break;
-                }
-                message = incomingMessages.poll();
-            }
+            discardIncomingMessage(message);
+        }
+    }
+
+    private record EntryKey(String ownerTopic, long ledgerId, long entryId) {
+        static EntryKey of(TopicMessageIdImpl messageId) {
+            return new EntryKey(messageId.getOwnerTopic(), messageId.getLedgerId(), messageId.getEntryId());
         }
     }
 
