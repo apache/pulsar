@@ -39,6 +39,7 @@ import io.netty.resolver.NameResolver;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response.Status;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -47,6 +48,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -56,6 +58,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLEngine;
@@ -67,9 +70,11 @@ import lombok.SneakyThrows;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.Validate;
 import org.apache.pulsar.PulsarVersion;
+import org.apache.pulsar.client.api.v5.auth.HttpAuthHeaders;
 import org.apache.pulsar.client.impl.PulsarClientSharedResourcesImpl;
 import org.apache.pulsar.client.impl.PulsarServiceNameResolver;
 import org.apache.pulsar.client.impl.ServiceNameResolver;
+import org.apache.pulsar.client.impl.auth.v5.HttpChallengeTransport;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.tls.ClientTlsFactorySupport;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -110,6 +115,8 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     private static final TimeoutException REQUEST_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Request timeout", AsyncHttpConnector.class, "retryOrTimeout(...)");
     private static final int DEFAULT_MAX_QUEUE_SIZE_PER_HOST = 10000;
+    // Marks a request future that completed before its redirect hop was created; see executeRequest.
+    private static final CompletableFuture<Response> REDIRECT_ABANDONED = new CompletableFuture<>();
     @Getter
     private final AsyncHttpClient httpClient;
     private final Duration requestTimeout;
@@ -135,6 +142,10 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
     @Getter
     @Setter
     private boolean followRedirects = true;
+    // Built here, not by PulsarAdminImpl: the AsyncHttpClient and the name resolver it has to be paired
+    // with are both this connector's, and one shared instance is enough since the transport is stateless.
+    @Getter
+    private final HttpChallengeTransport challengeTransport = new AhcChallengeTransport();
 
     public AsyncHttpConnector(ClientConfigurationData conf, int autoCertRefreshTimeSeconds,
                               boolean acceptGzipCompression) {
@@ -427,6 +438,51 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         return (int) httpClient.getConfig().getConnectionTtl().toMillis();
     }
 
+    /**
+     * A {@link HttpChallengeTransport} backed by this connector's AsyncHttpClient (PIP-478), the admin
+     * counterpart of the one {@code HttpClient} gives the lookup path: the SASL warmup rounds are issued by
+     * a client built from the admin's own {@code ClientConfigurationData} — the TLS factory the provider
+     * shares between its connectors, the proxy and the timeouts — rather than by one the authentication
+     * plugin builds for itself. Each round is a bodiless {@code GET} to the original URI, submitted through
+     * {@link AsyncHttpConnector#executeRequest(Request)} so that it follows a redirect in front of the
+     * broker the same way the admin request it precedes would: the client is built with
+     * {@code setFollowRedirect(false)} and redirects are followed here instead.
+     */
+    private final class AhcChallengeTransport implements HttpChallengeTransport {
+        @Override
+        public CompletableFuture<Result> get(URI uri, HttpAuthHeaders requestHeaders, Duration timeout) {
+            CompletableFuture<Result> resultFuture = new CompletableFuture<>();
+            try {
+                BoundRequestBuilder builder = httpClient.prepareGet(uri.toString())
+                        .setHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON);
+                if (nameResolver != null) {
+                    builder.setNameResolver(nameResolver);
+                }
+                requestHeaders.asMap().forEach((name, value) -> builder.addHeader(name, value));
+                if (timeout != null && !timeout.isNegative() && !timeout.isZero()) {
+                    builder.setRequestTimeout(timeout);
+                }
+                CompletableFuture<Response> requestFuture = executeRequest(builder.build());
+                requestFuture.whenComplete((response, t) -> {
+                    if (t != null) {
+                        resultFuture.completeExceptionally(t);
+                        return;
+                    }
+                    Map<String, String> headers = new LinkedHashMap<>();
+                    response.getHeaders().forEach(entry -> headers.put(entry.getKey(), entry.getValue()));
+                    resultFuture.complete(new Result(response.getStatusCode(), HttpAuthHeaders.of(headers)));
+                });
+                // The driver bounds the whole exchange with orTimeout, and the per-host reducer this now
+                // queues behind only skips a job whose future was cancelled. Without this the caller sees the
+                // authentication timeout while the obsolete round is still sent once a permit frees up.
+                resultFuture.whenComplete((result, t) -> requestFuture.cancel(false));
+            } catch (Throwable t) {
+                resultFuture.completeExceptionally(t);
+            }
+            return resultFuture;
+        }
+    }
+
     @Override
     public ClientResponse apply(ClientRequest jerseyRequest) {
         CompletableFuture<ClientResponse> future = new CompletableFuture<>();
@@ -633,15 +689,29 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         } else {
             responseFuture = doExecuteRequest(request, handlerSupplier);
         }
+        // Cancelling the composed future only reaches the first hop, which has already completed once a redirect
+        // is being followed. The hop that follows is tracked here so that cancellation or a timeout reaches it as
+        // well, including while it is still queued for its own host's permit. REDIRECT_ABANDONED marks a composed
+        // future that completed first, so a hop created concurrently with that is cancelled as soon as it exists.
+        AtomicReference<CompletableFuture<Response>> nextHop = new AtomicReference<>();
         CompletableFuture<Response> futureWithRedirect = responseFuture.thenCompose(response -> {
             if (followRedirects && isRedirectStatusCode(response.getStatusCode())) {
-                return executeRedirect(request, response, handlerSupplier, redirectCount);
+                CompletableFuture<Response> redirect =
+                        executeRedirect(request, response, handlerSupplier, redirectCount);
+                if (!nextHop.compareAndSet(null, redirect)) {
+                    redirect.cancel(false);
+                }
+                return redirect;
             }
             return CompletableFuture.completedFuture(response);
         });
         futureWithRedirect.whenComplete((response, throwable) -> {
-            // propagate cancellation or timeout to the original response future
+            // propagate cancellation or timeout to the original response future and to the redirect hop, if any
             responseFuture.cancel(false);
+            CompletableFuture<Response> redirect = nextHop.getAndSet(REDIRECT_ABANDONED);
+            if (redirect != null) {
+                redirect.cancel(false);
+            }
         });
         return futureWithRedirect;
     }
