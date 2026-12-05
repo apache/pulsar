@@ -3258,7 +3258,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     ++bundleStats.consumerCount;
                     consumer.updateRates();
 
-                    ConsumerStatsImpl consumerStats = consumer.getStats();
+                    ConsumerStatsImpl consumerStats = consumer.getStatsWithoutDrainingHashes();
                     subMsgRateOut += consumerStats.msgRateOut;
                     subMsgAckRate += consumerStats.messageAckRate;
                     subMsgThroughputOut += consumerStats.msgThroughputOut;
