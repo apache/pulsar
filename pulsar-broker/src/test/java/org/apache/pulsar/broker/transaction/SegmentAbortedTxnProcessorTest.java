@@ -342,8 +342,8 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         snapshotIndexWriter.release();
         // After release, the writer should be closed, call close method again to make sure the writer was closed.
         snapshotIndexWriter.getFuture().get().close();
-        //3. Try to write a snapshot segment that will fail to update indexes.
-        for (int j = 0; j < SEGMENT_SIZE; j++) {
+        //3. Use new transaction IDs to write a third segment that will fail to update indexes.
+        for (int j = SEGMENT_SIZE * 2; j < SEGMENT_SIZE * 3; j++) {
             TxnID txnID = new TxnID(0, j);
             Position position = PositionFactory.create(0, j);
             processor.putAbortedTxnAndPosition(txnID, position);
