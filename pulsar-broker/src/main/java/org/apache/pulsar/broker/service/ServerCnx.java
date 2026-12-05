@@ -2699,7 +2699,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
-            closeProducer(producer);
+            // closeProducer(producer) waits for the create response, and this producer gets none
+            closeProducer(producer, Optional.empty());
         } else {
             if (clusterURL.isPresent()) {
                 log.info()
