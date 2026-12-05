@@ -68,6 +68,7 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ProducerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ProducerFencedException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicTerminatedException;
 import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
@@ -1124,7 +1125,19 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             if (isMigrated()) {
                 log.warn("Attempting to add producer to a migrated topic");
                 throw new TopicMigratedException("Topic was already migrated");
+            } else if (isMigrationStarted()) {
+                // The ledger is stopped before the migration marker is stored; the producer has to retry until it
+                // can be redirected, so this is not final like a plain termination
+                throw new ServiceUnitNotReadyException("Topic migration is in progress");
             } else if (isTerminated()) {
+                // The migration check records the start and stops the ledger without taking this lock, so the
+                // migration can begin between the reads above and this one. A termination it caused is not final,
+                // so read the migration state again before reporting one.
+                if (isMigrated()) {
+                    throw new TopicMigratedException("Topic was already migrated");
+                } else if (isMigrationStarted()) {
+                    throw new ServiceUnitNotReadyException("Topic migration is in progress");
+                }
                 log.warn("Attempting to add producer to a terminated topic");
                 throw new TopicTerminatedException("Topic was already terminated");
             }
@@ -1439,6 +1452,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected abstract boolean isTerminated();
 
     protected abstract boolean isMigrated();
+
+    /**
+     * Whether a cluster migration has started on this topic. The ledger stops accepting writes as soon as the
+     * migration starts, before the migration marker is stored, so a terminated ledger is not final while this is
+     * true. Read {@link #isMigrated()} first where the two are told apart: the marker can become visible between
+     * two reads.
+     */
+    protected abstract boolean isMigrationStarted();
 
     public boolean isTransferring() {
         return transferring;
