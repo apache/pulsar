@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCountUtil;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -299,7 +300,15 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
                     .log("Closing ledger for being full");
             // `data` will be released in `closeComplete`
             if (ledger != null) {
-                ledger.asyncClose(this, ctx);
+                // This add left the queue of the pending adds, so a close of the managed ledger waits for its callback
+                CompletableFuture<Void> completion = ml.trackAddThatClosesItsLedger();
+                ledger.asyncClose((rc, lh, closeCtx) -> {
+                    try {
+                        closeComplete(rc, lh, closeCtx);
+                    } finally {
+                        completion.complete(null);
+                    }
+                }, ctx);
             }
         } else {
             updateLatency();

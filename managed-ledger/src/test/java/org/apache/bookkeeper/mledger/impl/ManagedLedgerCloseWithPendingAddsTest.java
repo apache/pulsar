@@ -19,17 +19,25 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 import io.netty.buffer.ByteBuf;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
+import org.apache.bookkeeper.client.AsyncCallback;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper.DigestType;
+import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -135,6 +143,63 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(completed).as("positions of the adds completed when the close completed")
                 .containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
         assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
+    }
+
+    /**
+     * The add filled its ledger and closes it when the close of the managed ledger starts, so both wait for
+     * BookKeeper to close the same ledger.
+     */
+    @Test(timeOut = 30000)
+    public void closeWaitsForTheAddThatClosesItsFullLedger() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        ledger.getConfig().setMaxEntriesPerLedger(1);
+        LedgerHandle fullLedger = spy(ledger.currentLedger);
+        List<Runnable> closeCallbacks = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            AsyncCallback.CloseCallback callback = invocation.getArgument(0);
+            Object ctx = invocation.getArgument(1);
+            closeCallbacks.add(() -> callback.closeComplete(BKException.Code.OK, fullLedger, ctx));
+            return null;
+        }).when(fullLedger).asyncClose(any(), any());
+        ledger.currentLedger = fullLedger;
+        ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).as("closes of the full ledger").hasSize(1));
+
+        CompletableFuture<Integer> addsCompletedAtClose = closeAsync(ledger).thenApply(ignore -> completed.size());
+        assertThat(closeCallbacks).as("closes of the full ledger").hasSize(2);
+        // LedgerHandle completes one future for all the calls of asyncClose(), and that future runs the callback of
+        // the later call first. The managed ledger executor then runs the task that the close of the managed ledger
+        // queued
+        closeCallbacks.get(1).run();
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        closeCallbacks.get(0).run();
+
+        assertThat(addsCompletedAtClose.get(10, TimeUnit.SECONDS))
+                .as("adds completed when the close completed").isEqualTo(1);
+    }
+
+    /**
+     * A BookKeeper client that is shut down fails the adds in flight on the thread that closes the ledger, in
+     * LedgerHandle.asyncCloseInternal(). The stopped executor then rejects the task of
+     * OpAddEntry.handleAddFailure(), and the RejectedExecutionException leaves asyncClose() before BookKeeper calls
+     * the callback of the close.
+     */
+    @Test(timeOut = 30000)
+    public void closeFailsThePendingAddsWhenBookKeeperRejectsTheCloseOfTheLedger() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        LedgerHandle rejectingLedger = spy(ledger.currentLedger);
+        doThrow(new RejectedExecutionException("Executor is shutting down"))
+                .when(rejectingLedger).asyncClose(any(), any());
+        ledger.currentLedger = rejectingLedger;
+        block("BookKeeper thread", this::runOnBookKeeperThread, new CountDownLatch(1));
+        addEntries(ledger, () -> { });
+        awaitAddsInFlight(ledger, ADDS);
+
+        CompletableFuture<Void> closed = closeAsync(ledger);
+
+        assertThat(closed).as("close").failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableThat().withRootCauseInstanceOf(RejectedExecutionException.class);
+        assertThat(failed).as("adds that the close failed").hasSize(ADDS);
     }
 
     @Test(timeOut = 30000)
