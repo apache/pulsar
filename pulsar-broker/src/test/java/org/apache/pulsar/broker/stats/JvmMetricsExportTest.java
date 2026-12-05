@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.stats;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.common.collect.Multimap;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
@@ -31,6 +32,7 @@ import java.util.Map;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.PulsarVersion;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.stats.prometheus.MetricsExports;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.testng.annotations.Test;
 
@@ -84,6 +86,24 @@ public class JvmMetricsExportTest extends SharedPulsarBaseTest {
             assertThat(versionInfo.value).isEqualTo(1.0);
         });
         assertRegisteredInThe1xRegistryOnly("pulsar_version_info");
+    }
+
+    /**
+     * A broker in this JVM has run {@link MetricsExports#initialize()}, at the latest the one of this test, and that
+     * registered the Netty direct memory gauges and then {@code pulsar_version_info} on the default registry. A second
+     * call of {@link MetricsExports#register(PrometheusRegistry)} that gets past the gauges therefore fails on the
+     * version name. The broker's call gets past them in the same way when a proxy or a standalone functions worker in
+     * the JVM registered the gauges before it.
+     */
+    @Test
+    public void testRegisteringOnTheDefaultRegistryAgainGetsPastTheNettyDirectMemoryGauges() {
+        // Without the version gauge the call below would succeed and leave its gauges on the registry
+        assertRegisteredInThe1xRegistryOnly("pulsar_version_info");
+        assertThatThrownBy(() -> MetricsExports.register(PrometheusRegistry.defaultRegistry))
+                .as("registering on the default registry again, after the broker registered the Netty direct memory"
+                        + " gauges and pulsar_version_info there")
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("pulsar_version_info");
     }
 
     /**
