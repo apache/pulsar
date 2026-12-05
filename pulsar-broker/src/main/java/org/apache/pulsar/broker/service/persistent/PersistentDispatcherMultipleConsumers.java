@@ -1049,6 +1049,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 // scheduled and the undispatched entries of this read would never reach a consumer. The entries
                 // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
                 // redelivery by the filter handling itself; replay the entries that still hold memory.
+                // The batches already handed off to consumers in the previous iterations still count against the
+                // dispatch rate: charge their quota like the normal exit does. The replayed entries are not
+                // counted as delivered. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
                 replayUndispatchedEntries(entriesForThisConsumer);
                 replayUndispatchedEntries(entries.subList(batchEnd, entries.size()));
                 return true;

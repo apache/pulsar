@@ -136,6 +136,14 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
                         .atMost(20, TimeUnit.SECONDS)
                         .untilAsserted(() -> org.testng.Assert.assertEquals(received,
                                 List.of("m1", "m2", "m4", "m5", "m6", "m7", "m8", "m9")));
+                // The REJECT settlement must survive the exception thrown on a later entry of the same read: the
+                // rejected entry must be individually acknowledged, i.e. the subscription backlog drains to zero.
+                PersistentSubscription subscription = topicRef.getSubscription(subName);
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .untilAsserted(() -> org.testng.Assert.assertEquals(
+                                subscription.getNumberOfEntriesInBacklog(true), 0,
+                                "the rejected entry was not acknowledged"));
             }
         }
     }
