@@ -229,11 +229,13 @@ public class DefaultNamespaceBundleSplitStrategyTest {
 
     @DataProvider
     public Object[][] multipleSplitBoundaries() {
-        // splitBoundary1 is the middle boundary of each list; for an even count, the lower of the two middle ones
+        // splitBoundary1 is the middle distinct boundary of each list; for an even count, the lower middle one
         return new Object[][] {
                 {List.of(splitBoundary1, 0xbfffffffL)},
                 {List.of(0x3fffffffL, splitBoundary1, 0xbfffffffL)},
                 {List.of(0x3fffffffL, splitBoundary1, 0xbfffffffL, 0xdfffffffL)},
+                {List.of(splitBoundary1, 0xbfffffffL, 0xbfffffffL)},
+                {List.of(0x3fffffffL, 0x3fffffffL, splitBoundary1, 0xbfffffffL)},
         };
     }
 

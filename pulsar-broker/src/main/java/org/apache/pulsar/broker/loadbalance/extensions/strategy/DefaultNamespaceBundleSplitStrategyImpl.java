@@ -248,10 +248,12 @@ public class DefaultNamespaceBundleSplitStrategyImpl implements NamespaceBundleS
                 continue;
             }
             var parentRange = namespaceBundle.getKeyRange();
-            // flow_or_qps_equally_divide can return several boundaries, some on the parent's upper endpoint. A Split
-            // has two children, so use the middle one inside the range; a child over the limits splits again later.
+            // flow_or_qps_equally_divide can return several boundaries, repeated or on the parent's upper endpoint
+            // when topics share a hash. A Split has two children, so use the middle distinct one inside the range; a
+            // child over the limits splits again later.
             List<Long> boundaries = splitBoundary == null ? List.of() : splitBoundary.stream()
                     .filter(b -> parentRange.lowerEndpoint() < b && b < parentRange.upperEndpoint())
+                    .distinct()
                     .toList();
             if (boundaries.isEmpty()) {
                 counter.update(Failure, Unknown);
