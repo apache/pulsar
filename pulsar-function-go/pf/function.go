@@ -186,3 +186,14 @@ func GetUserConfMap() map[string]interface{} {
 func GetUserConfValue(key string) interface{} {
 	return NewFuncContext().userConfigs[key]
 }
+
+// GetSecret provides access to a secret of the pulsar function before
+// initializing the pulsar function, for use at startup before Start is called.
+// It reads the secret as FunctionContext.GetSecret does. A handler should use
+// pf.FromContext(ctx).GetSecret instead.
+func GetSecret(ctx context.Context, secretName string) (string, error) {
+	secrets := getProcessSecrets(func() *functionSecrets {
+		return newFunctionSecrets(newInstanceConf())
+	})
+	return getSecret(ctx, secrets, secretName)
+}

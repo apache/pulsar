@@ -24,6 +24,7 @@ import (
 	"flag"
 	"io/ioutil"
 	"os"
+	"sync"
 	"time"
 
 	log "github.com/apache/pulsar/pulsar-function-go/logutil"
@@ -51,6 +52,8 @@ type Conf struct {
 	ProcessingGuarantees int32  `json:"processingGuarantees" yaml:"processingGuarantees"`
 	SecretsMap           string `json:"secretsMap" yaml:"secretsMap"`
 	Runtime              int32  `json:"runtime" yaml:"runtime"`
+	// Secrets provider the function worker selected for the function
+	SecretsProviderClassName string `json:"secretsProviderClassName" yaml:"secretsProviderClassName"`
 	// Authentication
 	ClientAuthenticationPlugin     string `json:"clientAuthenticationPlugin" yaml:"clientAuthenticationPlugin"`
 	ClientAuthenticationParameters string `json:"clientAuthenticationParameters" yaml:"clientAuthenticationParameters"`
@@ -99,9 +102,35 @@ var (
 	help         bool
 	confFilePath string
 	confContent  string
+
+	parseOnce  sync.Once
+	parsedConf *Conf
 )
 
+// GetConf copies the configuration of the instance into c and returns c, or returns nil when the
+// configuration cannot be loaded. The command line and the configuration it points to are parsed
+// once per process, on the first call, so that concurrent calls do not race on the flag state; a
+// failed parse is cached too, and every later call returns nil. The cached values overwrite any
+// values already set on c. SourceInputSpecs is copied, so the caller can modify the returned
+// configuration without affecting other callers.
 func (c *Conf) GetConf() *Conf {
+	parseOnce.Do(func() {
+		parsedConf = (&Conf{}).parse()
+	})
+	if parsedConf == nil {
+		return nil
+	}
+	*c = *parsedConf
+	if parsedConf.SourceInputSpecs != nil {
+		c.SourceInputSpecs = make(map[string]string, len(parsedConf.SourceInputSpecs))
+		for topic, spec := range parsedConf.SourceInputSpecs {
+			c.SourceInputSpecs[topic] = spec
+		}
+	}
+	return c
+}
+
+func (c *Conf) parse() *Conf {
 	flag.Parse()
 
 	if help {
