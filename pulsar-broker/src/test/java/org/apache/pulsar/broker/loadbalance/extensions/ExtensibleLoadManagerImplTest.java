@@ -52,6 +52,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.google.common.collect.Sets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -125,6 +126,7 @@ import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
+import org.apache.pulsar.common.naming.NamespaceBundles;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -1137,6 +1139,84 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
                     assertTrue(bundlesData.getBoundaries()
                             .contains(String.format("0x%08x", secondPosition)));
                 });
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testSplitBundleWithStaleBundleCacheAdminAPI() throws Exception {
+        String namespace = "public/test-split-stale-cache";
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/test-split-stale-cache";
+        admin.topics().createPartitionedTopic(topic, 1024);
+        // Populate the bundle factory cache with the pre-split layout (1 bundle).
+        NamespaceBundleFactory bundleFactory =
+                pulsar1.getNamespaceService().getNamespaceBundleFactory();
+        BundlesData before = bundleFactory.getBundlesAsync(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS).getBundlesData();
+        assertEquals(before.getNumBundles(), 1);
+
+        // Another broker splits the namespace at 0x40000000; the new layout lands in the
+        // local policies.
+        pulsar1.getPulsarResources().getLocalPolicies()
+                .setLocalPoliciesAsync(NamespaceName.get(namespace), old -> new LocalPolicies(
+                        BundlesData.builder()
+                                .boundaries(List.of("0x00000000", "0x40000000", "0xffffffff"))
+                                .numBundles(2)
+                                .build(),
+                        old.bookieAffinityGroup, old.namespaceAntiAffinityGroup))
+                .get(30, TimeUnit.SECONDS);
+
+        // Wait until the bundle factory cache has picked up the new layout, so the
+        // metadata-store notification for the write above is fully processed.
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertEquals(bundleFactory
+                        .getBundlesAsync(NamespaceName.get(namespace))
+                        .get(30, TimeUnit.SECONDS).getBundlesData().getNumBundles(), 2));
+
+        // Now put the pre-split layout back into the bundle factory cache, simulating
+        // a stale cache left behind by an ownership handoff: the child bundle below
+        // is not in it, so the split must reload a fresh layout instead of failing.
+        NamespaceBundles staleBundles = bundleFactory.getBundles(NamespaceName.get(namespace),
+                BundlesData.builder()
+                        .boundaries(List.of("0x00000000", "0xffffffff"))
+                        .numBundles(1)
+                        .build());
+        AsyncLoadingCache<NamespaceName, NamespaceBundles> bundlesCache =
+                (AsyncLoadingCache<NamespaceName, NamespaceBundles>) FieldUtils.readField(
+                        bundleFactory, "bundlesCache", true);
+        bundlesCache.synchronous().put(NamespaceName.get(namespace), staleBundles);
+        BundlesData stale = bundleFactory.getBundlesAsync(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS).getBundlesData();
+        assertEquals(stale.getNumBundles(), 1);
+
+        NamespaceBundle child = bundleFactory.getBundle(namespace, "0x40000000_0xffffffff");
+        // The split needs the child to be owned; assign it first.
+        primaryLoadManager.assign(Optional.empty(), child, LookupOptions.builder().build())
+                .get(30, TimeUnit.SECONDS);
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(primaryLoadManager
+                        .getOwnershipAsync(Optional.empty(), child).get(30, TimeUnit.SECONDS).isPresent()));
+
+        primaryLoadManager.splitNamespaceBundleAsync(child,
+                        pulsar1.getNamespaceService()
+                                .getNamespaceBundleSplitAlgorithmByName(
+                                        NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE),
+                        new ArrayList<>(List.of(0xc0000000L)))
+                .get(30, TimeUnit.SECONDS);
+
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> {
+                    BundlesData bundlesData = admin.namespaces().getBundles(namespace);
+                    assertEquals(bundlesData.getNumBundles(), 3);
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", 0x40000000L)));
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", 0xc0000000L)));
+                });
+        // Drop the cached entry so later reads reload from the store.
+        bundleFactory.invalidateBundleCache(NamespaceName.get(namespace));
     }
 
     @Test(timeOut = 30 * 1000)

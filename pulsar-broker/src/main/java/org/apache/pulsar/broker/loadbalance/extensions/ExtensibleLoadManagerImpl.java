@@ -877,46 +877,86 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
 
     /**
      * Splits a bundle into two children at the given boundary and returns the right-hand child.
+     * If the bundle is not in the cached layout, the layout is reloaded fresh and the split is
+     * retried against the child the fresh layout holds: an ownership handoff (or a concurrent
+     * split) can move the layout underneath a multi-way split sequence, and failing here would
+     * leave only the earlier cuts applied. A boundary another broker already installed counts
+     * as cut, and the sequence continues with the bundle starting at the boundary.
      */
     private CompletableFuture<NamespaceBundle> splitBundleOnce(NamespaceBundle bundle, long boundary) {
-        return pulsar.getNamespaceService().getNamespaceBundleFactory()
-                .splitBundles(bundle, 2, new ArrayList<>(List.of(boundary)))
+        return trySplitBundleOnce(bundle, boundary, false);
+    }
+
+    private CompletableFuture<NamespaceBundle> trySplitBundleOnce(NamespaceBundle bundle, long boundary,
+                                                                  boolean layoutRefreshed) {
+        NamespaceBundleFactory bundleFactory = pulsar.getNamespaceService().getNamespaceBundleFactory();
+        return bundleFactory.splitBundles(bundle, 2, new ArrayList<>(List.of(boundary)))
                 .thenCompose(splitBundlesPair -> {
-                    if (splitBundlesPair == null) {
+                    if (splitBundlesPair != null) {
+                        return finishSplitBundleOnce(bundle, splitBundlesPair.getRight());
+                    }
+                    if (layoutRefreshed) {
                         String msg = format("Bundle %s not found under namespace", bundle);
                         log.error(msg);
                         return FutureUtil.failedFuture(new IllegalStateException(msg));
                     }
-                    List<NamespaceBundle> splitBundles = splitBundlesPair.getRight();
-                    if (splitBundles.size() != 2) {
-                        String msg = format("Bundle %s was not split into 2 bundles", bundle);
-                        log.error(msg);
-                        return FutureUtil.failedFuture(new IllegalStateException(msg));
-                    }
-                    return getOwnershipAsync(Optional.empty(), bundle)
-                            .thenCompose(brokerOpt -> {
-                                if (brokerOpt.isEmpty()) {
-                                    String msg = String.format(
-                                            "Namespace bundle: %s is not owned by any broker.",
-                                            bundle);
-                                    log.warn(msg);
-                                    throw new IllegalStateException(msg);
+                    log.info()
+                            .attr("bundle", bundle)
+                            .attr("boundary", boundary)
+                            .log("Bundle not found in the cached layout, retrying with a fresh layout");
+                    bundleFactory.invalidateBundleCache(bundle.getNamespaceObject());
+                    return bundleFactory.getBundlesAsync(bundle.getNamespaceObject())
+                            .thenCompose(freshBundles -> {
+                                List<NamespaceBundle> bundles = freshBundles.getBundles();
+                                Optional<NamespaceBundle> installed = bundles.stream()
+                                        .filter(b -> b.getKeyRange().lowerEndpoint() == boundary)
+                                        .findFirst();
+                                if (installed.isPresent()) {
+                                    return CompletableFuture.completedFuture(installed.get());
                                 }
-                                String sourceBroker = brokerOpt.get();
-                                SplitDecision splitDecision = new SplitDecision();
-                                Map<String, Optional<String>> splitServiceUnitToDestBroker = new HashMap<>();
-                                splitBundles.forEach(splitBundle -> splitServiceUnitToDestBroker
-                                        .put(splitBundle.getBundleRange(), Optional.empty()));
-                                splitDecision.setSplit(
-                                        new Split(bundle.toString(), sourceBroker,
-                                                splitServiceUnitToDestBroker));
-                                splitDecision.setLabel(Success);
-                                splitDecision.setReason(Admin);
-                                return splitAsync(splitDecision,
-                                        conf.getNamespaceBundleUnloadingTimeoutMs(),
-                                        TimeUnit.MILLISECONDS)
-                                        .thenApply(__ -> splitBundles.get(1));
+                                Optional<NamespaceBundle> holder = bundles.stream()
+                                        .filter(b -> b.getKeyRange().contains(boundary))
+                                        .findFirst();
+                                if (holder.isEmpty()) {
+                                    String msg = format("Bundle %s not found under namespace", bundle);
+                                    log.error(msg);
+                                    return FutureUtil.failedFuture(new IllegalStateException(msg));
+                                }
+                                return trySplitBundleOnce(holder.get(), boundary, true);
                             });
+                });
+    }
+
+    private CompletableFuture<NamespaceBundle> finishSplitBundleOnce(NamespaceBundle bundle,
+                                                                     List<NamespaceBundle> splitBundles) {
+        if (splitBundles.size() != 2) {
+            String msg = format("Bundle %s was not split into 2 bundles", bundle);
+            log.error(msg);
+            return FutureUtil.failedFuture(new IllegalStateException(msg));
+        }
+        return getOwnershipAsync(Optional.empty(), bundle)
+                .thenCompose(brokerOpt -> {
+                    if (brokerOpt.isEmpty()) {
+                        String msg = String.format(
+                                "Namespace bundle: %s is not owned by any broker.",
+                                bundle);
+                        log.warn(msg);
+                        throw new IllegalStateException(msg);
+                    }
+                    String sourceBroker = brokerOpt.get();
+                    SplitDecision splitDecision = new SplitDecision();
+                    Map<String, Optional<String>> splitServiceUnitToDestBroker = new HashMap<>();
+                    splitBundles.forEach(splitBundle -> splitServiceUnitToDestBroker
+                            .put(splitBundle.getBundleRange(), Optional.empty()));
+                    splitDecision.setSplit(
+                            new Split(bundle.toString(), sourceBroker,
+                                    splitServiceUnitToDestBroker));
+                    splitDecision.setLabel(Success);
+                    splitDecision.setReason(Admin);
+                    return splitAsync(splitDecision,
+                            conf.getNamespaceBundleUnloadingTimeoutMs(),
+                            TimeUnit.MILLISECONDS)
+                            .thenApply(__ -> splitBundles.get(1));
                 });
     }
 
