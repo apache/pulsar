@@ -325,14 +325,7 @@ public class MessageDeduplication {
             // Shadow topics read the source ledger itself, whose metadata does not contain the position
             // added by the shadow replicator. The physical replay/snapshot boundary is authoritative,
             // including when an old snapshot has a missing or incorrect watermark and replay is empty.
-            topic.getShadowSourceTopic().ifPresent(sourceTopic -> {
-                Position position = optPosition.orElseGet(cursor::getMarkDeletedPosition);
-                if (position.getLedgerId() >= 0 && position.getEntryId() >= 0) {
-                    String producerName = ShadowReplicator.getShadowProducerName(replicatorPrefix,
-                            sourceTopic.toString(), topic.getName());
-                    recoverReplWatermark(producerName, position.getLedgerId(), position.getEntryId());
-                }
-            });
+            recoverShadowWatermark(optPosition.orElseGet(cursor::getMarkDeletedPosition));
             if (optPosition.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
@@ -346,6 +339,21 @@ public class MessageDeduplication {
         }).thenRun(() -> {
             status = Status.Enabled;
             log.info().attr("cost ms", System.currentTimeMillis() - startTimeReplayDedup).log("Enabled deduplication");
+        });
+    }
+
+    private void recoverShadowWatermark(Position position) {
+        if (position == null || position.getLedgerId() < 0) {
+            return;
+        }
+        topic.getShadowSourceTopic().ifPresent(sourceTopic -> {
+            String producerName = ShadowReplicator.getShadowProducerName(replicatorPrefix,
+                    sourceTopic.toString(), topic.getName());
+            // A cursor at an empty ledger after source trimming can correct a stale snapshot pair.
+            long entryId = position.getEntryId();
+            if (entryId >= 0 || (entryId == -1 && highestReplPositionPersisted.containsKey(producerName))) {
+                recoverReplWatermark(producerName, position.getLedgerId(), entryId);
+            }
         });
     }
 

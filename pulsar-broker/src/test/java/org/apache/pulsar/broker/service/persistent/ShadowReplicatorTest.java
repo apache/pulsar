@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.markDelete;
 import static org.apache.pulsar.broker.service.persistent.BrokerServicePersistInternalMethodInvoker.ensureNoBacklogByInflightTask;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION;
 import static org.apache.pulsar.common.protocol.Commands.serializeMetadataAndPayload;
@@ -32,6 +33,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
@@ -367,6 +369,100 @@ public class ShadowReplicatorTest extends BrokerTestBase {
         } finally {
             configuration.setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
             configuration.setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
+        }
+    }
+
+    @Test
+    public void testShadowRecoversLegacyWatermarkAtEmptyLedgerAfterSourceTrim() throws Exception {
+        String sourceTopicName = BrokerTestUtil.newUniqueName("persistent://prop1/ns-source/source");
+        String shadowTopicName = BrokerTestUtil.newUniqueName("persistent://prop1/ns-shadow/shadow");
+        admin.topics().createNonPartitionedTopic(sourceTopicName);
+        admin.topics().createShadowTopic(shadowTopicName, sourceTopicName);
+        admin.topicPolicies().setDeduplicationSnapshotInterval(shadowTopicName, 0);
+        admin.topicPolicies().setDeduplicationStatus(shadowTopicName, true);
+        PersistentTopic source = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(sourceTopicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        PersistentTopic shadow = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(shadowTopicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        MessageDeduplication deduplication = shadow.getMessageDeduplication();
+        Awaitility.await().untilAsserted(() -> {
+            Assert.assertTrue(deduplication.isEnabled());
+            Assert.assertEquals(shadow.getHierarchyTopicPolicies().getDeduplicationSnapshotIntervalSeconds()
+                    .get().intValue(), 0);
+        });
+        ManagedLedgerImpl sourceLedger = (ManagedLedgerImpl) source.getManagedLedger();
+        admin.topics().setShadowTopics(sourceTopicName, List.of(shadowTopicName));
+        waitForStartedShadowReplicator(sourceTopicName, shadowTopicName);
+        Assert.assertFalse(source.getMessageDeduplication().isEnabled());
+        sourceLedger.getConfig().setRetentionTime(1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        String replicatorName = ShadowReplicator.getShadowProducerName(pulsar.getConfiguration().getReplicatorPrefix(),
+                sourceTopicName, shadowTopicName);
+
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(sourceTopicName).enableBatching(false)
+                .create()) {
+            MessageIdImpl oldMessage = (MessageIdImpl) producer.send(new byte[]{1});
+            Position oldPosition = PositionFactory.create(oldMessage.getLedgerId(), oldMessage.getEntryId());
+            var liveWatermark = new MessageDeduplication.ReplSourcePosition(
+                    oldMessage.getLedgerId(), oldMessage.getEntryId());
+            ShadowReplicator replicator = (ShadowReplicator) source.getShadowReplicators().get(shadowTopicName);
+            Awaitility.await().untilAsserted(() -> {
+                Assert.assertEquals(deduplication.highestReplPositionPersisted.get(replicatorName), liveWatermark);
+                Assert.assertTrue(replicator.getCursor().getMarkDeletedPosition().compareTo(oldPosition) >= 0);
+            });
+            Map<String, Long> legacyProperties = Map.of(replicatorName + "_LID", Long.MAX_VALUE,
+                    replicatorName + "_EID", 99L);
+            ManagedCursor cursor = deduplication.getManagedCursor();
+            cursor.setThrottleMarkDelete(0);
+            markDelete(cursor, oldPosition, legacyProperties).get(10, TimeUnit.SECONDS);
+            Assert.assertEquals(cursor.getPersistentMarkDeletedPosition(), oldPosition);
+
+            int originalMaxEntries = sourceLedger.getConfig().getMaxEntriesPerLedger();
+            sourceLedger.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            sourceLedger.getConfig().setMaxEntriesPerLedger(1);
+            sourceLedger.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() ->
+                    Assert.assertTrue(sourceLedger.getLedgersInfo().lastKey() > oldMessage.getLedgerId()));
+            sourceLedger.getConfig().setMaxEntriesPerLedger(originalMaxEntries);
+            long emptyLedgerId = sourceLedger.getLedgersInfo().lastKey();
+            Position emptyBoundary = PositionFactory.create(emptyLedgerId, -1);
+            Awaitility.await().untilAsserted(() ->
+                    Assert.assertEquals(cursor.getPersistentMarkDeletedPosition(), emptyBoundary));
+            Assert.assertEquals(cursor.getProperties(), legacyProperties);
+            Assert.assertTrue(sourceLedger.getLedgersInfo().containsKey(oldMessage.getLedgerId()));
+
+            sourceLedger.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS).setRetentionSizeInMB(0);
+            CompletableFuture<Void> trimmed = new CompletableFuture<>();
+            sourceLedger.trimConsumedLedgersInBackground(trimmed);
+            trimmed.get(10, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> {
+                Assert.assertEquals(sourceLedger.getLedgersInfo().keySet(), Set.of(emptyLedgerId));
+                Assert.assertEquals(shadow.getManagedLedger().getLedgersInfo().keySet(), Set.of(emptyLedgerId));
+            });
+            admin.topics().unload(shadowTopicName);
+            PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(shadowTopicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication recovered = reloaded.getMessageDeduplication();
+            Awaitility.await().untilAsserted(() -> Assert.assertTrue(recovered.isEnabled()));
+            Assert.assertEquals(reloaded.getManagedLedger().getLastConfirmedEntry(), emptyBoundary);
+            Assert.assertEquals(recovered.getManagedCursor().getPersistentMarkDeletedPosition(), emptyBoundary);
+            Assert.assertEquals(recovered.getManagedCursor().getProperties(), legacyProperties);
+
+            try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(shadowTopicName)
+                    .subscriptionName("after-source-trim")
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
+                byte[] payload = {2};
+                MessageIdImpl newMessage = (MessageIdImpl) producer.send(payload);
+                Assert.assertEquals(newMessage.getLedgerId(), emptyLedgerId);
+                Assert.assertEquals(newMessage.getEntryId(), 0L);
+                Position newPosition = PositionFactory.create(emptyLedgerId, 0);
+                Awaitility.await().untilAsserted(() ->
+                        Assert.assertTrue(replicator.getCursor().getMarkDeletedPosition().compareTo(newPosition) >= 0));
+                Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+                Assert.assertNotNull(received, "The first message in the current source ledger must reach Shadow");
+                Assert.assertEquals(received.getData(), payload);
+                Assert.assertEquals(sourceLedger.getLedgersInfo().lastKey().longValue(), emptyLedgerId,
+                        "A further source rollover must not make the new entry visible");
+            }
         }
     }
 
