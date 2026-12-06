@@ -1436,16 +1436,14 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
         try (var snapshot = new BookieRackConfigurationSnapshot(store, TimeUnit.SECONDS.toMillis(10))) {
             snapshot.start();
             snapshot.start();
-            var initialLoad = snapshot.initialLoad();
             var loadFailure = new MetadataStoreException("Initial load failed");
             var initialRead = snapshot.initialRead();
             firstRead.completeExceptionally(loadFailure);
             assertThatThrownBy(() -> initialRead.get(5, TimeUnit.SECONDS)).cause().isSameAs(loadFailure);
             Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> verify(cache, times(2)).get(path));
-            assertThat(initialLoad).isNotDone();
+            assertThat(snapshot.hasLoaded()).isFalse();
             retryRead.complete(Optional.empty());
-            initialLoad.get(5, TimeUnit.SECONDS);
-            assertThat(snapshot.hasLoaded()).isTrue();
+            Awaitility.await().atMost(Duration.ofSeconds(5)).until(snapshot::hasLoaded);
             assertThatThrownBy(() -> snapshot.initialRead().get(5, TimeUnit.SECONDS)).cause().isSameAs(loadFailure);
             assertThat(snapshot.latest().configuration()).isEmpty();
             verify(store).registerCancellableListener(any());
@@ -1461,7 +1459,6 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
         try (var snapshot = new BookieRackConfigurationSnapshot(store, TimeUnit.SECONDS.toMillis(10))) {
             var cancel = snapshot.subscribe(updates::add);
             snapshot.start();
-            snapshot.initialLoad().get(5, TimeUnit.SECONDS);
             var initial = updates.poll(5, TimeUnit.SECONDS);
             assertThat(initial).isNotNull();
             assertThat(initial.configuration()).isEmpty();

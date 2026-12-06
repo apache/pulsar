@@ -195,6 +195,7 @@ public class BookKeeperClientFactoryImpl implements BookKeeperClientFactory {
             long readTimeoutMillis, boolean defaultClient) throws ConfigurationException {
         var policyClass = bkConf.getEnsemblePlacementPolicy();
         boolean isolated = IsolatedBookieEnsemblePlacementPolicy.class.isAssignableFrom(policyClass);
+        // Limit the bootstrap behavior change to the built-in policies and Pulsar isolation subclasses.
         boolean usesRackMapping = (isolated
                 || policyClass == RackawareEnsemblePlacementPolicy.class
                 || policyClass == RackawareEnsemblePlacementPolicyImpl.class

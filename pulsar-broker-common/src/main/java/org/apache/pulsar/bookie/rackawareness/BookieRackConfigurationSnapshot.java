@@ -63,8 +63,6 @@ public final class BookieRackConfigurationSnapshot implements AutoCloseable {
     // needs no thread, and each busy subscriber has at most one background task.
     private final ExecutorService applicationExecutor =
             Executors.newCachedThreadPool(new DefaultThreadFactory("bookie-rack-application", true));
-    private final CompletableFuture<Void> firstLoad = new CompletableFuture<>();
-
     private final CompletableFuture<Void> firstRead = new CompletableFuture<>();
     // Guarded by this. Each subscriber orders its callbacks independently.
     private final List<Subscription> subscribers = new ArrayList<>();
@@ -142,10 +140,6 @@ public final class BookieRackConfigurationSnapshot implements AutoCloseable {
 
     VersionedConfiguration latest() {
         return latest;
-    }
-
-    CompletableFuture<Void> initialLoad() {
-        return firstLoad.copy();
     }
 
     /** First completed read at startup, including its failure. A superseded success waits for publication. */
@@ -276,7 +270,6 @@ public final class BookieRackConfigurationSnapshot implements AutoCloseable {
         }
         if (published != null && published.version() == 1) {
             firstRead.complete(null);
-            firstLoad.complete(null);
         }
         for (var listener : listeners) {
             if (closed) {
@@ -333,7 +326,6 @@ public final class BookieRackConfigurationSnapshot implements AutoCloseable {
         }
         var error = new IllegalStateException("Bookie rack configuration is closed");
         firstRead.completeExceptionally(error);
-        firstLoad.completeExceptionally(error);
         if (inFlight != null) {
             inFlight.result.completeExceptionally(error);
             inFlight.bounded.completeExceptionally(error);

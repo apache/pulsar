@@ -352,7 +352,7 @@ public class BookieRackAffinityMappingTest {
         @Cleanup
         var snapshot = new BookieRackConfigurationSnapshot(store, 30_000);
         snapshot.start();
-        snapshot.initialLoad().get(10, TimeUnit.SECONDS);
+        snapshot.initialRead().get(10, TimeUnit.SECONDS);
 
         var registrationClient = mock(RegistrationClient.class);
         when(registrationClient.getBookieServiceInfo(bookieId))

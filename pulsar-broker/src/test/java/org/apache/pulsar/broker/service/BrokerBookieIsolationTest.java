@@ -257,11 +257,27 @@ public class BrokerBookieIsolationTest {
                 producer.send(new byte[] {4});
                 MessageIdAdv afterFailure = (MessageIdAdv) producer.send(new byte[] {5});
                 assertNotEquals(afterFailure.getLedgerId(), rolled.getLedgerId());
-                LedgerMetadata recovered = ledgerManager.readLedgerMetadata(afterFailure.getLedgerId())
+                LedgerMetadata afterFailureLedger = ledgerManager.readLedgerMetadata(afterFailure.getLedgerId())
                         .get(10, TimeUnit.SECONDS).getValue();
-                assertEquals(Set.copyOf(recovered.getEnsembleAt(0)), isolatedBookies);
+                assertEquals(Set.copyOf(afterFailureLedger.getEnsembleAt(0)), isolatedBookies);
+
+                // Let a scheduled retry read the new group without sending another metadata notification.
+                holdRefresh.set(false);
+                Awaitility.await("placement switches after /bookies recovers")
+                        .atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
+                            // Two entries trigger a rollover with the configured two-entry ledger limit.
+                            producer.sendAsync(new byte[] {6}).get(5, TimeUnit.SECONDS);
+                            MessageIdAdv afterRecovery = (MessageIdAdv) producer.sendAsync(new byte[] {7})
+                                    .get(5, TimeUnit.SECONDS);
+                            assertNotEquals(afterRecovery.getLedgerId(), afterFailure.getLedgerId());
+                            LedgerMetadata recoveredLedger = ledgerManager
+                                    .readLedgerMetadata(afterRecovery.getLedgerId())
+                                    .get(5, TimeUnit.SECONDS).getValue();
+                            assertEquals(Set.copyOf(recoveredLedger.getEnsembleAt(0)), otherBookies);
+                        });
             }
         } finally {
+            holdRefresh.set(false);
             releaseInitialRead.complete(null);
             refresh.completeExceptionally(new MetadataStoreException("Test ended"));
         }
