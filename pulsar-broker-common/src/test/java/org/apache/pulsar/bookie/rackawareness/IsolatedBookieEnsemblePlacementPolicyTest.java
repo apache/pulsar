@@ -1240,6 +1240,51 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testSharedResolverRefusesIsolatedPlacementUntilSnapshotApplies() throws Exception {
+        store.close();
+        store = mock(MetadataStoreExtended.class);
+        MetadataCacheImpl<BookiesRackConfiguration> cache = mock(MetadataCacheImpl.class);
+        doReturn(cache).when(store).getMetadataCache(BookiesRackConfiguration.class);
+        String path = BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH;
+        var read = new CompletableFuture<Optional<BookiesRackConfiguration>>();
+        when(cache.get(path)).thenReturn(read);
+
+        try (var snapshot = new BookieRackConfigurationSnapshot(store, 30_000)) {
+            snapshot.start();
+            var conf = new ClientConfiguration();
+            conf.setProperty(RACK_CONFIGURATION_SNAPSHOT, snapshot);
+            conf.setProperty(RackawareEnsemblePlacementPolicy.REPP_DNS_RESOLVER_CLASS,
+                    BookieRackAffinityMapping.class.getName());
+            conf.setProperty(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, "group1");
+            var policy = new IsolatedBookieEnsemblePlacementPolicy();
+            policy.initialize(conf, Optional.empty(), timer, SettableFeatureProvider.DISABLE_ALL,
+                    NullStatsLogger.INSTANCE, BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+            try {
+                policy.onClusterChanged(writableBookies, readOnlyBookies);
+                Awaitility.await().untilAsserted(() -> verify(cache).get(path));
+                assertThat(snapshot.initialRead()).isNotDone();
+                assertThatThrownBy(() -> placeBookies(policy, Map.of(), false))
+                        .isInstanceOf(BKNotEnoughBookiesException.class).cause().hasMessageContaining(path);
+                assertThatThrownBy(() -> placeBookies(policy, Map.of(), true))
+                        .isInstanceOf(BKNotEnoughBookiesException.class).cause().hasMessageContaining(path);
+
+                var configuration = new BookiesRackConfiguration();
+                configuration.updateBookie("group1", BOOKIE1, BookieInfo.builder().rack("/rack1").build());
+                configuration.updateBookie("group1", BOOKIE2, BookieInfo.builder().rack("/rack2").build());
+                configuration.updateBookie("group2", BOOKIE3, BookieInfo.builder().rack("/rack1").build());
+                read.complete(Optional.of(configuration));
+                Awaitility.await().ignoreException(BKNotEnoughBookiesException.class).untilAsserted(() ->
+                        assertThat(placeBookies(policy, Map.of(), false)).containsExactlyInAnyOrder(
+                                BookieId.parse(BOOKIE1), BookieId.parse(BOOKIE2)));
+                assertThat(placeBookies(policy, Map.of(), true)).containsExactly(BookieId.parse(BOOKIE2));
+            } finally {
+                policy.uninitalize();
+            }
+        }
+    }
+
     @DataProvider
     public Object[][] coldPlacementOperations() {
         return new Object[][]{{false, null}, {true, null}, {false, "*"}, {true, "*"}};

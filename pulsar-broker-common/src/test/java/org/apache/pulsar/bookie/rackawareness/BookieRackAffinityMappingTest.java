@@ -520,6 +520,41 @@ public class BookieRackAffinityMappingTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void testRackChangeRetryNotifiesRemovedBookie() throws Exception {
+        var initialRacks = new BookiesRackConfiguration();
+        initialRacks.updateBookie("group", bookie1.toString(), BookieInfo.builder().rack("/rack1").build());
+        writeInitialRackMetadata(jsonMapper.writeValueAsBytes(initialRacks));
+        @Cleanup var snapshot = new BookieRackConfigurationSnapshot(store, 30_000);
+        snapshot.start();
+        snapshot.initialRead().get(5, TimeUnit.SECONDS);
+
+        var mapping = new BookieRackAffinityMapping();
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+        var conf = new ClientConfiguration();
+        conf.setProperty(RACK_CONFIGURATION_SNAPSHOT, snapshot);
+        mapping.setConf(conf);
+
+        ITopologyAwareEnsemblePlacementPolicy<BookieNode> policy = mock(ITopologyAwareEnsemblePlacementPolicy.class);
+        var firstAttempt = new CompletableFuture<Void>();
+        var retriedBookies = new CompletableFuture<List<BookieId>>();
+        doAnswer(call -> {
+            if (firstAttempt.complete(null)) {
+                throw new IllegalStateException("Transient rack change failure");
+            }
+            retriedBookies.complete(call.getArgument(0));
+            return null;
+        }).when(policy).onBookieRackChange(any());
+        mapping.registerRackChangeListener(policy);
+
+        var updatedRacks = new BookiesRackConfiguration();
+        updatedRacks.updateBookie("group", bookie2.toString(), BookieInfo.builder().rack("/rack2").build());
+        store.put(BOOKIE_INFO_ROOT_PATH, jsonMapper.writeValueAsBytes(updatedRacks), Optional.empty()).join();
+        assertThat(retriedBookies.get(5, TimeUnit.SECONDS))
+                .containsExactlyInAnyOrder(bookie1.toBookieId(), bookie2.toBookieId());
+    }
+
+    @Test
     public void testNewSubscriberRetriesRefreshPublishedDuringInitialReplay() throws Exception {
         var racks = new BookiesRackConfiguration();
         var bookie = bookie1.toBookieId();

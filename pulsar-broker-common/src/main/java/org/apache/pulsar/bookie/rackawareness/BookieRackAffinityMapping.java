@@ -80,6 +80,9 @@ public class BookieRackAffinityMapping extends AbstractDNSToSwitchMapping
     private volatile ITopologyAwareEnsemblePlacementPolicy<BookieNode> rackawarePolicy;
     private volatile RackMapping mapping = new RackMapping(Map.of(), Set.of());
 
+    // Binding updates are serialized, including when setConf retires the previous binding.
+    private final Set<BookieId> pendingRackChanges = new HashSet<>();
+
     static MetadataStore getMetadataStore(Configuration conf) throws MetadataException {
         MetadataStore store;
         Object storeProperty = conf.getProperty(METADATA_STORE_INSTANCE);
@@ -305,13 +308,17 @@ public class BookieRackAffinityMapping extends AbstractDNSToSwitchMapping
             if (closed.get()) {
                 return;
             }
-            Set<BookieId> affected = new HashSet<>(mapping.bookies());
-            affected.addAll(prepared.bookies());
             var policy = rackawarePolicy;
             Runnable apply = () -> {
+                var previous = mapping;
                 mapping = prepared;
                 if (policy != null) {
-                    policy.onBookieRackChange(new ArrayList<>(affected));
+                    // The callback resolves against the new mapping. Keep affected bookies on failure,
+                    // including removals and changes from revisions superseded before a retry.
+                    pendingRackChanges.addAll(previous.bookies());
+                    pendingRackChanges.addAll(prepared.bookies());
+                    policy.onBookieRackChange(new ArrayList<>(pendingRackChanges));
+                    pendingRackChanges.clear();
                 }
             };
             if (policy instanceof IsolatedBookieEnsemblePlacementPolicy isolated && shared) {
