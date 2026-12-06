@@ -1130,9 +1130,10 @@ public class Commands {
      * @param txnID      transaction ID
      * @param entries    ack entries, each a triple of ledger ID, entry ID and ack set
      * @return the serialized ACK command
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)} and pass the transaction ID
-     *             as the second parameter; the request ID is now the last parameter. This overload is
-     *             retained for source compatibility and is slated for removal.
+     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)} with the transaction ID as the
+     *             second parameter and {@code -1} as the request ID. This overload never sets a request ID,
+     *             while a non-negative request ID (including {@code 0}) makes the broker send an
+     *             {@code ACK_RESPONSE}. Retained for source compatibility and slated for removal.
      */
     @Deprecated
     public static ByteBuf newMultiTransactionMessageAck(long consumerId, TxnID txnID,
@@ -1175,9 +1176,10 @@ public class Commands {
      * @param entries    ack entries, each a triple of ledger ID, entry ID and ack set
      * @param requestId  request ID, or any negative value to omit it
      * @return the serialized ACK command
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)} and pass null for the
-     *             transaction ID. This overload is retained for source compatibility and is
-     *             slated for removal.
+     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)}. Because that overload also
+     *             takes a {@code TxnID}, the call must disambiguate the transaction ID, for example with an
+     *             explicit cast: {@code newMultiMessageAck(consumerId, (TxnID) null, entries, requestId)}.
+     *             Retained for source compatibility and slated for removal.
      */
     @Deprecated
     public static ByteBuf newMultiMessageAck(long consumerId,
@@ -1203,11 +1205,7 @@ public class Commands {
      * @param batchIndexAcks batch-index IDs and their acknowledgement masks
      * @param requestId     request ID, or any negative value to omit it
      * @return the serialized ACK command
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)} instead. Build the entry list
-     *             from the individual acknowledgments and batch-index entries, and pass a null transaction
-     *             ID (or the transaction ID when in a transaction). This overload is slated for removal.
      */
-    @Deprecated
     public static ByteBuf newMultiMessageAck(long consumerId,
                                             List<? extends MessageIdAdv> individualAcks,
                                             List<? extends Map.Entry<? extends MessageIdAdv, ConcurrentBitSet>>
@@ -1240,11 +1238,15 @@ public class Commands {
     }
 
     /**
-     * Create the ack command for the given entries. This is the only public ack-command factory that carries
-     * the request ID.
+     * Create the ack command for the given entries, optionally as part of a transaction.
      * <p>
      * The transaction ID is optional: pass null when the consumer is not acknowledging messages as part of a
-     * transaction. Pass any negative value for {@code requestId} to omit the request ID from the command.
+     * transaction. Pass any negative value for {@code requestId} to omit the request ID from the command;
+     * a non-negative request ID (including {@code 0}) makes the broker send an {@code ACK_RESPONSE}.
+     * <p>
+     * Note that because this overload also takes a {@code TxnID}, a call with a null transaction ID must
+     * disambiguate it with an explicit cast, for example
+     * {@code newMultiMessageAck(consumerId, (TxnID) null, entries, requestId)}.
      *
      * @param consumerId consumer identifier
      * @param txnID      transaction ID, or null when not in a transaction
@@ -1270,23 +1272,12 @@ public class Commands {
         return serializeWithSize(cmd);
     }
 
-    /**
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)}. This overload remains functional,
-     *             in particular for callers that rely on the validation-error and properties path; it will be
-     *             removed in a later release.
-     */
-    @Deprecated
     public static ByteBuf newAck(long consumerId, long ledgerId, long entryId, BitSetRecyclable ackSet, AckType ackType,
                                  ValidationError validationError, Map<String, Long> properties, long requestId) {
         return newAck(consumerId, ledgerId, entryId, ackSet, ackType, validationError,
                 properties, -1L, -1L, requestId, -1);
     }
 
-    /**
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)}. This overload remains functional;
-     *             it will be removed in a later release.
-     */
-    @Deprecated
     public static ByteBuf newAck(long consumerId, long ledgerId, long entryId, BitSetRecyclable ackSet, AckType ackType,
                                  ValidationError validationError, Map<String, Long> properties, long txnIdLeastBits,
                                  long txnIdMostBits, long requestId, int batchSize) {
@@ -1311,11 +1302,6 @@ public class Commands {
         return newAck(validationError, properties, txnIdLeastBits, txnIdMostBits, requestId, ack, cmd);
     }
 
-    /**
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)}. This overload remains functional, in
-     *             particular for cumulative acknowledgments; it will be removed in a later release.
-     */
-    @Deprecated
     public static ByteBuf newAck(long consumerId, List<MessageIdData> messageIds, AckType ackType,
                                  ValidationError validationError, Map<String, Long> properties, long txnIdLeastBits,
                                  long txnIdMostBits, long requestId) {
@@ -1352,11 +1338,6 @@ public class Commands {
     }
 
 
-    /**
-     * @deprecated Use {@link #newMultiMessageAck(long, TxnID, List, long)}. This overload remains functional;
-     *             it will be removed in a later release.
-     */
-    @Deprecated
     public static ByteBuf newAck(long consumerId, long ledgerId, long entryId, BitSetRecyclable ackSet, AckType ackType,
                                  ValidationError validationError, Map<String, Long> properties, long txnIdLeastBits,
                                  long txnIdMostBits, long requestId) {

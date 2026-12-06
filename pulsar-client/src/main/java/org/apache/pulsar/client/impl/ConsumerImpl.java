@@ -21,7 +21,6 @@ package org.apache.pulsar.client.impl;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.apache.pulsar.common.protocol.Commands.hasChecksum;
-import static org.apache.pulsar.common.protocol.Commands.serializeWithSize;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
@@ -35,7 +34,6 @@ import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
-import io.netty.util.concurrent.FastThreadLocal;
 import io.opentelemetry.api.common.Attributes;
 import java.io.IOException;
 import java.net.URI;
@@ -3683,7 +3681,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         }
                     }
                     cmdList = Collections.singletonList(
-                            newMultiTransactionMessageAck(consumerId, txnID, entriesToAck, requestId));
+                            Commands.newMultiMessageAck(consumerId, txnID, entriesToAck, requestId));
                 } else {
                     cmdList = new ArrayList<>();
                     for (MessageIdImpl cMsgId : chunkMsgIds) {
@@ -3710,50 +3708,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             cmdList.forEach(cmd -> completableFutures.add(cnx.newAckForReceipt(cmd, requestId)));
             return FutureUtil.waitForAll(completableFutures);
         }
-    }
-
-    private ByteBuf newMultiTransactionMessageAck(long consumerId, TxnID txnID,
-                                                  List<Triple<Long, Long, ConcurrentBitSet>> entries,
-                                                  long requestID) {
-        BaseCommand cmd = newMultiMessageAckCommon(entries);
-        cmd.getAck()
-                .setConsumerId(consumerId)
-                .setAckType(AckType.Individual)
-                .setTxnidLeastBits(txnID.getLeastSigBits())
-                .setTxnidMostBits(txnID.getMostSigBits())
-                .setRequestId(requestID);
-        return serializeWithSize(cmd);
-    }
-
-    private static final FastThreadLocal<BaseCommand> LOCAL_BASE_COMMAND = new FastThreadLocal<BaseCommand>() {
-        @Override
-        protected BaseCommand initialValue() throws Exception {
-            return new BaseCommand();
-        }
-    };
-
-    private static BaseCommand newMultiMessageAckCommon(List<Triple<Long, Long, ConcurrentBitSet>> entries) {
-        BaseCommand cmd = LOCAL_BASE_COMMAND.get()
-                .clear()
-                .setType(BaseCommand.Type.ACK);
-        CommandAck ack = cmd.setAck();
-        int entriesCount = entries.size();
-        for (int i = 0; i < entriesCount; i++) {
-            long ledgerId = entries.get(i).getLeft();
-            long entryId = entries.get(i).getMiddle();
-            ConcurrentBitSet bitSet = entries.get(i).getRight();
-            MessageIdData msgId = ack.addMessageId()
-                    .setLedgerId(ledgerId)
-                    .setEntryId(entryId);
-            if (bitSet != null) {
-                long[] ackSet = bitSet.toLongArray();
-                for (int j = 0; j < ackSet.length; j++) {
-                    msgId.addAckSet(ackSet[j]);
-                }
-            }
-        }
-
-        return cmd;
     }
 
     private CompletableFuture<Void> doTransactionAcknowledgeForResponse(List<MessageId> messageIds, AckType ackType,
