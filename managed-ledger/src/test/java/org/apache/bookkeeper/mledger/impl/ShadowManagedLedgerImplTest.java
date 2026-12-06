@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -50,6 +51,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -84,10 +86,21 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         Position second = sourceML.addEntry(data);
         assertEquals(first.getLedgerId(), second.getLedgerId());
 
-        ShadowManagedLedgerImpl shadowML = openShadowManagedLedger("existing_shadow_ML", "existing_source_ML");
+        ManagedLedgerConfig shadowConfig = defaultConfig();
+        shadowConfig.setInactiveLedgerRollOverTime(1, TimeUnit.MILLISECONDS);
+        ShadowManagedLedgerImpl shadowML =
+                openShadowManagedLedger("existing_shadow_ML", "existing_source_ML", shadowConfig);
         assertEquals(shadowML.getLastConfirmedEntry(), second);
         assertEquals(shadowML.currentLedgerEntries, 2L);
+        assertFalse(shadowML.checkInactiveLedgerAndRollOver());
         assertEquals(shadowML.getPositionAfterN(first, 1, PositionBound.startExcluded), second);
+
+        List<Entry> entries = shadowML.openCursor("reader", InitialPosition.Earliest).readEntries(2);
+        try {
+            assertEquals(entries.stream().map(Entry::getPosition).toList(), List.of(first, second));
+        } finally {
+            entries.forEach(Entry::release);
+        }
     }
 
     @Test

@@ -461,6 +461,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     }
 
     @Override
+    public boolean checkInactiveLedgerAndRollOver() {
+        // Only the source managed ledger can roll over the shared ledger.
+        return false;
+    }
+
+    @Override
     protected void updateLastLedgerCreatedTimeAndScheduleRolloverTask() {
         this.lastLedgerCreatedTimestamp = clock.millis();
     }
