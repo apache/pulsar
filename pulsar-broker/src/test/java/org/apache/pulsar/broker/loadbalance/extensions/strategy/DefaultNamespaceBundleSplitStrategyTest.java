@@ -266,6 +266,8 @@ public class DefaultNamespaceBundleSplitStrategyTest {
         return new Object[][] {
                 {List.of()},
                 {List.of(0xffffffffL, 0xffffffffL)},
+                // one boundary repeated: all the traffic is on one side of it
+                {List.of(splitBoundary1, splitBoundary1)},
         };
     }
 
