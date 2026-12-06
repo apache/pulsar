@@ -43,7 +43,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
-import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -55,7 +54,6 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.glassfish.jersey.uri.UriComponent;
 
 /**
  * Admin REST API for segment topic operations.
@@ -73,15 +71,11 @@ import org.glassfish.jersey.uri.UriComponent;
 @Path("/segments")
 @Produces({MediaType.APPLICATION_JSON, ScalableTopicConstants.ENCODED_TOPIC_JSON})
 @Tag(name = "segments", description = "Segment topic admin APIs")
-public class Segments extends AdminResource {
-
-    @QueryParam(ScalableTopicConstants.ENCODED_TOPIC_PARAM)
-    private boolean percentDecodeTopic;
+public class Segments extends ScalableTopicAdminResource {
 
     private TopicName segmentTopicName(String tenant, String namespace,
                                        String encodedTopic, String descriptor) {
-        String localName = percentDecodeTopic
-                ? UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT) : encodedTopic;
+        String localName = decodeTopic(encodedTopic);
         return TopicName.get(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
                 + localName + "/" + descriptor);
     }
@@ -488,6 +482,7 @@ public class Segments extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Segment topic deleted successfully"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access"),
             @ApiResponse(responseCode = "403", description = "This operation requires super-user access"),
+            @ApiResponse(responseCode = "412", description = "The legacy delete has an ambiguous segment name"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void deleteSegment(
             @Suspended final AsyncResponse asyncResponse,
@@ -508,6 +503,7 @@ public class Segments extends AdminResource {
 
         validateSuperUserAccessAsync()
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
+                .thenCompose(__ -> validateDeleteSpelling(segmentTopic))
                 .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString()))
                 .thenCompose(optTopic -> {
                     if (optTopic.isEmpty()) {

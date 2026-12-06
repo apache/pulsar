@@ -466,9 +466,22 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> deleteSegmentAsync(String segmentTopic, boolean force) {
         TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .queryParam("force", force);
-        return asyncDeleteRequest(path);
+        return asyncDeleteRequest(segmentPath(tn).queryParam("force", force));
+    }
+
+    /** Preserve the parent spelling selected by a legacy v2 DELETE when forwarding it to the segment owner. */
+    public CompletableFuture<Void> deleteSegmentWithLegacyParentAsync(String segmentTopic, boolean force) {
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            String raw = tn.getLocalName();
+            if (!raw.equals(UriComponent.contextualEncode(raw, UriComponent.Type.PATH_SEGMENT))) {
+                // This identity cannot be passed verbatim as one path segment. Require a compatible owner.
+                return deleteSegmentAsync(segmentTopic, force);
+            }
+            WebTarget path = adminSegments.path(tn.getTenant()).path(tn.getNamespacePortion())
+                    .path(raw).path(tn.getSegmentDescriptor()).queryParam("force", force);
+            return asyncDeleteRequest(path);
+        });
     }
 
     @Override

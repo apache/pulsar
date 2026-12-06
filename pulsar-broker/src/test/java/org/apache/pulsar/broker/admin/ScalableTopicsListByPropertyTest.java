@@ -67,7 +67,7 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
     }
 
     @Test
-    public void testLegacyDeleteKeepsSpaceTopicAndItsSegment() throws Exception {
+    public void testAmbiguousLegacyDeleteKeepsBothTopicsAndSegments() throws Exception {
         String space = topicName("orders eu");
         String literal = space.replace(" ", "%20");
         admin.scalableTopics().createScalableTopic(space, 1);
@@ -81,17 +81,22 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
         try (Response response = client.target(getWebServiceUrl()).path("/admin/v2/scalable").path(namespace())
                 .path(TopicName.get(literal).getLocalName()).queryParam("force", true)
                 .request(MediaType.APPLICATION_JSON).delete()) {
-            assertEquals(response.getStatus(), 204);
+            assertEquals(response.getStatus(), 412);
+            assertThat(response.readEntity(String.class)).contains("upgraded admin client");
         }
         var resources = getPulsar().getPulsarResources().getScalableTopicResources();
         assertThat(resources.getScalableTopicMetadataAsync(TopicName.get(space), true).get()).isPresent();
         assertThat(getTopicIfExists(spaceSegment).get()).isPresent();
+        assertThat(resources.getScalableTopicMetadataAsync(TopicName.get(literal), true).get()).isPresent();
+        assertThat(getTopicIfExists(literalSegment).get()).isPresent();
+        admin.scalableTopics().deleteScalableTopic(literal, true);
         assertThat(resources.getScalableTopicMetadataAsync(TopicName.get(literal), true).get()).isEmpty();
         assertThat(getTopicIfExists(literalSegment).get()).isEmpty();
+        assertThat(getTopicIfExists(spaceSegment).get()).isPresent();
     }
 
     @Test
-    public void testLegacySegmentDeleteKeepsSpaceParent() throws Exception {
+    public void testAmbiguousLegacySegmentDeleteKeepsBothSegments() throws Exception {
         TopicName space = TopicName.get(topicName("orders eu"));
         TopicName literal = TopicName.get(space.toString().replace(" ", "%20"));
         TopicName spaceSegment = SegmentTopicName.fromParent(space, HashRange.full(), 0);
@@ -103,10 +108,14 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
         try (Response response = client.target(getWebServiceUrl()).path("/admin/v2/segments").path(namespace())
                 .path(literal.getLocalName()).path(literalSegment.getSegmentDescriptor()).queryParam("force", true)
                 .request(MediaType.APPLICATION_JSON).delete()) {
-            assertEquals(response.getStatus(), 204);
+            assertEquals(response.getStatus(), 412);
+            assertThat(response.readEntity(String.class)).contains("upgraded admin client");
         }
         assertThat(getTopicIfExists(spaceSegment.toString()).get()).isPresent();
+        assertThat(getTopicIfExists(literalSegment.toString()).get()).isPresent();
+        admin.scalableTopics().deleteSegment(literalSegment.toString(), true);
         assertThat(getTopicIfExists(literalSegment.toString()).get()).isEmpty();
+        assertThat(getTopicIfExists(spaceSegment.toString()).get()).isPresent();
         admin.scalableTopics().deleteSegment(spaceSegment.toString(), true);
     }
 

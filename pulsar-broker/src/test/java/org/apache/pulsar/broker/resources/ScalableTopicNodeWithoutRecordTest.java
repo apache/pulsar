@@ -76,6 +76,8 @@ public class ScalableTopicNodeWithoutRecordTest {
         assertThat(resources.getScalableTopicMetadataAsync(tn, true).get()).as("read from the store").isEmpty();
         assertThatThrownBy(() -> resources.updateScalableTopicAsync(tn, metadata -> metadata).get())
                 .hasCauseInstanceOf(MetadataStoreException.NotFoundException.class);
+        assertThatThrownBy(() -> resources.markScalableTopicDeletedAsync(tn).get())
+                .hasCauseInstanceOf(MetadataStoreException.NotFoundException.class);
     }
 
     @Test(dataProvider = "stores")

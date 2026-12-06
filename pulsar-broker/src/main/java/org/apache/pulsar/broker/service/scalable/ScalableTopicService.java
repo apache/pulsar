@@ -418,7 +418,7 @@ public class ScalableTopicService {
     public CompletableFuture<Void> deleteScalableTopic(TopicName topic) {
         return releaseController(topic)
                 .thenCompose(__ -> resources.getScalableTopicMetadataAsync(topic))
-                // Delete the metadata before the segment topics, like the admin delete: the segment delete
+                // Delete the metadata before the segment topics here: the segment delete
                 // only deletes the durable transaction state of a segment no longer active in the layout.
                 .thenCompose(optMd -> resources.deleteScalableTopicAsync(topic).thenApply(__ -> optMd))
                 .thenCompose(optMd -> {
