@@ -37,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -105,7 +107,10 @@ public class MessageDeduplication {
     }
 
     @VisibleForTesting
-    record ReplSourcePosition(long ledgerId, long entryId) {
+    record ReplSourcePosition(long ledgerId, long entryId, boolean verified) {
+        ReplSourcePosition(long ledgerId, long entryId) {
+            this(ledgerId, entryId, true);
+        }
     }
 
     private volatile Status status;
@@ -167,6 +172,8 @@ public class MessageDeduplication {
 
     private static final String REPL_LEDGER_ID_SUFFIX = "_LID";
     private static final String REPL_ENTRY_ID_SUFFIX = "_EID";
+    private static final String REPL_POSITION_PROOF_PREFIX = "\0pulsar.repl-position:";
+    private static final long REPL_POSITION_PROOF_VALUE = Long.MIN_VALUE;
 
     private final AtomicBoolean snapshotTaking = new AtomicBoolean(false);
 
@@ -307,7 +314,8 @@ public class MessageDeduplication {
         clearDeduplicationState();
         inactiveProducers.clear();
         // Load the sequence ids from the snapshot in the cursor properties
-        recoverDeduplicationStateFromSnapshot(managedCursor.getProperties());
+        Position checkpoint = cursor.getMarkDeletedPosition();
+        recoverDeduplicationStateFromSnapshot(cursor.getProperties());
         Map<String, ReplSourcePosition> replayedReplPositions = new HashMap<>();
         // Replay all the entries and apply all the sequence ids updates
         final long startTimeReplayDedup = System.currentTimeMillis();
@@ -317,11 +325,14 @@ public class MessageDeduplication {
         return replayTask.replay(cursor, (__, buffer) -> {
             final var metadata = Commands.parseMessageMetadata(buffer);
             recoverDeduplicationStateFromMetadata(metadata, replayedReplPositions);
-        }).thenCompose(optPosition -> {
-            // A legacy snapshot can contain a mixed ledger/entry pair. For streams with replayed positions, use
-            // their maximum known position. Keep the snapshot positions of streams with nothing to replay.
-            highestReplPositionPushed.putAll(replayedReplPositions);
-            highestReplPositionPersisted.putAll(replayedReplPositions);
+        }).thenCompose(optPosition -> readLegacyCheckpointEvidence(checkpoint, replayedReplPositions)
+                .thenApply(__ -> optPosition)).thenCompose(optPosition -> {
+            replayedReplPositions.forEach((producerName, replayed) -> {
+                ReplSourcePosition prior = highestReplPositionPersisted.get(producerName);
+                // An unverified legacy pair can combine coordinates from different source entries.
+                recoverReplWatermark(producerName,
+                        prior != null && prior.verified() ? maxReplPosition(prior, replayed) : replayed);
+            });
             // Shadow topics read the source ledger itself, whose metadata does not contain the position
             // added by the shadow replicator. The physical replay/snapshot boundary is authoritative,
             // including when an old snapshot has a missing or incorrect watermark and replay is empty.
@@ -342,6 +353,54 @@ public class MessageDeduplication {
         });
     }
 
+    private CompletableFuture<Void> readLegacyCheckpointEvidence(Position checkpoint,
+                                                                  Map<String, ReplSourcePosition> replayed) {
+        if (checkpoint == null || checkpoint.getEntryId() < 0
+                || replayed.keySet().stream().noneMatch(producerName -> {
+                    ReplSourcePosition prior = highestReplPositionPersisted.get(producerName);
+                    return prior != null && !prior.verified();
+                }) || !managedLedger.getLedgersInfo().containsKey(checkpoint.getLedgerId())) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        // The still-retained checkpoint entry can establish a source position without trusting the legacy pair.
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        managedLedger.asyncReadEntry(checkpoint, new ReadEntryCallback() {
+            @Override
+            public void readEntryComplete(Entry entry, Object ctx) {
+                try {
+                    MessageMetadata metadata = Commands.parseMessageMetadata(entry.getDataBuffer());
+                    if (!metadata.hasMarkerType()) {
+                        String producerName = getReplProducerName(metadata);
+                        if (replayed.containsKey(producerName)) {
+                            long[] position = getReplSourcePosition(metadata, producerName);
+                            if (position != null) {
+                                replayed.merge(producerName, new ReplSourcePosition(position[0], position[1]),
+                                        MessageDeduplication::maxReplPosition);
+                            }
+                        }
+                    }
+                } catch (RuntimeException error) {
+                    log.debug().attr("position", checkpoint).exception(error)
+                            .log("Could not read the source position at the deduplication checkpoint");
+                } finally {
+                    entry.release();
+                    result.complete(null);
+                }
+            }
+
+            @Override
+            public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
+                // A legacy checkpoint can refer to a trimmed ledger.
+                log.debug().attr("position", checkpoint).exception(exception)
+                        .log("Could not verify the legacy deduplication checkpoint");
+                result.complete(null);
+            }
+        }, null);
+        // Resume recovery and snapshot creation on the broker executor after the ledger read.
+        return result.thenApplyAsync(__ -> null, pulsar.getExecutor());
+    }
+
     private void recoverShadowWatermark(Position position) {
         if (position == null || position.getLedgerId() < 0) {
             return;
@@ -352,7 +411,7 @@ public class MessageDeduplication {
             // A cursor at an empty ledger after source trimming can correct a stale snapshot pair.
             long entryId = position.getEntryId();
             if (entryId >= 0 || (entryId == -1 && highestReplPositionPersisted.containsKey(producerName))) {
-                recoverReplWatermark(producerName, position.getLedgerId(), entryId);
+                recoverReplWatermark(producerName, new ReplSourcePosition(position.getLedgerId(), entryId));
             }
         });
     }
@@ -360,6 +419,9 @@ public class MessageDeduplication {
     @VisibleForTesting
     void recoverDeduplicationStateFromSnapshot(Map<String, Long> snapshot) {
         snapshot.forEach((key, value) -> {
+            if (isReplPositionProof(key, value)) {
+                return;
+            }
             // Historical snapshots use the same key space for sequence IDs and replication positions.
             highestSequencedPushed.put(key, value);
             setHighestSequencedPersisted(key, value);
@@ -372,7 +434,9 @@ public class MessageDeduplication {
             if (key.endsWith(REPL_LEDGER_ID_SUFFIX)) {
                 Long entryId = snapshot.get(producerName + REPL_ENTRY_ID_SUFFIX);
                 if (entryId != null) {
-                    recoverReplWatermark(producerName, value, entryId);
+                    boolean verified = snapshot.getOrDefault(replPositionProofKey(producerName, value, entryId), 0L)
+                            == REPL_POSITION_PROOF_VALUE;
+                    recoverReplWatermark(producerName, new ReplSourcePosition(value, entryId, verified));
                 } else {
                     logIncompleteReplSourcePositionSnapshot(producerName, value, null);
                 }
@@ -497,10 +561,9 @@ public class MessageDeduplication {
                 .log(message);
     }
 
-    private void recoverReplWatermark(String producerName, long ledgerId, long entryId) {
-        ReplSourcePosition replSourcePosition = new ReplSourcePosition(ledgerId, entryId);
-        highestReplPositionPushed.put(producerName, replSourcePosition);
-        highestReplPositionPersisted.put(producerName, replSourcePosition);
+    private void recoverReplWatermark(String producerName, ReplSourcePosition position) {
+        highestReplPositionPushed.put(producerName, position);
+        highestReplPositionPersisted.put(producerName, position);
     }
 
     private void recordReplWatermarkPersisted(String producerName, long ledgerId, long entryId) {
@@ -509,6 +572,10 @@ public class MessageDeduplication {
     }
 
     private static ReplSourcePosition maxReplPosition(ReplSourcePosition current, ReplSourcePosition candidate) {
+        if (!current.verified() && candidate.verified()
+                && current.ledgerId() == candidate.ledgerId() && current.entryId() == candidate.entryId()) {
+            return candidate;
+        }
         return isReplPositionAtOrBefore(candidate.ledgerId(), candidate.entryId(), current) ? current : candidate;
     }
 
@@ -880,13 +947,22 @@ public class MessageDeduplication {
         return null;
     }
 
+    private static String replPositionProofKey(String producerName, long ledgerId, long entryId) {
+        // Bind the proof to both coordinates. An older writer can carry this key forward as sequence state.
+        return REPL_POSITION_PROOF_PREFIX + ledgerId + ":" + entryId + ":" + producerName;
+    }
+
+    private static boolean isReplPositionProof(String key, long value) {
+        return value == REPL_POSITION_PROOF_VALUE && key.startsWith(REPL_POSITION_PROOF_PREFIX);
+    }
+
     /**
      * Builds cursor properties with independent limits on producer sequence IDs and replication positions.
-     * Each replication position uses two properties.
      */
     Map<String, Long> snapshotPersistedSequenceIds() {
         Map<String, Long> snapshot = Maps.newHashMapWithExpectedSize(
                 Math.max(0, Math.min(highestSequencedPersisted.size(), maxNumberOfProducers)));
+        boolean geoTopic = topic.getShadowSourceTopic().isEmpty();
         int replicationProducerCount = 0;
         for (Map.Entry<String, ReplSourcePosition> entry : highestReplPositionPersisted.entrySet()) {
             if (replicationProducerCount >= maxNumberOfProducers) {
@@ -896,6 +972,13 @@ public class MessageDeduplication {
             ReplSourcePosition replSourcePosition = entry.getValue();
             snapshot.put(producerName + REPL_LEDGER_ID_SUFFIX, replSourcePosition.ledgerId());
             snapshot.put(producerName + REPL_ENTRY_ID_SUFFIX, replSourcePosition.entryId());
+            if (geoTopic && replSourcePosition.verified()) {
+                String proofKey = replPositionProofKey(producerName, replSourcePosition.ledgerId(),
+                        replSourcePosition.entryId());
+                if (!highestSequencedPersisted.containsKey(proofKey)) {
+                    snapshot.put(proofKey, REPL_POSITION_PROOF_VALUE);
+                }
+            }
             replicationProducerCount++;
         }
         // A replayed entry can need both sequence and position state because its negotiated replication mode

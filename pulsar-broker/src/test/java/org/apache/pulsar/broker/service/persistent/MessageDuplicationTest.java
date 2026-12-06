@@ -664,7 +664,8 @@ public class MessageDuplicationTest extends BrokerTestBase {
         }
         assertEquals(normalEntries, Math.min(limit, normalProducerCount));
         assertEquals(replicationPairs, Math.min(limit, replicatorCount));
-        assertEquals(snapshot.size(), normalEntries + 2 * replicationPairs);
+        // Keep the two legacy keys and add one proof that binds their values.
+        assertEquals(snapshot.size(), normalEntries + 3 * replicationPairs);
     }
 
     @Test
@@ -714,7 +715,8 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 "normal-producer", 5L,
                 legacyProducerName, 11L,
                 replicatorProducerName + "_LID", 8L,
-                replicatorProducerName + "_EID", 0L));
+                replicatorProducerName + "_EID", 0L,
+                "\0pulsar.repl-position:8:0:" + replicatorProducerName, Long.MIN_VALUE));
     }
 
     @Test
@@ -791,7 +793,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 assertEquals(messageDeduplication.getHighestSequencedPersisted(producer), sequence));
         assertEquals(messageDeduplication.highestSequencedPersisted.size(), oldSnapshot.size());
         MessageDeduplication.ReplSourcePosition expectedPosition =
-                new MessageDeduplication.ReplSourcePosition(7L, 9L);
+                new MessageDeduplication.ReplSourcePosition(7L, 9L, false);
         assertEquals(messageDeduplication.highestReplPositionPushed.get(completeReplicatorProducerName),
                 expectedPosition);
         assertEquals(messageDeduplication.highestReplPositionPersisted.get(completeReplicatorProducerName),
@@ -1247,6 +1249,61 @@ public class MessageDuplicationTest extends BrokerTestBase {
     }
 
     @Test(dataProvider = "trueFalse")
+    public void testGeoReplayDoesNotLowerValidCheckpoint(boolean legacy) throws Exception {
+        ServiceConfiguration configuration = pulsar.getConfiguration();
+        Integer originalSnapshotInterval = configuration.getBrokerDeduplicationSnapshotIntervalSeconds();
+        int originalEntriesInterval = configuration.getBrokerDeduplicationEntriesInterval();
+        configuration.setBrokerDeduplicationSnapshotIntervalSeconds(0);
+        configuration.setBrokerDeduplicationEntriesInterval(Integer.MAX_VALUE);
+        try {
+            String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+            String replicatorName = configuration.getReplicatorPrefix() + ".c1-->" + configuration.getClusterName();
+            admin.topics().createNonPartitionedTopic(topicName);
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication deduplication = topic.getMessageDeduplication();
+            MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer")
+                    .setReplicatedFrom("c1").setSequenceId(7L).setPublishTime(System.currentTimeMillis());
+            var sourcePosition = metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("8:5");
+            Position checkpoint = publishMessage(topic, replicatorName, metadata, true);
+            Map<String, Long> snapshot;
+            if (legacy) {
+                snapshot = Map.of(replicatorName + "_LID", 8L, replicatorName + "_EID", 5L);
+            } else {
+                MessageMetadata ordinary = new MessageMetadata().setProducerName("ordinary")
+                        .setSequenceId(0L).setPublishTime(System.currentTimeMillis());
+                // A non-replication boundary cannot establish the watermark in the snapshot.
+                checkpoint = publishMessage(topic, "ordinary", ordinary, false);
+                snapshot = deduplication.snapshotPersistedSequenceIds();
+            }
+            ManagedCursor cursor = deduplication.getManagedCursor();
+            markDelete(cursor, checkpoint, snapshot).get(10, TimeUnit.SECONDS);
+            assertEquals(cursor.getPersistentMarkDeletedPosition(), checkpoint);
+
+            // Model an older retry accepted while the historical deduplication state was unavailable.
+            sourcePosition.setValue("8:0");
+            ByteBuf entry = serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, Unpooled.EMPTY_BUFFER);
+            try {
+                topic.getManagedLedger().addEntry(ByteBufUtil.getBytes(entry));
+            } finally {
+                entry.release();
+            }
+            admin.topics().unload(topicName);
+            PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            Position beforeRetry = reloaded.getManagedLedger().getLastConfirmedEntry();
+            sourcePosition.setValue("8:5");
+            assertEquals(publishMessage(reloaded, replicatorName, metadata, true), PositionFactory.create(-1L, -1L));
+            assertEquals(reloaded.getManagedLedger().getLastConfirmedEntry(), beforeRetry);
+            sourcePosition.setValue("8:6");
+            assertTrue(publishMessage(reloaded, replicatorName, metadata, true).compareTo(beforeRetry) > 0);
+        } finally {
+            configuration.setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
+            configuration.setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
+        }
+    }
+
+    @Test(dataProvider = "trueFalse")
     public void testGeoReplayRetainsHighestSourcePositionAfterOlderDuplicate(boolean hasLegacySnapshot)
             throws Exception {
         ServiceConfiguration configuration = pulsar.getConfiguration();
@@ -1281,6 +1338,8 @@ public class MessageDuplicationTest extends BrokerTestBase {
                         // The snapshot can contain a mix of the old entry ID and new ledger ID.
                         markDelete(deduplication.getManagedCursor(), targetPosition, Map.of(
                                 replicatorName + "_LID", 8L, replicatorName + "_EID", 100L,
+                                // A downgraded broker can carry an old proof forward with different coordinates.
+                                "\0pulsar.repl-position:7:9:" + replicatorName, Long.MIN_VALUE,
                                 idleReplicatorName + "_LID", 9L, idleReplicatorName + "_EID", 5L))
                                 .get(10, TimeUnit.SECONDS);
                     }
@@ -1295,7 +1354,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
             Awaitility.await().untilAsserted(() -> assertTrue(recovered.isEnabled()));
             if (hasLegacySnapshot) {
                 assertEquals(recovered.highestReplPositionPersisted.get(idleReplicatorName),
-                        new MessageDeduplication.ReplSourcePosition(9, 5));
+                        new MessageDeduplication.ReplSourcePosition(9, 5, false));
             }
 
             Position beforeRetry = reloadedTopic.getManagedLedger().getLastConfirmedEntry();
@@ -1360,7 +1419,8 @@ public class MessageDuplicationTest extends BrokerTestBase {
             assertEquals(firstRecoveredDeduplication.getManagedCursor().getProperties(), Map.of(
                     producerName, 9L,
                     replicatorProducerName + "_LID", 7L,
-                    replicatorProducerName + "_EID", 9L));
+                    replicatorProducerName + "_EID", 9L,
+                    "\0pulsar.repl-position:7:9:" + replicatorProducerName, Long.MIN_VALUE));
 
             // Recovery must now use the snapshot, because the deduplication cursor has passed the original entry.
             admin.topics().unload(topicName);
@@ -1447,7 +1507,8 @@ public class MessageDuplicationTest extends BrokerTestBase {
             replicatedMetadata.getPropertyAt(0).setValue("8:0");
             Position retrySnapshotPosition = publishMessage(topic, replicatorProducerName, replicatedMetadata, true);
             Map<String, Long> expectedSnapshot = Map.of(producerName, 10L,
-                    replicatorProducerName + "_LID", 8L, replicatorProducerName + "_EID", 0L);
+                    replicatorProducerName + "_LID", 8L, replicatorProducerName + "_EID", 0L,
+                    "\0pulsar.repl-position:8:0:" + replicatorProducerName, Long.MIN_VALUE);
             Awaitility.await().untilAsserted(() -> {
                 deduplication.takeSnapshot();
                 assertEquals(cursor.getPersistentMarkDeletedPosition(), retrySnapshotPosition);
