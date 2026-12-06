@@ -423,9 +423,9 @@ public class PulsarLedgerManager implements LedgerManager {
 
     @Override
     public void close() throws IOException {
-        try (cache) {
-            cancelListener.run();
-            scheduler.shutdownNow();
+        cancelListener.run();
+        scheduler.shutdownNow();
+        try {
             scheduler.awaitTermination(10, TimeUnit.SECONDS);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();

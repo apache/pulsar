@@ -113,11 +113,9 @@ public class PulsarRegistrationClient implements RegistrationClient {
 
     @Override
     public void close() {
-        try (bookieServiceInfoMetadataCache) {
-            cancelListener.run();
-            cancelSessionListener.run();
-            executor.shutdownNow();
-        }
+        cancelListener.run();
+        cancelSessionListener.run();
+        executor.shutdownNow();
     }
 
     private void refreshBookies(SessionEvent sessionEvent) {
