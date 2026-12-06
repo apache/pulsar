@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -90,15 +91,18 @@ import org.apache.pulsar.broker.loadbalance.impl.SimpleResourceAllocationPolicie
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
@@ -795,7 +799,8 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                     }
                     if (splitBoundaries.size() == 1) {
                         return splitBundleOnce(namespaceBundle, splitBoundaries.get(0))
-                                .thenApply(__ -> null);
+                                .thenCompose(__ ->
+                                        verifyBoundariesInstalled(namespaceBundle, splitBoundaries));
                     }
                     return splitBundleAtBoundaries(namespaceBundle, splitBoundaries);
                 });
@@ -806,12 +811,15 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
      * children, so a multi-way split is done as repeated two-way splits through the same machinery:
      * split the bundle at the first boundary, then split the right-hand child at the next boundary,
      * and so on. Each split event is fully applied (children owned, bundle cache invalidated)
-     * before the next one starts.
+     * before the next one starts. Positions are deduplicated up front: a repeated position would
+     * otherwise be split at twice, and the second split would fail because the boundary is
+     * already there. The returned future only completes once every requested boundary is visible
+     * in the namespace's bundle list.
      */
     private CompletableFuture<Void> splitBundleAtBoundaries(NamespaceBundle bundle, List<Long> splitBoundaries) {
-        List<Long> boundaries = new ArrayList<>(splitBoundaries);
-        Collections.sort(boundaries);
-        return splitBundleAtBoundaries(bundle, boundaries, 0);
+        List<Long> boundaries = splitBoundaries.stream().distinct().sorted().toList();
+        return splitBundleAtBoundaries(bundle, boundaries, 0)
+                .thenCompose(__ -> verifyBoundariesInstalled(bundle, boundaries));
     }
 
     private CompletableFuture<Void> splitBundleAtBoundaries(NamespaceBundle bundle, List<Long> boundaries,
@@ -819,13 +827,52 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
         if (index >= boundaries.size()) {
             return CompletableFuture.completedFuture(null);
         }
-        long boundary = boundaries.get(index);
-        if (index > 0 && boundary <= boundaries.get(index - 1)) {
-            // Duplicate boundary: the previous split already created it.
-            return splitBundleAtBoundaries(bundle, boundaries, index + 1);
-        }
-        return splitBundleOnce(bundle, boundary)
+        return splitBundleOnce(bundle, boundaries.get(index))
                 .thenCompose(rightChild -> splitBundleAtBoundaries(rightChild, boundaries, index + 1));
+    }
+
+    /**
+     * Confirms every requested boundary is now a bundle boundary in the namespace. A split event
+     * can be applied without its new ranges reaching the bundle list (a concurrent split racing
+     * this sequence, for example), so success is only reported once the boundaries are actually
+     * installed. The boundaries are read fresh from the namespace's local-policies record, the
+     * layout brokers route topics on: the global copy can lag behind a split another broker
+     * committed, and can even be overwritten with an older snapshot after that split, so
+     * checking it would turn a successful cut into a false 409. The local bundle cache is still
+     * invalidated first so it converges for later reads.
+     */
+    private CompletableFuture<Void> verifyBoundariesInstalled(NamespaceBundle bundle, List<Long> boundaries) {
+        NamespaceName namespace = bundle.getNamespaceObject();
+        NamespaceBundleFactory bundleFactory = pulsar.getNamespaceService().getNamespaceBundleFactory();
+        bundleFactory.invalidateBundleCache(namespace);
+        return getFreshBoundaries(namespace).thenCompose(installed -> {
+            List<Long> missing = boundaries.stream()
+                    .filter(boundary -> !installed.contains(String.format("0x%08x", boundary)))
+                    .toList();
+            if (missing.isEmpty()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            String msg = format("Bundle %s was split, but boundaries %s were not installed",
+                    bundle, missing);
+            log.error(msg);
+            return FutureUtil.failedFuture(new BrokerServiceException.NotAllowedException(msg));
+        });
+    }
+
+    /**
+     * Reads the namespace's bundle boundaries fresh from its local-policies record, bypassing
+     * the bundle factory cache, which may not have caught up with a split completed by another
+     * broker yet. The local record is used rather than the global policies: it is the layout
+     * brokers route on, and a concurrent split can leave the global copy holding an older
+     * snapshot.
+     */
+    @VisibleForTesting
+    CompletableFuture<List<String>> getFreshBoundaries(NamespaceName namespace) {
+        return pulsar.getPulsarResources().getLocalPolicies().refreshAndGetLocalPoliciesAsync(namespace)
+                .thenApply(optPolicies -> optPolicies.map(policies -> policies.bundles)
+                        .filter(Objects::nonNull)
+                        .map(BundlesData::getBoundaries)
+                        .orElse(List.of()));
     }
 
     /**

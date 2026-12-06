@@ -123,6 +123,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.ServiceUnitId;
@@ -130,7 +131,9 @@ import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BrokerAssignment;
 import org.apache.pulsar.common.policies.data.BundlesData;
+import org.apache.pulsar.common.policies.data.LocalPolicies;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
+import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -1101,6 +1104,92 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
                     assertTrue(bundlesData.getBoundaries()
                             .contains(String.format("0x%08x", thirdPosition)));
                 });
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testSplitBundleWithDuplicateSpecificPositionsAdminAPI() throws Exception {
+        String namespace = "public/test-split-duplicate-positions";
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/test-split-duplicate-positions";
+        admin.topics().createPartitionedTopic(topic, 1024);
+        BundlesData bundles = admin.namespaces().getBundles(namespace);
+        int numBundles = bundles.getNumBundles();
+
+        var bundleRanges = bundles.getBoundaries().stream().map(Long::decode).sorted().toList();
+
+        String firstBundle = bundleRanges.get(0) + "_" + bundleRanges.get(1);
+
+        long range = bundleRanges.get(1) - bundleRanges.get(0);
+        long firstPosition = bundleRanges.get(0) + range / 3;
+        long secondPosition = bundleRanges.get(0) + 2 * range / 3;
+
+        admin.namespaces().splitNamespaceBundle(namespace, firstBundle, true,
+                "specified_positions_divide",
+                List.of(firstPosition, firstPosition, secondPosition));
+
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .untilAsserted(() -> {
+                    BundlesData bundlesData = admin.namespaces().getBundles(namespace);
+                    assertEquals(bundlesData.getNumBundles(), numBundles + 2);
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", firstPosition)));
+                    assertTrue(bundlesData.getBoundaries()
+                            .contains(String.format("0x%08x", secondPosition)));
+                });
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testGetFreshBoundariesSeesAnotherBrokersSplit() throws Exception {
+        String namespace = "public/test-split-fresh-boundaries";
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/test-split-fresh-boundaries";
+        admin.topics().createPartitionedTopic(topic, 1024);
+        // Populate the bundle factory cache with the pre-split boundaries.
+        BundlesData bundles = admin.namespaces().getBundles(namespace);
+        assertEquals(bundles.getNumBundles(), 1);
+
+        // Load the bundles through the factory once, so its cache holds the
+        // pre-split ranges before the local policies move.
+        NamespaceBundleFactory bundleFactory =
+                pulsar1.getNamespaceService().getNamespaceBundleFactory();
+        BundlesData before = bundleFactory.getBundlesAsync(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS).getBundlesData();
+        assertEquals(before.getNumBundles(), 1);
+
+        long splitPosition = 0x40000000L;
+        // The requester's bundle factory cache still serves the pre-split ranges.
+        BundlesData stale = bundleFactory.getBundlesAsync(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS).getBundlesData();
+        assertEquals(stale.getNumBundles(), 1);
+        assertFalse(stale.getBoundaries().contains(String.format("0x%08x", splitPosition)));
+
+        // A split completed by another broker lands in the local policies first,
+        // while the global copy is still behind. Write the local record directly
+        // and leave the global policies at the pre-split ranges.
+        pulsar1.getPulsarResources().getLocalPolicies()
+                .setLocalPoliciesAsync(NamespaceName.get(namespace), old -> new LocalPolicies(
+                        BundlesData.builder()
+                                .boundaries(List.of("0x00000000", "0x40000000", "0xffffffff"))
+                                .numBundles(2)
+                                .build(),
+                        old.bookieAffinityGroup, old.namespaceAntiAffinityGroup))
+                .get(30, TimeUnit.SECONDS);
+
+        // The fresh read sees the boundary the other broker installed...
+        List<String> fresh = primaryLoadManager.getFreshBoundaries(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS);
+        assertTrue(fresh.contains(String.format("0x%08x", splitPosition)));
+
+        // ...even though the global copy is still behind the split.
+        Policies global = pulsar1.getPulsarResources().getNamespaceResources()
+                .refreshAndGetPoliciesAsync(NamespaceName.get(namespace))
+                .get(30, TimeUnit.SECONDS).orElseThrow();
+        assertEquals(global.bundles.getNumBundles(), 1);
+        assertFalse(global.bundles.getBoundaries().contains(String.format("0x%08x", splitPosition)));
+
+        // Drop the cached entry so later reads reload from the store.
+        bundleFactory.invalidateBundleCache(NamespaceName.get(namespace));
     }
 
     @Test(timeOut = 30 * 1000)

@@ -67,6 +67,14 @@ public class LocalPoliciesResources extends BaseResources<LocalPolicies> {
         return getCache().getWithStats(joinPath(LOCAL_POLICIES_ROOT, ns.toString()));
     }
 
+    /**
+     * Get the namespace local policies from the metadata store, rather than from the cache, which may not have caught
+     * up with an update made on another broker yet.
+     */
+    public CompletableFuture<Optional<LocalPolicies>> refreshAndGetLocalPoliciesAsync(NamespaceName ns) {
+        return refreshAndGetAsync(joinPath(LOCAL_POLICIES_ROOT, ns.toString()));
+    }
+
     public CompletableFuture<Void> setLocalPoliciesWithVersion(NamespaceName ns, LocalPolicies policies,
                                                                Optional<Long> version) {
         try {
