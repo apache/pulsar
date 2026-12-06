@@ -31,19 +31,25 @@ import io.netty.util.Timer;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.ThreadSafe;
@@ -83,8 +89,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     static final CompletableFuture<Long> NULL_LONG_PROMISE = CompletableFuture.completedFuture(null);
 
     static final int AsyncOperationTimeoutSeconds = 60;
-
-    private static final Long INVALID_BUCKET_ID = -1L;
 
     private static final int MAX_MERGE_NUM = 4;
 
@@ -130,7 +134,18 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     private CompletableFuture<Void> pendingLoad = null;
 
+    private final Set<CompletableFuture<Void>> pendingDeletes = ConcurrentHashMap.newKeySet();
+
+    // Buckets no longer in immutableBuckets whose snapshot is still stored: a failed delete, or the source
+    // buckets of a failed merge. clear() deletes them.
+    private final Set<ImmutableBucket> uncleanedBuckets = new HashSet<>();
+
     private volatile CompletableFuture<Void> trimFuture;
+
+    @VisibleForTesting
+    CompletableFuture<Void> getTrimFuture() {
+        return trimFuture;
+    }
 
     public BucketDelayedDeliveryTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher,
                                         Timer timer, long tickTimeMillis,
@@ -164,6 +179,19 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                         long minIndexCountPerBucket, long timeStepPerBucketSnapshotSegmentInMillis,
                                         int maxIndexesPerBucketSnapshotSegment, int maxNumBuckets)
             throws RecoverDelayedDeliveryTrackerException {
+        this(context, timer, tickTimeMillis, clock, isDelayedDeliveryDeliverAtTimeStrict, bucketSnapshotStorage,
+                minIndexCountPerBucket, timeStepPerBucketSnapshotSegmentInMillis, maxIndexesPerBucketSnapshotSegment,
+                maxNumBuckets, true);
+    }
+
+    public BucketDelayedDeliveryTracker(DelayedDeliveryContext context,
+                                        Timer timer, long tickTimeMillis, Clock clock,
+                                        boolean isDelayedDeliveryDeliverAtTimeStrict,
+                                        BucketSnapshotStorage bucketSnapshotStorage,
+                                        long minIndexCountPerBucket, long timeStepPerBucketSnapshotSegmentInMillis,
+                                        int maxIndexesPerBucketSnapshotSegment, int maxNumBuckets,
+                                        boolean recoverBucketSnapshot)
+            throws RecoverDelayedDeliveryTrackerException {
         super(context, timer, tickTimeMillis, clock, isDelayedDeliveryDeliverAtTimeStrict);
         this.log = LOG.with().ctx(super.log).build();
         this.minIndexCountPerBucket = minIndexCountPerBucket;
@@ -178,29 +206,81 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         this.lastMutableBucket = new MutableBucket(ctx);
         this.stats = new BucketDelayedMessageIndexStats();
 
-        // Close the tracker if failed to recover.
-        try {
+        if (recoverBucketSnapshot) {
             recoverBucketSnapshot();
-        } catch (RecoverDelayedDeliveryTrackerException e) {
-            close();
-            throw e;
         }
     }
 
-    private synchronized long recoverBucketSnapshot() throws RecoverDelayedDeliveryTrackerException {
+    /**
+     * Recover the bucket snapshots without blocking the caller. On failure the tracker is closed.
+     */
+    public CompletableFuture<BucketDelayedDeliveryTracker> recoverBucketSnapshotAsync(
+            ScheduledExecutorService timeoutExecutor) {
+        return recoverBucketSnapshotAsync(timeoutExecutor, new CompletableFuture<>());
+    }
+
+    public CompletableFuture<BucketDelayedDeliveryTracker> recoverBucketSnapshotAsync(
+            ScheduledExecutorService timeoutExecutor, CompletableFuture<Void> skipRecovery) {
+        try {
+            CompletableFuture<Long> recoverFuture = recoverBucketSnapshot0(skipRecovery);
+            FutureUtil.addTimeoutHandling(recoverFuture, Duration.ofSeconds(AsyncOperationTimeoutSeconds * 5L),
+                    timeoutExecutor, () -> FutureUtil.createTimeoutException(
+                            "Timeout", getClass(), "recoverBucketSnapshotAsync(...)"));
+            return recoverFuture.thenApply(__ -> this).whenComplete((__, ex) -> {
+                if (ex != null) {
+                    log.warn()
+                            .attr("timeoutSeconds", AsyncOperationTimeoutSeconds * 5)
+                            .exception(FutureUtil.unwrapCompletionException(ex))
+                            .log("Failed to recover delayed message index bucket snapshot asynchronously, "
+                                    + "closing tracker");
+                    closeAsync();
+                }
+            });
+        } catch (Throwable t) {
+            log.warn()
+                    .exception(t)
+                    .log("Failed to start delayed message index bucket snapshot recovery asynchronously, "
+                            + "closing tracker");
+            closeAsync();
+            return FutureUtil.failedFuture(t);
+        }
+    }
+
+    public void recoverBucketSnapshot() throws RecoverDelayedDeliveryTrackerException {
+        try {
+            recoverBucketSnapshot0().get(AsyncOperationTimeoutSeconds * 5, TimeUnit.SECONDS);
+        } catch (InterruptedException | ExecutionException | TimeoutException e) {
+            log.error()
+                    .exception(e)
+                    .log("Failed to recover delayed message index bucket snapshot.");
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            close();
+            throw new RecoverDelayedDeliveryTrackerException(e);
+        }
+    }
+
+    private CompletableFuture<Long> recoverBucketSnapshot0() {
+        return recoverBucketSnapshot0(new CompletableFuture<>());
+    }
+
+    private synchronized CompletableFuture<Long> recoverBucketSnapshot0(CompletableFuture<Void> skipRecovery) {
         ManagedCursor cursor = ctx.cursor();
         Map<String, String> cursorProperties = cursor.getCursorProperties();
         if (MapUtils.isEmpty(cursorProperties)) {
             log.info("Recover delayed message index bucket snapshot finish, don't find bucket snapshot");
-            return 0;
+            return CompletableFuture.completedFuture(0L);
         }
         Map<Range<Long>, ImmutableBucket> toBeDeletedBucketMap = new HashMap<>();
+        List<ImmutableBucket> recoveryBuckets = new ArrayList<>();
         cursorProperties.keySet().forEach(key -> {
             if (key.startsWith(DELAYED_BUCKET_KEY_PREFIX)) {
                 String[] keys = key.split(DELIMITER);
                 checkArgument(keys.length == 3);
                 ImmutableBucket immutableBucket =
                         new ImmutableBucket(ctx, Long.parseLong(keys[1]), Long.parseLong(keys[2]));
+                recoveryBuckets.add(immutableBucket);
                 putAndCleanOverlapRange(Range.closed(immutableBucket.getStartLedgerId(),
                         immutableBucket.getEndLedgerId()), immutableBucket, toBeDeletedBucketMap);
             }
@@ -209,7 +289,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         Map<Range<Long>, ImmutableBucket> immutableBucketMap = immutableBuckets.asMapOfRanges();
         if (immutableBucketMap.isEmpty()) {
             log.info("Recover delayed message index bucket snapshot finish, don't find bucket snapshot");
-            return 0;
+            return CompletableFuture.completedFuture(0L);
+        }
+
+        if (skipRecovery.isDone()) {
+            return CompletableFuture.completedFuture(prepareRecoveryBucketsForClear(recoveryBuckets));
         }
 
         Map<Range<Long>, CompletableFuture<List<DelayedIndex>>>
@@ -219,60 +303,66 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             futures.put(key, handleRecoverBucketSnapshotEntry(entry.getValue()));
         }
 
-        try {
-            FutureUtil.waitForAll(futures.values()).get(AsyncOperationTimeoutSeconds * 5, TimeUnit.SECONDS);
-        } catch (InterruptedException | ExecutionException | TimeoutException e) {
-            log.error()
-                    .exception(e)
-                    .log("Failed to recover delayed message index bucket snapshot.");
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new RecoverDelayedDeliveryTrackerException(e);
-        }
-
-        for (Map.Entry<Range<Long>, CompletableFuture<List<DelayedIndex>>> entry : futures.entrySet()) {
-            Range<Long> key = entry.getKey();
-            // the future will always be completed since it was waited for above
-            List<DelayedIndex> indexList = entry.getValue().getNow(null);
-            ImmutableBucket immutableBucket = immutableBucketMap.get(key);
-            if (CollectionUtils.isEmpty(indexList)) {
-                // Delete bucket snapshot if indexList is empty
-                toBeDeletedBucketMap.put(key, immutableBucket);
-            } else {
-                DelayedIndex lastDelayedIndex = indexList.get(indexList.size() - 1);
-                this.snapshotSegmentLastIndexMap.put(
-                        new SnapshotKey(lastDelayedIndex.getLedgerId(), lastDelayedIndex.getEntryId()),
-                        immutableBucket);
-                for (DelayedIndex index : indexList) {
-                    this.sharedBucketPriorityQueue.add(index.getTimestamp(), index.getLedgerId(),
-                            index.getEntryId());
+        // Only one continuation can publish recovered state. Completing the skip signal also prevents
+        // reads that finish later from restoring indexes or deleting a replacement snapshot's property.
+        return FutureUtil.waitForAll(futures.values()).applyToEither(skipRecovery, result -> result).thenApply(__ -> {
+            synchronized (this) {
+                if (skipRecovery.isDone()) {
+                    return prepareRecoveryBucketsForClear(recoveryBuckets);
                 }
+                for (Map.Entry<Range<Long>, CompletableFuture<List<DelayedIndex>>> entry : futures.entrySet()) {
+                    Range<Long> key = entry.getKey();
+                    // the future is completed since waitForAll completed normally
+                    List<DelayedIndex> indexList = entry.getValue().getNow(null);
+                    ImmutableBucket immutableBucket = immutableBucketMap.get(key);
+                    if (CollectionUtils.isEmpty(indexList)) {
+                        // Delete bucket snapshot if indexList is empty
+                        toBeDeletedBucketMap.put(key, immutableBucket);
+                    } else {
+                        DelayedIndex lastDelayedIndex = indexList.get(indexList.size() - 1);
+                        this.snapshotSegmentLastIndexMap.put(
+                                new SnapshotKey(lastDelayedIndex.getLedgerId(), lastDelayedIndex.getEntryId()),
+                                immutableBucket);
+                        for (DelayedIndex index : indexList) {
+                            this.sharedBucketPriorityQueue.add(index.getTimestamp(), index.getLedgerId(),
+                                    index.getEntryId());
+                        }
+                    }
+                }
+
+                for (Map.Entry<Range<Long>, ImmutableBucket> mapEntry : toBeDeletedBucketMap.entrySet()) {
+                    Range<Long> key = mapEntry.getKey();
+                    ImmutableBucket immutableBucket = mapEntry.getValue();
+                    removeBucket(key);
+                    trackDelete(immutableBucket, immutableBucket.asyncDeleteBucketSnapshot(stats));
+                }
+
+                long totalLength = 0;
+                for (ImmutableBucket bucket : immutableBucketMap.values()) {
+                    index.restore(bucket.getDelayedIndexBitMap());
+                    totalLength += bucket.getSnapshotLength();
+                }
+                totalSnapshotLengthBytes.set(totalLength);
+                bucketsCount.set(immutableBuckets.asMapOfRanges().size());
+
+                log.info()
+                        .attr("buckets", immutableBucketMap.size())
+                        .attr("numberDelayedMessages", index.size())
+                        .log("Recover delayed message index bucket snapshot finish");
+
+                return index.size();
             }
-        }
+        });
+    }
 
-        for (Map.Entry<Range<Long>, ImmutableBucket> mapEntry : toBeDeletedBucketMap.entrySet()) {
-            Range<Long> key = mapEntry.getKey();
-            ImmutableBucket immutableBucket = mapEntry.getValue();
-            removeBucket(key);
-            // delete asynchronously without waiting for completion
-            immutableBucket.asyncDeleteBucketSnapshot(stats);
-        }
-
-        long totalLength = 0;
-        for (ImmutableBucket bucket : immutableBucketMap.values()) {
-            index.restore(bucket.getDelayedIndexBitMap());
-            totalLength += bucket.getSnapshotLength();
-        }
-        totalSnapshotLengthBytes.set(totalLength);
-        bucketsCount.set(immutableBuckets.asMapOfRanges().size());
-
-        log.info()
-                .attr("buckets", immutableBucketMap.size())
-                .attr("numberDelayedMessages", index.size())
-                .log("Recover delayed message index bucket snapshot finish");
-
-        return index.size();
+    private long prepareRecoveryBucketsForClear(List<ImmutableBucket> recoveryBuckets) {
+        // Pending reads may still mutate their private buckets. Detach those buckets without clearing
+        // their bitmaps, and retain every snapshot (including overlaps) for clear() to delete and retry.
+        uncleanedBuckets.addAll(recoveryBuckets);
+        immutableBuckets.clear();
+        bucketsCount.set(0);
+        totalSnapshotLengthBytes.set(0);
+        return 0L;
     }
 
     /**
@@ -290,7 +380,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     if (e == null) {
                         f.complete(v);
                     } else {
-                        if (e instanceof BucketNotExistException) {
+                        // Dependent stages wrap checked exceptions in CompletionException, so unwrap
+                        // before matching the not-exist case.
+                        if (FutureUtil.unwrapCompletionException(e) instanceof BucketNotExistException) {
                             // If the bucket does not exist, return an empty list,
                             // the bucket will be deleted from `immutableBuckets` in the next step.
                             f.complete(Collections.emptyList());
@@ -354,7 +446,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     immutableBucket);
 
             immutableBucket.getSnapshotCreateFuture().ifPresent(createFuture -> {
-                CompletableFuture<Long> future = createFuture.handle((bucketId, ex) -> {
+                CompletableFuture<Long> future = createFuture.whenComplete((bucketId, ex) -> {
                     if (ex == null) {
                         immutableBucket.setSnapshotSegments(null);
                         immutableBucket.asyncUpdateSnapshotLength()
@@ -369,8 +461,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
                         stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.create,
                                 System.currentTimeMillis() - startTime);
-
-                        return bucketId;
+                        return;
                     }
 
                     log.error()
@@ -379,8 +470,15 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                             .log("Failed to create bucket snapshot");
                     stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.create);
 
-                    // Put indexes back into the shared queue and downgrade to memory mode
+                    // Downgrade to memory mode, unless a trim or clear has already claimed the
+                    // bucket: the delete owns the cleanup, and re-queuing the indexes would
+                    // resurrect entries it is about to remove.
                     synchronized (BucketDelayedDeliveryTracker.this) {
+                        if (immutableBucket.isDeleteStarted() || immutableBuckets.asMapOfRanges()
+                                .get(Range.closed(immutableBucket.getStartLedgerId(),
+                                        immutableBucket.getEndLedgerId())) != immutableBucket) {
+                            return;
+                        }
                         immutableBucket.getSnapshotSegments().ifPresent(snapshotSegments -> {
                             for (SnapshotSegment snapshotSegment : snapshotSegments) {
                                 for (DelayedIndex delayedIndex : snapshotSegment.getIndexesList()) {
@@ -396,8 +494,17 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                 Range.closed(immutableBucket.getStartLedgerId(), immutableBucket.getEndLedgerId()));
                         snapshotSegmentLastIndexMap.remove(
                                 new SnapshotKey(lastDelayedIndex.getLedgerId(), lastDelayedIndex.getEntryId()));
+
+                        // A save that allocated a replacement ledger but never published it (for
+                        // example a cursor publication failure) leaves that ledger unreferenced
+                        // by the cursor property: keep the bucket in uncleanedBuckets so that
+                        // clear() retries the reclaim through resolveBucketIdForDelete().
+                        Long unpublishedBucketId = immutableBucket.getBucketId().orElse(null);
+                        if (unpublishedBucketId != null && !String.valueOf(unpublishedBucketId).equals(
+                                ctx.cursor().getCursorProperties().get(immutableBucket.bucketKey()))) {
+                            uncleanedBuckets.add(immutableBucket);
+                        }
                     }
-                    return INVALID_BUCKET_ID;
                 });
                 immutableBucket.setSnapshotCreateFuture(future);
             });
@@ -425,7 +532,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.create);
             Pair<ImmutableBucket, DelayedIndex> immutableBucketDelayedIndexPair =
                     lastMutableBucket.sealBucketAndAsyncPersistent(
-                            this.timeStepPerBucketSnapshotSegmentInMillis,
+                            stats, this.timeStepPerBucketSnapshotSegmentInMillis,
                             this.maxIndexesPerBucketSnapshotSegment,
                             this.sharedBucketPriorityQueue);
             afterCreateImmutableBucket(immutableBucketDelayedIndexPair, createStartTime);
@@ -520,16 +627,17 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         final String bucketsStr = toBeMergeImmutableBuckets.stream().map(ImmutableBucket::bucketKey).collect(
                 Collectors.joining(",")).replaceAll(DELAYED_BUCKET_KEY_PREFIX + "_", "");
-            log.info()
-                    .attr("bucketKeys", bucketsStr)
-                    .log("Merging bucket snapshot, bucketKeys");
-                for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
+        log.info()
+                .attr("bucketKeys", bucketsStr)
+                .log("Merging bucket snapshot, bucketKeys");
+        for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
             immutableBucket.merging = true;
         }
 
+        AtomicBoolean mergeAborted = new AtomicBoolean();
         long mergeStartTime = System.currentTimeMillis();
         stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.merge);
-        return asyncMergeBucketSnapshot(toBeMergeImmutableBuckets).whenComplete((__, ex) -> {
+        return asyncMergeBucketSnapshot(toBeMergeImmutableBuckets, mergeAborted).whenComplete((__, ex) -> {
             synchronized (this) {
                 for (ImmutableBucket immutableBucket : toBeMergeImmutableBuckets) {
                     immutableBucket.merging = false;
@@ -542,6 +650,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         .log("Failed to merge bucket snapshot, bucketKeys");
 
                 stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.merge);
+            } else if (mergeAborted.get()) {
+                log.debug()
+                        .attr("bucketKeys", bucketsStr)
+                        .log("Merge bucket snapshot aborted, the covered ranges changed");
             } else {
                 log.info()
                         .attr("bucketKeys", bucketsStr)
@@ -554,31 +666,41 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         });
     }
 
-    private synchronized CompletableFuture<Void> asyncMergeBucketSnapshot(List<ImmutableBucket> buckets) {
+    private synchronized CompletableFuture<Void> asyncMergeBucketSnapshot(List<ImmutableBucket> buckets,
+                                                                          AtomicBoolean mergeAborted) {
         List<CompletableFuture<Long>> createFutures =
                 buckets.stream().map(bucket -> bucket.getSnapshotCreateFuture().orElse(NULL_LONG_PROMISE))
                         .toList();
 
-        return FutureUtil.waitForAll(createFutures).thenCompose(bucketId -> {
-            if (createFutures.stream().anyMatch(future -> INVALID_BUCKET_ID.equals(future.join()))) {
-                return FutureUtil.failedFuture(new RuntimeException("Can't merge buckets due to bucket create failed"));
-            }
-
+        return FutureUtil.waitForAll(createFutures).thenCompose(__ -> {
             List<CompletableFuture<List<SnapshotSegment>>> getAllSnapshotFutures =
                     buckets.stream().map(ImmutableBucket::getAllSnapshotSegments).toList();
 
             return FutureUtil.waitForAll(getAllSnapshotFutures)
-                    .thenApply(__ -> {
+                    .thenApply(ignore -> {
                         return CombinedSegmentDelayedIndexQueue.wrap(
                                 getAllSnapshotFutures.stream().map(CompletableFuture::join).toList());
                     })
-                    .thenAccept(combinedDelayedIndexQueue -> {
+                    .thenCompose(combinedDelayedIndexQueue -> {
                         synchronized (BucketDelayedDeliveryTracker.this) {
+                            // Revalidate under the lock: a bucket sealed into a ledger gap
+                            // between the selected inputs and this install would be silently
+                            // displaced by the enclosing range — its indexes would be in neither
+                            // the merged snapshot nor any source.
+                            long mergedStartLedgerId = buckets.get(0).getStartLedgerId();
+                            long mergedEndLedgerId = buckets.get(buckets.size() - 1).getEndLedgerId();
+                            Collection<ImmutableBucket> covered = immutableBuckets
+                                    .subRangeMap(Range.closed(mergedStartLedgerId, mergedEndLedgerId))
+                                    .asMapOfRanges().values();
+                            if (covered.size() != buckets.size() || !covered.containsAll(buckets)) {
+                                mergeAborted.set(true);
+                                return CompletableFuture.completedFuture(null);
+                            }
                             long createStartTime = System.currentTimeMillis();
                             stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.create);
                             Pair<ImmutableBucket, DelayedIndex> immutableBucketDelayedIndexPair =
                                     lastMutableBucket.createImmutableBucketAndAsyncPersistent(
-                                            timeStepPerBucketSnapshotSegmentInMillis,
+                                            stats, timeStepPerBucketSnapshotSegmentInMillis,
                                             maxIndexesPerBucketSnapshotSegment,
                                             sharedBucketPriorityQueue, combinedDelayedIndexQueue,
                                             buckets.get(0).getStartLedgerId(),
@@ -604,17 +726,23 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
                             afterCreateImmutableBucket(immutableBucketDelayedIndexPair, createStartTime);
 
-                            immutableBucketDelayedIndexPair.getLeft().getSnapshotCreateFuture()
-                                    .orElse(NULL_LONG_PROMISE).thenCompose(___ -> {
-                                        List<CompletableFuture<Void>> removeFutures =
-                                                buckets.stream().map(bucket -> bucket.asyncDeleteBucketSnapshot(stats))
-                                                        .toList();
-                                        return FutureUtil.waitForAll(removeFutures);
-                                    });
-
                             for (ImmutableBucket bucket : buckets) {
                                 removeBucket(Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId()));
                             }
+
+                            // A failed merged-bucket creation completes exceptionally: keep
+                            // the source snapshots so their delayed indexes stay recoverable, and let
+                            // clear() delete them.
+                            return immutableBucketDelayedIndexPair.getLeft().getSnapshotCreateFuture()
+                                    .orElse(NULL_LONG_PROMISE)
+                                    .handle((mergedBucketId, ex) -> ex != null)
+                                    .thenCompose(createFailed -> createFailed
+                                            ? keepUncleaned(buckets)
+                                            : FutureUtil.waitForAll(
+                                            buckets.stream()
+                                                    .map(bucket -> trackDelete(bucket,
+                                                            bucket.asyncDeleteBucketSnapshot(stats)))
+                                                    .toList()));
                         }
                     });
         });
@@ -675,21 +803,20 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         while (n > 0 && !sharedBucketPriorityQueue.isEmpty()) {
             long timestamp = sharedBucketPriorityQueue.peekN1();
-            long ledgerId = sharedBucketPriorityQueue.peekN2();
-            long entryId = sharedBucketPriorityQueue.peekN3();
-            if (firstLiveLedgerId != null && ledgerId < firstLiveLedgerId) {
-                sharedBucketPriorityQueue.pop();
-                removeIndexBit(ledgerId, entryId);
-                continue;
-            }
             if (timestamp > cutoffTime) {
                 break;
             }
 
-            SnapshotKey snapshotKey = new SnapshotKey(ledgerId, entryId);
+            long ledgerId = sharedBucketPriorityQueue.peekN2();
+            long entryId = sharedBucketPriorityQueue.peekN3();
 
+            boolean orphaned = firstLiveLedgerId != null && ledgerId < firstLiveLedgerId;
+            SnapshotKey snapshotKey = new SnapshotKey(ledgerId, entryId);
             ImmutableBucket bucket = snapshotSegmentLastIndexMap.get(snapshotKey);
-            if (bucket != null && immutableBuckets.asMapOfRanges().containsValue(bucket)) {
+            boolean shouldLoadNextSegment = bucket != null
+                    && immutableBuckets.asMapOfRanges().containsValue(bucket)
+                    && (!orphaned || bucket.getEndLedgerId() >= firstLiveLedgerId);
+            if (shouldLoadNextSegment) {
                 // All message of current snapshot segment are scheduled, try load next snapshot segment
                 if (bucket.merging) {
                     log.info()
@@ -720,7 +847,8 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         this.snapshotSegmentLastIndexMap.remove(snapshotKey);
                         if (CollectionUtils.isEmpty(indexList)) {
                             removeBucket(Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId()));
-                            bucket.asyncDeleteBucketSnapshot(stats);
+                            // Don't hold pendingLoad (and so delivery) on the delete; clear() waits for it.
+                            trackDelete(bucket, bucket.asyncDeleteBucketSnapshot(stats));
                             return;
                         }
                         DelayedIndex
@@ -756,7 +884,16 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.load,
                                 System.currentTimeMillis() - loadStartTime);
                     }
-                    rescheduleTimer(0);
+                });
+                // Once the load is done, start the next dispatch round: the loaded messages can already be due, and the
+                // timer would only run at its next tick. Not from the callback above, as the round could then run
+                // before the load completes, and skip. A failed load is retried at the timer's next tick.
+                loadFuture.whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        rescheduleTimer(0);
+                    } else {
+                        context.triggerReadMoreEntries();
+                    }
                 });
 
                 if (!checkPendingLoadDone() || loadFuture.isCompletedExceptionally()) {
@@ -765,6 +902,12 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             }
 
             sharedBucketPriorityQueue.pop();
+
+            if (orphaned) {
+                removeIndexBit(ledgerId, entryId);
+                continue;
+            }
+
             // Dedup: queue may carry the same position twice (initial seal + merge); only the
             // first delivery of each position decrements the counter via removeIndexBit.
             if (removeIndexBit(ledgerId, entryId)) {
@@ -786,6 +929,31 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         return false;
     }
 
+    private synchronized CompletableFuture<Void> keepUncleaned(List<ImmutableBucket> buckets) {
+        uncleanedBuckets.addAll(buckets);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Track the snapshot delete of a bucket that is no longer in {@code immutableBuckets}, so that
+     * {@link #clear()} waits for it and retries it if it failed.
+     */
+    private CompletableFuture<Void> trackDelete(ImmutableBucket bucket, CompletableFuture<Void> deleteFuture) {
+        // Record the failure in the returned stage itself, so that it is visible to whoever waits on it.
+        CompletableFuture<Void> tracked = deleteFuture.whenComplete((__, ex) -> {
+            synchronized (BucketDelayedDeliveryTracker.this) {
+                if (ex != null) {
+                    uncleanedBuckets.add(bucket);
+                }
+            }
+        });
+        synchronized (this) {
+            pendingDeletes.add(tracked);
+        }
+        tracked.whenComplete((__, ex) -> pendingDeletes.remove(tracked));
+        return tracked;
+    }
+
     @Override
     public boolean shouldPauseAllDeliveries() {
         return false;
@@ -793,8 +961,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     @Override
     public synchronized CompletableFuture<Void> clear() {
-        // Wait for any in-flight trim+merge to settle, then clear.
-        // Reuse trimFuture to block new triggers until the clear chain completes.
+        // Wait for in-flight trim/merge and pending load/delete work before resetting state.
         CompletableFuture<Void> before = trimFuture != null && !trimFuture.isDone()
                 ? trimFuture : CompletableFuture.completedFuture(null);
         trimFuture = before
@@ -803,14 +970,30 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     return null;
                 })
                 .thenCompose(__ -> {
+                    List<CompletableFuture<?>> pending = new ArrayList<>();
                     synchronized (BucketDelayedDeliveryTracker.this) {
-                        CompletableFuture<Void> future = cleanImmutableBuckets();
-                        sharedBucketPriorityQueue.clear();
-                        index.clear();
-                        lastMutableBucket.clear();
-                        snapshotSegmentLastIndexMap.clear();
-                        return future;
+                        if (pendingLoad != null) {
+                            pending.add(pendingLoad);
+                        }
+                        pending.addAll(pendingDeletes);
                     }
+                    // A failed delete is retried below, so only wait for the pending work to settle.
+                    return FutureUtil.waitForAll(pending)
+                            .exceptionally(t -> {
+                                log.warn().exception(t)
+                                        .log("Pending delayed delivery work failed, but still clear");
+                                return null;
+                            })
+                            .thenCompose(ignore -> {
+                                synchronized (BucketDelayedDeliveryTracker.this) {
+                                    CompletableFuture<Void> future = cleanImmutableBuckets();
+                                    sharedBucketPriorityQueue.clear();
+                                    index.clear();
+                                    lastMutableBucket.clear();
+                                    snapshotSegmentLastIndexMap.clear();
+                                    return future;
+                                }
+                            });
                 });
         return trimFuture;
     }
@@ -845,8 +1028,17 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         bucketsToDelete.forEach((range, bucket) -> {
             removeBucket(range);
-            futures.add(bucket.clear(stats));
+            futures.add(trackDelete(bucket, bucket.clear(stats)));
         });
+
+        // Delete the snapshots of buckets that are no longer tracked. A bucket whose delete fails again is
+        // kept for the next clear(), and clear() fails so that the caller does not assume the old delayed
+        // state is gone.
+        List<ImmutableBucket> retries = new ArrayList<>(uncleanedBuckets);
+        uncleanedBuckets.clear();
+        for (ImmutableBucket bucket : retries) {
+            futures.add(trackDelete(bucket, bucket.asyncDeleteBucketSnapshot(stats)));
+        }
 
         return FutureUtil.waitForAll(futures);
     }
@@ -901,18 +1093,12 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     }
 
     private CompletableFuture<Void> deleteBucketSnapshot(String ledgerName,
-                                                          Range<Long> range, ImmutableBucket bucket) {
-        // The bucket id is only known once the snapshot creation completes, so wait for an in-flight
-        // creation before deleting. When the creation failed the bucket has already been removed and
-        // downgraded to memory mode, so there is no snapshot left to delete.
-        return bucket.getSnapshotCreateFuture().orElse(NULL_LONG_PROMISE)
-                .thenCompose(bucketId -> INVALID_BUCKET_ID.equals(bucketId)
-                        ? CompletableFuture.<Void>completedFuture(null)
-                        : doDeleteBucketSnapshot(ledgerName, range, bucket));
-    }
-
-    private CompletableFuture<Void> doDeleteBucketSnapshot(String ledgerName,
                                                            Range<Long> range, ImmutableBucket bucket) {
+        synchronized (this) {
+            if (!isCurrentBucket(range, bucket)) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }
         return bucket.asyncDeleteBucketSnapshot(stats)
                 .handle((__, t) -> {
                     if (t != null) {
@@ -922,6 +1108,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                         throw new CompletionException(t);
                     }
                     synchronized (this) {
+                        if (!isCurrentBucket(range, bucket)) {
+                            return null;
+                        }
                         snapshotSegmentLastIndexMap.entrySet().removeIf(entry -> entry.getValue() == bucket);
                         removeBucket(range);
                         bucket.getDelayedIndexBitMap().forEach((ledgerId, bitmap) ->
@@ -929,6 +1118,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                     }
                     return null;
                 });
+    }
+
+    private boolean isCurrentBucket(Range<Long> range, ImmutableBucket expectedBucket) {
+        ImmutableBucket currentBucket = immutableBuckets.asMapOfRanges().get(range);
+        return currentBucket == expectedBucket;
     }
 
     private Long firstActiveLedgerId() {

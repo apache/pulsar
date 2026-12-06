@@ -274,7 +274,8 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
 
         // Handle caching for tailing reads
         if (ml.shouldCacheAddedEntry()) {
-            int expectedReadCount = 0;
+            // no read count handler, unless the cache evicts entries by their expected read count
+            int expectedReadCount = EntryImpl.NO_EXPECTED_READ_COUNT;
             // only use expectedReadCount if cache eviction is enabled by expected read count
             if (ml.getConfig().isCacheEvictionByExpectedReadCount()) {
                 // use the number of active cursors as the expected read count
@@ -288,12 +289,16 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             entry.release();
         }
 
-        ManagedLedgerImpl.ENTRIES_ADDED_COUNTER_UPDATER.incrementAndGet(ml);
-        // Opening a source ledger can expose entries before their shadow notifications arrive.
-        // Retried notifications, including markers, must not move that readable boundary backwards.
-        if (!(ml instanceof ShadowManagedLedgerImpl) || lastEntry.compareTo(ml.lastConfirmedEntry) > 0) {
-            ml.lastConfirmedEntry = lastEntry;
+        Position confirmedPosition = lastEntry;
+        if (ml instanceof ShadowManagedLedgerImpl) {
+            // The ledger executor can expose entries from an opened source ledger before its notifications arrive.
+            // Retried notifications, including markers, must not move that readable boundary backwards.
+            Position currentPosition = ml.getLastConfirmedEntry();
+            if (lastEntry.compareTo(currentPosition) <= 0) {
+                confirmedPosition = currentPosition;
+            }
         }
+        ml.updateLastPositionAndCounter(confirmedPosition);
 
         if (closeWhenDone) {
             log.info().attr("managedLedger", ml.getName())
@@ -305,7 +310,10 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             }
         } else {
             updateLatency();
+            ManagedLedgerImpl ml = this.ml;
+            // Recycles this op
             completeAdd(lastEntry, ctx);
+            ml.failAddsQueuedAfterTermination();
         }
     }
 

@@ -36,6 +36,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryMBeanImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.ReadOnlyManagedLedgerImpl;
 import org.apache.commons.lang3.tuple.Pair;
 
 @CustomLog
@@ -89,8 +90,15 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
             return new EntryCacheDisabled((ManagedLedgerImpl) ml, inflightReadsLimiter);
         }
 
-        EntryCache newEntryCache =
-                new RangeEntryCacheImpl(this, (ManagedLedgerImpl) ml, mlFactory.getConfig().isCopyEntriesInCache(),
+        if (ml instanceof ReadOnlyManagedLedgerImpl readOnlyLedger) {
+            // The factory tracks the lifetime of writable ledgers by name. Independent readers can close
+            // while another ledger with the same name is still open, so they keep their own read state.
+            return RangeEntryCacheImpl.forReadOnlyLedger(this, readOnlyLedger, rangeCacheRemovalQueue,
+                    entryLengthFunction);
+        }
+
+        RangeEntryCacheImpl newEntryCache =
+                new RangeEntryCacheImpl(this, (ManagedLedgerImpl) ml,
                         rangeCacheRemovalQueue, entryLengthFunction);
         EntryCache currentEntryCache = caches.putIfAbsent(ml.getName(), newEntryCache);
         if (currentEntryCache != null) {
@@ -109,6 +117,16 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     @Override
     public void updateCacheEvictionWatermark(double cacheEvictionWatermark) {
         this.cacheEvictionWatermark = cacheEvictionWatermark;
+    }
+
+    public void updateCopyEntriesInCache(boolean copyEntries) {
+        mlFactory.getConfig().setCopyEntriesInCache(copyEntries);
+    }
+
+    boolean isCopyEntriesInCache() {
+        // Read the shared volatile policy on insertion. Per-cache snapshots can miss or overwrite updates while
+        // a cache is being constructed or published; existing entries deliberately keep their original buffers.
+        return mlFactory.getConfig().isCopyEntriesInCache();
     }
 
     @Override
@@ -136,7 +154,8 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     Optional<CompletableFuture<Void>> triggerEvictionWhenNeeded() {
         long currentSize = this.currentSize.get();
 
-        // Trigger a single eviction in background. While the eviction is running we stop inserting entries in the cache
+        // Trigger a single eviction in background. While it is running, a new trigger returns the running eviction's
+        // future instead of starting another one. Inserting entries in the cache doesn't wait for it.
         if (currentSize > evictionTriggerThreshold) {
             CompletableFuture<Void> evictionCompletionFuture = null;
             while (evictionCompletionFuture == null) {
@@ -208,6 +227,11 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     @VisibleForTesting
     public Pair<Integer, Long> getNonEvictableSize() {
         return evictionHandler.getNonEvictableSize();
+    }
+
+    /** Whether the cache has reached its eviction watermark, above which reads ahead don't add entries. */
+    boolean isAtEvictionWatermark() {
+        return maxSize > 0 && getSize() >= (long) (maxSize * cacheEvictionWatermark);
     }
 
     @Override

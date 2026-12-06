@@ -27,11 +27,13 @@ import com.google.common.collect.Sets;
 import io.opentelemetry.api.metrics.LongCounter;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -52,6 +54,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.namespace.NamespaceBundleOwnershipListener;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.api.Message;
@@ -120,6 +123,13 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
     final Map<TopicName, List<TopicPolicyListener>> listeners = new ConcurrentHashMap<>();
 
     private final Map<NamespaceName, TopicPolicyMessageHandlerTracker> topicPolicyMessageHandlerTrackers =
+            new ConcurrentHashMap<>();
+
+    // Namespaces whose next policy cache initialization re-notifies the topic-policy listeners even when
+    // topicPolicyListenerReplayEnabled is off, because the initialization before it was dropped together with its
+    // reader (dropInitializationIfCurrent). The value holds the topics that had cached policies before, so the
+    // listeners of those that have none now are told.
+    private final Map<NamespaceName, TopicsWithPoliciesBeforeReplacement> listenerReplayPending =
             new ConcurrentHashMap<>();
 
     private final AsyncLoadingCache<NamespaceName, SystemTopicClient.Writer<PulsarEvent>> writerCaches;
@@ -318,12 +328,171 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * This ensures that the write operation has been fully processed and the changes are effective.
      * @param namespaceObject the namespace object for which the message ID is being tracked
      * @param messageId the message ID to wait for being handled
-     * @return a CompletableFuture that completes when the message ID has been read by the reader
+     * @return a CompletableFuture that completes when the message ID has been read by the reader, or fails with a
+     *         {@link TimeoutException} when the reader does not read it within
+     *         {@code topicPoliciesCacheInitTimeoutSeconds}
      */
     private CompletableFuture<Void> untilMessageIdHasBeenRead(NamespaceName namespaceObject, MessageId messageId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        getMessageHandlerTracker(namespaceObject).addPendingFuture((MessageIdAdv) messageId, future);
+        // The initialization whose reader has to read the event back, and its tracker, taken in one compute() step on
+        // the namespace. A tracker is created (getMessageHandlerTracker) and removed inside such a step only, and
+        // removed only in the step that drops the initialization it belongs to (dropInitializationIfCurrent,
+        // cleanPoliciesCacheInitMap). So the pair read here is consistent: the wait is registered with the tracker
+        // of the initialization it blames on a timeout, and a reader replacement cannot register it with the new
+        // reader's tracker while the old reader's initialization gets the blame. It is the initialization current
+        // now, not the one the update read its policies from, because a reader that replaces a stalled one records
+        // the events of its first pass over the topic in the tracker, so the wait completes when the replacement
+        // has applied the event (see initPolicesCache).
+        MutableObject<CompletableFuture<Void>> initFuture = new MutableObject<>();
+        MutableObject<TopicPolicyMessageHandlerTracker> tracker = new MutableObject<>();
+        policyCacheInitMap.compute(namespaceObject, (__, currentInitFuture) -> {
+            initFuture.setValue(currentInitFuture);
+            tracker.setValue(getMessageHandlerTracker(namespaceObject));
+            return currentInitFuture;
+        });
+        // Read before the wait is registered, so a wait that is visible in the tracker already has its timeout: a
+        // change of the setting made once the wait is counted (pendingReadBackWaits) cannot apply to it.
+        long timeoutSeconds = pulsarService.getConfiguration().getTopicPoliciesCacheInitTimeoutSeconds();
+        // Outside compute(): a wait for an event that was already read back completes here, and its callbacks run.
+        tracker.getValue().addPendingFuture((MessageIdAdv) messageId, future);
+        scheduleReadBackTimeout(namespaceObject, messageId, future, initFuture.getValue(), timeoutSeconds);
         return future;
+    }
+
+    /**
+     * Bound the wait for the namespace's {@code __change_events} reader to read {@code messageId} back. A reader can
+     * stay connected and stop delivering (for example when its subscription on the owner broker is bound to a closed
+     * cursor), and then nothing short of a namespace unload completes {@code readBackFuture}: every later update of
+     * the same topic queues behind it in {@link #topicPolicyUpdateSequencer}, and a topic deletion waiting for it
+     * leaves the topic fenced (issue #27366). Failing the wait releases them. The timeout also shows that the reader
+     * is stalled, so the reader that belongs to {@code initFuture} is closed: the next initialization then reads the
+     * topic with a fresh reader, instead of every later update in the namespace timing out as well.
+     *
+     * @param initFuture the initialization whose reader was expected to read the event back and whose tracker holds
+     *                   the wait, or {@code null} when the namespace had none; only that initialization's reader is
+     *                   closed
+     * @param timeoutSeconds {@code topicPoliciesCacheInitTimeoutSeconds} as it was before the wait was registered;
+     *                       {@code 0} or less means no timeout
+     */
+    private void scheduleReadBackTimeout(@NonNull NamespaceName namespace, @NonNull MessageId messageId,
+                                         @NonNull CompletableFuture<Void> readBackFuture,
+                                         @Nullable CompletableFuture<Void> initFuture, long timeoutSeconds) {
+        if (timeoutSeconds <= 0 || readBackFuture.isDone()) {
+            return;
+        }
+        final ScheduledFuture<?> timeoutTask = pulsarService.getExecutor().schedule(() -> {
+            TimeoutException timeoutException = new TimeoutException(String.format(
+                    "Timed out after %d seconds waiting for the __change_events reader of namespace %s to read back "
+                            + "the topic policy event %s", timeoutSeconds, namespace, messageId));
+            // Fail the wait before the cleanup below: closing the message-handler tracker completes the waits that are
+            // still pending normally, and this one must report the timeout.
+            if (readBackFuture.completeExceptionally(timeoutException)) {
+                log.error()
+                        .attr("namespace", namespace)
+                        .attr("messageId", messageId)
+                        .attr("timeoutSeconds", timeoutSeconds)
+                        .log("Timed out waiting for the __change_events reader to read back a topic policy event; "
+                                + "replacing the stalled reader so the namespace's topic policies can be updated "
+                                + "again");
+                if (initFuture != null) {
+                    try {
+                        replaceStalledReader(namespace, initFuture);
+                    } catch (Throwable cleanupEx) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(cleanupEx)
+                                .log("Failed to replace the stalled __change_events reader after a read-back timeout");
+                    }
+                }
+            }
+        }, timeoutSeconds, TimeUnit.SECONDS);
+        // Skip the timeout once the wait is over, whether the event was read back or not.
+        readBackFuture.whenComplete((__, ex) -> timeoutTask.cancel(false));
+    }
+
+    /**
+     * Close the reader of {@code initFuture}'s initialization, which stopped delivering, drop the policies it had
+     * cached (see {@link #dropInitializationIfCurrent}), and read the namespace's {@code __change_events} again with
+     * a fresh reader if this broker still serves topics of the namespace.
+     */
+    private void replaceStalledReader(@NonNull NamespaceName namespace, @NonNull CompletableFuture<Void> initFuture) {
+        TopicsWithPoliciesBeforeReplacement replayRequest = dropInitializationIfCurrent(namespace, initFuture);
+        if (replayRequest != null) {
+            settleListenerReplayAfterDrop(namespace, replayRequest, true);
+        }
+    }
+
+    /**
+     * Decides what becomes of the listener replay that {@link #dropInitializationIfCurrent} has requested. A broker
+     * that owns no bundle of the namespace has no topic of it loaded, so there the request is removed. The check
+     * runs on the namespace's ordered executor, like the bundle loads and unloads in
+     * {@link #addOwnedNamespaceBundleAsync}: the drop runs on another thread, where a bundle whose load is still
+     * queued here would not count yet, although its topics can be loaded already.
+     *
+     * @param replayRequest the request that the drop recorded; a request that a later drop has recorded or merged
+     *                      is left to the check that follows that drop
+     * @param readAgain whether to start the next initialization when the broker owns a bundle of the namespace;
+     *                  otherwise the next topic policy access of the namespace starts it
+     */
+    private void settleListenerReplayAfterDrop(@NonNull NamespaceName namespace,
+                                               @NonNull TopicsWithPoliciesBeforeReplacement replayRequest,
+                                               boolean readAgain) {
+        pulsarService.getOrderedExecutor().executeOrdered(namespace, () -> {
+            if (!ownsBundleOf(namespace)) {
+                listenerReplayPending.computeIfPresent(namespace,
+                        (__, pending) -> pending == replayRequest ? null : pending);
+                return;
+            }
+            if (readAgain) {
+                prepareInitPoliciesCacheAsync(namespace).exceptionally(t -> {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .exceptionMessage(t)
+                            .log("Failed to initialize the policies cache again after replacing the stalled "
+                                    + "__change_events reader; the next topic policy access retries it");
+                    return null;
+                });
+            }
+        });
+    }
+
+    /** Whether this broker owns a bundle of {@code namespace}, which is when it can have topics of it loaded. */
+    private boolean ownsBundleOf(@NonNull NamespaceName namespace) {
+        return ownedBundlesCountPerNamespace.containsKey(namespace);
+    }
+
+    private record TopicsWithPoliciesBeforeReplacement(Set<TopicName> localTopics, Set<TopicName> globalTopics) {
+
+        TopicsWithPoliciesBeforeReplacement {
+            localTopics = Set.copyOf(localTopics);
+            globalTopics = Set.copyOf(globalTopics);
+        }
+
+        /** For a reader that is replaced again before the initialization that follows the first replacement ends. */
+        TopicsWithPoliciesBeforeReplacement mergedWith(TopicsWithPoliciesBeforeReplacement other) {
+            Set<TopicName> mergedLocalTopics = new HashSet<>(localTopics);
+            mergedLocalTopics.addAll(other.localTopics);
+            Set<TopicName> mergedGlobalTopics = new HashSet<>(globalTopics);
+            mergedGlobalTopics.addAll(other.globalTopics);
+            return new TopicsWithPoliciesBeforeReplacement(mergedLocalTopics, mergedGlobalTopics);
+        }
+    }
+
+    private TopicsWithPoliciesBeforeReplacement removeCachedPolicies(@NonNull NamespaceName namespace) {
+        return new TopicsWithPoliciesBeforeReplacement(removeNamespaceTopics(policiesCache, namespace),
+                removeNamespaceTopics(globalPoliciesCache, namespace));
+    }
+
+    private static Set<TopicName> removeNamespaceTopics(Map<TopicName, TopicPolicies> cache, NamespaceName namespace) {
+        Set<TopicName> removedTopics = new HashSet<>();
+        for (Iterator<TopicName> topics = cache.keySet().iterator(); topics.hasNext();) {
+            TopicName topicName = topics.next();
+            if (Objects.equals(topicName.getNamespaceObject(), namespace)) {
+                removedTopics.add(topicName);
+                topics.remove();
+            }
+        }
+        return removedTopics;
     }
 
     private TopicPolicyMessageHandlerTracker getMessageHandlerTracker(NamespaceName namespaceObject) {
@@ -404,6 +573,15 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 return;
             }
             pendingFutures.get(partitionIndex).add(new PendingMessageFuture(messageId, future));
+        }
+
+        /** How many read-back waits are registered and not yet completed. */
+        synchronized int pendingCount() {
+            int count = 0;
+            for (PriorityQueue<PendingMessageFuture> pq : pendingFutures) {
+                count += pq.size();
+            }
+            return count;
         }
 
         @Override
@@ -492,19 +670,18 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 .build();
     }
 
-    private void notifyListener(Message<PulsarEvent> msg) {
+    private void notifyListener(String key, @Nullable PulsarEvent value) {
         // delete policies
-        if (msg.getValue() == null) {
-            TopicName topicName = TopicName.get(TopicPoliciesService.unwrapEventKey(msg.getKey())
-                    .getPartitionedTopicName());
+        if (value == null) {
+            TopicName topicName = TopicName.get(TopicPoliciesService.unwrapEventKey(key).getPartitionedTopicName());
             notifyListenersForTopic(topicName, null);
             return;
         }
 
-        if (!EventType.TOPIC_POLICY.equals(msg.getValue().getEventType())) {
+        if (!EventType.TOPIC_POLICY.equals(value.getEventType())) {
             return;
         }
-        TopicPoliciesEvent event = msg.getValue().getTopicPoliciesEvent();
+        TopicPoliciesEvent event = value.getTopicPoliciesEvent();
         TopicName topicName = TopicName.get(event.getDomain(), event.getTenant(),
                 event.getNamespace(), event.getTopic());
         notifyListenersForTopic(topicName, event.getPolicies());
@@ -570,16 +747,28 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         if (NamespaceService.isHeartbeatNamespace(namespace) || isSelf(topicName)) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
+        if (closed.get()) {
+            return CompletableFuture.failedFuture(
+                    new ServiceUnitNotReadyException(getClass().getName() + " is closed."));
+        }
         // When the extensible load manager initializes its channel topic, it will trigger the topic policies
         // initialization by calling this method. At the moment, the load manager does not start so the lookup
         // for "__change_events" will fail. In this case, just return an empty policies to avoid deadlock.
         final var loadManager = pulsarService.getLoadManager().get();
-        if (loadManager == null || !loadManager.started() || closed.get()) {
+        if (loadManager == null || !loadManager.started()) {
+            if (closed.get()) {
+                return CompletableFuture.failedFuture(
+                        new ServiceUnitNotReadyException(getClass().getName() + " is closed."));
+            }
             return CompletableFuture.completedFuture(Optional.empty());
         }
         final CompletableFuture<Boolean> preparedFuture = prepareInitPoliciesCacheAsync(topicName.getNamespaceObject());
         // switch thread to avoid potential metadata thread cost and recursive deadlock
         return preparedFuture.thenComposeAsync(inserted -> {
+            if (closed.get()) {
+                return CompletableFuture.failedFuture(
+                        new ServiceUnitNotReadyException(getClass().getName() + " is closed."));
+            }
             // initialized : policies
             final Mutable<Pair<Boolean, Optional<TopicPolicies>>> policiesFutureHolder = new MutableObject<>();
             // NOTICE: avoid using any callback with lock scope to avoid deadlock
@@ -588,8 +777,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 // with the future tracking their load, then starts a new load under a new future: the presence of a
                 // future is not enough, since reading the caches mid-load reports "no policies" for a topic that has
                 // some. Read them only from a load that finished successfully; a missing, still running or failed
-                // future takes the retry below, which awaits a load again before reading. (!inserted -- service
-                // closed, or namespace being deleted -- keeps answering from whatever the caches still hold.)
+                // future takes the retry below, which awaits a load again before reading. (!inserted -- namespace
+                // being deleted -- keeps answering from whatever the caches still hold.)
                 if (!inserted || (existingFuture != null && existingFuture.isDone()
                         && !existingFuture.isCompletedExceptionally())) {
                     final var partitionedTopicName = TopicName.get(topicName.getPartitionedTopicName());
@@ -603,6 +792,10 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 }
                 return existingFuture;
             });
+            if (closed.get()) {
+                return CompletableFuture.failedFuture(
+                        new ServiceUnitNotReadyException(getClass().getName() + " is closed."));
+            }
             final var p = policiesFutureHolder.get();
             if (!p.getLeft()) {
                 log.info()
@@ -653,9 +846,29 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                     }
 
                     CompletableFuture<Void> initNamespacePolicyFuture = new CompletableFuture<>();
-                    CompletableFuture<Void> existingFuture =
-                            policyCacheInitMap.putIfAbsent(namespace, initNamespacePolicyFuture);
-                    if (existingFuture == null) {
+                    MutableObject<CompletableFuture<Void>> existingInit = new MutableObject<>();
+                    MutableObject<CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> readerSlot =
+                            new MutableObject<>();
+                    AtomicBoolean readerSlotCreated = new AtomicBoolean();
+                    policyCacheInitMap.compute(namespace, (__, currentInitFuture) -> {
+                        if (currentInitFuture != null) {
+                            existingInit.setValue(currentInitFuture);
+                            return currentInitFuture;
+                        }
+                        // The initialization and its reader slot are installed in one step, and a namespace unload or
+                        // a reader replacement removes both in one step (cleanPoliciesCacheInitMap,
+                        // dropInitializationIfCurrent). So an initialization that is dropped before its reader
+                        // exists has already published the slot that the unload removes and closes, and the reader
+                        // created afterwards is closed on arrival instead of staying cached, one event in, for the
+                        // next initialization to inherit. The reader itself is created after the step: that sets
+                        // up a client consumer, and may create the client.
+                        readerSlot.setValue(readerCaches.computeIfAbsent(namespace, ___ -> {
+                            readerSlotCreated.set(true);
+                            return new CompletableFuture<>();
+                        }));
+                        return initNamespacePolicyFuture;
+                    });
+                    if (existingInit.getValue() == null) {
                         // Topic loading waits on this future, so a system-topic reader that gets stuck (e.g. after
                         // __change_events is unloaded and the reconnected reader stops making progress) would pin the
                         // policy cache for the whole namespace until the broker restarts (issue #25294). Bound the
@@ -663,11 +876,18 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                         // reader.
                         scheduleInitPolicesCacheTimeout(namespace, initNamespacePolicyFuture);
                         final CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerCompletableFuture =
-                                newReader(namespace);
+                                readerSlot.getValue();
+                        if (readerSlotCreated.get()) {
+                            try {
+                                FutureUtil.completeAfter(readerCompletableFuture, createSystemTopicClient(namespace));
+                            } catch (Throwable t) {
+                                readerCompletableFuture.completeExceptionally(t);
+                            }
+                        }
                         readerCompletableFuture
                                 .thenCompose(reader -> {
                                     final CompletableFuture<Void> stageFuture = new CompletableFuture<>();
-                                    initPolicesCache(reader, stageFuture);
+                                    initPolicesCache(reader, stageFuture, initNamespacePolicyFuture);
                                     return stageFuture
                                             // Read policies in background
                                             .thenAccept(__ -> readMorePoliciesAsync(reader, initNamespacePolicyFuture));
@@ -685,13 +905,15 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                                     .attr("namespace", namespace)
                                                     .exception(ex)
                                                     .log("Failed to create reader on __change_events topic");
-                                            initNamespacePolicyFuture.completeExceptionally(ex);
-                                            cleanupFailedPolicyCacheInit(namespace, initNamespacePolicyFuture, true);
-                                        } else {
-                                            initNamespacePolicyFuture.completeExceptionally(ex);
-                                            cleanupFailedPolicyCacheInit(namespace, initNamespacePolicyFuture,
-                                                    isAlreadyClosedException(ex));
                                         }
+                                        // The reader of a failed first pass is closed, whatever the failure. A
+                                        // reader kept for the retry would continue from its position, so the
+                                        // policies it had read would have to stay cached; a reader that reconnects
+                                        // into a newer compaction of the topic never sees the deletion of one of
+                                        // them. A kept reader would also stay subscribed, with nothing reading
+                                        // from it, on a broker that owns no bundle of the namespace (issue #27366).
+                                        initNamespacePolicyFuture.completeExceptionally(ex);
+                                        cleanupFailedPolicyCacheInit(namespace, initNamespacePolicyFuture);
                                     } catch (Throwable cleanupEx) {
                                         // Adding this catch to avoid break callback chain
                                         log.error()
@@ -704,13 +926,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
                         return initNamespacePolicyFuture.thenApply(__ -> true);
                     } else {
-                        return existingFuture.thenApply(__ -> true);
+                        return existingInit.getValue().thenApply(__ -> true);
                     }
                 });
-    }
-
-    private CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> newReader(NamespaceName ns) {
-        return readerCaches.computeIfAbsent(ns, __ -> createSystemTopicClient(ns));
     }
 
     protected CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> createSystemTopicClient(
@@ -791,7 +1009,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                         .log("Timed out initializing the topic policies cache; closing the stuck __change_events "
                                 + "reader so the namespace can be loaded again");
                 try {
-                    cleanupFailedPolicyCacheInit(namespace, initNamespacePolicyFuture, true);
+                    cleanupFailedPolicyCacheInit(namespace, initNamespacePolicyFuture);
                 } catch (Throwable cleanupEx) {
                     log.error()
                             .attr("namespace", namespace)
@@ -815,44 +1033,92 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * would drop that newer future and close its reader, pinning the namespace again. Guarding on identity ensures a
      * late failure never clobbers a newer initialization.
      *
-     * @param closeReader when {@code true}, also closes the reader and message-handler tracker that belong to this
-     *                    initialization; when {@code false}, only the init future is dropped, leaving the reader
-     *                    cached for the retry to reuse. The cached policies are intentionally left in place; they
-     *                    are cleared only when the whole namespace is unloaded, so this cleanup cannot race a
-     *                    concurrent re-initialization.
+     * <p>The reader and the message-handler tracker that belong to the initialization are closed, and the policies
+     * that reader had cached are dropped (see {@link #dropInitializationIfCurrent}). Nothing starts the next
+     * initialization here; the next topic policy access of the namespace does.
      */
     @VisibleForTesting
-    void cleanupFailedPolicyCacheInit(@NonNull NamespaceName namespace,
-                                      @NonNull CompletableFuture<Void> initFuture, boolean closeReader) {
+    void cleanupFailedPolicyCacheInit(@NonNull NamespaceName namespace, @NonNull CompletableFuture<Void> initFuture) {
+        TopicsWithPoliciesBeforeReplacement replayRequest = dropInitializationIfCurrent(namespace, initFuture);
+        if (replayRequest != null) {
+            settleListenerReplayAfterDrop(namespace, replayRequest, false);
+        }
+    }
+
+    /**
+     * Drops {@code initFuture} from {@link #policyCacheInitMap} while it is still the namespace's current
+     * initialization, and with it the reader and the message-handler tracker that belong to it, and the policies
+     * that reader had cached. The map removals happen in one {@code compute} step on the namespace, so the next
+     * initialization, which is installed through this map, can neither be handed this reader nor record its first
+     * pass in this tracker, which is about to be closed (see {@link #untilMessageIdHasBeenRead} for what that
+     * pairing guarantees). Failing the initialization and closing the reader and the tracker complete futures, so
+     * they come after the step.
+     *
+     * <p>The cached policies cannot outlive the reader that read them. The next reader reads the compacted topic
+     * from the start and applies only the events it finds, so a policy that is deleted while the namespace has no
+     * reader, and whose tombstone compaction has dropped since, would stay cached: policy reads would return it, and
+     * the next update of the topic would write it back.
+     *
+     * <p>The topics loaded here get none of the events written until the next reader has caught up, and a new
+     * initialization only fills the caches. So that initialization also re-notifies the topic-policy listeners of
+     * the namespace, whatever {@code topicPolicyListenerReplayEnabled} says: without it a loaded topic would keep
+     * enforcing the policies it had when the reader was closed until its next policy update or reload. Listeners of
+     * a topic whose policies are gone get the {@code null} update that a delivered deletion gives them. The replay
+     * is requested here whether or not this broker owns a bundle of the namespace; the caller has that decided on
+     * the namespace's ordered executor ({@link #settleListenerReplayAfterDrop}).
+     *
+     * @return the listener replay request as it stands after this drop, or {@code null} when {@code initFuture} was
+     *         not the current initialization and nothing was touched
+     */
+    @Nullable
+    private TopicsWithPoliciesBeforeReplacement dropInitializationIfCurrent(
+            @NonNull NamespaceName namespace, @NonNull CompletableFuture<Void> initFuture) {
         // Capture the reader before dropping the init future so we only close the reader that belongs to this
         // initialization, never one a concurrent retry creates immediately afterwards.
-        CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture =
-                closeReader ? readerCaches.get(namespace) : null;
-        TopicPolicyMessageHandlerTracker tracker = topicPolicyMessageHandlerTrackers.get(namespace);
+        CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture = readerCaches.get(namespace);
 
-        // Identity guard: only proceed while this initialization still owns the namespace's init future.
-        if (!policyCacheInitMap.remove(namespace, initFuture)) {
-            // Superseded by a retry or an unload; that owner is responsible for its own reader/state.
-            return;
+        MutableObject<TopicsWithPoliciesBeforeReplacement> replayRequest = new MutableObject<>();
+        AtomicBoolean readerRemoved = new AtomicBoolean();
+        MutableObject<TopicPolicyMessageHandlerTracker> removedTracker = new MutableObject<>();
+        policyCacheInitMap.compute(namespace, (__, currentInitFuture) -> {
+            // Identity guard: only proceed while this initialization still owns the namespace's init future.
+            if (currentInitFuture != initFuture) {
+                // Superseded by a retry or an unload; that owner is responsible for its own reader/state.
+                return currentInitFuture;
+            }
+            readerRemoved.set(readerFuture != null && readerCaches.remove(namespace, readerFuture));
+            // Whatever tracker is installed is this initialization's: a tracker is created and removed inside
+            // compute() on this key only, so no other initialization can have installed one meanwhile.
+            removedTracker.setValue(topicPolicyMessageHandlerTrackers.remove(namespace));
+            // The cached policies go in the same step as the initialization they belong to. A policy read takes its
+            // answer inside compute() on this key, from a completed initialization only, and the next
+            // initialization is installed through this map as well, so no read sees the namespace's cache while it
+            // is empty or half rebuilt. A late delivery of this reader cannot put a policy back after this step
+            // (applyEventIfCurrent). The replay is requested here too, so that the next initialization cannot reach
+            // the end of the topic without it.
+            replayRequest.setValue(listenerReplayPending.merge(namespace, removeCachedPolicies(namespace),
+                    TopicsWithPoliciesBeforeReplacement::mergedWith));
+            return null;
+        });
+        if (replayRequest.getValue() == null) {
+            return null;
         }
 
         // Complete the dropped future (a no-op if the caller already completed it) outside any map remapping function,
         // so awaiting topic loads fail fast and retry instead of hanging until the broker restarts (issue #25294).
         failPendingPolicyCacheInit(namespace, initFuture);
-        if (!closeReader) {
-            return;
+        if (readerRemoved.get()) {
+            closeReader(namespace, readerFuture);
         }
-
-        // Close the tracker captured above only if it is still the one installed for this namespace, so a
-        // concurrent re-initialization that installed a newer tracker is left untouched.
-        if (tracker != null && topicPolicyMessageHandlerTrackers.remove(namespace, tracker)) {
-            tracker.close();
+        if (removedTracker.getValue() != null) {
+            removedTracker.getValue().close();
         }
+        return replayRequest.getValue();
+    }
 
-        // Remove and close the reader captured above only if it is still the current one, so a reader
-        // created by a later initialization is never closed by this stale cleanup.
-        if (readerFuture != null && readerCaches.remove(namespace, readerFuture)
-                && !readerFuture.isCompletedExceptionally()) {
+    private void closeReader(@NonNull NamespaceName namespace,
+                             @NonNull CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture) {
+        if (!readerFuture.isCompletedExceptionally()) {
             readerFuture.thenCompose(SystemTopicClient.Reader::closeAsync)
                     .exceptionally(ex -> {
                         log.warn().attr("namespace", namespace).exception(ex).log("Close change_event reader fail.");
@@ -861,10 +1127,20 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         }
     }
 
-    private void initPolicesCache(SystemTopicClient.Reader<PulsarEvent> reader, CompletableFuture<Void> future) {
+    /**
+     * The first pass of {@code reader} over the namespace's {@code __change_events}, from the start of the compacted
+     * topic to its end: fills the policy caches and completes {@code stageFuture} when the end is reached, or fails
+     * it when the pass cannot get there.
+     *
+     * @param initFuture the initialization this pass belongs to; the pass writes to the caches only while it is the
+     *                   namespace's current one, and ends when it has been superseded
+     */
+    private void initPolicesCache(SystemTopicClient.Reader<PulsarEvent> reader, CompletableFuture<Void> stageFuture,
+                                  CompletableFuture<Void> initFuture) {
+        NamespaceName namespaceObject = reader.getSystemTopic().getTopicName().getNamespaceObject();
         if (closed.get()) {
-            future.completeExceptionally(new BrokerServiceException(getClass().getName() + " is closed."));
-            cleanPoliciesCacheInitMap(reader.getSystemTopic().getTopicName().getNamespaceObject());
+            stageFuture.completeExceptionally(new BrokerServiceException(getClass().getName() + " is closed."));
+            cleanPoliciesCacheInitMap(namespaceObject);
             return;
         }
         reader.hasMoreEventsAsync().whenComplete((hasMore, ex) -> {
@@ -873,26 +1149,43 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                         .attr("topic", reader.getSystemTopic().getTopicName())
                         .exception(ex)
                         .log("Failed to check the move events for the system topic");
-                future.completeExceptionally(ex);
+                stageFuture.completeExceptionally(ex);
                 return;
             }
             if (hasMore) {
                 reader.readNextAsync().thenAccept(msg -> {
+                    TopicPolicyMessageHandlerTracker tracker;
                     try {
-                        refreshTopicPoliciesCache(msg);
+                        PulsarEvent value = msg.getValue();
+                        tracker = applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                        if (tracker != null) {
+                            writeTombstoneForLegacyDeleteEvent(value);
+                            // Recorded as read, like a live delivery in readMorePoliciesAsync. An update that wrote
+                            // its event while the reader was being replaced finds it here: its wait for the
+                            // read-back, registered after this pass has applied the event, completes at once instead
+                            // of timing out on a delivery that never comes, since the event is behind this reader.
+                            tracker.handleMessageId((MessageIdAdv) msg.getMessageId());
+                        }
                     } finally {
                         msg.release();
                     }
+                    if (tracker == null) {
+                        log.debug()
+                                .attr("namespaceObject", namespaceObject)
+                                .log("Stop the first pass over the system topic: its initialization was superseded.");
+                        stageFuture.completeExceptionally(supersededWhileReading(reader));
+                        return;
+                    }
                     log.debug()
-                            .attr("namespaceObject", reader.getSystemTopic().getTopicName().getNamespaceObject())
+                            .attr("namespaceObject", namespaceObject)
                             .log("Loop next event reading for system topic.");
-                    initPolicesCache(reader, future);
+                    initPolicesCache(reader, stageFuture, initFuture);
                 }).exceptionally(e -> {
                     log.error()
                             .attr("topic", reader.getSystemTopic().getTopicName())
                             .exception(e)
                             .log("Failed to read event from the system topic.");
-                    future.completeExceptionally(e);
+                    stageFuture.completeExceptionally(e);
                     return null;
                 });
             } else {
@@ -903,15 +1196,57 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 // Optionally re-notify the topic-policy listeners for this namespace with the cached policies.
                 // Topics load their own policies on load (AbstractTopic#initTopicPolicy), so this replay is only
                 // needed for custom plugins that register TopicPolicyListeners and rely on the broadcast; it is
-                // off by default (topicPolicyListenerReplayEnabled).
-                if (pulsarService.getConfiguration().isTopicPolicyListenerReplayEnabled()) {
-                    NamespaceName namespaceObject = reader.getSystemTopic().getTopicName().getNamespaceObject();
-                    FutureUtil.completeAfter(future, replayTopicPolicyListeners(namespaceObject));
-                } else {
-                    future.complete(null);
+                // off by default (topicPolicyListenerReplayEnabled). A reader that replaces one that was closed
+                // with its initialization replays regardless: the topics that are already loaded missed the events
+                // that no reader delivered.
+                //
+                // The notifications are queued here, each on the executor of its topic, and the pass ends without
+                // waiting for the listeners. The caches are complete, so the policy reads and topic loads that wait
+                // for the initialization get their answer, and a slow listener cannot run the initialization into
+                // its timeout, which would drop it and request the replay again. The events that the reader
+                // delivers from here on are queued behind (readMorePoliciesAsync starts when this pass has ended),
+                // so each listener still gets the replay before them.
+                //
+                // Only the first pass of the namespace's current initialization takes the request, in a compute()
+                // step like the one that records it (dropInitializationIfCurrent). A pass can get here after its
+                // initialization was dropped: the answer to a check for more events that the reader sent before it
+                // was closed still arrives. That pass would find the request of its own drop and the cache cleared
+                // with it, and tell the listeners of every topic that its policies are gone.
+                //
+                // What the listeners are told is read from the caches in that step too. The initialization can be
+                // dropped right after it, by its timeout for one, and the caches cleared with it: read then, they
+                // would make every topic of the request look as if its policies were gone.
+                boolean replayEnabled = pulsarService.getConfiguration().isTopicPolicyListenerReplayEnabled();
+                AtomicBoolean superseded = new AtomicBoolean();
+                MutableObject<ListenerReplay> listenerReplay = new MutableObject<>();
+                policyCacheInitMap.compute(namespaceObject, (__, currentInitFuture) -> {
+                    if (currentInitFuture == initFuture) {
+                        TopicsWithPoliciesBeforeReplacement beforeReplacement =
+                                listenerReplayPending.remove(namespaceObject);
+                        if (beforeReplacement != null || replayEnabled) {
+                            listenerReplay.setValue(listenerReplayOf(namespaceObject, beforeReplacement));
+                        }
+                    } else {
+                        superseded.set(true);
+                    }
+                    return currentInitFuture;
+                });
+                if (superseded.get()) {
+                    stageFuture.completeExceptionally(supersededWhileReading(reader));
+                    return;
                 }
+                if (listenerReplay.getValue() != null) {
+                    queueListenerReplay(listenerReplay.getValue());
+                }
+                stageFuture.complete(null);
             }
         });
+    }
+
+    private static BrokerServiceException supersededWhileReading(SystemTopicClient.Reader<PulsarEvent> reader) {
+        TopicName systemTopic = reader.getSystemTopic().getTopicName();
+        return new BrokerServiceException("Topic policies cache initialization for namespace "
+                + systemTopic.getNamespaceObject() + " was superseded while reading " + systemTopic);
     }
 
     /**
@@ -919,47 +1254,121 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * cached policies (both local and global). Topics apply their own policies on load, so this is only needed for
      * custom plugins that register {@link TopicPolicyListener}s and rely on the broadcast when a namespace's policy
      * cache finishes loading (see {@code topicPolicyListenerReplayEnabled}).
+     *
+     * @return a future that completes when the listeners have handled the notifications, which are queued before
+     *         this method returns
      */
     @VisibleForTesting
     CompletableFuture<Void> replayTopicPolicyListeners(NamespaceName namespace) {
-        List<CompletableFuture<Void>> notifyFutures = new ArrayList<>();
-        addNamespacePolicyNotifications(policiesCache, namespace, notifyFutures);
-        addNamespacePolicyNotifications(globalPoliciesCache, namespace, notifyFutures);
-        return FutureUtil.waitForAll(notifyFutures);
+        return notifyOfCachedPolicies(cachedPoliciesOf(namespace));
     }
 
-    private void addNamespacePolicyNotifications(Map<TopicName, TopicPolicies> cache, NamespaceName namespace,
-                                                 List<CompletableFuture<Void>> notifyFutures) {
-        for (Map.Entry<TopicName, TopicPolicies> entry : cache.entrySet()) {
-            if (Objects.equals(entry.getKey().getNamespaceObject(), namespace)) {
-                notifyFutures.add(notifyListenersForTopicAsync(entry.getKey(), entry.getValue()));
+    /**
+     * What the first pass of an initialization re-notifies the listeners of, as the caches had it while that
+     * initialization was current.
+     *
+     * @param topicsWithoutPolicies the topics that had policies before the reader was replaced and have none now;
+     *                              a topic that lost its local and its global policies is in it twice
+     * @param cachedPolicies        the cached policies of the namespace, local and global
+     */
+    record ListenerReplay(List<TopicName> topicsWithoutPolicies,
+                          List<Map.Entry<TopicName, TopicPolicies>> cachedPolicies) {
+    }
+
+    /**
+     * @param beforeReplacement the topics that had policies before a reader was closed with its initialization and
+     *                          replaced, or {@code null} for the replay of {@code topicPolicyListenerReplayEnabled}
+     */
+    private ListenerReplay listenerReplayOf(NamespaceName namespace,
+                                            @Nullable TopicsWithPoliciesBeforeReplacement beforeReplacement) {
+        List<TopicName> topicsWithoutPolicies = new ArrayList<>();
+        if (beforeReplacement != null) {
+            addTopicsWithoutPolicies(beforeReplacement.localTopics(), policiesCache, topicsWithoutPolicies);
+            addTopicsWithoutPolicies(beforeReplacement.globalTopics(), globalPoliciesCache, topicsWithoutPolicies);
+        }
+        return new ListenerReplay(topicsWithoutPolicies, cachedPoliciesOf(namespace));
+    }
+
+    private static void addTopicsWithoutPolicies(Set<TopicName> topicsBeforeReplacement,
+                                                 Map<TopicName, TopicPolicies> cache,
+                                                 List<TopicName> topicsWithoutPolicies) {
+        for (TopicName topicName : topicsBeforeReplacement) {
+            if (!cache.containsKey(topicName)) {
+                topicsWithoutPolicies.add(topicName);
             }
         }
+    }
+
+    private List<Map.Entry<TopicName, TopicPolicies>> cachedPoliciesOf(NamespaceName namespace) {
+        List<Map.Entry<TopicName, TopicPolicies>> cachedPolicies = new ArrayList<>();
+        addNamespacePolicies(policiesCache, namespace, cachedPolicies);
+        addNamespacePolicies(globalPoliciesCache, namespace, cachedPolicies);
+        return cachedPolicies;
+    }
+
+    private static void addNamespacePolicies(Map<TopicName, TopicPolicies> cache, NamespaceName namespace,
+                                             List<Map.Entry<TopicName, TopicPolicies>> cachedPolicies) {
+        for (Map.Entry<TopicName, TopicPolicies> entry : cache.entrySet()) {
+            if (Objects.equals(entry.getKey().getNamespaceObject(), namespace)) {
+                cachedPolicies.add(Map.entry(entry.getKey(), entry.getValue()));
+            }
+        }
+    }
+
+    /**
+     * Queues the notifications of {@code replay}, each on the executor of its topic, and returns without waiting
+     * for the listeners. The listeners of a topic whose policies are gone get the {@code null} update that a
+     * delivered deletion gives them; then every topic gets its cached policies.
+     */
+    @VisibleForTesting
+    void queueListenerReplay(ListenerReplay replay) {
+        for (TopicName topicName : replay.topicsWithoutPolicies()) {
+            notifyListenersForTopic(topicName, null);
+        }
+        notifyOfCachedPolicies(replay.cachedPolicies());
+    }
+
+    private CompletableFuture<Void> notifyOfCachedPolicies(List<Map.Entry<TopicName, TopicPolicies>> cachedPolicies) {
+        List<CompletableFuture<Void>> notifyFutures = new ArrayList<>();
+        for (Map.Entry<TopicName, TopicPolicies> entry : cachedPolicies) {
+            notifyFutures.add(notifyListenersForTopicAsync(entry.getKey(), entry.getValue()));
+        }
+        return FutureUtil.waitForAll(notifyFutures);
     }
 
     // Full teardown of a namespace's topic-policies state: removes and closes the reader, the message-handler
     // tracker, the cached policies and the init future. Used when the whole namespace is unloaded.
     @VisibleForTesting
     void cleanPoliciesCacheInitMap(@NonNull NamespaceName namespace) {
-        TopicPolicyMessageHandlerTracker topicPolicyMessageHandlerTracker =
-                topicPolicyMessageHandlerTrackers.remove(namespace);
-        if (topicPolicyMessageHandlerTracker != null) {
-            topicPolicyMessageHandlerTracker.close();
-        }
-
-        CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture = readerCaches.remove(namespace);
         MutableObject<CompletableFuture<Void>> removedInitFuture = new MutableObject<>();
+        MutableObject<CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> removedReader = new MutableObject<>();
+        MutableObject<TopicPolicyMessageHandlerTracker> removedTracker = new MutableObject<>();
         policyCacheInitMap.compute(namespace, (k, v) -> {
             removedInitFuture.setValue(v);
+            // The reader and the tracker go in the same step as the initialization, like the cached policies. An
+            // initialization installs its reader slot in one step too (prepareInitPoliciesCacheAsync), so this
+            // either finds that slot and closes it, or runs first and leaves the initialization dropped before it
+            // could publish one. A delivery of the reader that is still current up to this step must not record
+            // into a tracker that outlives it, and a delivery after it is dropped (applyEventIfCurrent). See
+            // untilMessageIdHasBeenRead for what the pairing guarantees.
+            removedReader.setValue(readerCaches.remove(namespace));
+            removedTracker.setValue(topicPolicyMessageHandlerTrackers.remove(namespace));
+            // In this step too, so that a drop that requests the replay (dropInitializationIfCurrent) either comes
+            // first and has its request removed here, or finds its initialization gone and requests nothing.
+            listenerReplayPending.remove(namespace);
             policiesCache.entrySet().removeIf(entry -> Objects.equals(entry.getKey().getNamespaceObject(), namespace));
             globalPoliciesCache.entrySet()
                     .removeIf(entry -> Objects.equals(entry.getKey().getNamespaceObject(), namespace));
             return null;
         });
-        // Complete the removed init future outside the compute() remapping function: completing it can run the
-        // awaiting topic-load callbacks synchronously, and doing that while holding the ConcurrentHashMap bin lock
+        // Complete the removed init future and close the tracker outside the compute() remapping function: both
+        // can run the awaiting callbacks synchronously, and doing that while holding the ConcurrentHashMap bin lock
         // risks a recursive map update / deadlock (see #24977).
-        failPendingPolicyCacheInit(namespace, removedInitFuture.getValue());
+        if (removedTracker.getValue() != null) {
+            removedTracker.getValue().close();
+        }
+        failPendingPolicyCacheInit(namespace, removedInitFuture.get());
+        CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerFuture = removedReader.getValue();
         if (readerFuture != null && !readerFuture.isCompletedExceptionally()) {
             readerFuture
                     .thenCompose(SystemTopicClient.Reader::closeAsync)
@@ -1002,18 +1411,34 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                        CompletableFuture<Void> initFuture) {
         NamespaceName namespaceObject = reader.getSystemTopic().getTopicName().getNamespaceObject();
         if (closed.get()) {
-            cleanupFailedPolicyCacheInit(namespaceObject, initFuture, true);
+            cleanupFailedPolicyCacheInit(namespaceObject, initFuture);
             return;
         }
         reader.readNextAsync()
                 .thenAccept(msg -> {
                     try {
-                        refreshTopicPoliciesCache(msg);
+                        PulsarEvent value = msg.getValue();
+                        TopicPolicyMessageHandlerTracker tracker =
+                                applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                        if (tracker == null) {
+                            // A reader that was replaced or unloaded can still complete a receive it had handed out
+                            // before it was closed. The namespace's state belongs to a newer initialization now (or
+                            // to none), so this delivery changes nothing; the loop ends with AlreadyClosedException.
+                            log.debug()
+                                    .attr("topic", reader.getSystemTopic().getTopicName())
+                                    .attr("messageId", msg.getMessageId())
+                                    .log("Dropped an event delivered by a superseded system topic reader.");
+                            return;
+                        }
+                        writeTombstoneForLegacyDeleteEvent(value);
                         try {
-                            getMessageHandlerTracker(namespaceObject).handleMessageId(
-                                    (MessageIdAdv) msg.getMessageId());
+                            tracker.handleMessageId((MessageIdAdv) msg.getMessageId());
                         } finally {
-                            notifyListener(msg);
+                            // The listeners still get this event's policies when a replacement lands between the
+                            // write above and here. The replay the replacement triggers
+                            // (queueListenerReplay) goes to the same per-topic executor and, dispatched
+                            // after this in practice, brings them up to date.
+                            notifyListener(msg.getKey(), value);
                         }
                     } finally {
                         msg.release();
@@ -1034,7 +1459,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                             // generation and abort its init with "...aborted because the cached state was cleared",
                             // failing the reloading topic. cleanupFailedPolicyCacheInit only tears down state that
                             // still belongs to this initialization, so a superseded reader's late close is a no-op.
-                            cleanupFailedPolicyCacheInit(namespaceObject, initFuture, true);
+                            cleanupFailedPolicyCacheInit(namespaceObject, initFuture);
                         } else {
                             log.warn().exception(ex).log("Read more topic polices exception, read again.");
                             readMorePoliciesAsync(reader, initFuture);
@@ -1048,12 +1473,45 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         return cause instanceof PulsarClientException.AlreadyClosedException;
     }
 
-    private void refreshTopicPoliciesCache(Message<PulsarEvent> msg) {
+    /**
+     * Applies an event, already decoded into its {@code key} and {@code value}, to the policy caches, unless the
+     * initialization that delivered it has been dropped together with its reader
+     * ({@link #dropInitializationIfCurrent}) or by a namespace unload ({@link #cleanPoliciesCacheInitMap}). Both
+     * clear the namespace's cached policies inside {@code policyCacheInitMap.compute} on the namespace, and so does
+     * this check-and-write: it either lands before the clearing step, and is cleared with the rest, or finds the
+     * initialization superseded and writes nothing. A reader that is closed can still complete a receive it had
+     * already handed out, and a plain check before an unguarded write would let that delivery put a policy back
+     * into the cleared cache; the reader that replaced it reads the compacted topic, which no longer holds the
+     * tombstone of a policy deleted and compacted since, so nothing would remove it again.
+     *
+     * <p>Nothing inside {@code compute} completes a future or writes to the system topic, since either could re-enter
+     * this map on the same key (see #24977): the tracker update, the listener notification and the tombstone of a
+     * legacy delete event stay with the caller, and the event is decoded before, since decoding can wait for a schema
+     * fetch. The tracker is looked up inside, so that it is the one of the initialization found current.
+     *
+     * @return the tracker that the delivery is to be recorded in, the one of {@code initFuture}'s initialization, or
+     *         {@code null} when the delivery was dropped because the initialization is not the namespace's current one
+     */
+    @Nullable
+    private TopicPolicyMessageHandlerTracker applyEventIfCurrent(@NonNull NamespaceName namespace,
+                                                                 @NonNull CompletableFuture<Void> initFuture,
+                                                                 String key, @Nullable PulsarEvent value) {
+        MutableObject<TopicPolicyMessageHandlerTracker> tracker = new MutableObject<>();
+        policyCacheInitMap.compute(namespace, (__, currentInitFuture) -> {
+            if (currentInitFuture == initFuture) {
+                refreshTopicPoliciesCache(key, value);
+                tracker.setValue(getMessageHandlerTracker(namespace));
+            }
+            return currentInitFuture;
+        });
+        return tracker.getValue();
+    }
+
+    private void refreshTopicPoliciesCache(String key, @Nullable PulsarEvent value) {
         // delete policies
-        if (msg.getValue() == null) {
-            boolean isGlobalPolicy = TopicPoliciesService.isGlobalPolicy(msg);
-            TopicName topicName = TopicName.get(TopicPoliciesService.unwrapEventKey(msg.getKey())
-                    .getPartitionedTopicName());
+        if (value == null) {
+            boolean isGlobalPolicy = key.startsWith(GLOBAL_POLICIES_MSG_KEY_PREFIX);
+            TopicName topicName = TopicName.get(TopicPoliciesService.unwrapEventKey(key).getPartitionedTopicName());
             if (isGlobalPolicy) {
                 globalPoliciesCache.remove(topicName);
             } else {
@@ -1061,11 +1519,11 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             }
             return;
         }
-        if (EventType.TOPIC_POLICY.equals(msg.getValue().getEventType())) {
-            TopicPoliciesEvent event = msg.getValue().getTopicPoliciesEvent();
+        if (EventType.TOPIC_POLICY.equals(value.getEventType())) {
+            TopicPoliciesEvent event = value.getTopicPoliciesEvent();
             TopicName topicName =
                     TopicName.get(event.getDomain(), event.getTenant(), event.getNamespace(), event.getTopic());
-            switch (msg.getValue().getActionType()) {
+            switch (value.getActionType()) {
                 case INSERT:
                     TopicPolicies old = event.getPolicies().isGlobalPolicies()
                             ? globalPoliciesCache.putIfAbsent(topicName, event.getPolicies())
@@ -1086,26 +1544,41 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 case DELETE:
                     // Since PR #11928, this branch is no longer needed.
                     // However, due to compatibility, it is temporarily retained here
-                    // and can be deleted in the future.
+                    // and can be deleted in the future. The tombstone that replaces the event is written by
+                    // writeTombstoneForLegacyDeleteEvent, outside the lock this method runs under.
                     policiesCache.remove(topicName);
-                    sendTopicPolicyEventInternal(topicName, ActionType.DELETE, null,
-                            event.getPolicies().isGlobalPolicies())
-                            .whenComplete((__, ex) -> {
-                                if (ex != null) {
-                                    log.error()
-                                            .attr("topic", topicName)
-                                            .exception(ex)
-                                            .log("Failed to send delete topic policy event for");
-                                }
-                            });
                     break;
                 case NONE:
                     break;
                 default:
-                    log.warn().attr("actionType", msg.getValue().getActionType()).log("Unknown event action type");
+                    log.warn().attr("actionType", value.getActionType()).log("Unknown event action type");
                     break;
             }
         }
+    }
+
+    /**
+     * A DELETE event that still carries policies was written before PR #11928; compaction does not drop it, so a
+     * tombstone is written for its key. Kept apart from {@link #refreshTopicPoliciesCache}, which runs inside
+     * {@code policyCacheInitMap.compute} (see {@link #applyEventIfCurrent}) and must not write to the system topic.
+     */
+    private void writeTombstoneForLegacyDeleteEvent(@Nullable PulsarEvent value) {
+        if (value == null || !EventType.TOPIC_POLICY.equals(value.getEventType())
+                || value.getActionType() != ActionType.DELETE) {
+            return;
+        }
+        TopicPoliciesEvent event = value.getTopicPoliciesEvent();
+        TopicName topicName =
+                TopicName.get(event.getDomain(), event.getTenant(), event.getNamespace(), event.getTopic());
+        sendTopicPolicyEventInternal(topicName, ActionType.DELETE, null, event.getPolicies().isGlobalPolicies())
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(ex)
+                                .log("Failed to send delete topic policy event for");
+                    }
+                });
     }
 
     private boolean hasReplicateTo(Message<?> message) {
@@ -1160,6 +1633,18 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         return policyCacheInitMap.get(namespaceName);
     }
 
+    /**
+     * The topic policy updates of {@code namespace} that are waiting for the reader to read their event back. A wait
+     * counted here has taken its timeout already, so changing {@code topicPoliciesCacheInitTimeoutSeconds} afterwards
+     * does not change how long it waits.
+     */
+    @VisibleForTesting
+    int pendingReadBackWaits(NamespaceName namespace) {
+        TopicPolicyMessageHandlerTracker tracker = topicPolicyMessageHandlerTrackers.get(namespace);
+        return tracker == null ? 0 : tracker.pendingCount();
+    }
+
+    @Deprecated
     @Override
     public boolean registerListener(TopicName topicName, TopicPolicyListener listener) {
         listeners.compute(topicName, (k, topicListeners) -> {

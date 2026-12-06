@@ -23,18 +23,19 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.openCursor;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_IS_REPL_MARKER;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Maps;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -119,7 +120,28 @@ public class MessageDeduplication {
     // Map that contains the highest sequenceId that have been persistent by each producers. The map will be updated
     // after the messages are persisted
     @VisibleForTesting
-    final ConcurrentMap<String, Long> highestSequencedPersisted = new ConcurrentHashMap<>();
+    final ConcurrentMap<String, PersistedSequenceId> highestSequencedPersisted = new ConcurrentHashMap<>();
+
+    /**
+     * The highest sequence ID persisted for a producer. It's recorded for every persisted message, normally on the
+     * topic's managed-ledger thread, so the value is updated in place: replacing the map's entry would lock a bin of
+     * the map and box the value for every message. See {@link #setHighestSequencedPersisted(String, long)} for how an
+     * update orders with a removal of the entry.
+     */
+    static final class PersistedSequenceId {
+        private static final AtomicLongFieldUpdater<PersistedSequenceId> VALUE_UPDATER =
+                AtomicLongFieldUpdater.newUpdater(PersistedSequenceId.class, "value");
+
+        volatile long value;
+
+        PersistedSequenceId(long value) {
+            this.value = value;
+        }
+
+        void advanceTo(long sequenceId) {
+            VALUE_UPDATER.accumulateAndGet(this, sequenceId, Math::max);
+        }
+    }
 
     @VisibleForTesting
     final Map<String, ReplSourcePosition> highestReplPositionPushed = new ConcurrentHashMap<>();
@@ -140,7 +162,7 @@ public class MessageDeduplication {
     private final int maxNumberOfProducers;
 
     // Map used to track the inactive producer along with the timestamp of their last activity
-    private final Map<String, Long> inactiveProducers = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Long> inactiveProducers = new ConcurrentHashMap<>();
 
     private final String replicatorPrefix;
 
@@ -174,6 +196,9 @@ public class MessageDeduplication {
         boolean shouldBeEnabled = topic.isDeduplicationEnabled();
         synchronized (this) {
             if (status == Status.Recovering) {
+                if (!shouldBeEnabled) {
+                    return statusChangeFuture.handle((__, e) -> null).thenCompose(__ -> checkStatus());
+                }
                 return statusChangeFuture;
             }
             if (status == Status.Removing) {
@@ -199,12 +224,14 @@ public class MessageDeduplication {
                             log.error()
                                     .exception(exception)
                                     .log("Deleted deduplication cursor error");
+                            // Leave Removing so the next checkStatus() retries the delete
+                            status = Status.Failed;
                         }
                     }
                 }, null);
             }
 
-            if (status == Status.Enabled && !shouldBeEnabled) {
+            if ((status == Status.Enabled || status == Status.Failed) && !shouldBeEnabled) {
                 // Disabled deduping
                 CompletableFuture<Void> future = new CompletableFuture<>();
                 status = Status.Removing;
@@ -328,7 +355,7 @@ public class MessageDeduplication {
             // Historical snapshots do not distinguish producer names from replication position keys.
             // Keep the original sequence state as well as recovering complete replication positions.
             highestSequencedPushed.put(k, v);
-            highestSequencedPersisted.put(k, v);
+            setHighestSequencedPersisted(k, v);
             producerRemoved(k);
             if (isReplSequenceKey(k)) {
                 String baseProducerName = getBaseProducerName(k);
@@ -368,6 +395,11 @@ public class MessageDeduplication {
     public MessageDupStatus isDuplicate(PublishContext publishContext, ByteBuf headersAndPayload) {
         setContextPropsIfRepl(publishContext, headersAndPayload);
         if (!isEnabled() || publishContext.isMarkerMessage()) {
+            return MessageDupStatus.NotDup;
+        }
+        if (publishContext.getProducerName() == null) {
+            // The sequence IDs are tracked per producer: a publish without a producer, through the REST produce API,
+            // isn't deduplicated
             return MessageDupStatus.NotDup;
         }
         if (Producer.isRemoteOrShadow(publishContext.getProducerName(), replicatorPrefix)) {
@@ -500,11 +532,15 @@ public class MessageDeduplication {
     }
 
     private void recoverProducerSequenceIdFromMetadata(MessageMetadata md) {
+        // Only the last chunk advances the producer sequence ID. V2 positions still track every entry.
+        if (md.getNumChunksFromMsg() > 1 && md.getChunkId() != md.getNumChunksFromMsg() - 1) {
+            return;
+        }
         final var producerName = md.getProducerName();
         final var sequenceId = Math.max(md.getHighestSequenceId(), md.getSequenceId());
         // Replay is in log order. A purged producer can reuse its name with a lower sequence id.
         highestSequencedPushed.put(producerName, sequenceId);
-        highestSequencedPersisted.put(producerName, sequenceId);
+        setHighestSequencedPersisted(producerName, sequenceId);
         producerRemoved(producerName);
     }
 
@@ -629,7 +665,7 @@ public class MessageDeduplication {
                 // If current message's seq id is between lastSequenceIdPersisted and
                 // lastSequenceIdPushed, then we cannot be sure whether the message is a dup or not
                 // we should return an error to the producer for the latter case so that it can retry at a future time
-                Long lastSequenceIdPersisted = highestSequencedPersisted.get(producerName);
+                Long lastSequenceIdPersisted = getHighestSequencedPersisted(producerName);
                 if (lastSequenceIdPersisted != null && sequenceId <= lastSequenceIdPersisted) {
                     return MessageDupStatus.Dup;
                 } else {
@@ -663,8 +699,12 @@ public class MessageDeduplication {
         if (!isEnabled() || publishContext.isMarkerMessage()) {
             return;
         }
-        if (publishContext.getProducerName().startsWith(replicatorPrefix)
-                && publishContext.supportsReplDedupByLidAndEid()) {
+        String producerName = publishContext.getProducerName();
+        if (producerName == null) {
+            // Not deduplicated (see isDuplicate), but the entry counts toward the snapshot interval: the snapshot moves
+            // the deduplication cursor, which bounds the replay on recovery and holds back the trimming of the ledgers
+            increaseSnapshotCounterAndTakeSnapshotIfNeeded(position);
+        } else if (producerName.startsWith(replicatorPrefix) && publishContext.supportsReplDedupByLidAndEid()) {
             recordMessagePersistedRepl(publishContext, position);
         } else {
             recordMessagePersistedNormal(publishContext, position);
@@ -695,7 +735,7 @@ public class MessageDeduplication {
         }
         Boolean isLastChunk = (Boolean) publishContext.getProperty(IS_LAST_CHUNK);
         if (isLastChunk == null || isLastChunk) {
-            highestSequencedPersisted.merge(producerName, Math.max(highestSequenceId, sequenceId), Math::max);
+            recordHighestSequencedPersisted(producerName, Math.max(highestSequenceId, sequenceId));
         }
         increaseSnapshotCounterAndTakeSnapshotIfNeeded(position);
     }
@@ -718,9 +758,8 @@ public class MessageDeduplication {
         }
 
         highestSequencedPushed.clear();
-        for (String producer : highestSequencedPersisted.keySet()) {
-            highestSequencedPushed.put(producer, highestSequencedPersisted.get(producer));
-        }
+        highestSequencedPersisted.forEach((producer, persisted) ->
+                highestSequencedPushed.put(producer, persisted.value));
         highestReplPositionPushed.clear();
         highestReplPositionPushed.putAll(highestReplPositionPersisted);
     }
@@ -735,39 +774,11 @@ public class MessageDeduplication {
             return CompletableFuture.completedFuture(null);
         }
 
-        Map<String, Long> snapshot = new TreeMap<>();
-        int replicationProducerCount = 0;
-        for (Map.Entry<String, ReplSourcePosition> entry : highestReplPositionPersisted.entrySet()) {
-            if (replicationProducerCount >= maxNumberOfProducers) {
-                break;
-            }
-            String producerName = entry.getKey();
-            ReplSourcePosition replSourcePosition = entry.getValue();
-            snapshot.put(producerName + REPL_LEDGER_ID_SUFFIX, replSourcePosition.ledgerId());
-            snapshot.put(producerName + REPL_ENTRY_ID_SUFFIX, replSourcePosition.entryId());
-            replicationProducerCount++;
-        }
-        // A replayed entry can need both sequence and position state because its negotiated replication mode
-        // was not persisted. Give each kind its own budget so inferred positions cannot evict V1 sequence state.
-        int producerCount = 0;
-        for (Map.Entry<String, Long> entry : highestSequencedPersisted.entrySet()) {
-            String producerName = entry.getKey();
-            // Historical snapshots also load complete replication pairs as raw sequence keys. Such aliases
-            // must not consume ordinary producers' capacity, including when their pair was omitted by the
-            // replication-producer limit. Preserve suffix-shaped V1 names without a matching position pair.
-            if (snapshot.containsKey(producerName) || (isReplSequenceKey(producerName)
-                    && highestReplPositionPersisted.containsKey(getBaseProducerName(producerName)))) {
-                continue;
-            }
-            if (producerCount >= maxNumberOfProducers) {
-                break;
-            }
-            snapshot.put(producerName, entry.getValue());
-            producerCount++;
-        }
+        Map<String, Long> snapshot = snapshotPersistedSequenceIds();
 
         final var cursor = managedCursor;
         if (cursor == null) {
+            snapshotTaking.set(false);
             log.warn()
                     .attr("position", position)
                     .log("Cursor is null when taking snapshot for");
@@ -831,24 +842,32 @@ public class MessageDeduplication {
         }
 
         Iterator<Map.Entry<String, Long>> mapIterator = inactiveProducers.entrySet().iterator();
-        boolean hasInactive = false;
+        AtomicBoolean hasInactive = new AtomicBoolean();
         while (mapIterator.hasNext()) {
-            java.util.Map.Entry<String, Long> entry = mapIterator.next();
+            Map.Entry<String, Long> entry = mapIterator.next();
             String producerName = entry.getKey();
             long lastActiveTimestamp = entry.getValue();
 
             if (lastActiveTimestamp < minimumActiveTimestamp) {
-                mapIterator.remove();
-                // Replication positions have a separate lifecycle in highestReplPosition*.
-                log.debug()
-                        .attr("producerName", producerName)
-                        .log("Purging dedup information for producer");
-                highestSequencedPushed.remove(producerName);
-                highestSequencedPersisted.remove(producerName);
-                hasInactive = true;
+                // The iterator can retain an expired entry after a reconnect removes it. Recheck inactivity
+                // and remove the sequence IDs atomically with producerAdded/producerRemoved for this name,
+                // so a newly registered producer cannot publish before its old state has been purged.
+                inactiveProducers.computeIfPresent(producerName, (name, inactiveSince) -> {
+                    if (inactiveSince < minimumActiveTimestamp) {
+                        log.debug()
+                                .attr("producerName", name)
+                                .log("Purging dedup information for producer");
+                        // Replication positions have a separate lifecycle in highestReplPosition*.
+                        highestSequencedPushed.remove(name);
+                        highestSequencedPersisted.remove(name);
+                        hasInactive.set(true);
+                        return null;
+                    }
+                    return inactiveSince;
+                });
             }
         }
-        if (hasInactive && isEnabled()) {
+        if (hasInactive.get() && isEnabled()) {
             takeSnapshot(getManagedCursor().getMarkDeletedPosition());
         }
     }
@@ -867,6 +886,87 @@ public class MessageDeduplication {
     private boolean isReplSequenceKey(String producerName) {
         return Producer.isRemoteOrShadow(producerName, replicatorPrefix)
                 && (producerName.endsWith(REPL_LEDGER_ID_SUFFIX) || producerName.endsWith(REPL_ENTRY_ID_SUFFIX));
+    }
+
+    /**
+     * Builds cursor properties with independent limits on producer sequence IDs and replication positions.
+     * Each replication position uses two properties.
+     */
+    Map<String, Long> snapshotPersistedSequenceIds() {
+        Map<String, Long> snapshot = Maps.newHashMapWithExpectedSize(
+                Math.max(0, Math.min(highestSequencedPersisted.size(), maxNumberOfProducers)));
+        int replicationProducerCount = 0;
+        for (Map.Entry<String, ReplSourcePosition> entry : highestReplPositionPersisted.entrySet()) {
+            if (replicationProducerCount >= maxNumberOfProducers) {
+                break;
+            }
+            String producerName = entry.getKey();
+            ReplSourcePosition replSourcePosition = entry.getValue();
+            snapshot.put(producerName + REPL_LEDGER_ID_SUFFIX, replSourcePosition.ledgerId());
+            snapshot.put(producerName + REPL_ENTRY_ID_SUFFIX, replSourcePosition.entryId());
+            replicationProducerCount++;
+        }
+        // A replayed entry can need both sequence and position state because its negotiated replication mode
+        // was not persisted. Give each kind its own budget so inferred positions cannot evict V1 sequence state.
+        int producerCount = 0;
+        for (Map.Entry<String, PersistedSequenceId> entry : highestSequencedPersisted.entrySet()) {
+            String producerName = entry.getKey();
+            // Historical snapshots also load complete replication pairs as raw sequence keys. Such aliases
+            // must not consume ordinary producers' capacity, including when their pair was omitted by the
+            // replication-producer limit. Preserve suffix-shaped V1 names without a matching position pair.
+            if (snapshot.containsKey(producerName) || (isReplSequenceKey(producerName)
+                    && highestReplPositionPersisted.containsKey(getBaseProducerName(producerName)))) {
+                continue;
+            }
+            if (producerCount >= maxNumberOfProducers) {
+                break;
+            }
+            snapshot.put(producerName, entry.getValue().value);
+            producerCount++;
+        }
+        return snapshot;
+    }
+
+    /**
+     * Records the highest sequence ID persisted for a producer, updating its entry in place.
+     *
+     * <p>A purge of inactive producers or a clear that removes the entry after the lookup orders after the update:
+     * the update's value is removed with the entry, as a put of the value before the removal would have been. The
+     * entry isn't put back, so a removal that has completed stays in effect, and a producer that reuses the name
+     * doesn't inherit a sequence ID it hasn't persisted.
+     */
+    void setHighestSequencedPersisted(String producerName, long sequenceId) {
+        setHighestSequencedPersisted(highestSequencedPersisted, producerName, sequenceId);
+    }
+
+    @VisibleForTesting
+    static void setHighestSequencedPersisted(ConcurrentMap<String, PersistedSequenceId> highestSequencedPersisted,
+                                             String producerName, long sequenceId) {
+        PersistedSequenceId persisted = highestSequencedPersisted.get(producerName);
+        if (persisted == null) {
+            highestSequencedPersisted.put(producerName, new PersistedSequenceId(sequenceId));
+        } else {
+            persisted.value = sequenceId;
+        }
+    }
+
+    private void recordHighestSequencedPersisted(String producerName, long sequenceId) {
+        PersistedSequenceId persisted = highestSequencedPersisted.get(producerName);
+        if (persisted == null) {
+            persisted = highestSequencedPersisted.putIfAbsent(producerName, new PersistedSequenceId(sequenceId));
+        }
+        if (persisted != null) {
+            // Transactional publish callbacks can run outside the managed ledger thread.
+            persisted.advanceTo(sequenceId);
+        }
+    }
+
+    /**
+     * Returns the highest sequence ID persisted for a producer, or null when there's none.
+     */
+    Long getHighestSequencedPersisted(String producerName) {
+        PersistedSequenceId persisted = highestSequencedPersisted.get(producerName);
+        return persisted != null ? persisted.value : null;
     }
 
     public long getLastPublishedSequenceId(String producerName) {

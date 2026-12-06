@@ -46,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.resources.TenantResources.TenantHasActiveNamespacesException;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -54,6 +55,7 @@ import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 
 public class TenantsBase extends PulsarWebResource {
     @GET
@@ -157,11 +159,17 @@ public class TenantsBase extends PulsarWebResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .exception(ex)
-                            .log("Failed to create tenant");
-                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof MetadataStoreException.AlreadyExistsException) {
+                        // Another request created the tenant after the existence check of this request
+                        asyncResponse.resume(new RestException(Status.CONFLICT, "Tenant already exist"));
+                    } else {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .exception(ex)
+                                .log("Failed to create tenant");
+                        resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    }
                     return null;
                 });
     }
@@ -232,10 +240,20 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .exceptionally(ex -> {
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("tenant", tenant)
-                            .exception(cause)
-                            .log("Failed to delete tenant");
+                    if (cause instanceof TenantHasActiveNamespacesException) {
+                        // Expected client error mapped to 409: the stack trace adds no diagnostic value.
+                        log.warn()
+                                .attr("tenant", tenant)
+                                .exceptionMessage(cause)
+                                .log("Failed to delete tenant");
+                    } else {
+                        // Anything else is unexpected, including an IllegalStateException raised by the metadata
+                        // store when it rejects a write during a migration, even if the tenant has no namespaces.
+                        log.error()
+                                .attr("tenant", tenant)
+                                .exception(cause)
+                                .log("Failed to delete tenant");
+                    }
                     if (cause instanceof IllegalStateException) {
                         asyncResponse.resume(new RestException(Status.CONFLICT, cause));
                     } else {

@@ -25,6 +25,7 @@ import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import java.util.Queue;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.CommandAckResponse;
 import org.apache.pulsar.common.api.proto.CommandAddPartitionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAddSubscriptionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAuthChallenge;
@@ -32,6 +33,7 @@ import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnect;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnPartitionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscriptionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
@@ -91,6 +93,11 @@ public class ClientChannelHelper {
         }
 
         @Override
+        protected void handleConsumerStatsResponse(CommandConsumerStatsResponse response) {
+            queue.offer(new CommandConsumerStatsResponse().copyFrom(response));
+        }
+
+        @Override
         protected void handleAuthChallenge(CommandAuthChallenge challenge) {
             queue.offer(new CommandAuthChallenge().copyFrom(challenge));
         }
@@ -128,6 +135,11 @@ public class ClientChannelHelper {
         @Override
         protected void handleAck(CommandAck ack) {
             queue.offer(new CommandAck().copyFrom(ack));
+        }
+
+        @Override
+        protected void handleAckResponse(CommandAckResponse ackResponse) {
+            queue.offer(new CommandAckResponse().copyFrom(ackResponse));
         }
 
         @Override

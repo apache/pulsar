@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
@@ -271,40 +272,44 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             return;
         }
         final var managedLedger = openReadOnlyManagedLedger(topicName);
-        boolean hasInvalidIndex = false;
-        for (var index : indexes.getIndexList()) {
-            if (isClosed()) {
-                return;
-            }
-            final var position = PositionFactory.create(index.getSegmentLedgerID(), index.getSegmentEntryID());
-            final var abortedPosition = PositionFactory.create(index.abortedMarkLedgerID, index.abortedMarkEntryID);
-            try {
-                final var entry = readEntry(managedLedger, position);
+        try {
+            boolean hasInvalidIndex = false;
+            for (var index : indexes.getIndexList()) {
+                if (isClosed()) {
+                    return;
+                }
+                final var position = PositionFactory.create(index.getSegmentLedgerID(), index.getSegmentEntryID());
+                final var abortedPosition = PositionFactory.create(index.abortedMarkLedgerID, index.abortedMarkEntryID);
                 try {
-                    handleSnapshotSegmentEntry(entry);
-                    this.indexes.put(abortedPosition, index);
-                } finally {
-                    entry.release();
-                }
-            } catch (Throwable throwable) {
-                if (topic.getManagedLedger().getLedgersInfo()
-                        .containsKey(index.getAbortedMarkLedgerID())) {
-                    log.error()
-                            .attr("segmentLedgerId", index.segmentLedgerID)
-                            .attr("segmentEntryID", index.segmentEntryID)
-                            .exception(throwable)
-                            .log("Failed to read snapshot segment");
-                    throw throwable;
-                } else {
-                    hasInvalidIndex = true;
+                    final var entry = readEntry(managedLedger, position);
+                    try {
+                        handleSnapshotSegmentEntry(entry);
+                        this.indexes.put(abortedPosition, index);
+                    } finally {
+                        entry.release();
+                    }
+                } catch (Throwable throwable) {
+                    if (topic.getManagedLedger().getLedgersInfo()
+                            .containsKey(index.getAbortedMarkLedgerID())) {
+                        log.error()
+                                .attr("segmentLedgerId", index.segmentLedgerID)
+                                .attr("segmentEntryID", index.segmentEntryID)
+                                .exception(throwable)
+                                .log("Failed to read snapshot segment");
+                        throw throwable;
+                    } else {
+                        hasInvalidIndex = true;
+                    }
                 }
             }
-        }
-        if (hasInvalidIndex && !isClosed()) {
-            // Update the snapshot segment index if there exist invalid indexes.
-            recoveryIndexUpdatesFuture = CompletableFuture.allOf(recoveryIndexUpdatesFuture,
-                    persistentWorker.appendTask(PersistentWorker.OperationType.UpdateIndex,
-                            () -> persistentWorker.updateSnapshotIndex(indexes.getSnapshot())));
+            if (hasInvalidIndex && !isClosed()) {
+                // Update the snapshot segment index if there exist invalid indexes.
+                recoveryIndexUpdatesFuture = CompletableFuture.allOf(recoveryIndexUpdatesFuture,
+                        persistentWorker.appendTask(PersistentWorker.OperationType.UpdateIndex,
+                                () -> persistentWorker.updateSnapshotIndex(indexes.getSnapshot())));
+            }
+        } finally {
+            closeReadOnlyManagedLedger(topicName, managedLedger);
         }
     }
 
@@ -334,7 +339,17 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                     future.completeExceptionally(e);
                     return null;
                 });
-        return wait(future, "open read only ml for " + topicName);
+        return waitForResource(future, "open read only ml for " + topicName,
+                managedLedger -> closeReadOnlyManagedLedger(topicName, managedLedger));
+    }
+
+    private void closeReadOnlyManagedLedger(TopicName topicName, ReadOnlyManagedLedger managedLedger) {
+        FutureUtil.supplySafely(managedLedger::asyncClose).exceptionally(error -> {
+            log.warn().attr("snapshotSegmentTopic", topicName)
+                    .exception(FutureUtil.unwrapCompletionException(error))
+                    .log("Failed to close read-only managed ledger");
+            return null;
+        });
     }
 
     private Entry readEntry(ReadOnlyManagedLedger managedLedger, Position position) throws Exception {
@@ -350,7 +365,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 future.completeExceptionally(exception);
             }
         }, null);
-        return wait(future, "read entry from " + position);
+        return waitForResource(future, "read entry from " + position, Entry::release);
     }
 
     // This method will be deprecated and removed in version 4.x.0
@@ -442,6 +457,16 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     private long getSystemClientOperationTimeoutMs() throws Exception {
         PulsarClientImpl pulsarClient = (PulsarClientImpl) topic.getBrokerService().getPulsar().getClient();
         return pulsarClient.getConfiguration().getOperationTimeoutMs();
+    }
+
+    private <R> R waitForResource(CompletableFuture<R> future, String msg, Consumer<R> cleanup) throws Exception {
+        try {
+            return wait(future, msg);
+        } catch (Exception e) {
+            // Stopping the wait does not cancel the operation; its successful result still needs to be released.
+            future.thenAccept(cleanup);
+            throw e;
+        }
     }
 
     private <R> R wait(CompletableFuture<R> future, String msg) throws Exception {
