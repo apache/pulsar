@@ -849,14 +849,14 @@ public class MessageDeduplication {
             long lastActiveTimestamp = entry.getValue();
 
             if (lastActiveTimestamp < minimumActiveTimestamp) {
+                log.info()
+                        .attr("producerName", producerName)
+                        .log("Purging dedup information for producer");
                 // The iterator can retain an expired entry after a reconnect removes it. Recheck inactivity
                 // and remove the sequence IDs atomically with producerAdded/producerRemoved for this name,
                 // so a newly registered producer cannot publish before its old state has been purged.
                 inactiveProducers.computeIfPresent(producerName, (name, inactiveSince) -> {
                     if (inactiveSince < minimumActiveTimestamp) {
-                        log.debug()
-                                .attr("producerName", name)
-                                .log("Purging dedup information for producer");
                         // Replication positions have a separate lifecycle in highestReplPosition*.
                         highestSequencedPushed.remove(name);
                         highestSequencedPersisted.remove(name);
