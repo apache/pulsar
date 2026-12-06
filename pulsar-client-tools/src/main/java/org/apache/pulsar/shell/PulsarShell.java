@@ -276,14 +276,18 @@ public class PulsarShell {
             final String welcomeMessage =
                     String.format("Welcome to Pulsar shell!\n  %s: %s\n  %s: %s\n\n"
                                     + "Type %s to get started or try the autocompletion (TAB button).\n"
-                                    + "Type %s or %s to end the shell session.\n",
+                                    + "Type %s or %s to end the shell session.\n"
+                                    + "Inside %s or %s mode, type %s to return to all commands.\n",
                             new AttributedStringBuilder().style(AttributedStyle.BOLD).append("Service URL").toAnsi(),
                             serviceUrl,
                             new AttributedStringBuilder().style(AttributedStyle.BOLD).append("Admin URL").toAnsi(),
                             adminUrl,
                             new AttributedStringBuilder().style(AttributedStyle.BOLD).append("help").toAnsi(),
                             new AttributedStringBuilder().style(AttributedStyle.BOLD).append("exit").toAnsi(),
-                            new AttributedStringBuilder().style(AttributedStyle.BOLD).append("quit").toAnsi());
+                            new AttributedStringBuilder().style(AttributedStyle.BOLD).append("quit").toAnsi(),
+                            new AttributedStringBuilder().style(AttributedStyle.BOLD).append("admin").toAnsi(),
+                            new AttributedStringBuilder().style(AttributedStyle.BOLD).append("client").toAnsi(),
+                            new AttributedStringBuilder().style(AttributedStyle.BOLD).append("exitmode").toAnsi());
             output(welcomeMessage, terminal);
             String promptMessage;
             if (configShell.getCurrentConfig() != null) {
@@ -498,7 +502,10 @@ public class PulsarShell {
                 } else {
                     shellCommander.usage(System.out);
                 }
-                recordCompletedCommand(commandsInfo, line, true);
+                // Do not redraw the progress view after printing help: the redraw clears the
+                // terminal screen, which would erase the usage that was just printed. Record the
+                // completed step by updating the progress state only, without redrawing.
+                recordCompletedCommand(commandsInfo, line, true, false);
                 continue;
             }
             if (isModeSwitch(words)) {
@@ -507,8 +514,12 @@ public class PulsarShell {
                 continue;
             }
             if ("exitmode".equalsIgnoreCase(line)) {
+                // exitMode() prints the root usage when no mode is active, so this line must not
+                // redraw afterwards either (the redraw would erase that usage). Outside a mode the
+                // line did not do what it asked for, so it is not recorded as a successful step.
+                final boolean inMode = currentMode != null;
                 exitMode();
-                recordCompletedCommand(commandsInfo, line, true);
+                recordCompletedCommand(commandsInfo, line, inMode, false);
                 continue;
             }
             List<String> dispatchWords = words;
@@ -616,12 +627,18 @@ public class PulsarShell {
      * @param ok whether the line was handled successfully
      */
     private void recordCompletedCommand(CommandsInfo commandsInfo, String line, boolean ok) {
+        recordCompletedCommand(commandsInfo, line, ok, true);
+    }
+
+    private void recordCompletedCommand(CommandsInfo commandsInfo, String line, boolean ok, boolean redraw) {
         if (commandsInfo == null) {
             return;
         }
         commandsInfo.executingCommand = null;
         commandsInfo.executedCommands.add(new CommandsInfo.ExecutedCommandInfo(line, ok));
-        printExecutingCommands(terminal, commandsInfo, true);
+        if (redraw) {
+            printExecutingCommands(terminal, commandsInfo, true);
+        }
     }
 
     private static ShellCommandsProvider getProviderFromArgs(CommandLine mainCommander, List<String> words) {

@@ -427,6 +427,23 @@ public class PulsarShellTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void testClientModeDispatchesBareProduce() throws Exception {
+        Terminal terminal = TerminalBuilder.builder().build();
+        final MockLineReader linereader = new MockLineReader(terminal);
+        final Properties props = new Properties();
+        props.setProperty("webServiceUrl", "http://localhost:8080");
+        linereader.addCmd("client");
+        linereader.addCmd("produce -m msg my-topic");
+        linereader.addCmd("exitmode");
+        linereader.addCmd("quit");
+        final TestPulsarShell testPulsarShell = new TestPulsarShell(new String[]{}, props, pulsarAdmin);
+        testPulsarShell.run((a) -> linereader, () -> terminal);
+        verify(testPulsarShell.cmdProduceHolder.get(), times(1)).call();
+        assertEquals((int) testPulsarShell.exitCode, 0);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void testBatchModeProgressCountsModeTransitions() throws Exception {
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
         Terminal terminal = newDumbTerminal(output);
