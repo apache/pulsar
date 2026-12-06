@@ -27,6 +27,9 @@ import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.client.api.PulsarClientException.FailedFeatureCheck.SupportsGetPartitionedMetadataWithoutAutoCreation;
 import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.BoundType;
+import com.google.common.collect.Range;
+import com.google.common.hash.HashFunction;
 import com.google.common.hash.Hashing;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -34,9 +37,11 @@ import io.opentelemetry.api.metrics.DoubleHistogram;
 import io.prometheus.metrics.core.metrics.Counter;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,6 +61,7 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.CustomLog;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.ListUtils;
@@ -145,6 +151,10 @@ public class NamespaceService implements AutoCloseable {
 
     public static final int BUNDLE_SPLIT_RETRY_LIMIT = 7;
     public static final String SLA_NAMESPACE_PROPERTY = "sla-monitor";
+    private static final HashFunction BUNDLE_HASH_FUNCTION = Hashing.crc32();
+    private static final Range<Long> FULL_BUNDLE_HASH_RANGE =
+            Range.closed(NamespaceBundles.FULL_LOWER_BOUND, NamespaceBundles.FULL_UPPER_BOUND);
+    private static final int MAX_PARTITION_INDEX_DIGITS = 10;
     private static final Pattern LEGACY_BROKER_ID = Pattern.compile("[^:]+:\\d+");
     private static final String ESCAPED_BROKER_ID_PREFIX = "broker-id=";
     private static final String BROKER_ID_NAMESPACE_PATTERN =
@@ -210,7 +220,7 @@ public class NamespaceService implements AutoCloseable {
         this.host = pulsar.getAdvertisedAddress();
         this.config = pulsar.getConfiguration();
         this.loadManager = pulsar.getLoadManager();
-        this.bundleFactory = new NamespaceBundleFactory(pulsar, Hashing.crc32());
+        this.bundleFactory = new NamespaceBundleFactory(pulsar, BUNDLE_HASH_FUNCTION);
         this.ownershipCache = new OwnershipCache(pulsar, this);
         this.bundleOwnershipListeners = new CopyOnWriteArrayList<>();
         this.bundleSplitListeners = new CopyOnWriteArrayList<>();
@@ -1522,41 +1532,68 @@ public class NamespaceService implements AutoCloseable {
     }
 
     public CompletableFuture<List<String>> getOwnedTopicListForNamespaceBundle(NamespaceBundle bundle) {
-        return getFullListOfTopics(bundle.getNamespaceObject()).thenCompose(topics ->
-                CompletableFuture.completedFuture(
-                        topics.stream()
-                                .filter(topic -> bundle.includes(TopicName.get(topic)))
-                                .collect(Collectors.toList())))
-                .thenCombine(getAllPartitions(bundle.getNamespaceObject()).thenCompose(topics ->
-                        CompletableFuture.completedFuture(
-                                topics.stream().filter(topic -> bundle.includes(TopicName.get(topic)))
-                                        .collect(Collectors.toList()))), (left, right) -> {
-                    for (String topic : right) {
-                        if (!left.contains(topic)) {
-                            left.add(topic);
-                        }
-                    }
-                    return left;
-                });
+        NamespaceName namespace = bundle.getNamespaceObject();
+        if (!usesDefaultBundleEnumeration(bundle)) {
+            return mergeEnumeratedTopics(bundle, getFullListOfTopics(namespace), () -> getAllPartitions(namespace));
+        }
+        CompletableFuture<List<String>> topics = getListOfPersistentTopics(namespace)
+                .thenCombine(getListOfNonPersistentTopics(namespace), (persistent, nonPersistent) ->
+                        collectTopicsInBundle(bundle, Stream.concat(persistent.stream(), nonPersistent.stream())));
+        CompletableFuture<LinkedHashSet<String>> partitions =
+                collectPartitions(namespace, TopicDomain.persistent, bundle, new LinkedHashSet<>())
+                        .thenCombine(collectPartitions(namespace, TopicDomain.non_persistent, bundle,
+                                        new ArrayList<>()),
+                                (persistent, nonPersistent) -> {
+                                    persistent.addAll(nonPersistent);
+                                    return persistent;
+                                });
+        return topics.thenCombine(partitions, NamespaceService::mergeTopicsAndPartitions);
     }
 
     public CompletableFuture<List<String>> getOwnedPersistentTopicListForNamespaceBundle(NamespaceBundle bundle) {
-        return getListOfPersistentTopics(bundle.getNamespaceObject()).thenCompose(topics ->
-                        CompletableFuture.completedFuture(
-                                topics.stream()
-                                        .filter(topic -> bundle.includes(TopicName.get(topic)))
-                                        .collect(Collectors.toList())))
-                .thenCombine(getPartitions(bundle.getNamespaceObject(), TopicDomain.persistent).thenCompose(topics ->
-                        CompletableFuture.completedFuture(
-                                topics.stream().filter(topic -> bundle.includes(TopicName.get(topic)))
-                                        .collect(Collectors.toList()))), (left, right) -> {
-                    for (String topic : right) {
-                        if (!left.contains(topic)) {
-                            left.add(topic);
-                        }
-                    }
-                    return left;
-                });
+        NamespaceName namespace = bundle.getNamespaceObject();
+        if (!usesDefaultBundleEnumeration(bundle)) {
+            return mergeEnumeratedTopics(bundle, getListOfPersistentTopics(namespace),
+                    () -> getPartitions(namespace, TopicDomain.persistent));
+        }
+        return getListOfPersistentTopics(namespace)
+                .thenApply(topics -> collectTopicsInBundle(bundle, topics.stream()))
+                .thenCombine(collectPartitions(namespace, TopicDomain.persistent, bundle, new LinkedHashSet<>()),
+                        NamespaceService::mergeTopicsAndPartitions);
+    }
+
+    private boolean usesDefaultBundleEnumeration(NamespaceBundle bundle) {
+        // Custom services may override the enumeration methods, and custom bundles may override includes().
+        return getClass() == NamespaceService.class && bundle.getClass() == NamespaceBundle.class
+                && bundle.getNamespaceBundleFactory() == bundleFactory;
+    }
+
+    private static CompletableFuture<List<String>> mergeEnumeratedTopics(NamespaceBundle bundle,
+            CompletableFuture<List<String>> topics, Supplier<CompletableFuture<List<String>>> partitions) {
+        CompletableFuture<List<String>> bundleTopics = topics
+                .thenApply(list -> collectTopicsInBundle(bundle, list.stream()));
+        CompletableFuture<LinkedHashSet<String>> bundlePartitions = partitions.get().thenApply(list -> list.stream()
+                .filter(partition -> bundle.includes(TopicName.get(partition)))
+                .collect(Collectors.toCollection(LinkedHashSet::new)));
+        return bundleTopics.thenCombine(bundlePartitions, NamespaceService::mergeTopicsAndPartitions);
+    }
+
+    private static List<String> collectTopicsInBundle(NamespaceBundle bundle, Stream<String> topics) {
+        return topics.filter(topic -> bundle.includes(TopicName.get(topic)))
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    private static List<String> mergeTopicsAndPartitions(List<String> topics, Set<String> partitions) {
+        if (partitions.isEmpty()) {
+            return topics;
+        }
+        for (String topic : topics) {
+            if (partitions.remove(topic) && partitions.isEmpty()) {
+                return topics;
+            }
+        }
+        topics.addAll(partitions);
+        return topics;
     }
 
     /***
@@ -1768,44 +1805,99 @@ public class NamespaceService implements AutoCloseable {
     }
 
     public CompletableFuture<List<String>> getPartitions(NamespaceName namespaceName, TopicDomain topicDomain) {
-            log.debug()
-                    .attr("now", namespaceName)
-                    .attr("topicDomain", topicDomain)
-                    .log("Getting children from partitioned-topics now: -");
-                return pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
-                .listPartitionedTopicsAsync(namespaceName, topicDomain)
-                .thenCompose(topics -> {
-            CompletableFuture<List<String>> result = new CompletableFuture<>();
-            List<String> resultPartitions = Collections.synchronizedList(new ArrayList<>());
-            if (CollectionUtils.isNotEmpty(topics)) {
-                List<CompletableFuture<List<String>>> futures = new ArrayList<>();
-                for (String topic : topics) {
-                    CompletableFuture<List<String>> future = getPartitionsForTopic(TopicName.get(topic));
-                    futures.add(future);
-                    future.thenAccept(resultPartitions::addAll);
-                }
-                FutureUtil.waitForAll(futures).whenComplete((v, ex) -> {
-                    if (ex != null) {
-                        result.completeExceptionally(ex);
-                    } else {
-                        result.complete(resultPartitions);
-                    }
-                });
-            } else {
-                result.complete(resultPartitions);
-            }
-            return result;
-        });
+        return collectPartitions(namespaceName, topicDomain, null, new ArrayList<>())
+                .thenApply(Collections::synchronizedList);
     }
 
-    private CompletableFuture<List<String>> getPartitionsForTopic(TopicName topicName) {
-        return pulsar.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName).thenCompose(meta -> {
-            List<String> result = new ArrayList<>();
-            for (int i = 0; i < meta.partitions; i++) {
-                result.add(topicName.getPartition(i).toString());
+    private <T extends Collection<String>> CompletableFuture<T> collectPartitions(
+            NamespaceName namespaceName, TopicDomain topicDomain, @Nullable NamespaceBundle bundle, T result) {
+        log.debug()
+                .attr("now", namespaceName)
+                .attr("topicDomain", topicDomain)
+                .log("Getting children from partitioned-topics now: -");
+        return pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .listPartitionedTopicsAsync(namespaceName, topicDomain)
+                .thenCompose(topics -> {
+                    if (CollectionUtils.isEmpty(topics)) {
+                        return CompletableFuture.completedFuture(result);
+                    }
+                    List<CompletableFuture<Void>> appends = new ArrayList<>(topics.size());
+                    for (String topic : topics) {
+                        TopicName topicName = TopicName.get(topic);
+                        appends.add(pulsar.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                                .thenAccept(meta -> {
+                                    List<String> partitions = expandPartitions(topicName, meta.partitions, bundle);
+                                    if (!partitions.isEmpty()) {
+                                        synchronized (result) {
+                                            result.addAll(partitions);
+                                        }
+                                    }
+                                }));
+                    }
+                    return FutureUtil.waitForAll(appends).thenApply(__ -> result);
+                });
+    }
+
+    private static List<String> expandPartitions(TopicName topicName, int count, @Nullable NamespaceBundle bundle) {
+        TopicDomain domain = topicName.getDomain();
+        // Only standard CRC32 bundles are passed during partition expansion.
+        if (count > 1 && bundle != null && !topicName.isPartitioned()
+                && (domain == TopicDomain.persistent || domain == TopicDomain.non_persistent)) {
+            if (!bundle.getNamespaceObject().equals(topicName.getNamespaceObject())) {
+                return List.of();
             }
-            return CompletableFuture.completedFuture(result);
-        });
+            return expandPartitionsInRange(topicName.toString(), count, bundle.getKeyRange());
+        }
+        List<String> partitions = null;
+        for (int i = 0; i < count; i++) {
+            TopicName partition = topicName.getPartition(i);
+            if (bundle == null || bundle.includes(partition)) {
+                if (partitions == null) {
+                    partitions = new ArrayList<>();
+                }
+                partitions.add(partition.toString());
+            }
+        }
+        return partitions == null ? List.of() : partitions;
+    }
+
+    private static List<String> expandPartitionsInRange(String topic, int count, Range<Long> range) {
+        if (FULL_BUNDLE_HASH_RANGE.equals(range) && BUNDLE_HASH_FUNCTION.bits() == Integer.SIZE) {
+            List<String> partitions = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                partitions.add(TopicName.getTopicPartitionNameString(topic, i));
+            }
+            return partitions;
+        }
+
+        // NamespaceBundle ranges have an inclusive lower bound and an inclusive upper bound only at 0xffffffff.
+        long lowerInclusive = range.lowerEndpoint();
+        long upperExclusive = range.upperEndpoint() + (range.upperBoundType() == BoundType.CLOSED ? 1 : 0);
+        byte[] prefix = (topic + TopicName.PARTITIONED_TOPIC_SUFFIX).getBytes(UTF_8);
+        byte[] partitionName = Arrays.copyOf(prefix, prefix.length + MAX_PARTITION_INDEX_DIGITS);
+        int digits = 1;
+        long nextPowerOfTen = 10;
+        List<String> partitions = null;
+        for (int i = 0; i < count; i++) {
+            if (i == nextPowerOfTen) {
+                digits++;
+                nextPowerOfTen *= 10;
+            }
+            int length = prefix.length + digits;
+            int value = i;
+            for (int position = length - 1; position >= prefix.length; position--) {
+                partitionName[position] = (byte) ('0' + value % 10);
+                value /= 10;
+            }
+            long hash = BUNDLE_HASH_FUNCTION.hashBytes(partitionName, 0, length).padToLong();
+            if (hash >= lowerInclusive && hash < upperExclusive) {
+                if (partitions == null) {
+                    partitions = new ArrayList<>();
+                }
+                partitions.add(TopicName.getTopicPartitionNameString(topic, i));
+            }
+        }
+        return partitions == null ? List.of() : partitions;
     }
 
     /***
