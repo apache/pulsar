@@ -24,7 +24,7 @@ import static jakarta.ws.rs.core.Response.Status.NOT_FOUND;
 import static org.apache.commons.lang3.StringUtils.EMPTY;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.broker.admin.impl.PersistentTopicsBase.unsafeGetPartitionedTopicMetadataAsync;
-import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicAsync;
+import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicWithoutAuthorizationAsync;
 import static org.apache.pulsar.broker.service.ServerCnxThrottleTracker.ThrottleType;
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.getMigratedClusterUrlAsync;
 import static org.apache.pulsar.broker.service.schema.BookkeeperSchemaStorage.ignoreUnrecoverableBKException;
@@ -119,6 +119,7 @@ import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataExcep
 import org.apache.pulsar.broker.topiclistlimit.TopicListMemoryLimiter;
 import org.apache.pulsar.broker.topiclistlimit.TopicListSizeResultCache;
 import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5.TcAssignmentsSnapshot;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -136,6 +137,7 @@ import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnect;
 import org.apache.pulsar.common.api.proto.CommandConsumerStats;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxn;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnPartition;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscription;
@@ -163,6 +165,8 @@ import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.api.proto.CommandUnsubscribe;
 import org.apache.pulsar.common.api.proto.CommandWatchScalableTopics;
 import org.apache.pulsar.common.api.proto.CommandWatchScalableTopicsClose;
+import org.apache.pulsar.common.api.proto.CommandWatchTcAssignments;
+import org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsClose;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicList;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListClose;
 import org.apache.pulsar.common.api.proto.FeatureFlags;
@@ -193,7 +197,6 @@ import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
-import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
@@ -205,7 +208,6 @@ import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterUtil;
 import org.apache.pulsar.common.topics.TopicList;
-import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.StringInterner;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
@@ -231,6 +233,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private static final Logger PAUSE_RECEIVING_LOG = Logger.get(ServerCnx.class.getName() + ".pauseReceiving");
     private final BrokerService service;
+    private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
     private final Map<Long, Long> recentlyClosedProducers;
@@ -239,10 +242,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     // Confined to the channel event loop. A consumer notification can itself trigger a write.
     private boolean notifyingConsumersWritable;
     private boolean consumerWritableNotificationScheduled;
-    private final boolean enableSubscriptionPatternEvaluation;
-    private final boolean enableTopicListWatcher;
     private final boolean scalableTopicsEnabled;
-    private final int maxSubscriptionPatternLength;
     private final TopicListService topicListService;
     private final BrokerInterceptor brokerInterceptor;
     private State state;
@@ -293,7 +293,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final long resumeThresholdPendingBytesPerThread;
 
     private final long connectionLivenessCheckTimeoutMillis;
-    private final TopicsPattern.RegexImplementation topicsPatternImplementation;
     private final boolean pauseReceivingRequestsIfUnwritable;
     private final TimedSingleThreadRateLimiter requestRateLimiter;
     private final int pauseReceivingCooldownMilliSeconds;
@@ -377,7 +376,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.schemaService = pulsar.getSchemaRegistryService();
         this.listenerName = listenerName;
         this.state = State.Start;
-        ServiceConfiguration conf = pulsar.getConfiguration();
+        this.conf = pulsar.getConfiguration();
 
         this.connectionLivenessCheckTimeoutMillis = conf.getConnectionLivenessCheckTimeoutMillis();
 
@@ -407,15 +406,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
         this.maxTopicListInFlightLimiter = pulsar.getBrokerService().getMaxTopicListInFlightLimiter();
-        this.enableSubscriptionPatternEvaluation = conf.isEnableBrokerSideSubscriptionPatternEvaluation();
-        this.enableTopicListWatcher = conf.isEnableBrokerTopicListWatcher();
         this.scalableTopicsEnabled = conf.isScalableTopicsEnabled();
-        this.maxSubscriptionPatternLength = conf.getSubscriptionPatternMaxLength();
-        this.topicListService = new TopicListService(pulsar, this,
-                enableSubscriptionPatternEvaluation, maxSubscriptionPatternLength);
+        this.topicListService = new TopicListService(pulsar, this);
         this.brokerInterceptor = this.service != null ? this.service.getInterceptor() : null;
         this.throttleTracker = new ServerCnxThrottleTracker(this);
-        topicsPatternImplementation = conf.getTopicsPatternRegexImplementation();
         this.authenticationRoleLoggingAnonymizer = new DefaultAuthenticationRoleLoggingAnonymizer(
                 conf.getAuthenticationRoleLoggingAnonymizer());
     }
@@ -780,11 +774,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     }
 
     @Override
-    protected void handleLookup(CommandLookupTopic lookupParam) {
+    protected void handleLookup(CommandLookupTopic lookup) {
         checkArgument(state == State.Connected);
-
-        // Make a copy since the command is handled asynchronously
-        CommandLookupTopic lookup = new CommandLookupTopic().copyFrom(lookupParam);
 
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
@@ -816,63 +807,64 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
 
         final Semaphore lookupSemaphore = service.getLookupRequestSemaphore();
-        if (lookupSemaphore.tryAcquire()) {
-            isTopicOperationAllowed(topicName, TopicOperation.LOOKUP, authenticationData, originalAuthData).thenApply(
-                    isAuthorized -> {
-                if (isAuthorized) {
-                    final Map<String, String> properties;
-                    if (lookup.getPropertiesCount() > 0) {
-                        properties = new HashMap<>();
-                        for (int i = 0; i < lookup.getPropertiesCount(); i++) {
-                            final var keyValue = lookup.getPropertyAt(i);
-                            properties.put(keyValue.getKey(), keyValue.getValue());
-                        }
-                    } else {
-                        properties = Collections.emptyMap();
-                    }
-                    lookupTopicAsync(getBrokerService().pulsar(), topicName, authoritative,
-                            authRole, originalPrincipal, authenticationData,
-                            originalAuthData != null ? originalAuthData : authenticationData,
-                            requestId, advertisedListenerName, properties).handle((lookupResponse, ex) -> {
-                                if (ex == null) {
-                                    writeAndFlush(lookupResponse);
-                                } else {
-                                    // it should never happen
-                                    log.warn()
-                                            .attr("topic", topicName)
-
-                                            .exception(ex)
-                                            .log("lookup failed with error");
-                                    writeAndFlush(newLookupErrorResponse(ServerError.ServiceNotReady,
-                                            ex.getMessage(), requestId));
-                                }
-                                lookupSemaphore.release();
-                                return null;
-                            });
-                } else {
-                    final String msg = "Client is not authorized to Lookup";
-                    log.warn()
-                            .attr("principal", getPrincipal())
-                            .attr("topic", topicName)
-                            .log(msg);
-                    writeAndFlush(newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId));
-                    lookupSemaphore.release();
-                }
-                return null;
-            }).exceptionally(ex -> {
-                logAuthException(remoteAddress, "lookup", getPrincipal(), Optional.of(topicName), ex);
-                final String msg = "Exception occurred while trying to authorize lookup";
-                writeAndFlush(newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId));
-                lookupSemaphore.release();
-                return null;
-            });
-        } else {
+        if (!lookupSemaphore.tryAcquire()) {
             log.debug()
                     .attr("topic", topicName)
                     .log("Failed lookup due to too many lookup-requests");
             writeAndFlush(newLookupErrorResponse(ServerError.TooManyRequests,
                     "Failed due to too many pending lookup requests", requestId));
+            return;
         }
+
+        final Map<String, String> properties;
+        if (lookup.getPropertiesCount() > 0) {
+            properties = new HashMap<>();
+            for (int i = 0; i < lookup.getPropertiesCount(); i++) {
+                final var keyValue = lookup.getPropertyAt(i);
+                properties.put(keyValue.getKey(), keyValue.getValue());
+            }
+        } else {
+            properties = Collections.emptyMap();
+        }
+        authorizeTopicLookup(topicName, requestId)
+                .thenCompose(failureResponse -> failureResponse != null
+                        ? CompletableFuture.completedFuture(failureResponse)
+                        : lookupTopicWithoutAuthorizationAsync(service.pulsar(), topicName, authoritative, requestId,
+                                advertisedListenerName, properties))
+                .whenComplete((lookupResponse, ex) -> {
+                    try {
+                        if (ex == null) {
+                            writeAndFlush(lookupResponse);
+                        } else {
+                            log.warn().attr("topic", topicName).exception(ex).log("Lookup failed with error");
+                            writeAndFlush(newLookupErrorResponse(ServerError.ServiceNotReady,
+                                    ex.getMessage(), requestId));
+                        }
+                    } finally {
+                        lookupSemaphore.release();
+                    }
+                });
+    }
+
+    /**
+     * Checks LOOKUP permission and completes with a failure response, or a {@code null} result if allowed.
+     */
+    private CompletableFuture<ByteBuf> authorizeTopicLookup(TopicName topicName, long requestId) {
+        return FutureUtil.supplySafely(
+                () -> isTopicOperationAllowed(topicName, TopicOperation.LOOKUP, authenticationData, originalAuthData))
+                .handle((allowed, ex) -> {
+                    if (ex != null) {
+                        logAuthException(remoteAddress, "lookup", getPrincipal(), Optional.of(topicName), ex);
+                        return newLookupErrorResponse(ServerError.AuthorizationError,
+                                "Exception occurred while trying to authorize lookup", requestId);
+                    }
+                    if (!allowed) {
+                        String msg = "Client is not authorized to Lookup";
+                        log.warn().attr("principal", getPrincipal()).attr("topic", topicName).log(msg);
+                        return newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId);
+                    }
+                    return null;
+                });
     }
 
     private void writeAndFlush(ByteBuf cmd) {
@@ -1005,11 +997,45 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             scalableTopicsWatchers = new ConcurrentHashMap<>();
 
     // --- Transaction-coordinator assignment watchers ---
-    // watchId -> deregistration handle for the listener registered on TransactionCoordinatorV5.
-    private final ConcurrentHashMap<Long, AutoCloseable> tcAssignmentWatchers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, TcAssignmentWatchSession> tcAssignmentWatchers = new ConcurrentHashMap<>();
     // Delay before re-pushing a TC-assignment snapshot that was incomplete (a partition mid-election)
     // or that failed to build, so the client converges without waiting for an external trigger.
     private static final long TC_ASSIGNMENTS_REPUSH_DELAY_MS = 1000L;
+
+    private enum TcAssignmentWatchState {
+        /** No snapshot is being built. A repush may be scheduled. */
+        IDLE,
+        /** A snapshot is being built, and no change was notified since it started. */
+        BUILDING,
+        /** A change was notified while a snapshot was being built: build again rather than send it. */
+        REBUILD_PENDING,
+        /** The watch was closed or replaced: nothing is built or sent anymore. */
+        CLOSED
+    }
+
+    /** Build and repush state is confined to this connection's event loop. */
+    private final class TcAssignmentWatchSession implements AutoCloseable {
+        private final long watchId;
+        private final TransactionCoordinatorV5 coordinator;
+        private AutoCloseable listener;
+        private TcAssignmentWatchState state = TcAssignmentWatchState.IDLE;
+        private ScheduledFuture<?> repush;
+
+        private TcAssignmentWatchSession(long watchId, TransactionCoordinatorV5 coordinator) {
+            this.watchId = watchId;
+            this.coordinator = coordinator;
+        }
+
+        @Override
+        public void close() {
+            state = TcAssignmentWatchState.CLOSED;
+            if (repush != null) {
+                repush.cancel(false);
+                repush = null;
+            }
+            closeQuietly(listener);
+        }
+    }
 
     @Override
     protected void handleCommandWatchScalableTopics(
@@ -1140,8 +1166,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     // --- Transaction-coordinator assignment watch ---
 
     @Override
-    protected void handleCommandWatchTcAssignments(
-            org.apache.pulsar.common.api.proto.CommandWatchTcAssignments cmd) {
+    protected void handleCommandWatchTcAssignments(CommandWatchTcAssignments cmd) {
         checkArgument(state == State.Connected);
         final long watchId = cmd.getWatchId();
         log.debug().attr("watchId", watchId).log("Received WatchTcAssignments");
@@ -1161,45 +1186,76 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // Register a listener that re-pushes the full snapshot on any leadership change, then send
         // the initial snapshot. Authz: this is broker-internal coordination, not a per-topic op, so
         // an authenticated connection is sufficient (same trust model as TC_CLIENT_CONNECT).
-        AutoCloseable handle = tc.registerAssignmentChangeListener(
-                () -> ctx.executor().execute(() -> sendTcAssignmentsSnapshot(watchId, tc)));
-        AutoCloseable prev = tcAssignmentWatchers.put(watchId, handle);
+        TcAssignmentWatchSession session = new TcAssignmentWatchSession(watchId, tc);
+        session.listener = tc.registerAssignmentChangeListener(
+                () -> ctx.executor().execute(() -> sendTcAssignmentsSnapshot(session)));
+        TcAssignmentWatchSession prev = tcAssignmentWatchers.put(watchId, session);
         closeQuietly(prev);
-        sendTcAssignmentsSnapshot(watchId, tc);
+        sendTcAssignmentsSnapshot(session);
     }
 
-    private void sendTcAssignmentsSnapshot(long watchId, TransactionCoordinatorV5 tc) {
-        if (!tcAssignmentWatchers.containsKey(watchId)) {
-            return;
+    private void sendTcAssignmentsSnapshot(TcAssignmentWatchSession session) {
+        switch (session.state) {
+            case IDLE -> buildTcAssignmentsSnapshot(session);
+            // The build in progress may have read the assignments before this change: build again once it completes
+            case BUILDING -> session.state = TcAssignmentWatchState.REBUILD_PENDING;
+            case REBUILD_PENDING, CLOSED -> { }
         }
-        tc.buildAssignmentsSnapshot().thenAccept(snapshot -> ctx.executor().execute(() -> {
-            if (!tcAssignmentWatchers.containsKey(watchId)) {
+    }
+
+    private void buildTcAssignmentsSnapshot(TcAssignmentWatchSession session) {
+        if (session.repush != null) {
+            session.repush.cancel(false);
+            session.repush = null;
+        }
+        session.state = TcAssignmentWatchState.BUILDING;
+        // A synchronous failure completes the build like an asynchronous one: it can't leave the watch BUILDING
+        FutureUtil.supplySafely(session.coordinator::buildAssignmentsSnapshot).whenComplete((snapshot, error) ->
+                ctx.executor().execute(() -> tcAssignmentsSnapshotBuilt(session, snapshot, error)));
+    }
+
+    private void tcAssignmentsSnapshotBuilt(TcAssignmentWatchSession session, TcAssignmentsSnapshot snapshot,
+                                            Throwable error) {
+        switch (session.state) {
+            case CLOSED -> {
                 return;
             }
-            java.util.Map<Integer, String[]> leaders = new java.util.HashMap<>();
-            snapshot.assignments().forEach((partition, leader) -> leaders.put(partition,
-                    new String[] {leader.brokerServiceUrl(), leader.brokerServiceUrlTls()}));
-            ctx.writeAndFlush(Commands.newWatchTcAssignmentsSnapshot(
-                    watchId, snapshot.partitionCount(), leaders));
-            // If some partition is still mid-election, the snapshot is incomplete. Schedule a single
-            // delayed re-push so the client doesn't stay parked on a missing partition waiting for a
-            // leadership change that may never come (the cache repopulating fires no TC listener).
-            if (!snapshot.isComplete()) {
-                ctx.executor().schedule(() -> sendTcAssignmentsSnapshot(watchId, tc),
-                        TC_ASSIGNMENTS_REPUSH_DELAY_MS, TimeUnit.MILLISECONDS);
+            case REBUILD_PENDING -> {
+                // A leadership change invalidated this build. Coalesce the notifications into one fresh build
+                // instead of publishing an older full routing map.
+                buildTcAssignmentsSnapshot(session);
+                return;
             }
-        })).exceptionally(ex -> {
-            log.warn().attr("watchId", watchId).exception(ex)
+            default -> session.state = TcAssignmentWatchState.IDLE;
+        }
+        if (error != null) {
+            log.warn().attr("watchId", session.watchId).exception(error)
                     .log("Failed to build TC-assignments snapshot; retrying shortly");
-            ctx.executor().schedule(() -> sendTcAssignmentsSnapshot(watchId, tc),
-                    TC_ASSIGNMENTS_REPUSH_DELAY_MS, TimeUnit.MILLISECONDS);
-            return null;
-        });
+            scheduleTcAssignmentsRepush(session);
+            return;
+        }
+        Map<Integer, String[]> leaders = new HashMap<>();
+        snapshot.assignments().forEach((partition, leader) -> leaders.put(partition,
+                new String[] {leader.brokerServiceUrl(), leader.brokerServiceUrlTls()}));
+        ctx.writeAndFlush(Commands.newWatchTcAssignmentsSnapshot(
+                session.watchId, snapshot.partitionCount(), leaders));
+        // If some partition is still mid-election, the snapshot is incomplete. Schedule a single
+        // delayed re-push so the client doesn't stay parked on a missing partition waiting for a
+        // leadership change that may never come (the cache repopulating fires no TC listener).
+        if (!snapshot.isComplete()) {
+            scheduleTcAssignmentsRepush(session);
+        }
+    }
+
+    private void scheduleTcAssignmentsRepush(TcAssignmentWatchSession session) {
+        session.repush = ctx.executor().schedule(() -> {
+            session.repush = null;
+            sendTcAssignmentsSnapshot(session);
+        }, TC_ASSIGNMENTS_REPUSH_DELAY_MS, TimeUnit.MILLISECONDS);
     }
 
     @Override
-    protected void handleCommandWatchTcAssignmentsClose(
-            org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsClose cmd) {
+    protected void handleCommandWatchTcAssignmentsClose(CommandWatchTcAssignmentsClose cmd) {
         checkArgument(state == State.Connected);
         long watchId = cmd.getWatchId();
         log.debug().attr("watchId", watchId).log("Received WatchTcAssignmentsClose");
@@ -1534,6 +1590,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 new CommandPartitionedTopicMetadata().copyFrom(partitionMetadataParam);
 
         final long requestId = partitionMetadata.getRequestId();
+        // Measured up to the response for the request duration metric.
+        final long startedAtNanos = System.nanoTime();
         log.debug()
                 .attr("topic", partitionMetadata.getTopic())
                 .attr("requestId", requestId)
@@ -1541,6 +1599,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
         TopicName topicName = validateTopicName(partitionMetadata.getTopic(), requestId, partitionMetadata);
         if (topicName == null) {
+            recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.InvalidTopicName);
             return;
         }
 
@@ -1550,6 +1609,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .attr("requestId", requestId)
                     .attr("state", service.getPulsar().getState())
                     .log("Failed PartitionMetadataLookup due to pulsar service is not ready");
+            recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.ServiceNotReady);
             writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.ServiceNotReady,
                     "Failed due to pulsar service is not ready", requestId));
             return;
@@ -1564,9 +1624,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     Throwable actEx = FutureUtil.unwrapCompletionException(ex);
                     if (actEx instanceof WebApplicationException restException
                             && restException.getResponse().getStatus() == NOT_FOUND.getStatusCode()) {
+                        recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TopicNotFound);
                         writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound,
                                 "Tenant or namespace or topic does not exist: " + topicName.getNamespace(), requestId));
                     } else {
+                        recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.AuthorizationError);
                         writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.AuthorizationError,
                                 "Exception occurred while trying to authorize get Partition Metadata", requestId));
                     }
@@ -1578,6 +1640,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                             .attr("principal", getPrincipal())
                             .attr("topic", topicName)
                             .log(msg);
+                    recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.AuthorizationError);
                     writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.AuthorizationError,
                             msg, requestId));
                 }
@@ -1586,7 +1649,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 if (!isAuthorized) {
                     return CompletableFuture.completedFuture(null);
                 }
-                return lookupPartitionMetadata(topicName, requestId, partitionMetadata.isMetadataAutoCreationEnabled());
+                return lookupPartitionMetadata(topicName, requestId, startedAtNanos,
+                        partitionMetadata.isMetadataAutoCreationEnabled());
             }).whenComplete((ignored, ex) -> {
                 // All branches, including their response handling and cleanup, finish before releasing the permit.
                 lookupSemaphore.release();
@@ -1603,43 +1667,57 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             log.debug()
                     .attr("topic", topicName)
                     .log("Failed Partition-Metadata lookup due to too many lookup-requests");
+            recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TooManyRequests);
             commandSender.sendPartitionMetadataResponse(ServerError.TooManyRequests,
                     "Failed due to too many pending lookup requests", requestId);
         }
     }
 
+    private void recordPartitionedMetadataRequestSuccess(long startedAtNanos) {
+        service.getPulsarStats().recordPartitionedMetadataRequestDuration(System.nanoTime() - startedAtNanos);
+    }
+
+    private void recordPartitionedMetadataRequestFailure(long startedAtNanos, ServerError error) {
+        service.getPulsarStats().recordPartitionedMetadataRequestFailure(System.nanoTime() - startedAtNanos, error);
+    }
+
     private CompletableFuture<Void> lookupPartitionMetadata(TopicName topicName, long requestId,
+                                                             long startedAtNanos,
                                                              boolean metadataAutoCreationEnabled) {
         if (!metadataAutoCreationEnabled) {
-            return lookupExistingTopicMetadata(topicName, requestId);
+            return lookupExistingTopicMetadata(topicName, requestId, startedAtNanos);
         }
         // The authorization provider is only consulted later, if the topic turns out not to exist.
         return FutureUtil.supplySafely(() -> getBrokerService().isAllowAutoTopicCreationAsync(topicName))
                 .<CompletableFuture<Void>>handle((brokerAllowAutoCreate, ex) -> {
                     if (ex != null) {
-                        sendPartitionMetadataLookupError(topicName, requestId, ex);
+                        sendPartitionMetadataLookupError(topicName, requestId, startedAtNanos, ex);
                         return CompletableFuture.completedFuture(null);
                     }
                     if (brokerAllowAutoCreate) {
-                        return lookupOrCreatePartitionMetadata(topicName, requestId);
+                        return lookupOrCreatePartitionMetadata(topicName, requestId, startedAtNanos);
                     }
-                    return lookupExistingTopicMetadata(topicName, requestId);
+                    return lookupExistingTopicMetadata(topicName, requestId, startedAtNanos);
                 }).thenCompose(future -> future);
     }
 
-    private CompletableFuture<Void> lookupExistingTopicMetadata(TopicName topicName, long requestId) {
+    private CompletableFuture<Void> lookupExistingTopicMetadata(TopicName topicName, long requestId,
+                                                                long startedAtNanos) {
         return FutureUtil.supplySafely(() -> getBrokerService().getPulsar().getNamespaceService()
                 .checkTopicExistsAsync(topicName)).handle((topicExistsInfo, ex) -> {
             if (ex != null) {
-                sendPartitionMetadataLookupError(topicName, requestId, ex);
+                sendPartitionMetadataLookupError(topicName, requestId, startedAtNanos, ex);
                 return null;
             }
             try {
                 if (!topicExistsInfo.isExists()) {
+                    recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TopicNotFound);
                     writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound, "", requestId));
                 } else if (topicExistsInfo.getTopicType().equals(TopicType.PARTITIONED)) {
+                    recordPartitionedMetadataRequestSuccess(startedAtNanos);
                     commandSender.sendPartitionMetadataResponse(topicExistsInfo.getPartitions(), requestId);
                 } else {
+                    recordPartitionedMetadataRequestSuccess(startedAtNanos);
                     commandSender.sendPartitionMetadataResponse(0, requestId);
                 }
             } finally {
@@ -1649,7 +1727,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         });
     }
 
-    private void sendPartitionMetadataLookupError(TopicName topicName, long requestId, Throwable ex) {
+    private void sendPartitionMetadataLookupError(TopicName topicName, long requestId, long startedAtNanos,
+                                                  Throwable ex) {
         Throwable actEx = FutureUtil.unwrapCompletionException(ex);
         if (actEx instanceof WebApplicationException restException
                 && restException.getResponse().getStatus() == NOT_FOUND.getStatusCode()) {
@@ -1663,11 +1742,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .exception(ex)
                     .log("Failed to get partition metadata");
         }
+        recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.MetadataError);
         writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.MetadataError,
                 "Failed to get partition metadata", requestId));
     }
 
-    private CompletableFuture<Void> lookupOrCreatePartitionMetadata(TopicName topicName, long requestId) {
+    private CompletableFuture<Void> lookupOrCreatePartitionMetadata(TopicName topicName, long requestId,
+                                                                    long startedAtNanos) {
         Supplier<CompletableFuture<Boolean>> newTopicCheck = newTopicCheck(topicName);
         AtomicBoolean creationRefused = new AtomicBoolean();
         AtomicBoolean creationCheckFailed = new AtomicBoolean();
@@ -1685,9 +1766,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         if (creationRefused.get()) {
                             // The topic does not exist and this client may not create it, as when the auto topic
                             // creation settings forbid it.
+                            recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TopicNotFound);
                             writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound, "",
                                     requestId));
                         } else {
+                            recordPartitionedMetadataRequestSuccess(startedAtNanos);
                             commandSender.sendPartitionMetadataResponse(metadata.partitions, requestId);
                         }
                         return null;
@@ -1697,6 +1780,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         // As when checking a topic operation fails.
                         logAuthException(remoteAddress, "partition-metadata", getPrincipal(), Optional.of(topicName),
                                 actEx);
+                        recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.AuthorizationError);
                         commandSender.sendPartitionMetadataResponse(ServerError.AuthorizationError,
                                 "Exception occurred while checking whether the client may auto-create the topic",
                                 requestId);
@@ -1708,6 +1792,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 .attr("topic", topicName)
                                 .exceptionMessage(actEx)
                                 .log("Failed to authorize on topic");
+                        recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.AuthorizationError);
                         commandSender.sendPartitionMetadataResponse(ServerError.AuthorizationError,
                                 actEx.getMessage(), requestId);
                         return null;
@@ -1738,6 +1823,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 .exception(actEx)
                                 .log("Failed to get Partitioned Metadata");
                     }
+                    recordPartitionedMetadataRequestFailure(startedAtNanos, error);
                     commandSender.sendPartitionMetadataResponse(error, actEx.getMessage(), requestId);
                     return null;
                 });
@@ -1773,25 +1859,14 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     }
 
     ByteBuf createConsumerStatsResponse(Consumer consumer, long requestId) {
-        ConsumerStatsImpl consumerStats = consumer.getStats();
         Subscription subscription = consumer.getSubscription();
 
         BaseCommand cmd = Commands.newConsumerStatsResponseCommand(ServerError.UnknownError, null, requestId);
-        cmd.getConsumerStatsResponse()
-                .clearErrorCode()
-                .setRequestId(requestId)
-                .setMsgRateOut(consumerStats.msgRateOut)
-                .setMsgThroughputOut(consumerStats.msgThroughputOut)
-                .setMsgRateRedeliver(consumerStats.msgRateRedeliver)
-                .setConsumerName(consumerStats.consumerName)
-                .setAvailablePermits(consumerStats.availablePermits)
-                .setUnackedMessages(consumerStats.unackedMessages)
-                .setBlockedConsumerOnUnackedMsgs(consumerStats.blockedConsumerOnUnackedMsgs)
-                .setAddress(consumerStats.getAddress())
-                .setConnectedSince(consumerStats.getConnectedSince())
+        CommandConsumerStatsResponse response = cmd.getConsumerStatsResponse();
+        consumer.populateStatsResponse(response);
+        response.clearErrorCode()
                 .setMsgBacklog(subscription.getNumberOfEntriesInBacklog(false))
                 .setMsgRateExpired(subscription.getExpiredMessageRate())
-                .setMessageAckRate(consumerStats.messageAckRate)
                 .setType(subscription.getTypeString());
 
         return Commands.serializeWithSize(cmd);
@@ -1821,7 +1896,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             }
             maybeScheduleAuthenticationCredentialsRefresh();
         }
-        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize, enableTopicListWatcher,
+        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize,
+                conf.isEnableBrokerTopicListWatcher(),
                 scalableTopicsEnabled,
                 scalableTopicsEnabled
                         && service.getPulsar().getConfig().isTransactionCoordinatorScalableTopicsEnabled()));
@@ -3816,13 +3892,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                 // filter system topic
                                                 List<String> filteredTopics = topics;
 
+                                                boolean enableSubscriptionPatternEvaluation =
+                                                        conf.isEnableBrokerSideSubscriptionPatternEvaluation();
+                                                int maxSubscriptionPatternLength =
+                                                        conf.getSubscriptionPatternMaxLength();
                                                 if (enableSubscriptionPatternEvaluation && topicsPattern.isPresent()) {
                                                     if (topicsPattern.get().length() <= maxSubscriptionPatternLength) {
                                                         filterTopics = true;
                                                         filteredTopics = TopicList.filterTopics(filteredTopics,
                                                                 service.getTopicsPatternCache().get(
                                                                         topicsPattern.get(),
-                                                                        topicsPatternImplementation));
+                                                                        conf.getTopicsPatternRegexImplementation()));
                                                     } else {
                                                         log.info()
                                                                 .attr("get", topicsPattern.get())
@@ -4804,7 +4884,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     String topicsHash = commandWatchTopicList.hasTopicsHash()
                             ? commandWatchTopicList.getTopicsHash() : null;
                     topicListService.handleWatchTopicList(namespaceName, watcherId, requestId, topicsPatternString,
-                            topicsPatternImplementation, topicsHash, lookupSemaphore, request);
+                            conf.getTopicsPatternRegexImplementation(), topicsHash, lookupSemaphore, request);
                 } else {
                     final String msg = "Proxy Client is not authorized to watchTopicList";
                     log.warn()
@@ -4858,6 +4938,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 if (command.getType() == BaseCommand.Type.PRODUCER) {
                     ServerError error = ServerError.valueOf(e.getErrorCode());
                     service.getPulsarStats().recordProducerCreateFailure(
+                            error == null ? ServerError.UnknownError : error);
+                } else if (command.getType() == BaseCommand.Type.PARTITIONED_METADATA) {
+                    // The request was rejected before it was processed, so it has no duration to record.
+                    ServerError error = ServerError.valueOf(e.getErrorCode());
+                    service.getPulsarStats().recordPartitionedMetadataRequestRejection(
                             error == null ? ServerError.UnknownError : error);
                 }
                 throw e;

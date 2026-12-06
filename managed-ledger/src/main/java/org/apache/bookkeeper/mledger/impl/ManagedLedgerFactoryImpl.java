@@ -104,12 +104,14 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.MessageRange;
 import org.apache.bookkeeper.mledger.proto.OffloadContext;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
+import org.apache.bookkeeper.mledger.proto.StringProperty;
 import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.apache.bookkeeper.stats.StatsLogger;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.qos.AsyncTokenBucket;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
@@ -128,6 +130,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     private final BookkeeperFactoryForCustomEnsemblePlacementPolicy bookkeeperFactory;
     private final boolean isBookkeeperManaged;
     private final ManagedLedgerFactoryConfig config;
+    @Getter
+    private final AsyncTokenBucket offloadTokenBucket;
     @Getter
     protected final OrderedScheduler scheduledExecutor;
     @Getter
@@ -267,6 +271,17 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 compressionConfigForManagedLedgerInfo,
                 compressionConfigForManagedCursorInfo);
         this.config = config;
+        long offloadFlowPermitsPerSecond = config.getManagedLedgerOffloadFlowPermitsPerSecond();
+        long offloadTokenBucketCapacity = offloadFlowPermitsPerSecond > Long.MAX_VALUE / 2
+                ? Long.MAX_VALUE
+                : 2 * offloadFlowPermitsPerSecond;
+        this.offloadTokenBucket = offloadFlowPermitsPerSecond > 0
+                ? AsyncTokenBucket.builder()
+                        .initialTokens(0)
+                        .capacity(offloadTokenBucketCapacity)
+                        .rate(offloadFlowPermitsPerSecond)
+                        .build()
+                : null;
         this.mbean = new ManagedLedgerFactoryMBeanImpl(this);
         this.entryCacheManager = new RangeEntryCacheManagerImpl(this, scheduledExecutor, openTelemetry);
         this.readEntryTimeoutTracker = new ReadEntryTimeoutTracker(scheduledExecutor);
@@ -1364,6 +1379,32 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     @Override
     public CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name) {
         return store.getManagedLedgerPropertiesAsync(name);
+    }
+
+    @Override
+    public CompletableFuture<Map<String, String>> getCursorPropertiesAsync(String ledgerName, String cursorName) {
+        CompletableFuture<Map<String, String>> future = new CompletableFuture<>();
+        store.asyncGetCursorInfo(ledgerName, cursorName, new MetaStoreCallback<ManagedCursorInfo>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                Map<String, String> properties = new TreeMap<>();
+                for (int i = 0; i < info.getCursorPropertiesCount(); i++) {
+                    StringProperty property = info.getCursorPropertyAt(i);
+                    properties.put(property.getName(), property.getValue());
+                }
+                future.complete(properties);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                if (e instanceof MetadataNotFoundException) {
+                    future.complete(Map.of());
+                } else {
+                    future.completeExceptionally(e);
+                }
+            }
+        });
+        return future;
     }
 
     public MetaStore getMetaStore() {

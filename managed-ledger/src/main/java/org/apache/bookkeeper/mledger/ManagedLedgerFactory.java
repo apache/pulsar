@@ -123,7 +123,9 @@ public interface ManagedLedgerFactory {
             OpenReadOnlyCursorCallback callback, Object ctx);
 
     /**
-     * Asynchronous open a Read-only managedLedger.
+     * Open a read-only managed ledger asynchronously. The caller owns the returned ledger and must close it when done
+     * using {@link ReadOnlyManagedLedger#asyncClose()}.
+     *
      * @param managedLedgerName the unique name that identifies the managed ledger
      * @param callback
      * @param config the managed ledger configuration.
@@ -264,6 +266,18 @@ public interface ManagedLedgerFactory {
      * @return properties of this managedLedger.
      */
     CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name);
+
+    /**
+     * The properties of a cursor of a managed ledger, read from its metadata: those that
+     * {@link ManagedCursor#getCursorProperties()} returns once the cursor is recovered. Empty if the cursor has none
+     * or doesn't exist. The default implementation, for a factory that doesn't read them, returns none.
+     *
+     * @param ledgerName the name of the managed ledger
+     * @param cursorName the name of the cursor
+     */
+    default CompletableFuture<Map<String, String>> getCursorPropertiesAsync(String ledgerName, String cursorName) {
+        return CompletableFuture.completedFuture(Map.of());
+    }
 
     Map<String, ManagedLedger> getManagedLedgers();
 

@@ -113,7 +113,7 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
                 snapshot = new BookieRackConfigurationSnapshot(store, conf.getZkTimeout());
                 ownsSnapshot = true;
             } catch (MetadataException e) {
-                throw new RuntimeException(METADATA_STORE_INSTANCE + " failed initialized", e);
+                throw new RuntimeException(METADATA_STORE_INSTANCE + " failed to initialize: " + e.getMessage(), e);
             }
         }
         try {
