@@ -289,16 +289,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             entry.release();
         }
 
-        Position confirmedPosition = lastEntry;
-        if (ml instanceof ShadowManagedLedgerImpl) {
-            // The ledger executor can expose entries from an opened source ledger before its notifications arrive.
-            // Retried notifications, including markers, must not move that readable boundary backwards.
-            Position currentPosition = ml.getLastConfirmedEntry();
-            if (lastEntry.compareTo(currentPosition) <= 0) {
-                confirmedPosition = currentPosition;
-            }
-        }
-        ml.updateLastPositionAndCounter(confirmedPosition);
+        ml.updateLastPositionAndCounter(lastEntry);
 
         if (closeWhenDone) {
             log.info().attr("managedLedger", ml.getName())

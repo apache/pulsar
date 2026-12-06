@@ -821,6 +821,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
 
         MessageDeduplication messageDeduplication = new MessageDeduplication(pulsarService, topic,
                 mock(ManagedLedger.class));
+        Map<String, MessageDeduplication.ReplSourcePosition> replayedReplPositions = new HashMap<>();
         String geoProducerName = REPLICATOR_PREFIX + ".c1-->c2";
 
         MessageMetadata firstMetadata = new MessageMetadata()
@@ -829,7 +830,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(1L)
                 .setPublishTime(System.currentTimeMillis());
         firstMetadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
-        messageDeduplication.recoverReplWatermarkFromMetadata(firstMetadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(firstMetadata, replayedReplPositions);
 
         MessageMetadata nextMetadata = new MessageMetadata()
                 .setProducerName("app-producer")
@@ -837,12 +838,11 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(2L)
                 .setPublishTime(System.currentTimeMillis());
         nextMetadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:10");
-        messageDeduplication.recoverReplWatermarkFromMetadata(nextMetadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(nextMetadata, replayedReplPositions);
 
         MessageDeduplication.ReplSourcePosition nextPosition =
                 new MessageDeduplication.ReplSourcePosition(7L, 10L);
-        assertEquals(messageDeduplication.highestReplPositionPushed.get(geoProducerName), nextPosition);
-        assertEquals(messageDeduplication.highestReplPositionPersisted.get(geoProducerName), nextPosition);
+        assertEquals(replayedReplPositions.get(geoProducerName), nextPosition);
         assertFalse(messageDeduplication.highestSequencedPushed.containsKey(geoProducerName));
         assertFalse(messageDeduplication.highestSequencedPersisted.containsKey(geoProducerName));
 
@@ -852,12 +852,11 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(3L)
                 .setPublishTime(System.currentTimeMillis());
         laterMetadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("8:0");
-        messageDeduplication.recoverReplWatermarkFromMetadata(laterMetadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(laterMetadata, replayedReplPositions);
 
         MessageDeduplication.ReplSourcePosition laterPosition =
                 new MessageDeduplication.ReplSourcePosition(8L, 0L);
-        assertEquals(messageDeduplication.highestReplPositionPushed.get(geoProducerName), laterPosition);
-        assertEquals(messageDeduplication.highestReplPositionPersisted.get(geoProducerName), laterPosition);
+        assertEquals(replayedReplPositions.get(geoProducerName), laterPosition);
     }
 
     @Test
@@ -944,6 +943,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         doReturn(Optional.empty()).when(topic).getShadowSourceTopic();
         MessageDeduplication messageDeduplication = new MessageDeduplication(pulsarService, topic,
                 mock(ManagedLedger.class));
+        Map<String, MessageDeduplication.ReplSourcePosition> replayedReplPositions = new HashMap<>();
 
         MessageMetadata v1Metadata = new MessageMetadata()
                 .setProducerName("app-producer")
@@ -951,7 +951,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(7L)
                 .setHighestSequenceId(9L)
                 .setPublishTime(System.currentTimeMillis());
-        messageDeduplication.recoverDeduplicationStateFromMetadata(v1Metadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(v1Metadata, replayedReplPositions);
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 9L);
 
         MessageMetadata v2Metadata = new MessageMetadata()
@@ -960,7 +960,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(10L)
                 .setPublishTime(System.currentTimeMillis());
         v2Metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
-        messageDeduplication.recoverDeduplicationStateFromMetadata(v2Metadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(v2Metadata, replayedReplPositions);
         // Source-position properties also occur in V1 records, so preserve the original sequence state.
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 10L);
 
@@ -970,7 +970,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setReplicatedFrom("c1")
                 .setSequenceId(8L)
                 .setPublishTime(System.currentTimeMillis());
-        messageDeduplication.recoverDeduplicationStateFromMetadata(reusedV1Metadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(reusedV1Metadata, replayedReplPositions);
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 8L);
 
         MessageMetadata invalidV2Metadata = new MessageMetadata()
@@ -979,14 +979,13 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setSequenceId(11L)
                 .setPublishTime(System.currentTimeMillis());
         invalidV2Metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("invalid");
-        messageDeduplication.recoverDeduplicationStateFromMetadata(invalidV2Metadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(invalidV2Metadata, replayedReplPositions);
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 11L);
 
         String geoProducerName = REPLICATOR_PREFIX + ".c1-->c2";
         MessageDeduplication.ReplSourcePosition expectedPosition =
                 new MessageDeduplication.ReplSourcePosition(7L, 9L);
-        assertEquals(messageDeduplication.highestReplPositionPushed.get(geoProducerName), expectedPosition);
-        assertEquals(messageDeduplication.highestReplPositionPersisted.get(geoProducerName), expectedPosition);
+        assertEquals(replayedReplPositions.get(geoProducerName), expectedPosition);
 
         MessageMetadata nonFinalChunk = new MessageMetadata()
                 .setProducerName("app-producer")
@@ -996,11 +995,10 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setChunkId(0)
                 .setPublishTime(System.currentTimeMillis());
         nonFinalChunk.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:10");
-        messageDeduplication.recoverDeduplicationStateFromMetadata(nonFinalChunk);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(nonFinalChunk, replayedReplPositions);
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 11L);
         var chunkPosition = new MessageDeduplication.ReplSourcePosition(7L, 10L);
-        assertEquals(messageDeduplication.highestReplPositionPushed.get(geoProducerName), chunkPosition);
-        assertEquals(messageDeduplication.highestReplPositionPersisted.get(geoProducerName), chunkPosition);
+        assertEquals(replayedReplPositions.get(geoProducerName), chunkPosition);
     }
 
     @Test
@@ -1245,6 +1243,75 @@ public class MessageDuplicationTest extends BrokerTestBase {
                     MessageDeduplication.MessageDupStatus.Dup);
         } finally {
             replayedEntry.release();
+        }
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testGeoReplayRetainsHighestSourcePositionAfterOlderDuplicate(boolean hasLegacySnapshot)
+            throws Exception {
+        ServiceConfiguration configuration = pulsar.getConfiguration();
+        Integer originalSnapshotInterval = configuration.getBrokerDeduplicationSnapshotIntervalSeconds();
+        int originalEntriesInterval = configuration.getBrokerDeduplicationEntriesInterval();
+        configuration.setBrokerDeduplicationSnapshotIntervalSeconds(0);
+        configuration.setBrokerDeduplicationEntriesInterval(Integer.MAX_VALUE);
+        try {
+            String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+            String replicatorPrefix = configuration.getReplicatorPrefix();
+            String localCluster = configuration.getClusterName();
+            String replicatorName = replicatorPrefix + ".c1-->" + localCluster;
+            String idleReplicatorName = replicatorPrefix + ".idle-source-->" + localCluster;
+            admin.topics().createNonPartitionedTopic(topicName);
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication deduplication = topic.getMessageDeduplication();
+            Awaitility.await().untilAsserted(() -> assertTrue(deduplication.isEnabled()));
+
+            MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer")
+                    .setReplicatedFrom("c1").setSequenceId(7L).setPublishTime(System.currentTimeMillis());
+            var sourcePosition = metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
+            // Write the target history a legacy broker could have left after accepting an old retry.
+            List<String> replayHistory = List.of("7:9", "8:0", "7:9");
+            for (int i = 0; i < replayHistory.size(); i++) {
+                sourcePosition.setValue(replayHistory.get(i));
+                ByteBuf entry = serializeMetadataAndPayload(
+                        Commands.ChecksumType.Crc32c, metadata, Unpooled.EMPTY_BUFFER);
+                try {
+                    Position targetPosition = topic.getManagedLedger().addEntry(ByteBufUtil.getBytes(entry));
+                    if (hasLegacySnapshot && i == 0) {
+                        // The snapshot can contain a mix of the old entry ID and new ledger ID.
+                        markDelete(deduplication.getManagedCursor(), targetPosition, Map.of(
+                                replicatorName + "_LID", 8L, replicatorName + "_EID", 100L,
+                                idleReplicatorName + "_LID", 9L, idleReplicatorName + "_EID", 5L))
+                                .get(10, TimeUnit.SECONDS);
+                    }
+                } finally {
+                    entry.release();
+                }
+            }
+            admin.topics().unload(topicName);
+            PersistentTopic reloadedTopic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication recovered = reloadedTopic.getMessageDeduplication();
+            Awaitility.await().untilAsserted(() -> assertTrue(recovered.isEnabled()));
+            if (hasLegacySnapshot) {
+                assertEquals(recovered.highestReplPositionPersisted.get(idleReplicatorName),
+                        new MessageDeduplication.ReplSourcePosition(9, 5));
+            }
+
+            Position beforeRetry = reloadedTopic.getManagedLedger().getLastConfirmedEntry();
+            sourcePosition.setValue("8:0");
+            assertEquals(publishMessage(reloadedTopic, replicatorName, metadata, true),
+                    PositionFactory.create(-1L, -1L));
+            assertEquals(reloadedTopic.getManagedLedger().getLastConfirmedEntry(), beforeRetry);
+
+            sourcePosition.setValue("8:1");
+            Position freshPosition = publishMessage(reloadedTopic, replicatorName, metadata, true);
+            assertTrue(freshPosition.compareTo(beforeRetry) > 0);
+            assertEquals(recovered.highestReplPositionPersisted.get(replicatorName),
+                    new MessageDeduplication.ReplSourcePosition(8, 1));
+        } finally {
+            configuration.setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
+            configuration.setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
         }
     }
 
@@ -1616,6 +1683,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
 
         MessageDeduplication messageDeduplication = new MessageDeduplication(pulsarService, topic,
                 mock(ManagedLedger.class));
+        Map<String, MessageDeduplication.ReplSourcePosition> replayedReplPositions = new HashMap<>();
         MessageMetadata metadata = new MessageMetadata()
                 .setProducerName("app-producer")
                 .setReplicatedFrom("c1")
@@ -1624,11 +1692,9 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 .setPublishTime(System.currentTimeMillis());
         metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
 
-        messageDeduplication.recoverDeduplicationStateFromMetadata(metadata);
+        messageDeduplication.recoverDeduplicationStateFromMetadata(metadata, replayedReplPositions);
 
-        String geoProducerName = REPLICATOR_PREFIX + ".c1-->c2";
-        assertFalse(messageDeduplication.highestReplPositionPushed.containsKey(geoProducerName));
-        assertFalse(messageDeduplication.highestReplPositionPersisted.containsKey(geoProducerName));
+        assertTrue(replayedReplPositions.isEmpty());
         assertEquals(messageDeduplication.highestSequencedPushed.get("app-producer").longValue(), 1L);
         assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer").longValue(), 1L);
     }
