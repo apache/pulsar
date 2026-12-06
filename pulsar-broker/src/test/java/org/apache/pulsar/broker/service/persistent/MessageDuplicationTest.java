@@ -99,6 +99,7 @@ import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.SystemTopicNames;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.apache.zookeeper.KeeperException;
@@ -1246,6 +1247,49 @@ public class MessageDuplicationTest extends BrokerTestBase {
         } finally {
             replayedEntry.release();
         }
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testLegacyGeoSnapshotDoesNotRejectFreshPositionWithEmptyTail(boolean canVerifyBoundary)
+            throws Exception {
+        String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+        ServiceConfiguration config = pulsar.getConfiguration();
+        String replicator = config.getReplicatorPrefix() + ".c1-->" + config.getClusterName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        if (canVerifyBoundary) {
+            admin.topicPolicies().setRetention(topicName, new RetentionPolicies(60, 100));
+        }
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        if (canVerifyBoundary) {
+            Awaitility.await().untilAsserted(() ->
+                    assertTrue(topic.getManagedLedger().getConfig().getRetentionTimeMillis() > 0));
+        }
+        MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer")
+                .setReplicatedFrom("c1").setSequenceId(7L).setPublishTime(System.currentTimeMillis());
+        var positionProperty = metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("8:0");
+        Position checkpoint = publishMessage(topic, replicator, metadata, true);
+        if (!canVerifyBoundary) {
+            MessageMetadata ordinary = new MessageMetadata().setProducerName("ordinary").setSequenceId(0)
+                    .setPublishTime(System.currentTimeMillis());
+            checkpoint = publishMessage(topic, "ordinary", ordinary, false);
+        }
+        ManagedCursor cursor = topic.getMessageDeduplication().getManagedCursor();
+        markDelete(cursor, checkpoint, Map.of(replicator + "_LID", 8L, replicator + "_EID", 100L))
+                .get(10, TimeUnit.SECONDS);
+        assertEquals(cursor.getPersistentMarkDeletedPosition(), checkpoint);
+        admin.topics().unload(topicName);
+        PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        assertFalse(reloaded.getMessageDeduplication().getManagedCursor().hasMoreEntries());
+        if (canVerifyBoundary) {
+            assertEquals(publishMessage(reloaded, replicator, metadata, true), PositionFactory.create(-1L, -1L));
+        }
+        positionProperty.setValue("8:1");
+        Position stored = publishMessage(reloaded, replicator, metadata, true);
+        assertTrue(stored.compareTo(checkpoint) > 0,
+                "A mixed legacy pair must not acknowledge a fresh position as a duplicate: " + stored);
+        assertEquals(publishMessage(reloaded, replicator, metadata, true), PositionFactory.create(-1L, -1L));
     }
 
     @Test(dataProvider = "trueFalse")

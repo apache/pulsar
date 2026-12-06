@@ -355,24 +355,28 @@ public class MessageDeduplication {
 
     private CompletableFuture<Void> readLegacyCheckpointEvidence(Position checkpoint,
                                                                   Map<String, ReplSourcePosition> replayed) {
-        if (checkpoint == null || checkpoint.getEntryId() < 0
-                || replayed.keySet().stream().noneMatch(producerName -> {
-                    ReplSourcePosition prior = highestReplPositionPersisted.get(producerName);
-                    return prior != null && !prior.verified();
-                }) || !managedLedger.getLedgersInfo().containsKey(checkpoint.getLedgerId())) {
+        if (checkpoint == null || topic.getShadowSourceTopic().isPresent()
+                || highestReplPositionPersisted.values().stream().allMatch(ReplSourcePosition::verified)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        // Recovery can normalize the cursor to the beginning of an empty successor ledger.
+        Position evidence = checkpoint.getEntryId() < 0 ? managedLedger.getPreviousPosition(checkpoint) : checkpoint;
+        if (evidence.getEntryId() < 0 || !managedLedger.getLedgersInfo().containsKey(evidence.getLedgerId())) {
             return CompletableFuture.completedFuture(null);
         }
 
         // The still-retained checkpoint entry can establish a source position without trusting the legacy pair.
         CompletableFuture<Void> result = new CompletableFuture<>();
-        managedLedger.asyncReadEntry(checkpoint, new ReadEntryCallback() {
+        managedLedger.asyncReadEntry(evidence, new ReadEntryCallback() {
             @Override
             public void readEntryComplete(Entry entry, Object ctx) {
                 try {
                     MessageMetadata metadata = Commands.parseMessageMetadata(entry.getDataBuffer());
                     if (!metadata.hasMarkerType()) {
                         String producerName = getReplProducerName(metadata);
-                        if (replayed.containsKey(producerName)) {
+                        ReplSourcePosition prior = producerName == null ? null
+                                : highestReplPositionPersisted.get(producerName);
+                        if (prior != null && !prior.verified()) {
                             long[] position = getReplSourcePosition(metadata, producerName);
                             if (position != null) {
                                 replayed.merge(producerName, new ReplSourcePosition(position[0], position[1]),
@@ -381,7 +385,7 @@ public class MessageDeduplication {
                         }
                     }
                 } catch (RuntimeException error) {
-                    log.debug().attr("position", checkpoint).exception(error)
+                    log.debug().attr("position", evidence).exception(error)
                             .log("Could not read the source position at the deduplication checkpoint");
                 } finally {
                     entry.release();
@@ -392,7 +396,7 @@ public class MessageDeduplication {
             @Override
             public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
                 // A legacy checkpoint can refer to a trimmed ledger.
-                log.debug().attr("position", checkpoint).exception(exception)
+                log.debug().attr("position", evidence).exception(exception)
                         .log("Could not verify the legacy deduplication checkpoint");
                 result.complete(null);
             }
@@ -568,7 +572,7 @@ public class MessageDeduplication {
 
     private void recordReplWatermarkPersisted(String producerName, long ledgerId, long entryId) {
         highestReplPositionPersisted.merge(producerName, new ReplSourcePosition(ledgerId, entryId),
-                MessageDeduplication::maxReplPosition);
+                (prior, persisted) -> prior.verified() ? maxReplPosition(prior, persisted) : persisted);
     }
 
     private static ReplSourcePosition maxReplPosition(ReplSourcePosition current, ReplSourcePosition candidate) {
@@ -666,9 +670,10 @@ public class MessageDeduplication {
         MessageDupStatus status;
         synchronized (highestReplPositionPushed) {
             lastPushed = highestReplPositionPushed.get(producerName);
-            if (lastPushed != null && isReplPositionAtOrBefore(replSequenceLId, replSequenceEId, lastPushed)) {
+            if (lastPushed != null && lastPushed.verified()
+                    && isReplPositionAtOrBefore(replSequenceLId, replSequenceEId, lastPushed)) {
                 lastPersisted = highestReplPositionPersisted.get(producerName);
-                status = lastPersisted != null
+                status = lastPersisted != null && lastPersisted.verified()
                         && isReplPositionAtOrBefore(replSequenceLId, replSequenceEId, lastPersisted)
                         ? MessageDupStatus.Dup : MessageDupStatus.Unknown;
             } else {
