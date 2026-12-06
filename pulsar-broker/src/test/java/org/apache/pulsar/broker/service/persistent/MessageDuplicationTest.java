@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -44,7 +45,9 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +57,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -61,13 +65,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.AsyncCallback.CreateCallback;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
-import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.OpAddEntry;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -615,6 +622,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
 
         PersistentTopic topic = mock(PersistentTopic.class);
+        doReturn(CompletableFuture.completedFuture(true)).when(topic).sealDeduplicationWrites();
         doReturn("persistent://prop/ns/tp").when(topic).getName();
 
         MessageDeduplication messageDeduplication = new MessageDeduplication(pulsarService, topic,
@@ -679,6 +687,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
 
         PersistentTopic topic = mock(PersistentTopic.class);
+        doReturn(CompletableFuture.completedFuture(true)).when(topic).sealDeduplicationWrites();
         doReturn("persistent://prop/ns/tp").when(topic).getName();
         MessageDeduplication messageDeduplication = new MessageDeduplication(pulsarService, topic,
                 mock(ManagedLedger.class));
@@ -730,6 +739,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         doReturn(configuration).when(pulsarService).getConfiguration();
 
         PersistentTopic topic = mock(PersistentTopic.class);
+        doReturn(CompletableFuture.completedFuture(true)).when(topic).sealDeduplicationWrites();
         doReturn("persistent://prop/ns/tp").when(topic).getName();
         MessageDeduplication deduplication = new MessageDeduplication(pulsarService, topic,
                 mock(ManagedLedger.class));
@@ -761,6 +771,44 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 snapshot.containsKey(firstReplicator + "_EID"));
         assertEquals(snapshot.containsKey(secondReplicator + "_LID"),
                 snapshot.containsKey(secondReplicator + "_EID"));
+    }
+
+    @Test
+    public void testCompletionForReplacedCursorDoesNotReleaseNewCheckpoint() {
+        PulsarService pulsarService = mock(PulsarService.class);
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        configuration.setBrokerDeduplicationEntriesInterval(1);
+        doReturn(configuration).when(pulsarService).getConfiguration();
+        PersistentTopic topic = mock(PersistentTopic.class);
+        CompletableFuture<Boolean> oldWrites = new CompletableFuture<>();
+        CompletableFuture<Boolean> newWrites = new CompletableFuture<>();
+        when(topic.sealDeduplicationWrites()).thenReturn(oldWrites, newWrites);
+        MessageDeduplication deduplication = new MessageDeduplication(pulsarService, topic,
+                mock(ManagedLedger.class));
+        ManagedCursor oldCursor = mock(ManagedCursor.class);
+        ManagedCursor newCursor = mock(ManagedCursor.class);
+        Position oldPosition = PositionFactory.create(1, 1);
+        Position newPosition = PositionFactory.create(1, 2);
+        doAnswer(invocation -> {
+            MarkDeleteCallback callback = invocation.getArgument(2);
+            callback.markDeleteComplete(null);
+            return null;
+        }).when(newCursor).asyncMarkDelete(eq(newPosition), any(), any(), any());
+
+        Topic.PublishContext context = getPublishContext("producer", 1L);
+        deduplication.setManagedCursor(oldCursor);
+        deduplication.recordMessagePersistedNormal(context, oldPosition);
+        deduplication.setManagedCursor(newCursor);
+        deduplication.recordMessagePersistedNormal(context, newPosition);
+
+        oldWrites.complete(true);
+        verify(oldCursor, times(0)).asyncMarkDelete(any(), any(), any(), any());
+        verify(newCursor, times(0)).asyncMarkDelete(any(), any(), any(), any());
+        deduplication.recordMessagePersistedNormal(context, newPosition);
+        verify(topic, times(2)).sealDeduplicationWrites();
+
+        newWrites.complete(true);
+        verify(newCursor).asyncMarkDelete(eq(newPosition), eq(Map.of("producer", 1L)), any(), any());
     }
 
     @Test
@@ -1191,64 +1239,6 @@ public class MessageDuplicationTest extends BrokerTestBase {
         return new Object[][]{{false}, {true}};
     }
 
-    @Test(dataProvider = "legacyV1SourcePositionProperty")
-    public void testReplayRecoversLegacyV1ReplicationSequenceIdAfterUnload(boolean includeSourcePosition)
-            throws Exception {
-        String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
-        admin.topics().createNonPartitionedTopic(topicName);
-        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
-                .getTopic(topicName, false).join().orElseThrow();
-        Awaitility.await().untilAsserted(() -> assertTrue(persistentTopic.getMessageDeduplication().isEnabled()));
-
-        MessageMetadata metadata = new MessageMetadata()
-                .setProducerName("app-producer")
-                .setReplicatedFrom("c1")
-                .setSequenceId(7L)
-                .setHighestSequenceId(9L)
-                .setPublishTime(System.currentTimeMillis());
-        if (includeSourcePosition) {
-            // Modern sources append this property even when an older target negotiates V1.
-            metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
-        }
-        ByteBuf entry = serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, Unpooled.EMPTY_BUFFER);
-        try {
-            persistentTopic.getManagedLedger().addEntry(ByteBufUtil.getBytes(entry));
-        } finally {
-            entry.release();
-        }
-
-        admin.topics().unload(topicName);
-        PersistentTopic reloadedTopic = (PersistentTopic) pulsar.getBrokerService()
-                .getTopic(topicName, false).join().orElseThrow();
-        Awaitility.await().untilAsserted(() -> assertTrue(reloadedTopic.getMessageDeduplication().isEnabled()));
-
-        MessageDeduplication messageDeduplication = reloadedTopic.getMessageDeduplication();
-        assertEquals(messageDeduplication.highestSequencedPushed.get("app-producer"), Long.valueOf(9L));
-        assertEquals(messageDeduplication.getHighestSequencedPersisted("app-producer"), Long.valueOf(9L));
-        if (!includeSourcePosition) {
-            assertTrue(messageDeduplication.highestReplPositionPushed.isEmpty());
-            assertTrue(messageDeduplication.highestReplPositionPersisted.isEmpty());
-        }
-
-        Topic.PublishContext replayContext = mock(Topic.PublishContext.class);
-        doReturn(false).when(replayContext).supportsReplDedupByLidAndEid();
-        doReturn(pulsar.getConfiguration().getReplicatorPrefix() + ".c1-->c2")
-                .when(replayContext).getProducerName();
-        doReturn(7L).when(replayContext).getSequenceId();
-        doReturn(9L).when(replayContext).getHighestSequenceId();
-        doReturn("app-producer").when(replayContext).getOriginalProducerName();
-        doReturn(7L).when(replayContext).getOriginalSequenceId();
-        doReturn(9L).when(replayContext).getOriginalHighestSequenceId();
-        ByteBuf replayedEntry = serializeMetadataAndPayload(
-                Commands.ChecksumType.Crc32c, metadata, Unpooled.EMPTY_BUFFER);
-        try {
-            assertEquals(messageDeduplication.isDuplicate(replayContext, replayedEntry),
-                    MessageDeduplication.MessageDupStatus.Dup);
-        } finally {
-            replayedEntry.release();
-        }
-    }
-
     @Test(dataProvider = "trueFalse")
     public void testLegacyGeoSnapshotDoesNotRejectFreshPositionWithEmptyTail(boolean canVerifyBoundary)
             throws Exception {
@@ -1418,8 +1408,9 @@ public class MessageDuplicationTest extends BrokerTestBase {
         }
     }
 
-    @Test
-    public void testLegacyV1SequenceSurvivesReplaySnapshotAndSecondReloadWithLimitOne() throws Exception {
+    @Test(dataProvider = "legacyV1SourcePositionProperty")
+    public void testLegacyV1SequenceSurvivesReplaySnapshotAndSecondReloadWithLimitOne(
+            boolean includeSourcePosition) throws Exception {
         ServiceConfiguration configuration = pulsar.getConfiguration();
         Integer originalSnapshotInterval = configuration.getBrokerDeduplicationSnapshotIntervalSeconds();
         int originalEntriesInterval = configuration.getBrokerDeduplicationEntriesInterval();
@@ -1444,7 +1435,10 @@ public class MessageDuplicationTest extends BrokerTestBase {
                     .setSequenceId(7L)
                     .setHighestSequenceId(9L)
                     .setPublishTime(System.currentTimeMillis());
-            metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
+            // Modern sources append this property even when an older target negotiates V1.
+            if (includeSourcePosition) {
+                metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
+            }
             Position persistedPosition = publishLegacyReplicatedMessage(initialTopic, replicatorProducerName, metadata);
             assertEquals(initialDeduplication.getLastPublishedSequenceId(producerName), 9L);
             assertTrue(initialDeduplication.highestReplPositionPersisted.isEmpty());
@@ -1458,13 +1452,16 @@ public class MessageDuplicationTest extends BrokerTestBase {
                     .getTopic(topicName, false).join().orElseThrow();
             MessageDeduplication firstRecoveredDeduplication = firstReloadedTopic.getMessageDeduplication();
             Awaitility.await().untilAsserted(() -> assertTrue(firstRecoveredDeduplication.isEnabled()));
-            assertTrue(firstRecoveredDeduplication.getManagedCursor().getMarkDeletedPosition()
-                    .compareTo(persistedPosition) >= 0);
-            assertEquals(firstRecoveredDeduplication.getManagedCursor().getProperties(), Map.of(
+            assertEquals(firstRecoveredDeduplication.getLastPublishedSequenceId(producerName), 9L);
+            ManagedCursor firstCursor = firstRecoveredDeduplication.getManagedCursor();
+            assertNotNull(firstCursor.getPersistentMarkDeletedPosition());
+            assertTrue(firstCursor.getPersistentMarkDeletedPosition().compareTo(persistedPosition) >= 0);
+            Map<String, Long> expectedSnapshot = includeSourcePosition ? Map.of(
                     producerName, 9L,
                     replicatorProducerName + "_LID", 7L,
                     replicatorProducerName + "_EID", 9L,
-                    "\0pulsar.repl-position:7:9:" + replicatorProducerName, Long.MIN_VALUE));
+                    "\0pulsar.repl-position:7:9:" + replicatorProducerName, Long.MIN_VALUE) : Map.of(producerName, 9L);
+            assertEquals(firstCursor.getProperties(), expectedSnapshot);
 
             // Recovery must now use the snapshot, because the deduplication cursor has passed the original entry.
             admin.topics().unload(topicName);
@@ -1473,8 +1470,17 @@ public class MessageDuplicationTest extends BrokerTestBase {
             MessageDeduplication secondRecoveredDeduplication = secondReloadedTopic.getMessageDeduplication();
             Awaitility.await().untilAsserted(() -> assertTrue(secondRecoveredDeduplication.isEnabled()));
             assertEquals(secondRecoveredDeduplication.getLastPublishedSequenceId(producerName), 9L);
-            assertEquals(secondRecoveredDeduplication.highestReplPositionPersisted.get(replicatorProducerName),
-                    new MessageDeduplication.ReplSourcePosition(7L, 9L));
+            assertEquals(secondRecoveredDeduplication.getHighestSequencedPersisted(producerName), Long.valueOf(9L));
+            ManagedCursor secondCursor = secondRecoveredDeduplication.getManagedCursor();
+            assertTrue(secondCursor.getPersistentMarkDeletedPosition().compareTo(persistedPosition) >= 0);
+            assertFalse(secondCursor.hasMoreEntries());
+            if (includeSourcePosition) {
+                assertEquals(secondRecoveredDeduplication.highestReplPositionPersisted.get(replicatorProducerName),
+                        new MessageDeduplication.ReplSourcePosition(7L, 9L));
+            } else {
+                assertTrue(secondRecoveredDeduplication.highestReplPositionPushed.isEmpty());
+                assertTrue(secondRecoveredDeduplication.highestReplPositionPersisted.isEmpty());
+            }
 
             Position beforeRetry = secondReloadedTopic.getManagedLedger().getLastConfirmedEntry();
             Position retryPosition = publishLegacyReplicatedMessage(secondReloadedTopic, replicatorProducerName,
@@ -1485,6 +1491,248 @@ public class MessageDuplicationTest extends BrokerTestBase {
             configuration.setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
             configuration.setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
             configuration.setBrokerDeduplicationMaxNumberOfProducers(originalMaxProducers);
+        }
+    }
+
+    @Test
+    public void testPeriodicSnapshotDefersUntilDeduplicationCallback() throws Exception {
+        ServiceConfiguration configuration = pulsar.getConfiguration();
+        Integer originalSnapshotInterval = configuration.getBrokerDeduplicationSnapshotIntervalSeconds();
+        int originalEntriesInterval = configuration.getBrokerDeduplicationEntriesInterval();
+        int originalMaxEntries = configuration.getManagedLedgerMaxEntriesPerLedger();
+        int originalMinimumRollover = configuration.getManagedLedgerMinLedgerRolloverTimeMinutes();
+        double originalMarkDeleteRate = configuration.getManagedLedgerDefaultMarkDeleteRateLimit();
+        configuration.setBrokerDeduplicationSnapshotIntervalSeconds(1);
+        configuration.setBrokerDeduplicationEntriesInterval(Integer.MAX_VALUE);
+        configuration.setManagedLedgerMaxEntriesPerLedger(1);
+        configuration.setManagedLedgerMinLedgerRolloverTimeMinutes(0);
+        configuration.setManagedLedgerDefaultMarkDeleteRateLimit(0);
+        try {
+            String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+            String replicatorName = configuration.getReplicatorPrefix() + ".c1-->"
+                    + configuration.getClusterName();
+            admin.topics().createNonPartitionedTopic(topicName);
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication deduplication = topic.getMessageDeduplication();
+            Awaitility.await().untilAsserted(() -> assertTrue(deduplication.isEnabled()));
+
+            MessageMetadata metadata = new MessageMetadata().setProducerName("source-producer")
+                    .setReplicatedFrom("c1").setSequenceId(7).setPublishTime(System.currentTimeMillis());
+            metadata.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:9");
+            CountDownLatch closing = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            String ledgerName = topic.getManagedLedger().getName();
+            Logger logger = (Logger) LogManager.getLogger(OpAddEntry.class);
+            AbstractAppender appender = new AbstractAppender("pause-full-ledger-close", null,
+                    PatternLayout.createDefaultLayout(), false, null) {
+                @Override
+                public void append(LogEvent event) {
+                    if (ledgerName.equals(event.getContextData().getValue("managedLedger"))
+                            && "Closing ledger for being full".equals(event.getMessage().getFormattedMessage())) {
+                        closing.countDown();
+                        try {
+                            assertTrue(resume.await(15, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                }
+            };
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            appender.start();
+            logger.addAppender(appender);
+            Position persisted;
+            try {
+                Future<Position> publish = executor.submit(() -> publishMessage(topic, replicatorName, metadata, true));
+                assertTrue(closing.await(8, TimeUnit.SECONDS), "Expected a full-ledger rollover");
+                persisted = topic.getManagedLedger().getLastConfirmedEntry();
+                assertEquals(persisted.getEntryId(), 0L);
+                assertFalse(publish.isDone());
+                assertFalse(deduplication.highestReplPositionPersisted.containsKey(replicatorName));
+                topic.checkDeduplicationSnapshot();
+                assertTrue(deduplication.getManagedCursor().getMarkDeletedPosition().compareTo(persisted) < 0,
+                        "A timer snapshot cannot pass an unprocessed position");
+                resume.countDown();
+                assertEquals(publish.get(10, TimeUnit.SECONDS), persisted);
+            } finally {
+                resume.countDown();
+                logger.removeAppender(appender);
+                appender.stop();
+                executor.shutdownNow();
+            }
+            ManagedCursor cursor = deduplication.getManagedCursor();
+            Awaitility.await().untilAsserted(() -> {
+                Position checkpoint = cursor.getPersistentMarkDeletedPosition();
+                assertNotNull(checkpoint);
+                assertTrue(checkpoint.compareTo(persisted) >= 0);
+                assertEquals(cursor.getProperties().get(replicatorName + "_LID"), Long.valueOf(7));
+                assertEquals(cursor.getProperties().get(replicatorName + "_EID"), Long.valueOf(9));
+            });
+            assertEquals(deduplication.highestReplPositionPersisted.get(replicatorName),
+                    new MessageDeduplication.ReplSourcePosition(7, 9));
+
+            admin.topics().unload(topicName);
+            PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication recovered = reloaded.getMessageDeduplication();
+            Awaitility.await().untilAsserted(() -> assertTrue(recovered.isEnabled()));
+            assertTrue(recovered.getManagedCursor().getPersistentMarkDeletedPosition().compareTo(persisted) >= 0);
+            assertFalse(recovered.getManagedCursor().hasMoreEntries());
+            assertEquals(publishMessage(reloaded, replicatorName, metadata, true),
+                    PositionFactory.create(-1L, -1L),
+                    "Retry must be deduplicated, rather than appended to a new ledger position");
+            MessageMetadata next = new MessageMetadata().setProducerName("source-producer")
+                    .setReplicatedFrom("c1").setSequenceId(8).setPublishTime(System.currentTimeMillis());
+            next.addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION).setValue("7:10");
+            assertTrue(publishMessage(reloaded, replicatorName, next, true).compareTo(persisted) > 0,
+                    "A new source position must still be written");
+        } finally {
+            configuration.setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
+            configuration.setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
+            configuration.setManagedLedgerMaxEntriesPerLedger(originalMaxEntries);
+            configuration.setManagedLedgerMinLedgerRolloverTimeMinutes(originalMinimumRollover);
+            configuration.setManagedLedgerDefaultMarkDeleteRateLimit(originalMarkDeleteRate);
+        }
+    }
+
+    @Test
+    public void testEnablingDeduplicationWaitsForAdmittedPublish() throws Exception {
+        String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+        MessageDeduplication deduplication = topic.getMessageDeduplication();
+        admin.topicPolicies().setDeduplicationStatus(topicName, false);
+        Awaitility.await().untilAsserted(() -> assertEquals(deduplication.getStatus(),
+                MessageDeduplication.Status.Disabled));
+
+        var bookKeeper = pulsarTestContext.getMockBookKeeper();
+        var handle = bookKeeper.getLedgerMap().get(topic.getManagedLedger().getLastConfirmedEntry().getLedgerId());
+        long before = handle.getLength();
+        CompletableFuture<Void> response = bookKeeper.addEntryResponseGate();
+        ExecutorService sender = Executors.newSingleThreadExecutor();
+        try {
+            String producer = "producer";
+            MessageMetadata first = new MessageMetadata().setProducerName(producer)
+                    .setSequenceId(0).setPublishTime(System.currentTimeMillis());
+            Future<Position> admitted = sender.submit(() -> publishMessage(topic, producer, first, false));
+            Awaitility.await().untilAsserted(() -> assertTrue(handle.getLength() > before));
+            admin.topicPolicies().setDeduplicationStatus(topicName, true);
+            Awaitility.await().untilAsserted(() -> assertTrue(deduplication.isRecovering()));
+            assertFalse(admitted.isDone());
+
+            MessageMetadata next = new MessageMetadata().setProducerName(producer)
+                    .setSequenceId(1).setPublishTime(System.currentTimeMillis());
+            ExecutionException failure = Assert.expectThrows(ExecutionException.class,
+                    () -> publishMessage(topic, producer, next, false));
+            assertTrue(failure.getCause() instanceof MessageDeduplication.MessageDupUnknownException);
+            response.complete(null);
+            Position firstPosition = admitted.get(10, TimeUnit.SECONDS);
+            Awaitility.await().untilAsserted(() -> assertTrue(deduplication.isEnabled()));
+            assertTrue(publishMessage(topic, producer, next, false).compareTo(firstPosition) > 0);
+            assertEquals(publishMessage(topic, producer, next, false), PositionFactory.create(-1L, -1L));
+        } finally {
+            response.complete(null);
+            sender.shutdownNow();
+        }
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testDeduplicationSnapshotResumesAfterUncertainAppend(boolean storedBeforeFailure) throws Exception {
+        ServiceConfiguration config = pulsar.getConfiguration();
+        Integer snapshotInterval = config.getBrokerDeduplicationSnapshotIntervalSeconds();
+        int entriesInterval = config.getBrokerDeduplicationEntriesInterval();
+        double markDeleteRate = config.getManagedLedgerDefaultMarkDeleteRateLimit();
+        long addTimeout = config.getManagedLedgerAddEntryTimeoutSeconds();
+        config.setBrokerDeduplicationSnapshotIntervalSeconds(1);
+        config.setBrokerDeduplicationEntriesInterval(Integer.MAX_VALUE);
+        config.setManagedLedgerDefaultMarkDeleteRateLimit(0);
+        config.setManagedLedgerAddEntryTimeoutSeconds(2);
+        ExecutorService sender = Executors.newSingleThreadExecutor();
+        var bookKeeper = pulsarTestContext.getMockBookKeeper();
+        CompletableFuture<Void> responseGate = null;
+        try {
+            String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+            admin.topics().createNonPartitionedTopic(topicName);
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, false).get(10, TimeUnit.SECONDS).orElseThrow();
+            String producer = "producer";
+            MessageMetadata metadata = new MessageMetadata().setProducerName(producer)
+                    .setSequenceId(0).setPublishTime(System.currentTimeMillis());
+            Position first = publishMessage(topic, producer, metadata, false);
+            ManagedCursor initialCursor = topic.getMessageDeduplication().getManagedCursor();
+            Awaitility.await().untilAsserted(() -> {
+                topic.checkDeduplicationSnapshot();
+                assertEquals(initialCursor.getPersistentMarkDeletedPosition(), first);
+            });
+
+            var handle = bookKeeper.getLedgerMap().get(first.getLedgerId());
+            long originalLength = handle.getLength();
+            if (storedBeforeFailure) {
+                responseGate = bookKeeper.addEntryResponseGate();
+            } else {
+                bookKeeper.addEntryFailAfter(0, BKException.Code.WriteException);
+            }
+            // Fail only the data ledger creation for this topic, so other BookKeeper calls cannot consume the fault.
+            byte[] ledgerName = topic.getManagedLedger().getName().getBytes(StandardCharsets.UTF_8);
+            AtomicBoolean failCreation = new AtomicBoolean(true);
+            doAnswer(invocation -> {
+                Map<String, byte[]> customMetadata = invocation.getArgument(7);
+                if (Arrays.equals(ledgerName,
+                        customMetadata.get(LedgerMetadataUtils.METADATA_PROPERTY_MANAGED_LEDGER_NAME))
+                        && !customMetadata.containsKey(LedgerMetadataUtils.METADATA_PROPERTY_CURSOR_NAME)
+                        && failCreation.compareAndSet(true, false)) {
+                    CreateCallback callback = invocation.getArgument(5);
+                    callback.createComplete(BKException.Code.BookieHandleNotAvailableException, null,
+                            invocation.getArgument(6));
+                    return null;
+                }
+                return invocation.callRealMethod();
+            }).when(bookKeeper).asyncCreateLedger(anyInt(), anyInt(), anyInt(), any(), any(), any(), any(), any());
+            metadata.setSequenceId(1);
+            Future<Position> append = sender.submit(() -> publishMessage(topic, producer, metadata, false));
+            if (storedBeforeFailure) {
+                Awaitility.await().untilAsserted(() -> assertTrue(handle.getLength() > originalLength));
+            }
+            ExecutionException failure = Assert.expectThrows(ExecutionException.class,
+                    () -> append.get(10, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof ExecutionException, failure.toString());
+            Awaitility.await().untilAsserted(() -> assertFalse(
+                    pulsar.getBrokerService().getTopicReference(topicName).orElse(null) == topic));
+
+            PersistentTopic reopened = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            MessageDeduplication recovered = reopened.getMessageDeduplication();
+            metadata.setSequenceId(0);
+            assertEquals(publishMessage(reopened, producer, metadata, false), PositionFactory.create(-1L, -1L));
+            metadata.setSequenceId(1);
+            Position retried = publishMessage(reopened, producer, metadata, false);
+            if (storedBeforeFailure) {
+                assertEquals(retried, PositionFactory.create(-1L, -1L));
+            } else {
+                assertTrue(retried.compareTo(first) > 0);
+            }
+            metadata.setSequenceId(2);
+            Position next = publishMessage(reopened, producer, metadata, false);
+            assertTrue(next.compareTo(first) > 0);
+            assertEquals(recovered.getHighestSequencedPersisted(producer), Long.valueOf(2));
+            Awaitility.await().untilAsserted(() -> {
+                reopened.checkDeduplicationSnapshot();
+                assertEquals(recovered.getManagedCursor().getPersistentMarkDeletedPosition(), next);
+            });
+        } finally {
+            if (responseGate != null) {
+                responseGate.completeExceptionally(new IllegalStateException("Simulated lost BookKeeper response"));
+            }
+            sender.shutdownNow();
+            doCallRealMethod().when(bookKeeper)
+                    .asyncCreateLedger(anyInt(), anyInt(), anyInt(), any(), any(), any(), any(), any());
+            config.setBrokerDeduplicationSnapshotIntervalSeconds(snapshotInterval);
+            config.setBrokerDeduplicationEntriesInterval(entriesInterval);
+            config.setManagedLedgerDefaultMarkDeleteRateLimit(markDeleteRate);
+            config.setManagedLedgerAddEntryTimeoutSeconds(addTimeout);
         }
     }
 
@@ -1544,18 +1792,13 @@ public class MessageDuplicationTest extends BrokerTestBase {
             assertEquals(cursor.getPersistentMarkDeletedPosition(), initialPosition,
                     "The failed snapshot must not have reached durable storage");
 
-            // New data must be able to trigger a fresh snapshot after the one-shot storage faults clear.
-            metadata.setSequenceId(10);
-            publishMessage(topic, producerName, metadata, false);
-            replicatedMetadata.setSequenceId(6);
-            replicatedMetadata.getPropertyAt(0).setValue("8:0");
-            Position retrySnapshotPosition = publishMessage(topic, replicatorProducerName, replicatedMetadata, true);
-            Map<String, Long> expectedSnapshot = Map.of(producerName, 10L,
-                    replicatorProducerName + "_LID", 8L, replicatorProducerName + "_EID", 0L,
-                    "\0pulsar.repl-position:8:0:" + replicatorProducerName, Long.MIN_VALUE);
+            // Retry the same logical position without a new publish once the storage faults clear.
+            Map<String, Long> expectedSnapshot = Map.of(producerName, 9L,
+                    replicatorProducerName + "_LID", 7L, replicatorProducerName + "_EID", 9L,
+                    "\0pulsar.repl-position:7:9:" + replicatorProducerName, Long.MIN_VALUE);
             Awaitility.await().untilAsserted(() -> {
                 deduplication.takeSnapshot();
-                assertEquals(cursor.getPersistentMarkDeletedPosition(), retrySnapshotPosition);
+                assertEquals(cursor.getPersistentMarkDeletedPosition(), failedSnapshotPosition);
                 assertEquals(cursor.getProperties(), expectedSnapshot);
             });
 
@@ -1567,11 +1810,11 @@ public class MessageDuplicationTest extends BrokerTestBase {
             Awaitility.await().untilAsserted(() -> assertTrue(recovered.isEnabled()));
             assertEquals(recovered.getManagedCursor().getProperties(), expectedSnapshot);
             assertFalse(recovered.getManagedCursor().hasMoreEntries());
-            assertEquals(recovered.getLastPublishedSequenceId(producerName), 10L);
+            assertEquals(recovered.getLastPublishedSequenceId(producerName), 9L);
             assertEquals(recovered.highestReplPositionPushed.get(replicatorProducerName),
-                    new MessageDeduplication.ReplSourcePosition(8, 0));
+                    new MessageDeduplication.ReplSourcePosition(7, 9));
             assertEquals(recovered.highestReplPositionPersisted.get(replicatorProducerName),
-                    new MessageDeduplication.ReplSourcePosition(8, 0));
+                    new MessageDeduplication.ReplSourcePosition(7, 9));
             Position beforeRetry = reloadedTopic.getManagedLedger().getLastConfirmedEntry();
             assertEquals(publishMessage(reloadedTopic, producerName, metadata, false),
                     PositionFactory.create(-1L, -1L));
@@ -1935,32 +2178,11 @@ public class MessageDuplicationTest extends BrokerTestBase {
         persistentTopic.addComplete(PositionFactory.create(0, 5), null, publishContext1);
         byteBuf1.release();
 
-        // simulate failure
-        byteBuf1 = getMessage(producerName1, 7);
-        publishContext1 = getPublishContext(producerName1, 7);
-        persistentTopic.publishMessage(byteBuf1, publishContext1);
-        verify(managedLedger, times(6)).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
-
-        persistentTopic.addFailed(new ManagedLedgerException("test"), publishContext1);
-        // check highestSequencedPushed is reset
-        assertEquals(messageDeduplication.highestSequencedPushed.size(), 2);
-        assertEquals(messageDeduplication.highestSequencedPersisted.size(), 2);
-        lastSequenceIdPushed = messageDeduplication.highestSequencedPushed.get(producerName1);
-        assertEquals(lastSequenceIdPushed.longValue(), 6);
-        lastSequenceIdPushed = messageDeduplication.getHighestSequencedPersisted(producerName1);
-        assertEquals(lastSequenceIdPushed.longValue(), 6);
-        lastSequenceIdPushed = messageDeduplication.highestSequencedPushed.get(producerName2);
-        assertEquals(lastSequenceIdPushed.longValue(), 1);
-        lastSequenceIdPushed = messageDeduplication.getHighestSequencedPersisted(producerName2);
-        assertEquals(lastSequenceIdPushed.longValue(), 1);
-        verify(messageDeduplication, times(1)).resetHighestSequenceIdPushed();
-        byteBuf1.release();
-
         // try dup
         byteBuf1 = getMessage(producerName1, 6);
         publishContext1 = getPublishContext(producerName1, 6);
         persistentTopic.publishMessage(byteBuf1, publishContext1);
-        verify(managedLedger, times(6)).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+        verify(managedLedger, times(5)).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
         verify(publishContext1, times(1)).completed(eq(null), eq(-1L), eq(-1L));
         lastSequenceIdPushed = messageDeduplication.highestSequencedPushed.get(producerName1);
         assertNotNull(lastSequenceIdPushed);
@@ -1971,7 +2193,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         byteBuf1 = getMessage(producerName1, 8);
         publishContext1 = getPublishContext(producerName1, 8);
         persistentTopic.publishMessage(byteBuf1, publishContext1);
-        verify(managedLedger, times(7)).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+        verify(managedLedger, times(6)).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
         persistentTopic.addComplete(PositionFactory.create(0, 5), null, publishContext1);
         lastSequenceIdPushed = messageDeduplication.highestSequencedPushed.get(producerName1);
         assertNotNull(lastSequenceIdPushed);

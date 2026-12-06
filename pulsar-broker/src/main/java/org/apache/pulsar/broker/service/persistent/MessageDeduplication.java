@@ -33,8 +33,10 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
@@ -64,7 +66,7 @@ public class MessageDeduplication {
     private final PersistentTopic topic;
     private final ManagedLedger managedLedger;
     private final ManagedLedgerReplayTask replayTask;
-    private ManagedCursor managedCursor;
+    private volatile SnapshotState snapshotState;
 
     private static final String IS_LAST_CHUNK = "isLastChunk";
 
@@ -156,12 +158,6 @@ public class MessageDeduplication {
     // Number of persisted entries after which to store a snapshot of the sequence ids map
     private final int snapshotInterval;
 
-    // Counter of number of entries stored after last snapshot was taken
-    private int snapshotCounter;
-
-    // The timestamp when the snapshot was taken by the scheduled task last time
-    private volatile long lastSnapshotTimestamp = 0L;
-
     // Independent snapshot limits for producer sequence IDs and replication source positions.
     private final int maxNumberOfProducers;
 
@@ -175,7 +171,21 @@ public class MessageDeduplication {
     private static final String REPL_POSITION_PROOF_PREFIX = "\0pulsar.repl-position:";
     private static final long REPL_POSITION_PROOF_VALUE = Long.MIN_VALUE;
 
-    private final AtomicBoolean snapshotTaking = new AtomicBoolean(false);
+    private enum SnapshotType {
+        LIVE, REPLAY, REFRESH
+    }
+
+    private static final class SnapshotState {
+        final ManagedCursor cursor;
+        final AtomicBoolean taking = new AtomicBoolean();
+        final AtomicLong entries = new AtomicLong();
+        volatile long snapshottedEntries;
+        volatile long lastSnapshotTimestamp;
+
+        SnapshotState(ManagedCursor cursor) {
+            this.cursor = cursor;
+        }
+    }
 
     public MessageDeduplication(PulsarService pulsar, PersistentTopic topic, ManagedLedger managedLedger) {
         this.pulsar = pulsar;
@@ -184,7 +194,6 @@ public class MessageDeduplication {
         this.status = Status.Initialized;
         this.snapshotInterval = pulsar.getConfiguration().getBrokerDeduplicationEntriesInterval();
         this.maxNumberOfProducers = pulsar.getConfiguration().getBrokerDeduplicationMaxNumberOfProducers();
-        this.snapshotCounter = 0;
         this.replicatorPrefix = pulsar.getConfiguration().getReplicatorPrefix();
         this.replayTask = new ManagedLedgerReplayTask("MessageDeduplication", pulsar.getExecutor(), 100);
         this.log = LOG.with().attr("topic", topic.getName()).build();
@@ -241,14 +250,14 @@ public class MessageDeduplication {
                 // Disabled deduping
                 CompletableFuture<Void> future = new CompletableFuture<>();
                 status = Status.Removing;
+                snapshotState = null;
                 managedLedger.asyncDeleteCursor(PersistentTopic.DEDUPLICATION_CURSOR_NAME,
                         new DeleteCursorCallback() {
 
                             @Override
                             public void deleteCursorComplete(Object ctx) {
-                                status = Status.Disabled;
-                                managedCursor = null;
                                 clearDeduplicationState();
+                                status = Status.Disabled;
                                 future.complete(null);
                                 log.info("Disabled deduplication");
                             }
@@ -257,9 +266,8 @@ public class MessageDeduplication {
                             public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
                                 // It's ok for disable message deduplication.
                                 if (exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                                    status = Status.Disabled;
-                                    managedCursor = null;
                                     clearDeduplicationState();
+                                    status = Status.Disabled;
                                     future.complete(null);
                                 } else {
                                     log.warn()
@@ -278,8 +286,16 @@ public class MessageDeduplication {
                 status = Status.Recovering;
                 final CompletableFuture<Void> future;
                 try {
-                    future = openCursor(managedLedger, PersistentTopic.DEDUPLICATION_CURSOR_NAME)
-                            .thenCompose(this::replayCursor);
+                    // Recovering stops new publishes before the duplicate check. Finish publishes already admitted
+                    // under the previous state before choosing the replay boundary.
+                    future = topic.sealDeduplicationWrites().thenCompose(safe -> {
+                        if (!safe || topic.isClosingOrDeleting()) {
+                            return CompletableFuture.failedFuture(new ManagedLedgerException(
+                                    "Topic closed during deduplication recovery"));
+                        }
+                        return openCursor(managedLedger, PersistentTopic.DEDUPLICATION_CURSOR_NAME)
+                                .thenCompose(this::replayCursor);
+                    });
                 } catch (Throwable e) {
                     status = Status.Failed;
                     statusChangeFuture = CompletableFuture.failedFuture(e);
@@ -308,9 +324,9 @@ public class MessageDeduplication {
     }
 
     private CompletableFuture<Void> replayCursor(ManagedCursor cursor) {
-        managedCursor = cursor;
+        SnapshotState state = new SnapshotState(cursor);
+        snapshotState = state;
         cursor.rewind();
-        snapshotCounter = 0;
         clearDeduplicationState();
         inactiveProducers.clear();
         // Load the sequence ids from the snapshot in the cursor properties
@@ -320,7 +336,7 @@ public class MessageDeduplication {
         // Replay all the entries and apply all the sequence ids updates
         final long startTimeReplayDedup = System.currentTimeMillis();
         log.info()
-                .attr("numberOfEntries", managedCursor.getNumberOfEntries())
+                .attr("numberOfEntries", cursor.getNumberOfEntries())
                 .log("Replaying entries for deduplication");
         return replayTask.replay(cursor, (__, buffer) -> {
             final var metadata = Commands.parseMessageMetadata(buffer);
@@ -340,10 +356,11 @@ public class MessageDeduplication {
             if (optPosition.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
-            snapshotCounter = replayTask.getNumEntriesProcessed();
-            if (snapshotCounter >= snapshotInterval) {
+            int replayedEntries = replayTask.getNumEntriesProcessed();
+            state.entries.set(replayedEntries);
+            if (replayedEntries >= snapshotInterval) {
                 log.info("Taking snapshot of sequence ids map");
-                return takeSnapshot(optPosition.get());
+                return takeSnapshot(state, optPosition.get(), SnapshotType.REPLAY, replayedEntries);
             } else {
                 return CompletableFuture.completedFuture(null);
             }
@@ -454,6 +471,10 @@ public class MessageDeduplication {
         return status == Status.Enabled;
     }
 
+    boolean isRecovering() {
+        return status == Status.Recovering;
+    }
+
     /**
      * Assess whether the message was already stored in the topic.
      *
@@ -461,6 +482,9 @@ public class MessageDeduplication {
      */
     public MessageDupStatus isDuplicate(PublishContext publishContext, ByteBuf headersAndPayload) {
         setContextPropsIfRepl(publishContext, headersAndPayload);
+        if (isRecovering()) {
+            return MessageDupStatus.Unknown;
+        }
         if (!isEnabled() || publishContext.isMarkerMessage()) {
             return MessageDupStatus.NotDup;
         }
@@ -810,15 +834,38 @@ public class MessageDeduplication {
     }
 
     private void increaseSnapshotCounterAndTakeSnapshotIfNeeded(Position position) {
-        if (++snapshotCounter >= snapshotInterval) {
-            snapshotCounter = 0;
-            takeSnapshot(position);
+        SnapshotState state = snapshotState;
+        if (state == null) {
+            return;
+        }
+        long entries = state.entries.incrementAndGet();
+        long pendingEntries = entries - state.snapshottedEntries;
+        if (pendingEntries >= snapshotInterval) {
+            takeCountSnapshot(state, position, entries);
         } else {
             log.debug()
-                    .attr("snapshotCounter", snapshotCounter)
+                    .attr("snapshotCounter", pendingEntries)
                     .attr("snapshotInterval", snapshotInterval)
                     .log("Waiting for sequence-id snapshot");
         }
+    }
+
+    private void takeCountSnapshot(SnapshotState state, Position position, long entries) {
+        // Count-triggered callbacks can run out of order, so sample the storage boundary after the count.
+        Position lastConfirmed = managedLedger.getLastConfirmedEntry();
+        Position candidate = position == null || (lastConfirmed != null && lastConfirmed.compareTo(position) > 0)
+                ? lastConfirmed : position;
+        if (candidate != null && canAdvanceSnapshot(state, candidate)) {
+            takeSnapshot(state, candidate, SnapshotType.LIVE, entries);
+        }
+    }
+
+    private boolean canAdvanceSnapshot(SnapshotState state, Position candidate) {
+        // A failed or rate-limited mark-delete can move the logical cursor before the update is durable.
+        Position logical = state.cursor.getMarkDeletedPosition();
+        Position durable = state.cursor.getPersistentMarkDeletedPosition();
+        return (logical == null || candidate.compareTo(logical) >= 0)
+                && (durable == null || candidate.compareTo(durable) > 0);
     }
 
     public void resetHighestSequenceIdPushed() {
@@ -833,42 +880,88 @@ public class MessageDeduplication {
         highestReplPositionPushed.putAll(highestReplPositionPersisted);
     }
 
-    private CompletableFuture<Void> takeSnapshot(Position position) {
+    private CompletableFuture<Void> takeSnapshot(SnapshotState state, Position position, SnapshotType type,
+                                                 long entries) {
         log.debug("Taking snapshot of sequence ids map");
 
-        if (!snapshotTaking.compareAndSet(false, true)) {
-            log.warn()
+        if (!ownsSnapshotCursor(state, position)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (!state.taking.compareAndSet(false, true)) {
+            log.debug()
                     .attr("position", position)
                     .log("There is a pending snapshot when taking snapshot for");
             return CompletableFuture.completedFuture(null);
         }
 
-        Map<String, Long> snapshot = snapshotPersistedSequenceIds();
-
-        final var cursor = managedCursor;
-        if (cursor == null) {
-            snapshotTaking.set(false);
-            log.warn()
-                    .attr("position", position)
-                    .log("Cursor is null when taking snapshot for");
-            return CompletableFuture.completedFuture(null);
+        CompletableFuture<Boolean> ready;
+        try {
+            // For a live snapshot the candidate position precedes the cohort swap. Appends acquired by the next
+            // cohort cannot be part of the candidate prefix.
+            ready = type == SnapshotType.LIVE
+                    ? topic.sealDeduplicationWrites() : CompletableFuture.completedFuture(true);
+        } catch (RuntimeException e) {
+            ready = CompletableFuture.failedFuture(e);
         }
-        final var future = markDelete(cursor, position, snapshot).thenRun(() -> {
-            log.debug()
-                    .attr("position", position)
-                    .log("Stored new deduplication snapshot at");
-            lastSnapshotTimestamp = System.currentTimeMillis();
-            snapshotTaking.set(false);
-        });
-        future.exceptionally(e -> {
-            log.warn()
-                    .attr("position", position)
-                    .exception(e)
-                    .log("Failed to store new deduplication snapshot at");
-            snapshotTaking.set(false);
-            return null;
-        });
-        return future;
+        return ready.thenCompose(safe -> {
+            if (!safe || !ownsSnapshotCursor(state, position)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            if (type == SnapshotType.LIVE && !canAdvanceSnapshot(state, position)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            Map<String, Long> snapshot = snapshotPersistedSequenceIds();
+            if (!ownsSnapshotCursor(state, position)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return markDelete(state.cursor, position, snapshot).thenApply(__ -> {
+                Position durable = state.cursor.getPersistentMarkDeletedPosition();
+                return durable != null && durable.compareTo(position) >= 0;
+            });
+        }).whenComplete((persisted, error) -> {
+            if (error != null) {
+                log.warn().attr("position", position).exception(error)
+                        .log("Failed to store new deduplication snapshot");
+            } else if (persisted) {
+                log.debug().attr("position", position).log("Stored new deduplication snapshot");
+                if (type != SnapshotType.REFRESH) {
+                    state.lastSnapshotTimestamp = System.currentTimeMillis();
+                    state.snapshottedEntries = Math.max(state.snapshottedEntries, entries);
+                }
+            }
+            state.taking.set(false);
+            if (Boolean.TRUE.equals(persisted) && type == SnapshotType.LIVE) {
+                schedulePendingCountSnapshot(state);
+            }
+        }).thenApply(__ -> null);
+    }
+
+    private void schedulePendingCountSnapshot(SnapshotState state) {
+        if (state != snapshotState || state.entries.get() - state.snapshottedEntries < snapshotInterval) {
+            return;
+        }
+        // Entries may have completed while this snapshot was pending. Retry their count trigger outside the
+        // cursor callback, even if no further publishes arrive and periodic snapshots are disabled.
+        try {
+            pulsar.getExecutor().execute(() -> {
+                long entries = state.entries.get();
+                if (state == snapshotState && entries - state.snapshottedEntries >= snapshotInterval) {
+                    takeCountSnapshot(state, null, entries);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            log.debug().exceptionMessage(e).log("Unable to schedule a pending count-triggered snapshot");
+        }
+    }
+
+    private boolean ownsSnapshotCursor(SnapshotState state, Position position) {
+        SnapshotState current = snapshotState;
+        if (state == current) {
+            return true;
+        }
+        log.debug().attr("position", position)
+                .log(current == null ? "Cursor is null when taking snapshot for" : "Deduplication cursor changed");
+        return false;
     }
 
     /**
@@ -936,8 +1029,9 @@ public class MessageDeduplication {
                 });
             }
         }
-        if (hasInactive.get() && isEnabled()) {
-            takeSnapshot(getManagedCursor().getMarkDeletedPosition());
+        SnapshotState state = snapshotState;
+        if (hasInactive.get() && state != null && isEnabled()) {
+            takeSnapshot(state, state.cursor.getMarkDeletedPosition(), SnapshotType.REFRESH, 0);
         }
     }
 
@@ -1056,35 +1150,37 @@ public class MessageDeduplication {
     }
 
     public void takeSnapshot() {
-        if (!isEnabled()) {
+        SnapshotState state = snapshotState;
+        if (state == null || !isEnabled()) {
             return;
         }
 
         Integer interval = topic.getHierarchyTopicPolicies().getDeduplicationSnapshotIntervalSeconds().get();
         long currentTimeStamp = System.currentTimeMillis();
         if (interval == null || interval <= 0
-                || currentTimeStamp - lastSnapshotTimestamp < TimeUnit.SECONDS.toMillis(interval)) {
+                || currentTimeStamp - state.lastSnapshotTimestamp < TimeUnit.SECONDS.toMillis(interval)) {
             return;
         }
+        long entries = state.entries.get();
         Position position = managedLedger.getLastConfirmedEntry();
         if (position == null) {
             return;
         }
-        Position markDeletedPosition = managedCursor.getMarkDeletedPosition();
-        if (markDeletedPosition != null && position.compareTo(markDeletedPosition) <= 0) {
+        if (!canAdvanceSnapshot(state, position)) {
             return;
         }
-        takeSnapshot(position);
+        takeSnapshot(state, position, SnapshotType.LIVE, entries);
     }
 
     @VisibleForTesting
     ManagedCursor getManagedCursor() {
-        return managedCursor;
+        SnapshotState state = snapshotState;
+        return state != null ? state.cursor : null;
     }
 
     @VisibleForTesting
     void setManagedCursor(ManagedCursor managedCursor) {
-        this.managedCursor = managedCursor;
+        snapshotState = managedCursor != null ? new SnapshotState(managedCursor) : null;
     }
 
     @VisibleForTesting
