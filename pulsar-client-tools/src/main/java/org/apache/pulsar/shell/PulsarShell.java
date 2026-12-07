@@ -515,11 +515,13 @@ public class PulsarShell {
             }
             if ("exitmode".equalsIgnoreCase(line)) {
                 // exitMode() prints the root usage when no mode is active, so this line must not
-                // redraw afterwards either (the redraw would erase that usage). Outside a mode the
-                // line did not do what it asked for, so it is not recorded as a successful step.
+                // redraw afterwards in that case (the redraw would erase that usage). When a mode
+                // was active, exitMode() prints nothing, so the final progress step is redrawn.
+                // Outside a mode the line did not do what it asked for, so it is not recorded as a
+                // successful step.
                 final boolean inMode = currentMode != null;
                 exitMode();
-                recordCompletedCommand(commandsInfo, line, inMode, false);
+                recordCompletedCommand(commandsInfo, line, inMode, inMode);
                 continue;
             }
             List<String> dispatchWords = words;
