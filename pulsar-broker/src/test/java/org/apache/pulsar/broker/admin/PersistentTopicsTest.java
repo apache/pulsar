@@ -32,6 +32,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
@@ -58,6 +59,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -74,6 +76,7 @@ import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -2009,6 +2012,147 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                                 && event.getMessage().toString()
                                 .contains("Failed to get replicated subscription status")),
                 "A 307 redirect must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testDeleteSubscriptionWithConnectedConsumersDoesNotLogError() throws Exception {
+        // Deleting a subscription whose consumers are still connected is rejected with 412: an expected
+        // precondition, retried by the caller once the consumers are gone or with force=true, not a broker
+        // failure. It must not reach the log at ERROR level, neither from the subscription nor from the
+        // fan-out over the partitions of a partitioned topic, and the response must stay a 412 carrying the
+        // same message on both paths.
+        @Cleanup
+        TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class);
+        @Cleanup
+        TestLogAppender subscriptionLog = TestLogAppender.create(PersistentSubscription.class);
+
+        String partitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError-partitioned";
+        String nonPartitionedTopic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testDeleteSubscriptionWithConnectedConsumersDoesNotLogError";
+        String subName = "sub";
+        admin.topics().createPartitionedTopic(partitionedTopic, 3);
+        admin.topics().createNonPartitionedTopic(nonPartitionedTopic);
+        admin.topics().createSubscription(partitionedTopic, subName, MessageId.latest);
+        admin.topics().createSubscription(nonPartitionedTopic, subName, MessageId.latest);
+
+        // A consumer subscribed to the partitioned topic name attaches to every partition, so each of them
+        // refuses the delete in the same way.
+        @Cleanup
+        Consumer<String> partitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(partitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        @Cleanup
+        Consumer<String> nonPartitionedConsumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(nonPartitionedTopic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+
+        webResourceLog.clearEvents();
+        subscriptionLog.clearEvents();
+
+        assertBusyDeleteRejected(partitionedTopic, subName, subscriptionLog, 3);
+        assertBusyDeleteRejected(nonPartitionedTopic, subName, subscriptionLog, 1);
+
+        // Nothing of the fan-out is logged, and nothing reaches ERROR level: the only output is the warning each
+        // refusing subscription raises itself.
+        assertTrue(webResourceLog.getEvents().stream()
+                        .noneMatch(event -> event.getMessage().toString()
+                                .contains("Failed to delete subscription from partition")),
+                "The fan-out must not log each partition refusal again");
+        for (TestLogAppender appender : List.of(webResourceLog, subscriptionLog)) {
+            assertTrue(appender.getEvents().stream().noneMatch(event -> event.getLevel() == Level.ERROR),
+                    "A delete rejected because consumers are connected must not be logged at ERROR level, got: "
+                            + appender.getEvents().stream().filter(e -> e.getLevel() == Level.ERROR)
+                            .map(e -> e.getMessage().toString()).collect(Collectors.joining(", ")));
+        }
+
+        // The subscription is still there on both topics: the rejection did not delete anything.
+        assertTrue(admin.topics().getSubscriptions(partitionedTopic).contains(subName));
+        assertTrue(admin.topics().getSubscriptions(nonPartitionedTopic).contains(subName));
+
+        // And a force delete still goes through for both.
+        admin.topics().deleteSubscription(partitionedTopic, subName, true);
+        admin.topics().deleteSubscription(nonPartitionedTopic, subName, true);
+    }
+
+    private void assertBusyDeleteRejected(String topic, String subName, TestLogAppender subscriptionLog,
+                                         int expectedWarnings) {
+        long before = countBusyWarnings(subscriptionLog);
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(e.getStatusCode(), Response.Status.PRECONDITION_FAILED.getStatusCode());
+        assertEquals(e.getMessage(), PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE);
+        // Each subscription that refused the delete reports it once, by itself: one per partition of a partitioned
+        // topic, one for a plain topic. Nothing else, in particular not the fan-out, adds a line on top of that. The
+        // count assumes every partition is owned by this broker, as it is in this single-broker setup: on a cluster,
+        // each partition reports on the broker that owns it.
+        assertEquals(countBusyWarnings(subscriptionLog) - before, expectedWarnings,
+                "Each refusing subscription reports the rejection once");
+    }
+
+    private static long countBusyWarnings(TestLogAppender appender) {
+        return appender.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .filter(event -> event.getMessage().toString().startsWith("Error closing subscription"))
+                .count();
+    }
+
+    @Test
+    public void testBusyIsRecognizedByTypeAndNotByResponseReason() {
+        // Every 412 of the endpoint is answered with the same reason, so the reason cannot tell a busy subscription
+        // from any other rejection: only the exception raised for it can.
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new BrokerServiceException.SubscriptionBusyException(
+                        PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertTrue(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        new BrokerServiceException.SubscriptionBusyException(
+                                PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE))));
+
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        PersistentTopics.SUBSCRIPTION_BUSY_MESSAGE)));
+        assertFalse(AdminResource.isSubscriptionBusyException(
+                new RestException(Response.Status.PRECONDITION_FAILED,
+                        "Can't find owner for topic persistent://t/n/t-partition-0")));
+    }
+
+    @Test
+    public void testRepeatedDeleteOfPartitionedSubscriptionLogsNoError() throws Exception {
+        // A delete repeated on a subscription that is already gone is answered with 404 for every partition. That is
+        // a routine retry: it must not turn into a stack trace per partition, nor add anything to the request-level
+        // log the parent endpoint already produces.
+        @Cleanup
+        TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class);
+
+        String topic = "persistent://" + testTenant + "/" + testNamespaceLocal
+                + "/testRepeatedDeleteOfPartitionedSubscriptionLogsNoError";
+        String subName = "sub";
+        admin.topics().createPartitionedTopic(topic, 3);
+        admin.topics().createSubscription(topic, subName, MessageId.latest);
+        admin.topics().deleteSubscription(topic, subName);
+
+        webResourceLog.clearEvents();
+
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(e.getStatusCode(), Response.Status.NOT_FOUND.getStatusCode());
+
+        // The fan-out adds nothing: every line comes from an endpoint request reporting its own answer, which is the
+        // behavior this test protects. It does not pin their number, since a 404 already produces one per partition
+        // request and that predates this change.
+        assertEquals(webResourceLog.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().toString().contains("Failed to delete subscription from partition"))
+                .count(), 0);
+        assertTrue(webResourceLog.getEvents().stream()
+                        .anyMatch(event -> event.getLevel() == Level.ERROR
+                                && event.getMessage().toString().contains("Failed to delete subscription from topic")),
+                "A 404 is still reported by the endpoint, it must not become silent");
     }
 
     @Test
