@@ -6011,15 +6011,22 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
-    @Test
-    public void testLockReleaseWhenTrimLedger() throws Exception {
+    @DataProvider
+    public Object[][] cursorAdvanceFailures() {
+        return new Object[][] {
+                {new LedgerNotExistException("First non deleted Ledger is not found")},
+                {new IllegalStateException("Unexpected cursor state")}
+        };
+    }
+
+    @Test(dataProvider = "cursorAdvanceFailures")
+    public void testLockReleaseWhenTrimLedger(Exception failure) throws Exception {
         ManagedLedgerConfig config = defaultConfig();
         initManagedLedgerConfig(config);
         config.setMaxEntriesPerLedger(1);
 
         @Cleanup ManagedLedgerImpl ledger =
                 spy((ManagedLedgerImpl) factory.open("testLockReleaseWhenTrimLedger", config));
-        LedgerNotExistException failure = new LedgerNotExistException("First non deleted Ledger is not found");
         doThrow(failure).when(ledger).advanceCursorsIfNecessary(any());
         final int entries = 10;
         @Cleanup ManagedCursor cursor = ledger.openCursor("test-cursor" + UUID.randomUUID());
@@ -6033,6 +6040,10 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertEquals(ledger.ledgerCache.size() - 1, entries - 1);
         cursor.clearBacklog();
         CompletableFuture<Void> trimPromise = new CompletableFuture<>();
+        CompletableFuture<Throwable> callbackFailure = trimPromise.handle((ignored, error) -> {
+            assertThat(Thread.holdsLock(ledger)).as("failed trim callback holds the ledger lock").isFalse();
+            return error;
+        });
         ledger.trimConsumedLedgersInBackground(Futures.NULL_PROMISE);
         ledger.trimConsumedLedgersInBackground(trimPromise);
         // A failed cursor advance leaves the ledgers and their cached handles in place.
@@ -6043,9 +6054,48 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // A second trim can acquire the locks after the first one fails.
         Awaitility.await().untilAsserted(() ->
                 verify(ledger, atLeast(2)).advanceCursorsIfNecessary(any()));
-        assertThatThrownBy(() -> trimPromise.get(5, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .cause().isSameAs(failure);
+        assertThat(callbackFailure.get(5, TimeUnit.SECONDS))
+                .as("cursor advance failure received by the trim callback")
+                .isSameAs(failure);
+    }
+
+    @Test
+    public void testRejectedTrimRetryReleasesTrimmerMutex() throws Exception {
+        OrderedScheduler scheduler = mock(OrderedScheduler.class);
+        RejectedExecutionException rejection = new RejectedExecutionException("Trim retry rejected");
+        doThrow(rejection).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        @Cleanup ManagedLedgerImpl ledger = new ManagedLedgerImpl(factory, bkc, factory.getMetaStore(),
+                defaultConfig(), scheduler, "rejected-trim-retry");
+        // The older ledger is eligible for trimming, but the busy metadata mutex forces a retry.
+        ledger.ledgers.put(1L, new LedgerInfo().setLedgerId(1));
+        ledger.ledgers.put(2L, new LedgerInfo().setLedgerId(2));
+        assertThat(ledger.metadataMutex.tryLock()).as("acquire metadata mutex to force a trim retry").isTrue();
+        try {
+            CompletableFuture<Void> trimPromise = new CompletableFuture<>();
+            CompletableFuture<Throwable> callbackFailure = trimPromise.handle((ignored, error) -> {
+                assertThat(ledger.trimmerMutex.tryLock()).as("trimmer mutex available in trim callback").isTrue();
+                ledger.trimmerMutex.unlock();
+                return error;
+            });
+            ledger.trimConsumedLedgersInBackground(true, trimPromise);
+            assertThat(callbackFailure.get(5, TimeUnit.SECONDS))
+                    .as("retry scheduling rejection received by the trim callback")
+                    .isSameAs(rejection);
+        } finally {
+            ledger.metadataMutex.unlock();
+        }
+    }
+
+    @Test
+    public void testEmptyTrimCompletesOutsideLedgerLock() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("empty-trim");
+        CompletableFuture<Void> trimPromise = new CompletableFuture<>();
+        CompletableFuture<Boolean> callbackHeldLedgerLock = trimPromise.thenApply(ignored -> Thread.holdsLock(ledger));
+
+        ledger.trimConsumedLedgersInBackground(trimPromise);
+
+        assertThat(callbackHeldLedgerLock.get(5, TimeUnit.SECONDS))
+                .as("empty trim callback holds the ledger lock").isFalse();
     }
 
     @Test
