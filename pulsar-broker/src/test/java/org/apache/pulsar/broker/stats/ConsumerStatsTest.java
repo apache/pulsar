@@ -742,6 +742,10 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
 
         var brokerConsumer = dispatcher.getConsumers().get(0);
+        var scalarStats = brokerConsumer.getStatsWithoutDrainingHashes();
+        var initialFullStats = brokerConsumer.getStats();
+        assertThat(initialFullStats.getDrainingHashes()).isNotEmpty();
+        assertThat(scalarStats.getDrainingHashes()).as("draining hashes retained by the scalar cache").isNullOrEmpty();
         var detailsUpdater = brokerConsumer.getDrainingHashesConsumerStatsUpdater();
         AtomicInteger detailReads = new AtomicInteger();
         brokerConsumer.setDrainingHashesConsumerStatsUpdater((consumer, stats) -> {
@@ -829,6 +833,8 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
 
         assertSubscriptionDrainingHashTotals(topic, subscriptionName, 0, 0, c2HashesByStats.size());
+        assertThat(initialFullStats.getDrainingHashes()).extracting(DrainingHash::getHash)
+                .containsExactlyInAnyOrderElementsOf(c2HashesByStats);
     }
 
     private void assertSubscriptionDrainingHashTotals(String topic, String subscription, int count,

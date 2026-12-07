@@ -1222,12 +1222,15 @@ public class Consumer {
     }
 
     public ConsumerStatsImpl getStats() {
-        ConsumerStatsImpl stats = getStatsWithoutDrainingHashes();
+        ConsumerStatsImpl scalarStats = getStatsWithoutDrainingHashes();
         var updater = drainingHashesConsumerStatsUpdater;
-        if (updater != null) {
-            updater.accept(this, stats);
+        if (updater == null) {
+            return scalarStats;
         }
-        return stats;
+        // Only this request should retain the list of draining hashes.
+        ConsumerStatsImpl snapshot = scalarStats.clone();
+        updater.accept(this, snapshot);
+        return snapshot;
     }
 
     /** Refresh the scalar stats without reading or modifying draining hash details on the shared stats object. */
