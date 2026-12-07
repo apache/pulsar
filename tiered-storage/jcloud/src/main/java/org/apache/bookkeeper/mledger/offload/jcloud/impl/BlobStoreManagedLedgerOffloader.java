@@ -140,17 +140,39 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 userMetadata, offloaderStats, entryOffsetsCache);
     }
 
+    public static BlobStoreManagedLedgerOffloader createFromPolicies(
+            OffloadPoliciesImpl policies, Map<String, String> userMetadata, OrderedScheduler scheduler,
+            OrderedScheduler readExecutor, LedgerOffloaderStats offloaderStats, OffsetsCache entryOffsetsCache)
+            throws IOException {
+        // Rebuilding the policy from driver properties would fill unset fields with defaults and miss the broker cache.
+        OffloadPoliciesImpl snapshot = policies.clone();
+        TieredStorageConfiguration config = TieredStorageConfiguration.create(snapshot.toProperties());
+        return new BlobStoreManagedLedgerOffloader(config, scheduler, readExecutor, userMetadata,
+                offloaderStats, entryOffsetsCache, snapshot);
+    }
+
     BlobStoreManagedLedgerOffloader(TieredStorageConfiguration config, OrderedScheduler scheduler,
                                     OrderedScheduler readExecutor,
                                     Map<String, String> userMetadata, LedgerOffloaderStats offloaderStats,
                                     OffsetsCache entryOffsetsCache) {
+        this(config, scheduler, readExecutor, userMetadata, offloaderStats, entryOffsetsCache, policiesFrom(config));
+    }
+
+    private static OffloadPoliciesImpl policiesFrom(TieredStorageConfiguration config) {
+        Properties properties = new Properties();
+        properties.putAll(config.getConfigProperties());
+        return OffloadPoliciesImpl.create(properties);
+    }
+
+    private BlobStoreManagedLedgerOffloader(TieredStorageConfiguration config, OrderedScheduler scheduler,
+                                            OrderedScheduler readExecutor, Map<String, String> userMetadata,
+                                            LedgerOffloaderStats offloaderStats, OffsetsCache entryOffsetsCache,
+                                            OffloadPolicies policies) {
         this.scheduler = scheduler;
         this.readExecutor = readExecutor;
         this.userMetadata = userMetadata;
         this.config = config;
-        Properties properties = new Properties();
-        properties.putAll(config.getConfigProperties());
-        this.policies = OffloadPoliciesImpl.create(properties);
+        this.policies = policies;
         this.streamingBlockSize = config.getMinBlockSizeInBytes();
         this.maxSegmentCloseTime = Duration.ofSeconds(config.getMaxSegmentTimeInSecond());
         this.maxSegmentLength = config.getMaxSegmentSizeInBytes();

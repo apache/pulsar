@@ -54,11 +54,13 @@ import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerOffloaderStatsImpl;
+import org.apache.bookkeeper.mledger.offload.jcloud.JCloudLedgerOffloaderFactory;
 import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlock;
 import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlockBuilder;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobStoreProvider;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.options.CopyOptions;
 import org.mockito.Mockito;
@@ -121,6 +123,22 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
                 new HashMap<String, String>(), scheduler, scheduler, this.offloaderStats,
                 entryOffsetsCache);
         return offloader;
+    }
+
+    @Test
+    public void testFactoryPreservesRequestedPolicies() throws Exception {
+        OffloadPoliciesImpl requested = OffloadPoliciesImpl.create("aws-s3", "us-east-1", "bucket", null,
+                null, null, null, null, null, null, null, null, null, null);
+        requested.getManagedLedgerExtraConfigurations().put("key", "original");
+        @Cleanup JCloudLedgerOffloaderFactory factory = new JCloudLedgerOffloaderFactory();
+        @Cleanup LedgerOffloader offloader = factory.create(requested, Map.of(), scheduler);
+        assertEquals(offloader.getOffloadPolicies(), requested);
+
+        requested.setManagedLedgerOffloadBucket("other-bucket");
+        requested.getManagedLedgerExtraConfigurations().put("key", "changed");
+        assertEquals(offloader.getOffloadPolicies().getManagedLedgerOffloadBucket(), "bucket");
+        assertEquals(((OffloadPoliciesImpl) offloader.getOffloadPolicies()).getManagedLedgerExtraConfigurations(),
+                Map.of("key", "original"));
     }
 
     @Test(timeOut = 600000)  // 10 minutes.
