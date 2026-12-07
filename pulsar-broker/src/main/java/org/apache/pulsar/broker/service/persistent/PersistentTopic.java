@@ -2732,7 +2732,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 .getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
                 brokerService.getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.EXPIRY);
         // Find the target position.
-        long expiredMessageTimestamp = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(messageTtlInSeconds);
+        long expiredMessageTimestamp = clock.millis() - TimeUnit.SECONDS.toMillis(messageTtlInSeconds);
         CompletableFuture<Position> positionToMarkDelete = new CompletableFuture<>();
         // The expiry only moves mark-delete positions forward, so the find does not read the entries up to the
         // oldest mark-delete position of the cursors that it moves. The cursor container orders only the durable
@@ -4986,15 +4986,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return future;
     }
 
+    private boolean isPastExpiryThreshold(int messageTTLInSeconds, long entryTimestamp) {
+        int thresholdSeconds = (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD);
+        return thresholdSeconds != 0 && entryTimestamp < clock.millis() - TimeUnit.SECONDS.toMillis(thresholdSeconds);
+    }
+
     public boolean isOldestMessageExpired(ManagedCursor cursor, int messageTTLInSeconds) {
         Entry entry = null;
         boolean isOldestMessageExpired = false;
         try {
             entry = cursor.getNthEntry(1, IndividualDeletedEntries.Include);
             if (entry != null) {
-                long entryTimestamp = entry.getEntryTimestamp();
-                isOldestMessageExpired = MessageImpl.isEntryExpired(
-                        (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD), entryTimestamp);
+                isOldestMessageExpired = isPastExpiryThreshold(messageTTLInSeconds, entry.getEntryTimestamp());
             }
         } catch (Exception e) {
             if (brokerService.pulsar().getConfiguration().isAutoSkipNonRecoverableData()
@@ -5023,11 +5026,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             @Override
             public void readEntryComplete(Entry entry, Object ctx) {
-                long entryTimestamp = 0;
                 try {
-                    entryTimestamp = entry.getEntryTimestamp();
-                    res.complete(MessageImpl.isEntryExpired(
-                            (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD), entryTimestamp));
+                    res.complete(isPastExpiryThreshold(messageTTLInSeconds, entry.getEntryTimestamp()));
                 } catch (Exception e) {
                     log.warn()
                             .attr("value", cursor.toString())
