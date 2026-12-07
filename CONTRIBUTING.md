@@ -408,6 +408,40 @@ git merge <apache-pulsar-remote>/master
 (Rebasing onto an updated `master` is fine *before* the PR is opened — see the Personal CI loop above
 — but not after.)
 
+### Limit on open pull requests
+
+A contributor without write access to `apache/pulsar` can have at most **5 pull requests open** at the
+same time, draft pull requests included. Committers are not affected. The limit is configured with
+`creation_cap` in [`.asf.yaml`](.asf.yaml).
+
+- With 5 or more open pull requests, GitHub refuses a new one. You can open a new pull request once
+  fewer than 5 of yours are open, for example when one is merged or closed. Existing pull requests are
+  not closed, so a contributor with more than 5 open pull requests has to get below 5 first.
+- The limit is on pull requests open at the same time, not on how many you contribute over time. You
+  can keep working on branches in your fork and open the pull request when you are below the limit.
+- Reviewing other contributors' pull requests is welcome and is not limited.
+- If reviews of your pull requests are delayed, ask for a review on the dev@pulsar.apache.org mailing
+  list or in the Apache Pulsar Slack (see [Discussions](https://pulsar.apache.org/community/#section-discussions)).
+
+Review capacity is the project's bottleneck. The limit keeps the amount of work in progress
+manageable: a contributor at the limit responds to review feedback and gets a pull request merged or
+closed before opening the next one. It limits submission volume and does not judge anyone's tools;
+pull requests opened with AI tools count toward the same limit. Fully automated pull requests are not
+accepted in Pulsar: the contributor must be a human who personally reviews the change, submits it and
+takes responsibility for it, as described in [AI coding agents](#ai-coding-agents).
+
+#### Exemptions
+
+The GitHub logins listed in `bypass_users` in `.asf.yaml` are exempt from the limit. Exemptions are
+generally for regular contributors with a track record of merged pull requests and timely responses to
+review feedback, whose GitHub account has a public history.
+
+To request an exemption, send an email to dev@pulsar.apache.org with your GitHub login and a short
+description of your contributions. If your GitHub account is new, your profile doesn't show your real
+name, or your activity is private, explain why in the request, since otherwise it is hard to tell a
+person from an automated account. If there are no objections, a committer adds the login to
+`bypass_users` with a pull request.
+
 ### Reviewing pull requests
 
 At the beginning of a review, check the related issue and search for other PRs addressing the same
