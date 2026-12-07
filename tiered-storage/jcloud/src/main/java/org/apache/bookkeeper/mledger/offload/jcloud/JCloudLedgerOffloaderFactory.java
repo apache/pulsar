@@ -60,8 +60,8 @@ public class JCloudLedgerOffloaderFactory implements LedgerOffloaderFactory<Blob
                                                   OrderedScheduler readExecutor,
                                                   LedgerOffloaderStats offloaderStats) throws IOException {
 
-        return BlobStoreManagedLedgerOffloader.createFromPolicies(offloadPolicies, userMetadata, scheduler, readExecutor,
-                offloaderStats, entryOffsetsCache);
+        return BlobStoreManagedLedgerOffloader.createFromPolicies(offloadPolicies, userMetadata, scheduler,
+                readExecutor, offloaderStats, entryOffsetsCache);
     }
 
     @Override
