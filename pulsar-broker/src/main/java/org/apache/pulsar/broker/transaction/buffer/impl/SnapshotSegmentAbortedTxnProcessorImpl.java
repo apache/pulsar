@@ -208,6 +208,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             positionsNeedToDelete.add(positionNeedToDelete);
 
             TxnID theLatestDeletedTxnID = segmentIndex.remove(0);
+            // A retried abort can end multiple segments. An earlier segment may have removed this ID already.
+            if (!aborts.containsKey(theLatestDeletedTxnID)) {
+                continue;
+            }
             while (!aborts.firstKey().equals(theLatestDeletedTxnID)) {
                 aborts.remove(0);
             }
