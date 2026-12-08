@@ -284,7 +284,7 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Topic migrated successfully"),
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
-            @ApiResponse(responseCode = "403", description = "Don't have produce permission on the topic"),
+            @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Topic doesn't exist"),
             @ApiResponse(responseCode = "409", description = "Already a scalable topic, being created as one, or "
                     + "legacy v4 clients are still connected and force was not set"),
