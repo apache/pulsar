@@ -27,6 +27,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.AssertJUnit.fail;
@@ -34,8 +35,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.distributedlog.api.namespace.Namespace;
+import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.Packages;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.functions.auth.FunctionAuthProvider;
 import org.apache.pulsar.functions.proto.Function;
@@ -232,6 +235,53 @@ public class FunctionActionerTest {
 
         // make sure cache
         verify(functionAuthProvider.get(), times(0)).cleanUpAuthData(any(), any());
+    }
+
+    @Test
+    public void testCleanupTerminatedFunctionDeletesSubscriptionsOfInputsInOwnTenant() throws Exception {
+        WorkerConfig workerConfig = new WorkerConfig();
+        workerConfig.setWorkerId("worker-1");
+        workerConfig.setPulsarServiceUrl("pulsar://localhost:6650");
+        PulsarAdmin pulsarAdmin = mock(PulsarAdmin.class);
+        Topics topics = mock(Topics.class);
+        Namespaces namespaces = mock(Namespaces.class);
+        doReturn(topics).when(pulsarAdmin).topics();
+        doReturn(namespaces).when(pulsarAdmin).namespaces();
+
+        @SuppressWarnings("resource")
+        FunctionActioner actioner = new FunctionActioner(workerConfig, mock(RuntimeFactory.class),
+                mock(Namespace.class), new ConnectorsManager(workerConfig), new FunctionsManager(workerConfig),
+                pulsarAdmin, mock(PackageUrlValidator.class));
+
+        Function.SourceSpec.Builder sourceSpec = Function.SourceSpec.newBuilder()
+                .setCleanupSubscription(true)
+                .setSubscriptionName("test-subscription");
+        sourceSpec.putInputSpecs("persistent://test-tenant/test-namespace/input",
+                Function.ConsumerSpec.newBuilder().setIsRegexPattern(false).build());
+        sourceSpec.putInputSpecs("persistent://test-tenant/other-namespace/input",
+                Function.ConsumerSpec.newBuilder().setIsRegexPattern(false).build());
+        sourceSpec.putInputSpecs("persistent://test-tenant/other-namespace/input-.*",
+                Function.ConsumerSpec.newBuilder().setIsRegexPattern(true).build());
+        sourceSpec.putInputSpecs("persistent://other-tenant/other-namespace/input",
+                Function.ConsumerSpec.newBuilder().setIsRegexPattern(false).build());
+        sourceSpec.putInputSpecs("persistent://other-tenant/other-namespace/input-.*",
+                Function.ConsumerSpec.newBuilder().setIsRegexPattern(true).build());
+        Function.FunctionDetails functionDetails = Function.FunctionDetails.newBuilder()
+                .setTenant("test-tenant").setNamespace("test-namespace").setName("func-1")
+                .setSource(sourceSpec)
+                .build();
+        Function.Instance instance = Function.Instance.newBuilder()
+                .setFunctionMetaData(Function.FunctionMetaData.newBuilder().setFunctionDetails(functionDetails))
+                .build();
+        FunctionRuntimeInfo functionRuntimeInfo = mock(FunctionRuntimeInfo.class);
+        doReturn(instance).when(functionRuntimeInfo).getFunctionInstance();
+
+        actioner.terminateFunction(functionRuntimeInfo);
+
+        verify(topics).deleteSubscription("persistent://test-tenant/test-namespace/input", "test-subscription");
+        verify(topics).deleteSubscription("persistent://test-tenant/other-namespace/input", "test-subscription");
+        verify(namespaces).unsubscribeNamespace("test-tenant/other-namespace", "test-subscription");
+        verifyNoMoreInteractions(topics, namespaces);
     }
 
     @Test

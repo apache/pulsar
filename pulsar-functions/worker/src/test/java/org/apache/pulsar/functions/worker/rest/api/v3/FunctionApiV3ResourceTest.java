@@ -32,7 +32,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 import org.apache.distributedlog.api.namespace.Namespace;
@@ -43,6 +45,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.proto.Function;
+import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
@@ -156,6 +159,28 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
                 TENANT,
                 NAMESPACE, null
         );
+    }
+
+    @Test
+    public void testRegisterFunctionRequiresConsumePermissionOnInputs() throws Exception {
+        mockWorkerUtils();
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(FUNCTION))).thenReturn(false);
+        ComponentRegistration registration = (inputTopics, topicsPattern, subscriptionName, authParams) -> {
+            FunctionConfig functionConfig = createDefaultFunctionConfig();
+            Map<String, String> customSerdeInputs = null;
+            if (inputTopics != null) {
+                customSerdeInputs = new LinkedHashMap<>();
+                for (String inputTopic : inputTopics) {
+                    customSerdeInputs.put(inputTopic, TopicSchema.DEFAULT_SERDE);
+                }
+            }
+            functionConfig.setCustomSerdeInputs(customSerdeInputs);
+            functionConfig.setTopicsPattern(topicsPattern);
+            functionConfig.setSubName(subscriptionName);
+            resource.registerFunction(TENANT, NAMESPACE, FUNCTION, mockedInputStream, mockedFormData, null,
+                    functionConfig, authParams);
+        };
+        verifyRegistrationRequiresConsumePermissionOnInputs(FUNCTION, registration);
     }
 
     @Test
