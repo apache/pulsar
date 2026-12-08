@@ -211,6 +211,95 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         assertThat(((ManagedLedgerImpl) writer).entryCache).isNotSameAs(readOnlyView.entryCache);
     }
 
+    @Test
+    public void testFactoryCursorCloseThenWriterRetriesOffloadRead() throws Exception {
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        OffloadPoliciesImpl policies = new OffloadPoliciesImpl();
+        policies.setManagedLedgerOffloadedReadPriority(OffloadedReadPriority.TIERED_STORAGE_FIRST);
+        when(offloader.getOffloadPolicies()).thenReturn(policies);
+        when(offloader.getOffloadDriverName()).thenReturn("mock");
+        when(offloader.isAppendable()).thenReturn(true);
+        when(offloader.offload(any(), any(UUID.class), anyMap())).thenReturn(CompletableFuture.completedFuture(null));
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(1)
+                .setRetentionTime(1, TimeUnit.HOURS)
+                .setRetentionSizeInMB(-1).setLedgerOffloader(offloader);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        String name = "factory-cursor-close-offload-retry";
+        ManagedLedgerImpl seed = (ManagedLedgerImpl) factory.open(name, config);
+        Position position;
+        byte[] data = {42};
+        try {
+            position = seed.addEntry(data);
+            Position next = seed.addEntry(new byte[] {1});
+            assertThat(next.getLedgerId()).isNotEqualTo(position.getLedgerId());
+            seed.offloadPrefix(next);
+            assertThat(seed.getLedgersInfo().get(position.getLedgerId()).getOffloadContext().isComplete()).isTrue();
+        } finally {
+            seed.close();
+        }
+
+        long ledgerId = position.getLedgerId();
+        long entryId = position.getEntryId();
+        Supplier<CompletableFuture<LedgerEntries>> expiredRead =
+                () -> CompletableFuture.failedFuture(new OffloadReadHandleClosedException());
+        Supplier<CompletableFuture<LedgerEntries>> successfulRead = () -> {
+            LedgerEntry entry = LedgerEntryImpl.create(ledgerId, entryId, data.length, Unpooled.wrappedBuffer(data));
+            return CompletableFuture.completedFuture(LedgerEntriesImpl.create(new ArrayList<>(List.of(entry))));
+        };
+        ReadHandle expiredReader = offloadReadHandle(position, expiredRead);
+        ReadHandle reopenedReader = offloadReadHandle(position, successfulRead);
+        ReadHandle expiredWriter = offloadReadHandle(position, expiredRead);
+        ReadHandle reopenedWriter = offloadReadHandle(position, successfulRead);
+        when(offloader.readOffloaded(eq(ledgerId), any(UUID.class), anyMap()))
+                .thenReturn(CompletableFuture.completedFuture(expiredReader))
+                .thenReturn(CompletableFuture.completedFuture(reopenedReader))
+                .thenReturn(CompletableFuture.completedFuture(expiredWriter))
+                .thenReturn(CompletableFuture.completedFuture(reopenedWriter));
+
+        ManagedLedgerFactoryConfig cacheConfig = new ManagedLedgerFactoryConfig();
+        cacheConfig.setMaxCacheSize(1024 * 1024);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl cachedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc, cacheConfig);
+        ReadOnlyCursor cursor = cachedFactory.openReadOnlyCursor(name, PositionFactory.EARLIEST, config);
+        ManagedLedgerImpl readOnlyView = (ManagedLedgerImpl) ((ManagedCursor) cursor).getManagedLedger();
+        ManagedLedger writer;
+        try {
+            List<Entry> entries = cursor.readEntries(1);
+            try {
+                assertThat(entries).hasSize(1);
+                assertThat(entries.get(0).getData()).containsExactly(data);
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            verify(offloader, times(2)).readOffloaded(eq(ledgerId), any(UUID.class), anyMap());
+            verify(expiredReader).closeAsync();
+            verify(reopenedReader).readAsync(entryId, entryId);
+
+            writer = cachedFactory.open(name, config);
+            // Simulate an entry-cache eviction. On the baseline this cache is shared with the writer, so the
+            // writer's first read reaches the offloaded handle instead of the cached entry. The clear only removes
+            // cached entries; it does not touch the writer's offload handles.
+            readOnlyView.entryCache.clear();
+            assertThat(readOnlyView.entryCache.hasEntry(position)).isFalse();
+            verify(expiredWriter, never()).closeAsync();
+            verify(reopenedWriter, never()).readUnconfirmedAsync(entryId, entryId);
+        } finally {
+            cursor.close();
+        }
+
+        assertThat(readOnlyView.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+        verify(reopenedReader).closeAsync();
+
+        CompletableFuture<byte[]> read = new CompletableFuture<>();
+        writer.asyncReadEntry(position, completeEntryRead(read), null);
+        assertThat(read.get(10, TimeUnit.SECONDS)).containsExactly(data);
+        verify(offloader, times(4)).readOffloaded(eq(ledgerId), any(UUID.class), anyMap());
+        verify(expiredWriter).readUnconfirmedAsync(entryId, entryId);
+        verify(expiredWriter).closeAsync();
+        verify(reopenedWriter).readUnconfirmedAsync(entryId, entryId);
+        assertThat(((ManagedLedgerImpl) writer).entryCache).isNotSameAs(readOnlyView.entryCache);
+    }
+
     private static ReadHandle offloadReadHandle(Position position, Supplier<CompletableFuture<LedgerEntries>> read) {
         ReadHandle handle = mock(ReadHandle.class);
         long entryId = position.getEntryId();
