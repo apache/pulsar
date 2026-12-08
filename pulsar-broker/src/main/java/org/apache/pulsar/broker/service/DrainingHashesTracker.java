@@ -29,11 +29,13 @@ import java.util.PrimitiveIterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.ObjIntConsumer;
 import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.common.policies.data.DrainingHash;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.DrainingHashImpl;
+import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.roaringbitmap.RoaringBitmap;
 
 /**
@@ -193,10 +195,26 @@ public class DrainingHashesTracker {
         }
 
         public void updateConsumerStats(Consumer consumer, ConsumerStatsImpl consumerStats) {
+            List<DrainingHash> details = new ArrayList<>();
+            int[] unackedMessages = {0};
+            long clearedTotal = forEachDrainingHash(consumer, (entry, hash) -> {
+                DrainingHashImpl detail = new DrainingHashImpl();
+                detail.hash = hash;
+                detail.unackMsgs = entry.getRefCount();
+                detail.blockedAttempts = entry.getBlockedCount();
+                details.add(detail);
+                unackedMessages[0] += detail.unackMsgs;
+            });
+            consumerStats.drainingHashesCount = details.size();
+            consumerStats.drainingHashesClearedTotal = clearedTotal;
+            consumerStats.drainingHashesUnackedMessages = unackedMessages[0];
+            consumerStats.drainingHashes = details;
+        }
+
+        /** Visit the active hashes and read the cleared count under the same lock. */
+        private long forEachDrainingHash(Consumer consumer, ObjIntConsumer<DrainingHashEntry> action) {
             statsLock.readLock().lock();
             try {
-                int drainingHashesUnackedMessages = 0;
-                List<DrainingHash> drainingHashesStats = new ArrayList<>();
                 PrimitiveIterator.OfInt hashIterator = drainingHashes.stream().iterator();
                 while (hashIterator.hasNext()) {
                     int hash = hashIterator.nextInt();
@@ -206,18 +224,9 @@ public class DrainingHashesTracker {
                                 hash, consumer);
                         continue;
                     }
-                    int unackedMessages = entry.getRefCount();
-                    DrainingHashImpl drainingHash = new DrainingHashImpl();
-                    drainingHash.hash = hash;
-                    drainingHash.unackMsgs = unackedMessages;
-                    drainingHash.blockedAttempts = entry.getBlockedCount();
-                    drainingHashesStats.add(drainingHash);
-                    drainingHashesUnackedMessages += unackedMessages;
+                    action.accept(entry, hash);
                 }
-                consumerStats.drainingHashesCount = drainingHashesStats.size();
-                consumerStats.drainingHashesClearedTotal = drainingHashesClearedTotal;
-                consumerStats.drainingHashesUnackedMessages = drainingHashesUnackedMessages;
-                consumerStats.drainingHashes = drainingHashesStats;
+                return drainingHashesClearedTotal;
             } finally {
                 statsLock.readLock().unlock();
             }
@@ -502,6 +511,17 @@ public class DrainingHashesTracker {
                 consumerDrainingHashesStatsMap.get(new ConsumerIdentityWrapper(consumer));
         if (consumerDrainingHashesStats != null) {
             consumerDrainingHashesStats.updateConsumerStats(consumer, consumerStats);
+        }
+    }
+
+    /** Add this consumer's draining hash totals to a subscription stats request. */
+    public void addToSubscriptionStats(Consumer consumer, SubscriptionStatsImpl subscriptionStats) {
+        ConsumerDrainingHashesStats stats = consumerDrainingHashesStatsMap.get(new ConsumerIdentityWrapper(consumer));
+        if (stats != null) {
+            subscriptionStats.drainingHashesClearedTotal += stats.forEachDrainingHash(consumer, (entry, hash) -> {
+                subscriptionStats.drainingHashesCount++;
+                subscriptionStats.drainingHashesUnackedMessages += entry.getRefCount();
+            });
         }
     }
 
