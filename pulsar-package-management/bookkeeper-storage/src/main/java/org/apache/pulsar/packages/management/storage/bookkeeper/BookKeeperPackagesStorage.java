@@ -62,6 +62,8 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     // are started on demand, end when idle and are daemon threads, since the broker doesn't close the storage.
     private final ExecutorService executor =
             Executors.newCachedThreadPool(new DefaultThreadFactory("pulsar-packages-bookkeeper-storage", true));
+    // Guarded by this
+    private CompletableFuture<Void> closeFuture;
 
     BookKeeperPackagesStorage(PackagesStorageConfiguration configuration) {
         this.configuration = new BookKeeperPackagesStorageConfiguration(configuration);
@@ -216,15 +218,17 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
         return result;    }
 
     @Override
-    public CompletableFuture<Void> closeAsync() {
-        CompletableFuture<Void> closeFuture;
-        try {
-            closeFuture = CompletableFuture.runAsync(() -> this.namespace.close(), executor);
-        } catch (RejectedExecutionException e) {
-            return CompletableFuture.failedFuture(e);
+    public synchronized CompletableFuture<Void> closeAsync() {
+        // Closing again returns the first close's future, since the executor no longer accepts tasks
+        if (closeFuture == null) {
+            try {
+                closeFuture = CompletableFuture.runAsync(() -> this.namespace.close(), executor);
+            } catch (RejectedExecutionException e) {
+                closeFuture = CompletableFuture.failedFuture(e);
+            }
+            // The task submitted above still runs
+            executor.shutdown();
         }
-        // The task submitted above still runs
-        executor.shutdown();
         return closeFuture;
     }
 }
