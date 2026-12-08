@@ -9428,7 +9428,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     @Override
                     public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
                     }
-                }, null));
+                }, null), cachedExecutor);
 
         assertTrue(markDeleteEntered.await(5, TimeUnit.SECONDS));
         // Reset the compaction cursor while the previous mark-delete with properties is still in progress.

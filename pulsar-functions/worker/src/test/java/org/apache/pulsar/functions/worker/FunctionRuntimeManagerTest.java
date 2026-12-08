@@ -49,6 +49,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -495,8 +497,11 @@ public class FunctionRuntimeManagerTest {
                         FunctionCommon.getFullyQualifiedInstanceId(myAssignment.getInstance()));
                 // the delete of worker-2's instance terminates the function while worker-2 still uses its
                 // subscription
+                // A regression would block the delete, so it doesn't run on the common pool
+                @Cleanup("shutdownNow")
+                ExecutorService deleteExecutor = Executors.newSingleThreadExecutor();
                 CompletableFuture.runAsync(() -> functionRuntimeManager.deleteAssignment(
-                        FunctionCommon.getFullyQualifiedInstanceId(otherAssignment.getInstance())))
+                        FunctionCommon.getFullyQualifiedInstanceId(otherAssignment.getInstance())), deleteExecutor)
                         .get(10, TimeUnit.SECONDS);
                 verify(functionActioner).terminateFunction(argThat(functionRuntimeInfo ->
                         isInstance(functionRuntimeInfo, "func-1", 0)));

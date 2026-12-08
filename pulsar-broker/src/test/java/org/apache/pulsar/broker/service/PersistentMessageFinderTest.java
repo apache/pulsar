@@ -55,6 +55,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1547,7 +1549,10 @@ public class PersistentMessageFinderTest extends MockedBookKeeperTestCase {
         PersistentMessageExpiryMonitor monitor = new PersistentMessageExpiryMonitor(topic,
                 spyCursor.getName(), spyCursor, null);
 
-        CompletableFuture.runAsync(() -> monitor.findEntryComplete(pos2, null));
+        // The expiry blocks in its mark-delete, so it doesn't run on the common pool, which can have a single worker
+        @Cleanup("shutdownNow")
+        ExecutorService expiryExecutor = Executors.newSingleThreadExecutor();
+        CompletableFuture.runAsync(() -> monitor.findEntryComplete(pos2, null), expiryExecutor);
         assertTrue(expiryMarkDeleteEnteredLatch.await(5, TimeUnit.SECONDS));
 
         Map<String, Long> properties = new HashMap<>();

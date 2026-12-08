@@ -298,8 +298,11 @@ public class MultiTopicsConsumerImplTest {
         updates.onTopicsExtended(List.of(topic)).get(10, TimeUnit.SECONDS);
         assertTrue(parent.consumers.get(second).subscribeFuture().isCompletedExceptionally());
 
+        // The retry blocks in the lookup until it is released, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService retryExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> retry = CompletableFuture.runAsync(() ->
-                updates.onTopicsExtended(List.of(topic)).join());
+                updates.onTopicsExtended(List.of(topic)).join(), retryExecutor);
         CompletableFuture<Void> close;
         CompletableFuture<Void> secondClose;
         try {
