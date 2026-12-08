@@ -53,6 +53,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -195,6 +196,25 @@ public class TopicTransactionBufferCloseTest {
             } finally {
                 releaseBlocker.countDown();
             }
+        }
+    }
+
+    @Test(timeOut = 10_000)
+    public void testReplayFailsWhenLedgerIsFencedBeforeLastConfirmedEntry() throws Exception {
+        CompletableFuture<Position> snapshot = new CompletableFuture<>();
+        try (TestContext context = new TestContext(snapshot, PositionFactory.create(1, 10))) {
+            var fenced = new ManagedLedgerFencedException();
+            when(context.managedCursor.hasMoreEntries()).thenReturn(true);
+            doAnswer(invocation -> {
+                AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
+                callback.readEntriesFailed(fenced, invocation.getArgument(2));
+                return null;
+            }).when(context.managedCursor).asyncReadEntries(anyInt(), any(), anyLong(), any());
+
+            snapshot.complete(PositionFactory.create(1, 1));
+            assertThatThrownBy(() -> context.transactionBuffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS))
+                    .hasCause(fenced);
+            assertThat(context.transactionBuffer.checkIfReady()).isFalse();
         }
     }
 
