@@ -162,7 +162,7 @@ class NegativeAcksTracker implements Closeable {
         return timestamp & (-1L << bits);
     }
 
-    private synchronized void add(MessageId messageId, int redeliveryCount) {
+    synchronized void add(MessageId messageId, int redeliveryCount) {
         if (messageId instanceof TraceableMessageId) {
             Span span = ((TraceableMessageId) messageId).getTracingSpan();
             if (span != null || messageId instanceof ChunkMessageIdImpl) {

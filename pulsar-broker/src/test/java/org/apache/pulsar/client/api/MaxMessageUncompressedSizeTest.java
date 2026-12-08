@@ -20,64 +20,31 @@ package org.apache.pulsar.client.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
 public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
 
-    @Test(timeOut = 60000)
-    public void testConsumerDiscardsMessageAboveMaxUncompressedSize() throws Exception {
-        assertConsumerDiscardsMessageAbove1000Bytes(PulsarClient.builder()
-                .serviceUrl(getBrokerServiceUrl())
-                .maxMessageUncompressedSize(1000, SizeUnit.BYTES));
+    @DataProvider
+    public Object[][] subscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Exclusive}};
     }
 
     /**
-     * When maxMessageUncompressedSize is not set, the limit is 50% of the client memory limit.
+     * A message above maxMessageUncompressedSize is not delivered. The consumer negatively acknowledges it, so it stays
+     * in the subscription and a consumer with a higher limit receives it.
      */
     @Test(timeOut = 60000)
-    public void testMaxUncompressedSizeDefaultsToHalfOfMemoryLimit() throws Exception {
-        assertConsumerDiscardsMessageAbove1000Bytes(PulsarClient.builder()
-                .serviceUrl(getBrokerServiceUrl())
-                .memoryLimit(2000, SizeUnit.BYTES));
-    }
-
-    private void assertConsumerDiscardsMessageAbove1000Bytes(ClientBuilder clientBuilder) throws Exception {
-        String topic = newTopicName();
-        try (PulsarClient client = clientBuilder.build();
-             Consumer<byte[]> consumer = client.newConsumer()
-                     .topic(topic)
-                     .subscriptionName("sub")
-                     .subscribe();
-             Producer<byte[]> producer = pulsarClient.newProducer()
-                     .topic(topic)
-                     .compressionType(CompressionType.LZ4)
-                     .compressionMinMsgBodySize(0)
-                     .enableBatching(false)
-                     .create()) {
-            producer.send(new byte[1001]);
-            producer.send(new byte[1000]);
-
-            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(message).isNotNull();
-            assertThat(message.getData()).hasSize(1000);
-            consumer.acknowledge(message);
-            assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
-        }
-    }
-
-    /**
-     * A discarded batch returns the permits of all of its messages, so the consumer keeps receiving.
-     */
-    @Test(timeOut = 60000)
-    public void testConsumerReceivesAfterDiscardedBatch() throws Exception {
+    public void testMessageAboveMaxUncompressedSizeIsRedelivered() throws Exception {
         String topic = newTopicName();
         try (PulsarClient client = PulsarClient.builder()
                      .serviceUrl(getBrokerServiceUrl())
@@ -86,16 +53,79 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
              Consumer<byte[]> consumer = client.newConsumer()
                      .topic(topic)
                      .subscriptionName("sub")
-                     .receiverQueueSize(10)
+                     .subscriptionType(SubscriptionType.Shared)
+                     .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
                      .subscribe();
-             Producer<byte[]> batchProducer = pulsarClient.newProducer()
+             Producer<byte[]> producer = newCompressedProducer(topic)) {
+            producer.send(new byte[1001]);
+            producer.send(new byte[1000]);
+
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getData()).hasSize(1000);
+            consumer.acknowledge(message);
+            assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
+
+            // the default limit is far above the size of the message
+            try (Consumer<byte[]> consumerWithDefaultLimit = pulsarClient.newConsumer()
+                    .topic(topic)
+                    .subscriptionName("sub")
+                    .subscriptionType(SubscriptionType.Shared)
+                    .subscribe()) {
+                Message<byte[]> redelivered = consumerWithDefaultLimit.receive(10, TimeUnit.SECONDS);
+                assertThat(redelivered).isNotNull();
+                assertThat(redelivered.getData()).hasSize(1001);
+                assertThat(redelivered.getRedeliveryCount()).isPositive();
+                consumerWithDefaultLimit.acknowledge(redelivered);
+            }
+        }
+    }
+
+    /**
+     * When maxMessageUncompressedSize is not set, the limit does not depend on the client memory limit.
+     */
+    @Test(timeOut = 60000)
+    public void testMaxUncompressedSizeDefaultDoesNotDependOnMemoryLimit() throws Exception {
+        String topic = newTopicName();
+        try (PulsarClient client = PulsarClient.builder()
+                     .serviceUrl(getBrokerServiceUrl())
+                     .memoryLimit(2000, SizeUnit.BYTES)
+                     .build();
+             Consumer<byte[]> consumer = client.newConsumer()
                      .topic(topic)
-                     .compressionType(CompressionType.LZ4)
-                     .compressionMinMsgBodySize(0)
-                     .batchingMaxMessages(20)
-                     .batchingMaxPublishDelay(1, TimeUnit.HOURS)
-                     .create();
-             Producer<byte[]> producer = pulsarClient.newProducer()
+                     .subscriptionName("sub")
+                     .subscribe();
+             Producer<byte[]> producer = newCompressedProducer(topic)) {
+            producer.send(new byte[1001]);
+
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getData()).hasSize(1001);
+        }
+    }
+
+    /**
+     * The consumer returns the permits of a batch it negatively acknowledges, so it keeps receiving while the batch is
+     * redelivered to it again and again.
+     */
+    @Test(dataProvider = "subscriptionTypes", timeOut = 60000)
+    public void testConsumerKeepsReceivingWhileBatchAboveMaxUncompressedSizeIsRedelivered(
+            SubscriptionType subscriptionType) throws Exception {
+        String topic = newTopicName();
+        int receiverQueueSize = 10;
+        try (PulsarClient client = PulsarClient.builder()
+                     .serviceUrl(getBrokerServiceUrl())
+                     .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
+                     .build();
+             Consumer<byte[]> consumer = client.newConsumer()
+                     .topic(topic)
+                     .subscriptionName("sub")
+                     .subscriptionType(subscriptionType)
+                     .receiverQueueSize(receiverQueueSize)
+                     .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                     .subscribe();
+             Producer<byte[]> batchProducer = newCompressedBatchProducer(topic);
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
                      .topic(topic)
                      .enableBatching(false)
                      .create()) {
@@ -105,38 +135,39 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
                 sends.add(batchProducer.sendAsync(new byte[100]));
             }
             FutureUtil.waitForAll(sends).get();
-            producer.send(new byte[10]);
 
-            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(message).isNotNull();
-            assertThat(message.getData()).hasSize(10);
+            // receive across many redeliveries of the batch
+            int numMessages = 20;
+            Set<String> received = new HashSet<>();
+            for (int i = 0; i < numMessages; i++) {
+                producer.send("msg-" + i);
+                Thread.sleep(50);
+            }
+            while (received.size() < numMessages) {
+                Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).as("received so far: %s", received).isNotNull();
+                assertThat(message.getData()).hasSizeLessThan(100);
+                consumer.acknowledge(message);
+                received.add(new String(message.getData()));
+            }
+            assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getConsumers().get(0)
+                    .getAvailablePermits()).isLessThanOrEqualTo(receiverQueueSize);
         }
     }
 
     /**
-     * A discarded batch of which some messages were already acknowledged returns only the permits of the
-     * messages the broker sent.
+     * A batch of which some messages were already acknowledged stays in the subscription with its other messages when
+     * it is above the limit, and the consumer only returns the permits of the messages the broker sent.
      */
     @Test(timeOut = 60000)
-    public void testDiscardedPartiallyAcknowledgedBatchReturnsChargedPermits() throws Exception {
+    public void testPartiallyAcknowledgedBatchAboveMaxUncompressedSizeIsRedelivered() throws Exception {
         String topic = newTopicName();
-        try (Producer<byte[]> batchProducer = pulsarClient.newProducer()
-                     .topic(topic)
-                     .compressionType(CompressionType.LZ4)
-                     .compressionMinMsgBodySize(0)
-                     .batchingMaxMessages(20)
-                     .batchingMaxPublishDelay(1, TimeUnit.HOURS)
-                     .create();
+        try (Producer<byte[]> batchProducer = newCompressedBatchProducer(topic);
              Producer<byte[]> producer = pulsarClient.newProducer()
                      .topic(topic)
                      .enableBatching(false)
                      .create()) {
-            try (Consumer<byte[]> consumer = pulsarClient.newConsumer()
-                    .topic(topic)
-                    .subscriptionName("sub")
-                    .subscriptionType(SubscriptionType.Shared)
-                    .enableBatchIndexAcknowledgment(true)
-                    .subscribe()) {
+            try (Consumer<byte[]> consumer = newSharedConsumer(pulsarClient, topic).subscribe()) {
                 // one batch of 20 messages of 100 bytes, above the limit of the second consumer
                 List<CompletableFuture<MessageId>> sends = new ArrayList<>();
                 for (int i = 0; i < 20; i++) {
@@ -158,27 +189,34 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
                          .serviceUrl(getBrokerServiceUrl())
                          .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
                          .build();
-                 Consumer<byte[]> consumer = client.newConsumer()
-                         .topic(topic)
-                         .subscriptionName("sub")
-                         .subscriptionType(SubscriptionType.Shared)
-                         .enableBatchIndexAcknowledgment(true)
+                 Consumer<byte[]> consumer = newSharedConsumer(client, topic)
                          .receiverQueueSize(receiverQueueSize)
+                         .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
                          .subscribe()) {
-                Awaitility.await().untilAsserted(() -> assertThat(
-                        admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog()).isZero());
                 producer.send(new byte[10]);
                 Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
                 assertThat(message).isNotNull();
                 assertThat(message.getData()).hasSize(10);
+                consumer.acknowledge(message);
                 assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getConsumers().get(0)
                         .getAvailablePermits()).isLessThanOrEqualTo(receiverQueueSize);
+            }
+
+            try (Consumer<byte[]> consumer = newSharedConsumer(pulsarClient, topic).subscribe()) {
+                for (int i = 0; i < 2; i++) {
+                    Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                    assertThat(message).isNotNull();
+                    assertThat(message.getData()).hasSize(100);
+                    consumer.acknowledge(message);
+                }
+                assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
             }
         }
     }
 
     /**
-     * A chunked message may be up to maxMessageUncompressedSize for each of its chunks.
+     * A chunked message may be up to maxMessageUncompressedSize for each of its chunks. A chunked message above the
+     * limit stays in the subscription.
      */
     @Test(timeOut = 60000)
     public void testMaxUncompressedSizeAppliesToEachChunk() throws Exception {
@@ -197,6 +235,14 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             assertReceivedPayloadSizes(topic, producer, chunkedPayload, 1000, 4000, 10);
             assertReceivedPayloadSizes(topic, producer, chunkedPayload, 900, 10);
         }
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub-900")
+                .subscribe()) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getData()).isEqualTo(chunkedPayload);
+        }
     }
 
     private void assertReceivedPayloadSizes(String topic, Producer<byte[]> producer, byte[] chunkedPayload,
@@ -210,6 +256,7 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
                      .topic(topic)
                      .subscriptionName("sub-" + maxMessageUncompressedSize)
                      .subscriptionInitialPosition(SubscriptionInitialPosition.Latest)
+                     .subscriptionType(SubscriptionType.Shared)
                      .subscribe()) {
             producer.send(chunkedPayload);
             producer.send(new byte[10]);
@@ -221,5 +268,32 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             }
             assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
         }
+    }
+
+    private Producer<byte[]> newCompressedProducer(String topic) throws PulsarClientException {
+        return pulsarClient.newProducer()
+                .topic(topic)
+                .compressionType(CompressionType.LZ4)
+                .compressionMinMsgBodySize(0)
+                .enableBatching(false)
+                .create();
+    }
+
+    private Producer<byte[]> newCompressedBatchProducer(String topic) throws PulsarClientException {
+        return pulsarClient.newProducer()
+                .topic(topic)
+                .compressionType(CompressionType.LZ4)
+                .compressionMinMsgBodySize(0)
+                .batchingMaxMessages(20)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+    }
+
+    private static ConsumerBuilder<byte[]> newSharedConsumer(PulsarClient client, String topic) {
+        return client.newConsumer()
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .enableBatchIndexAcknowledgment(true);
     }
 }

@@ -1572,16 +1572,16 @@ public class ConsumerImplTest {
         return new Object[][] {
                 // ZLib reports corrupt input as an IOException
                 {"corrupt-input"},
-                // ZLib reports a decoded size that differs from the advertised one as an IllegalArgumentException
+                // ZLib reports a decoded size that differs from the advertised one as an IOException
                 {"size-mismatch"},
         };
     }
 
     /**
      * When the final chunk's decompression fails, the assembled buffer has already been detached from its context, so
-     * nothing but this path can release it or dispose of the earlier chunks' message ids. Whether the codec fails with
-     * a checked or an unchecked exception, the buffer must be released, the earlier chunk ids individually acked, the
-     * final chunk discarded, all bookkeeping left empty, and nothing must escape {@code messageReceived}.
+     * nothing but this path can release it or dispose of the earlier chunks' message ids. The buffer must be released,
+     * all the chunks negatively acknowledged rather than acknowledged, all bookkeeping left empty, and nothing must
+     * escape {@code messageReceived}.
      */
     @Test(dataProvider = "decompressionFailures", timeOut = 30000)
     public void testFinalChunkDecompressionFailureThroughMessageReceived(String failure) throws Exception {
@@ -1616,11 +1616,11 @@ public class ConsumerImplTest {
         assertThat(consumer.numMessagesInQueue()).as("no message delivered").isZero();
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("nothing registered with the unack tracker")
                 .isEmpty();
-        // The earlier chunk (entry 0) is acked individually; the final chunk (entry 1) is discarded with a validation
-        // error straight on the connection, so it is not routed through the interceptor. Two chunks are far below the
-        // flow-control threshold, so that discard is the only write on the connection.
-        assertThat(interceptor.acked).containsExactly(new MessageIdImpl(1L, 0L, -1));
-        verify(cnx.ctx(), times(1)).writeAndFlush(any(), any());
+        // Both chunks are negatively acknowledged, so the message is delivered again; nothing is acked. Two chunks are
+        // far below the flow-control threshold, so nothing is written on the connection.
+        assertThat(interceptor.acked).isEmpty();
+        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isEqualTo(2);
+        verify(cnx.ctx(), never()).writeAndFlush(any(), any());
     }
 
     /**
@@ -1870,16 +1870,14 @@ public class ConsumerImplTest {
     public void testResolveMaxMessageUncompressedSize() {
         long maxDirectMemory = 4L * 1024 * 1024 * 1024;
         ClientConfigurationData conf = new ClientConfigurationData();
-        // not set: 50% of the memory limit
-        conf.setMemoryLimitBytes(64 * 1024 * 1024);
-        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
-                .isEqualTo(32 * 1024 * 1024);
-        // not set and no memory limit: the default limit or 50% of the max direct memory, whichever is lower
-        conf.setMemoryLimitBytes(0);
-        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
-                .isEqualTo(256 * 1024 * 1024);
-        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, 128 * 1024 * 1024))
-                .isEqualTo(64 * 1024 * 1024);
+        // not set: the default limit or 50% of the max direct memory, whichever is lower, whatever the memory limit
+        for (long memoryLimit : new long[] {64 * 1024 * 1024, 0}) {
+            conf.setMemoryLimitBytes(memoryLimit);
+            assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                    .isEqualTo(256 * 1024 * 1024);
+            assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, 128 * 1024 * 1024))
+                    .isEqualTo(64 * 1024 * 1024);
+        }
         // set: the configured value, including a value that disables the limit
         conf.setMemoryLimitBytes(64 * 1024 * 1024);
         conf.setMaxMessageUncompressedSize(100L * 1024 * 1024);
