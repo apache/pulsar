@@ -464,6 +464,7 @@ public class FunctionActioner {
                         .build())
                     .run();
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         }
     }
@@ -787,6 +788,7 @@ public class FunctionActioner {
                     .build())
                   .run();
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
             }
         }
