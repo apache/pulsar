@@ -44,6 +44,7 @@ import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.Dispatcher;
+import org.apache.pulsar.broker.service.PendingAcksMap;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.client.api.Consumer;
@@ -578,6 +579,42 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         Mockito.verify(tracker).closeAsync();
         Mockito.verify(tracker, Mockito.never()).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
         Mockito.verify(dispatcher, Mockito.never()).readMoreEntriesAsync();
+    }
+
+    @Test
+    public void testCloseDisconnectsUnderSubscriptionLockAfterDelayedDeliveryTrackerClose() {
+        CompletableFuture<Void> trackerCloseFuture = new CompletableFuture<>();
+        DelayedDeliveryTracker tracker = Mockito.mock(DelayedDeliveryTracker.class);
+        Mockito.doReturn(trackerCloseFuture).when(tracker).closeAsync();
+        Mockito.doReturn(true).when(tracker).addMessage(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong());
+        PersistentDispatcherMultipleConsumers dispatcher =
+                newDispatcherWithDelayedTrackerFuture(CompletableFuture.completedFuture(tracker));
+        Subscription subscription = dispatcher.getSubscription();
+        Mockito.doReturn(false).when(dispatcher).isConsumersExceededOnSubscription();
+
+        var brokerConsumer = Mockito.mock(org.apache.pulsar.broker.service.Consumer.class);
+        Mockito.doReturn(Mockito.mock(PendingAcksMap.class)).when(brokerConsumer).getPendingAcks();
+        Mockito.doAnswer(invocation -> {
+            assertThat(Thread.holdsLock(subscription)).isTrue();
+            dispatcher.removeConsumer(brokerConsumer);
+            return null;
+        }).when(brokerConsumer).disconnect(false, Optional.empty());
+        assertThat(dispatcher.addConsumer(brokerConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(dispatcher.trackDelayedDelivery(1, 1,
+                newDelayedMessageMetadata(System.currentTimeMillis() + 5_000))).isTrue();
+
+        CompletableFuture<Void> closeFuture;
+        synchronized (subscription) {
+            closeFuture = dispatcher.close(true, Optional.empty());
+        }
+        Mockito.verify(tracker).closeAsync();
+        assertThat(closeFuture).isNotDone();
+        Mockito.verify(brokerConsumer, Mockito.never()).disconnect(false, Optional.empty());
+
+        trackerCloseFuture.complete(null);
+        assertThat(closeFuture).succeedsWithin(5, TimeUnit.SECONDS);
+        Mockito.verify(brokerConsumer).disconnect(false, Optional.empty());
+        assertThat(dispatcher.getConsumers()).isEmpty();
     }
 
     @Test
