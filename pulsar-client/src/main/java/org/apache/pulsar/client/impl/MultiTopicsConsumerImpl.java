@@ -64,6 +64,7 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Messages;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.NotSupportedException;
 import org.apache.pulsar.client.api.Schema;
@@ -72,6 +73,7 @@ import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.client.util.RetryMessageUtil;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
 import org.apache.pulsar.common.naming.TopicName;
@@ -1284,18 +1286,40 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             // Opt-out: fall back to the historical per-partition producer behaviour.
             return;
         }
+        if (configuredPolicy.getRetryLetterProducerBuilderCustomizer() != null
+                || configuredPolicy.getDeadLetterProducerBuilderCustomizer() != null) {
+            // A customizer receives the physical partition topic name as its input topic and may
+            // derive the producer name / encryption settings from the partition suffix. Sharing
+            // would change that public contract for existing users (sharing is on by default), so
+            // keep the historical per-partition producers whenever a customizer is configured.
+            return;
+        }
         String subscriptionTopicName = TopicName.get(consumer.getTopic()).getPartitionedTopicName();
-        // partitionedTopics maps the subscription-level topic name to its partition count. Falls
-        // back to 1 when the entry is missing (e.g. non-partitioned topic routed through the
-        // multi-topics path or test fixtures that drive this method directly without going
-        // through subscribeAsync()). Used only as a scaling hint for maxPendingMessages, so an
-        // under-estimate is safe (degrades to historical single-partition buffering, not an error).
-        Integer numPartitions = partitionedTopics.get(subscriptionTopicName);
-        int partitionHint = (numPartitions != null && numPartitions > 0) ? numPartitions : 1;
+        // Only share when every partition sub-consumer resolves to the same retry/DLQ destination.
+        // The resolved destination is identical across partitions only when the policy leaves either
+        // the retry topic or the DLQ topic unset (so it is derived from the subscription-level name):
+        // an explicitly configured name is also identical across partitions, but a *missing* name is
+        // derived from the physical partition on the historical path, so sharing it would reroute
+        // existing dead letters. Sharing applies solely to the documented "default" shapes:
+        //   - retry enabled with both names unset (builder filled in RETRY/DLQ based on the base topic)
+        //   - retry disabled with only a DLQ configured and no DLQ topic (per-partition default)
+        if (configuredPolicy.getRetryLetterTopic() != null && !configuredPolicy.getRetryLetterTopic().isEmpty()
+                && (configuredPolicy.getDeadLetterTopic() == null
+                        || configuredPolicy.getDeadLetterTopic().isEmpty())) {
+            // Mixed explicit retry + default DLQ: the DLQ name would move from per-partition to
+            // subscription-level, rerouting existing consumers. Do not share.
+            return;
+        }
+        if ((configuredPolicy.getRetryLetterTopic() == null || configuredPolicy.getRetryLetterTopic().isEmpty())
+                && configuredPolicy.getDeadLetterTopic() != null
+                && !configuredPolicy.getDeadLetterTopic().isEmpty()) {
+            // Mixed default retry + explicit DLQ: symmetric case, do not share.
+            return;
+        }
         SharedRetryOrDlqProducerProvider provider =
                 sharedRetryOrDlqProducerProviders.computeIfAbsent(subscriptionTopicName,
                         k -> new SharedRetryOrDlqProducerProvider(client, k, subscription, consumerName,
-                                buildSubscriptionLevelDeadLetterPolicy(configuredPolicy, k), partitionHint));
+                                buildSubscriptionLevelDeadLetterPolicy(configuredPolicy, k)));
         consumer.setRetryOrDlqProducerProvider(provider);
     }
 
@@ -1303,6 +1327,52 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // shared provider has been installed per subscription-level topic.
     ConcurrentHashMap<String, SharedRetryOrDlqProducerProvider> getSharedRetryOrDlqProducerProvidersForTesting() {
         return sharedRetryOrDlqProducerProviders;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Public, type-erased testing hooks.
+    //
+    // The provider type itself is package-private, so integration tests living in other modules
+    // (e.g. pulsar-broker) cannot reference it. These helpers expose just the facts such tests
+    // need -- counts, closed state and the underlying Producer instances -- without leaking the
+    // internal type.
+    // ------------------------------------------------------------------------------------
+
+    @VisibleForTesting
+    public int getSharedRetryOrDlqProducerProviderCountForTesting() {
+        return sharedRetryOrDlqProducerProviders.size();
+    }
+
+    @VisibleForTesting
+    public boolean hasSharedRetryOrDlqProducerProviderForTesting(String subscriptionTopicName) {
+        return sharedRetryOrDlqProducerProviders.containsKey(subscriptionTopicName);
+    }
+
+    @VisibleForTesting
+    public boolean isSharedRetryOrDlqProducerProviderClosedForTesting(String subscriptionTopicName) {
+        SharedRetryOrDlqProducerProvider provider =
+                sharedRetryOrDlqProducerProviders.get(subscriptionTopicName);
+        return provider != null && provider.isClosed();
+    }
+
+    @VisibleForTesting
+    public Producer<byte[]> getSharedDeadLetterProducerForTesting(String subscriptionTopicName) {
+        SharedRetryOrDlqProducerProvider provider =
+                sharedRetryOrDlqProducerProviders.get(subscriptionTopicName);
+        return provider == null ? null : provider.getDeadLetterProducerForTesting();
+    }
+
+    @VisibleForTesting
+    public Producer<byte[]> getSharedRetryLetterProducerForTesting(String subscriptionTopicName) {
+        SharedRetryOrDlqProducerProvider provider =
+                sharedRetryOrDlqProducerProviders.get(subscriptionTopicName);
+        return provider == null ? null : provider.getRetryLetterProducerForTesting();
+    }
+
+    // Visible for testing: drive the same cleanup path used by unsubscribeAsync() / partition
+    // removal without reflective access to the private method.
+    void removeSharedRetryOrDlqProducerProviderForTesting(String subscriptionTopicName) {
+        removeSharedRetryOrDlqProducerProvider(subscriptionTopicName);
     }
 
     /**
@@ -1325,29 +1395,38 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     /**
-     * Build a DeadLetterPolicy whose retry/DLQ topic names are derived from the subscription-level
-     * (non-partitioned) topic name, mirroring the fallback logic in {@link ConsumerImpl}'s constructor
-     * but using the subscription-level topic name instead of the partition name. This guarantees that
-     * all partition sub-consumers of the same subscription share identical retry/DLQ topics.
+     * Build the effective DeadLetterPolicy handed to the shared provider.
+     *
+     * <p>The provider is shared across all partitions of a subscription, so any default name it
+     * synthesises is necessarily subscription-level. To avoid changing the observable DLQ/retry
+     * destination for existing users, the caller only installs a shared provider when the
+     * configured policy already yields the same destination for every partition (see
+     * {@link #installSharedRetryOrDlqProducerProviderIfNeeded}). Names are therefore filled in
+     * here only in the cases where {@link ConsumerImpl} would have derived them from the
+     * subscription-level topic as well; the original fallback rules (including the separate
+     * retry / DLQ naming) are preserved.
      */
     private DeadLetterPolicy buildSubscriptionLevelDeadLetterPolicy(DeadLetterPolicy configured,
                                                                     String subscriptionTopicName) {
         String retryTopic = configured.getRetryLetterTopic();
         String deadTopic = configured.getDeadLetterTopic();
-        if (retryTopic == null || retryTopic.isEmpty()) {
-            retryTopic = org.apache.pulsar.client.util.RetryMessageUtil
-                    .getRetryTopic(subscriptionTopicName, subscription);
+        if (retryTopic == null || retryTopic.isBlank()) {
+            retryTopic = RetryMessageUtil.getRetryTopic(subscriptionTopicName, subscription);
         }
-        if (deadTopic == null || deadTopic.isEmpty()) {
-            deadTopic = org.apache.pulsar.client.util.RetryMessageUtil
-                    .getDLQTopic(subscriptionTopicName, subscription);
+        if (deadTopic == null || deadTopic.isBlank()) {
+            deadTopic = RetryMessageUtil.getDLQTopic(subscriptionTopicName, subscription);
         }
         DeadLetterPolicy policy = DeadLetterPolicy.builder()
                 .maxRedeliverCount(configured.getMaxRedeliverCount())
                 .retryLetterTopic(retryTopic)
                 .deadLetterTopic(deadTopic)
                 .build();
-        policy.setInitialSubscriptionName(configured.getInitialSubscriptionName());
+        // Only propagate the initial subscription name when it is actually set; copying it
+        // unconditionally would make a blank/null value fail DLQ producer creation instead of
+        // falling back to the default, unlike the historical per-consumer path.
+        if (configured.getInitialSubscriptionName() != null && !configured.getInitialSubscriptionName().isBlank()) {
+            policy.setInitialSubscriptionName(configured.getInitialSubscriptionName());
+        }
         policy.setRetryLetterProducerBuilderCustomizer(configured.getRetryLetterProducerBuilderCustomizer());
         policy.setDeadLetterProducerBuilderCustomizer(configured.getDeadLetterProducerBuilderCustomizer());
         return policy;
@@ -1446,6 +1525,16 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         List<CompletableFuture<Void>> futureList = consumersToUnsub.stream()
             .map(ConsumerImpl::unsubscribeAsync).collect(Collectors.toList());
 
+        // Remove the shared provider from the map *before* awaiting child unsubscribes, and close it
+        // right away. A partition lookup that is already in flight can still attach a new child to
+        // the same provider; doing this first means such a child either observes the provider as
+        // closed (sends fail fast with AlreadyClosedException instead of landing on a producer that
+        // is about to be torn down) or creates a fresh provider on its own next lookup.
+        SharedRetryOrDlqProducerProvider providerToClose =
+                sharedRetryOrDlqProducerProviders.remove(topicPartName);
+        CompletableFuture<Void> providerCloseFuture =
+                providerToClose == null ? CompletableFuture.completedFuture(null) : providerToClose.close();
+
         FutureUtil.waitForAll(futureList)
             .whenComplete((r, ex) -> {
                 if (ex == null) {
@@ -1457,11 +1546,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
                     removeTopic(topicName);
                     removeTopicMessagesFromUnackedTracker(topicName);
-                    // Release the shared retry/DLQ producer associated with this subscription-level
-                    // topic. Without this cleanup, long-running Pattern subscriptions that see topics
-                    // come and go would accumulate stale providers (and the underlying producers)
-                    // indefinitely until the whole MultiTopicsConsumer is closed.
-                    removeSharedRetryOrDlqProducerProvider(topicPartName);
+                    providerCloseFuture.exceptionally(t -> null);
 
                     unsubscribeFuture.complete(null);
                     log.info().attr("topic", topicName)
@@ -1600,15 +1685,6 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 allTopicPartitionsNumber.addAndGet(currentPartitionNumber - oldPartitionNumber);
                 partitionedTopics.put(topicName, currentPartitionNumber);
                 List<String> newPartitions = list.subList(oldPartitionNumber, currentPartitionNumber);
-                // Propagate the new partition count to the shared provider so that any producer
-                // created AFTER this expansion will size its maxPendingMessages against the new
-                // partition count. Already-created producers keep their existing size (see
-                // SharedRetryOrDlqProducerProvider#updatePartitionHint for rationale).
-                SharedRetryOrDlqProducerProvider existingProvider =
-                        sharedRetryOrDlqProducerProviders.get(topicName);
-                if (existingProvider != null) {
-                    existingProvider.updatePartitionHint(currentPartitionNumber);
-                }
                 // subscribe new added partitions
                 List<CompletableFuture<Consumer<T>>> futureList = newPartitions
                     .stream()

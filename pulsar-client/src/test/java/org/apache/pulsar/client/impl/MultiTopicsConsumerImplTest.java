@@ -675,40 +675,46 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test
-    public void testSharedRetryProviderUpdatePartitionHint() {
-        // Problem C: partition expansion must propagate the new partition count to the shared
-        // provider so that future producer creations size their maxPendingMessages against the
-        // new partition count. Already-created producers keep their existing size.
+    public void testSharedRetryProviderNotInstalledWhenCustomizerConfigured() {
+        // A customizer receives the physical partition topic name as its input topic; sharing would
+        // change that public contract, so a configured customizer must fall back to per-partition
+        // producers even though sharing is on by default.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
-        conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
+        DeadLetterPolicy policy = sampleDeadLetterPolicy();
+        policy.setDeadLetterProducerBuilderCustomizer((context, builder) -> {
+        });
+        conf.setDeadLetterPolicy(policy);
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
-        // Seed the subscription-level topic with a known initial partition count.
-        String subscriptionTopic = "persistent://public/default/my-topic";
-        impl.partitionedTopics.put(subscriptionTopic, 2);
-
         ConsumerImpl<byte[]> partition0 =
-                mockPartitionConsumer(subscriptionTopic + "-partition-0");
+                mockPartitionConsumer("persistent://public/default/my-topic-partition-0");
         impl.installSharedRetryOrDlqProducerProviderIfNeeded(partition0, conf);
 
-        SharedRetryOrDlqProducerProvider provider = impl.getSharedRetryOrDlqProducerProvidersForTesting()
-                .get(subscriptionTopic);
-        assertNotNull(provider);
-        assertEquals(provider.getPartitionHintForTesting(), 2);
+        assertTrue(impl.getSharedRetryOrDlqProducerProvidersForTesting().isEmpty(),
+                "A configured customizer must prevent sharing");
+        verify(partition0, never()).setRetryOrDlqProducerProvider(any());
+    }
 
-        // Simulate a partition expansion.
-        provider.updatePartitionHint(8);
-        assertEquals(provider.getPartitionHintForTesting(), 8);
+    @Test
+    public void testSharedRetryProviderNotInstalledWhenOnlyDlqTopicIsDefault() {
+        // Explicit retry topic + default (per-partition) DLQ topic: sharing would move the DLQ name
+        // from <topic>-partition-N-<sub>-DLQ to <topic>-<sub>-DLQ, rerouting existing DLQ consumers.
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setDeadLetterPolicy(DeadLetterPolicy.builder()
+                .maxRedeliverCount(3)
+                .retryLetterTopic("persistent://public/default/my-topic-RETRY")
+                .build());
 
-        // Non-positive values must be ignored (no-op) to protect against buggy callers.
-        provider.updatePartitionHint(0);
-        provider.updatePartitionHint(-1);
-        assertEquals(provider.getPartitionHintForTesting(), 8);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partition0 =
+                mockPartitionConsumer("persistent://public/default/my-topic-partition-0");
+        impl.installSharedRetryOrDlqProducerProviderIfNeeded(partition0, conf);
 
-        // Updating with the same value must be a no-op but must not throw.
-        provider.updatePartitionHint(8);
-        assertEquals(provider.getPartitionHintForTesting(), 8);
+        assertTrue(impl.getSharedRetryOrDlqProducerProvidersForTesting().isEmpty(),
+                "Mixed explicit retry + default DLQ must not share to avoid changing the DLQ destination");
+        verify(partition0, never()).setRetryOrDlqProducerProvider(any());
     }
 
     @Test
@@ -785,13 +791,9 @@ public class MultiTopicsConsumerImplTest {
         assertNotNull(provider);
         assertFalse(provider.isClosed());
 
-        // Reflectively invoke the package-private helper that unsubscribeAsync() uses on the
-        // success branch to release the shared provider. Doing it this way keeps the test
-        // self-contained (no broker, no partition metadata plumbing).
-        java.lang.reflect.Method remove = MultiTopicsConsumerImpl.class
-                .getDeclaredMethod("removeSharedRetryOrDlqProducerProvider", String.class);
-        remove.setAccessible(true);
-        remove.invoke(impl, subscriptionTopic);
+        // Drive the same cleanup hook that unsubscribeAsync()/partition-removal use. The hook is
+        // package-private for testing so the test does not depend on reflective access.
+        impl.removeSharedRetryOrDlqProducerProviderForTesting(subscriptionTopic);
 
         assertFalse(impl.getSharedRetryOrDlqProducerProvidersForTesting().containsKey(subscriptionTopic),
                 "Shared provider must be removed from the map on unsubscribe");
@@ -799,8 +801,8 @@ public class MultiTopicsConsumerImplTest {
         Awaitility.await().atMost(5, TimeUnit.SECONDS).until(provider::isClosed);
 
         // Calling the helper again for a missing key must be a no-op (defensive contract).
-        remove.invoke(impl, subscriptionTopic);
-        remove.invoke(impl, "persistent://public/default/does-not-exist");
+        impl.removeSharedRetryOrDlqProducerProviderForTesting(subscriptionTopic);
+        impl.removeSharedRetryOrDlqProducerProviderForTesting("persistent://public/default/does-not-exist");
     }
 
 }

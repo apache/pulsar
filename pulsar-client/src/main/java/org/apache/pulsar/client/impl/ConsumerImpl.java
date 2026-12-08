@@ -240,6 +240,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // is the number of concurrent reconsumeLater callers) with no additional information.
     private final AtomicBoolean sharedRetryLetterStatsBound = new AtomicBoolean(false);
     private final AtomicBoolean sharedDeadLetterStatsBound = new AtomicBoolean(false);
+    // While a shared provider is installed, retryLetterProducer / deadLetterProducer stay null on
+    // this consumer (the provider owns them). These mirror the most recently handed-out shared
+    // producer so that the @VisibleForTesting getters -- and the broker tests built on them --
+    // keep returning the effective producer instead of null.
+    private volatile Producer<byte[]> sharedRetryLetterProducer;
+    private volatile Producer<byte[]> sharedDeadLetterProducer;
 
     protected volatile boolean paused;
 
@@ -2758,8 +2764,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // Only bind the shared ProducerStats into this consumer's ConsumerStats once.
                 // Subsequent reconsumeLater invocations would otherwise republish the exact same
                 // reference, generating pointless volatile writes under contention.
-                if (ex == null && producer != null && sharedDeadLetterStatsBound.compareAndSet(false, true)) {
-                    stats.setDeadLetterProducerStats(producer.getStats());
+                if (ex == null && producer != null) {
+                    sharedDeadLetterProducer = producer;
+                    if (sharedDeadLetterStatsBound.compareAndSet(false, true)) {
+                        stats.setDeadLetterProducerStats(producer.getStats());
+                    }
                 }
             });
         }
@@ -2842,8 +2851,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (provider != null) {
             return provider.getOrCreateRetryLetterProducer(schema).whenComplete((producer, ex) -> {
                 // See initDeadLetterProducerIfNeeded for the one-shot-binding rationale.
-                if (ex == null && producer != null && sharedRetryLetterStatsBound.compareAndSet(false, true)) {
-                    stats.setRetryLetterProducerStats(producer.getStats());
+                if (ex == null && producer != null) {
+                    sharedRetryLetterProducer = producer;
+                    if (sharedRetryLetterStatsBound.compareAndSet(false, true)) {
+                        stats.setRetryLetterProducerStats(producer.getStats());
+                    }
                 }
             });
         }
@@ -3743,12 +3755,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @VisibleForTesting
     public Producer<byte[]> getRetryLetterProducer() {
-        return (retryLetterProducer == null || !retryLetterProducer.isDone()) ? null : retryLetterProducer.join();
+        if (retryLetterProducer != null && retryLetterProducer.isDone() && !retryLetterProducer.isCompletedExceptionally()
+                && !retryLetterProducer.isCancelled()) {
+            return retryLetterProducer.join();
+        }
+        // Under a shared provider the consumer does not own the producer; return the one it was
+        // most recently handed so callers (and tests) can still inspect it.
+        return sharedRetryLetterProducer;
     }
 
     @VisibleForTesting
     public Producer<byte[]> getDeadLetterProducer() throws ExecutionException, InterruptedException {
-        return (deadLetterProducer == null || !deadLetterProducer.isDone()) ? null : deadLetterProducer.get();
+        if (deadLetterProducer != null && deadLetterProducer.isDone()
+                && !deadLetterProducer.isCompletedExceptionally() && !deadLetterProducer.isCancelled()) {
+            return deadLetterProducer.get();
+        }
+        return sharedDeadLetterProducer;
     }
 
     private void fail(Throwable throwable) {

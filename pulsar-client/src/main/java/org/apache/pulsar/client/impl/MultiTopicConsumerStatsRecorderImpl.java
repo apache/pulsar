@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Consumer;
@@ -64,16 +65,29 @@ public class MultiTopicConsumerStatsRecorderImpl extends ConsumerStatsRecorderIm
     @Override
     public ProducerStats getDeadLetterProducerStats() {
         deadLetterStats.reset();
-        partitionStats.forEach((partition, consumerStats) -> deadLetterStats.updateCumulativeStats(partition,
-                consumerStats.getDeadLetterProducerStats()));
+        // Sharing is on by default: every partition sub-consumer of the same subscription may hold
+        // the *same* ProducerStats instance. Summing per partition would count one shared producer
+        // once per child, so collapse duplicates by identity and count each only once.
+        Set<ProducerStats> seen = ConcurrentHashMap.newKeySet();
+        partitionStats.forEach((partition, consumerStats) -> {
+            ProducerStats producerStats = consumerStats.getDeadLetterProducerStats();
+            if (producerStats != null && seen.add(producerStats)) {
+                deadLetterStats.updateCumulativeStats(partition, producerStats);
+            }
+        });
         return deadLetterStats;
     }
 
     @Override
     public ProducerStats getRetryLetterProducerStats() {
         retryLetterStats.reset();
-        partitionStats.forEach((partition, consumerStats) -> retryLetterStats.updateCumulativeStats(partition,
-                consumerStats.getRetryLetterProducerStats()));
+        Set<ProducerStats> seen = ConcurrentHashMap.newKeySet();
+        partitionStats.forEach((partition, consumerStats) -> {
+            ProducerStats producerStats = consumerStats.getRetryLetterProducerStats();
+            if (producerStats != null && seen.add(producerStats)) {
+                retryLetterStats.updateCumulativeStats(partition, producerStats);
+            }
+        });
         return retryLetterStats;
     }
 }

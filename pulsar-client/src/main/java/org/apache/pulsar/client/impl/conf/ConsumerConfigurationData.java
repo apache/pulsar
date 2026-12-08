@@ -379,14 +379,14 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
 
     @Schema(
             name = "shareRetryAndDeadLetterProducers",
-            description = "If `true`, all partition sub-consumers of a partitioned-topic subscription will share a "
-                    + "single pair of retry-letter / dead-letter producers, instead of one pair per partition. "
-                    + "This reduces broker-side producer footprint from N (partitions) to 1 per subscription, which "
-                    + "is especially valuable for topics with high partition counts. "
-                    + "The behavior is fully transparent to application code; the only observable difference is that "
-                    + "the retry/DLQ producer stats on a single partition sub-consumer reflect the aggregated throughput "
-                    + "across the whole subscription. Set to `false` to restore the historical per-partition producer "
-                    + "behaviour."
+            description = "If `true`, all partition sub-consumers of a subscribed topic share a single pair of "
+                    + "retry-letter / dead-letter producers, instead of one pair per partition. "
+                    + "This reduces the broker-side producer footprint for topics with many partitions. "
+                    + "Sharing only applies when every partition resolves to the same retry / dead-letter "
+                    + "destination and no producer customizer is configured; otherwise the historical "
+                    + "per-partition producers are used. Each shared producer is counted once in the parent "
+                    + "consumer's retry / dead-letter producer stats. "
+                    + "Set to `false` to force the historical per-partition producer behaviour."
     )
     private boolean shareRetryAndDeadLetterProducers = true;
 

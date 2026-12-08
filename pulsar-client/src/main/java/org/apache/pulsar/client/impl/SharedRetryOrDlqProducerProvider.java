@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -48,9 +49,10 @@ import org.apache.pulsar.common.util.FutureUtil;
  * <ul>
  *   <li>Producers are created lazily, on first access, using the same double-checked
  *       locking + backoff-on-failure logic as the historical per-consumer path.</li>
- *   <li>The producer builder customizer context is built using the <b>subscription-level</b>
- *       topic name (the non-partitioned topic name), so that the context is identical regardless
- *       of which partition sub-consumer triggered the first creation.</li>
+ *   <li>The producer builder customizer context is built using the <b>physical partition</b>
+ *       topic name of the sub-consumer that triggered the first creation (or the subscription-level
+ *       name when the sub-consumer itself is non-partitioned), matching the historical behavior.
+ *       Sharing is therefore only enabled when no customizer is configured.</li>
  *   <li>{@link #close()} MUST be called by the owning {@link MultiTopicsConsumerImpl} when the
  *       subscription is being closed; sub-consumers must not close the shared producers.</li>
  * </ul>
@@ -60,18 +62,12 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
     private static final Logger log = Logger.get(SharedRetryOrDlqProducerProvider.class);
 
     private final PulsarClientImpl client;
-    // Subscription-level topic name (non-partitioned). Used as the "input topic" of the customizer context.
+    // Subscription-level topic name (non-partitioned). Used to synthesise the default retry/DLQ
+    // topic names, which must be identical for every partition sub-consumer of the subscription.
     private final String subscriptionTopicName;
     private final String subscription;
     private final String consumerName;
     private final DeadLetterPolicy deadLetterPolicy;
-    // Hint of how many partition sub-consumers will share this provider. Used to scale the
-    // shared producer's maxPendingMessages so that aggregate buffering capacity does not shrink
-    // compared to the historical per-partition behaviour. Must be >= 1.
-    // Volatile because the owning MultiTopicsConsumerImpl may call {@link #updatePartitionHint}
-    // during dynamic partition expansion; the value is only observed when creating a new producer
-    // (lazy-init slow path), so updates do not affect producers already created.
-    private volatile int partitionHint;
 
     // Set to true after close() has started. Protects against sub-consumers that race with the
     // close path and might otherwise observe (and send on) an already-closed shared producer.
@@ -99,21 +95,11 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                                      String subscription,
                                      String consumerName,
                                      DeadLetterPolicy deadLetterPolicy) {
-        this(client, subscriptionTopicName, subscription, consumerName, deadLetterPolicy, 1);
-    }
-
-    SharedRetryOrDlqProducerProvider(PulsarClientImpl client,
-                                     String subscriptionTopicName,
-                                     String subscription,
-                                     String consumerName,
-                                     DeadLetterPolicy deadLetterPolicy,
-                                     int partitionHint) {
         this.client = client;
         this.subscriptionTopicName = subscriptionTopicName;
         this.subscription = subscription;
         this.consumerName = consumerName;
         this.deadLetterPolicy = deadLetterPolicy;
-        this.partitionHint = Math.max(1, partitionHint);
     }
 
     // Visible for testing.
@@ -126,9 +112,26 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
         return deadLetterPolicy;
     }
 
-    // Visible for testing.
-    int getPartitionHintForTesting() {
-        return partitionHint;
+    /**
+     * Returns the currently published shared dead-letter producer instance, or {@code null} if no
+     * producer has been created yet. Intended for tests that need to force the producer into a
+     * terminal state (close / fenced) and observe the rebuild path.
+     */
+    @VisibleForTesting
+    public Producer<byte[]> getDeadLetterProducerForTesting() {
+        CompletableFuture<Producer<byte[]>> f = deadLetterProducer;
+        return f == null ? null : f.getNow(null);
+    }
+
+    /**
+     * Returns the currently published shared retry-letter producer instance, or {@code null} if no
+     * producer has been created yet. Intended for tests that need to force the producer into a
+     * terminal state (close / fenced) and observe the rebuild path.
+     */
+    @VisibleForTesting
+    public Producer<byte[]> getRetryLetterProducerForTesting() {
+        CompletableFuture<Producer<byte[]>> f = retryLetterProducer;
+        return f == null ? null : f.getNow(null);
     }
 
     @Override
@@ -143,7 +146,7 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
         // thread that observes the failure (see slow path below); concurrent callers simply await
         // the same in-flight retry attempt instead of each scheduling their own backoff task,
         // which would amplify the pressure on the retry topic broker.
-        if (p != null) {
+        if (p != null && !isTerminal(p)) {
             return p;
         }
         synchronized (retryProducerInitLock) {
@@ -156,13 +159,44 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                                 "Shared retry letter producer provider has been closed"));
             }
             p = retryLetterProducer;
-            if (p == null) {
+            if (p == null || isTerminal(p)) {
+                if (p != null) {
+                    // The previously shared producer was fenced / terminated by the broker. Sharing
+                    // widens the impact of a stale producer from one partition to the whole topic, so
+                    // drop the slot and create a replacement rather than handing the dead producer
+                    // to every partition forever.
+                    log.warn().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
+                            .log("Shared retry letter producer became terminal; replacing it");
+                }
                 p = createRetryLetterProducerLocked(schemaForSubscription);
                 retryLetterProducer = p;
                 hookRetryLetterProducerFailureRebuild(p, schemaForSubscription);
             }
             return p;
         }
+    }
+
+    /**
+     * Returns whether a completed producer future holds a producer that can no longer be used
+     * (closed, fenced or terminated). Such a future must be replaced rather than returned, since a
+     * single shared producer now backs every partition of the subscription.
+     */
+    private static boolean isTerminal(CompletableFuture<Producer<byte[]>> future) {
+        if (future.isCompletedExceptionally() || future.isCancelled()) {
+            // A failed future is already handled by the rebuild hook; treat it as needing a rebuild
+            // so a caller observing it before the hook runs does not get the dead future.
+            return true;
+        }
+        Producer<byte[]> producer = future.getNow(null);
+        if (!(producer instanceof ProducerImpl)) {
+            return false;
+        }
+        HandlerState.State state = ((ProducerImpl<?>) producer).getState();
+        return state == HandlerState.State.Closed
+                || state == HandlerState.State.Closing
+                || state == HandlerState.State.Failed
+                || state == HandlerState.State.Terminated
+                || state == HandlerState.State.ProducerFenced;
     }
 
     private CompletableFuture<Producer<byte[]>> createRetryLetterProducerLocked(Schema<?> schemaForSubscription) {
@@ -173,10 +207,12 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                     .enableBatching(false)
                     .enableChunking(true)
                     .blockIfQueueFull(false);
-            scaleMaxPendingMessages(builder);
+            // Sharing is disabled when a customizer is configured, so no customizer is applied here.
+            // Keep the partitionName parameter only for signature symmetry with the DLQ path.
             customizeDeadLetterProducerBuilder(
                     deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
-                    deadLetterPolicy.getRetryLetterTopic(), builder);
+                    deadLetterPolicy.getRetryLetterTopic(),
+                    subscriptionTopicName, builder);
             CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
             newProducer.whenComplete((producer, ex) -> {
                 if (ex != null) {
@@ -223,7 +259,7 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
         }
         checkSchemaConsistency(schemaForSubscription);
         CompletableFuture<Producer<byte[]>> p = deadLetterProducer;
-        if (p != null) {
+        if (p != null && !isTerminal(p)) {
             return p;
         }
         synchronized (deadLetterProducerInitLock) {
@@ -234,7 +270,11 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                                 "Shared dead letter producer provider has been closed"));
             }
             p = deadLetterProducer;
-            if (p == null) {
+            if (p == null || isTerminal(p)) {
+                if (p != null) {
+                    log.warn().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
+                            .log("Shared dead letter producer became terminal; replacing it");
+                }
                 p = createDeadLetterProducerLocked(schemaForSubscription);
                 deadLetterProducer = p;
                 hookDeadLetterProducerFailureRebuild(p);
@@ -260,10 +300,10 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                             .blockIfQueueFull(false)
                             .enableBatching(false)
                             .enableChunking(true);
-            scaleMaxPendingMessages(builder);
             customizeDeadLetterProducerBuilder(
                     deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
-                    deadLetterPolicy.getDeadLetterTopic(), builder);
+                    deadLetterPolicy.getDeadLetterTopic(),
+                    subscriptionTopicName, builder);
             CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
             newProducer.whenComplete((producer, ex) -> {
                 if (ex != null) {
@@ -294,35 +334,22 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
     }
 
     /**
-     * Scale the shared producer's maxPendingMessages so that aggregate client-side buffering
-     * capacity across all sharing sub-consumers does not shrink compared to the historical
-     * per-partition behaviour. The scaling factor is the number of partition sub-consumers that
-     * will share this producer. We clamp the lower bound at the Pulsar client default
-     * (see ProducerConfigurationData#maxPendingMessages = 1000) to avoid regressing
-     * single-partition cases.
+     * Build and apply the retry/DLQ producer builder customizer.
+     *
+     * <p>The customizer context receives the <b>physical partition topic name</b> ({@code partitionName})
+     * as its input topic, exactly like the historical per-partition path, so that customizers that
+     * derive the producer name / encryption settings from the partition suffix keep working after an
+     * upgrade. Produce a separate builder per partition when a customizer is configured (see
+     * {@link MultiTopicsConsumerImpl#installSharedRetryOrDlqProducerProviderIfNeeded}, which skips
+     * sharing in that case).
      */
-    private void scaleMaxPendingMessages(ProducerBuilder<byte[]> builder) {
-        if (partitionHint <= 1) {
-            return;
-        }
-        // Pulsar default (ProducerConfigurationData#maxPendingMessages). Hard-coded intentionally:
-        // the per-consumer PulsarClient configuration does not expose a producer-side default
-        // override, and overriding this value here would bypass any explicit customizer the user
-        // may have attached via DeadLetterPolicy#producerBuilderCustomizer (which runs after this
-        // scaling and therefore wins).
-        final int baseDefault = 1000;
-        long scaled = (long) baseDefault * partitionHint;
-        // Guard against int overflow for pathological partition counts.
-        int effective = (int) Math.min(scaled, Integer.MAX_VALUE);
-        builder.maxPendingMessages(effective);
-    }
-
     private void customizeDeadLetterProducerBuilder(DeadLetterProducerBuilderCustomizer customizer,
                                                     String deadLetterOrRetryLetterTopic,
+                                                    String partitionName,
                                                     ProducerBuilder<byte[]> builder) {
         if (customizer != null) {
             DeadLetterProducerBuilderContext context = new DeadLetterProducerBuilderContextImpl(
-                    deadLetterOrRetryLetterTopic, subscriptionTopicName, subscription, consumerName);
+                    deadLetterOrRetryLetterTopic, partitionName, subscription, consumerName);
             customizer.customize(context, builder);
         }
     }
@@ -348,7 +375,23 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                 .attr("backoffTimeMillis", backoffTimeMillis)
                 .log("Creating with backoff time of ms");
         executor.schedule(() -> {
-            FutureUtil.completeAfter(newProducer, producerSupplier.get());
+            // A close() may have run while we were waiting out the backoff. Check it here so we do
+            // not run the customizer or connect a producer that nobody will ever reference again.
+            if (closed.get()) {
+                newProducer.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                        "Shared retry/DLQ producer provider was closed while waiting for backoff"));
+                return;
+            }
+            CompletableFuture<Producer<byte[]>> attempt;
+            try {
+                attempt = producerSupplier.get();
+            } catch (Throwable t) {
+                // A throwing supplier (typically a user customizer) must not leave the placeholder
+                // future pending forever, otherwise every child waiting on it and close() hang.
+                newProducer.completeExceptionally(t);
+                return;
+            }
+            FutureUtil.completeAfter(newProducer, attempt);
         }, backoffTimeMillis, TimeUnit.MILLISECONDS);
         return newProducer;
     }
@@ -380,28 +423,6 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                     .attr("subscription", subscription)
                     .log("Shared retry/DLQ producer provider received a different schema instance than the first "
                             + "caller; the first schema will continue to be used by the shared producers");
-        }
-    }
-
-    /**
-     * Update the partition hint used to scale newly-created producers' maxPendingMessages.
-     * Called by {@link MultiTopicsConsumerImpl} when the number of partitions on the subscription
-     * topic changes (e.g. partition auto-update detects an expansion). Does not resize producers
-     * that have already been created -- any pending-messages adjustment for existing producers
-     * must be handled by the user's own customizer or by closing and re-creating the provider.
-     */
-    void updatePartitionHint(int newPartitionHint) {
-        if (newPartitionHint <= 0) {
-            return;
-        }
-        int sanitized = Math.max(1, newPartitionHint);
-        if (sanitized != this.partitionHint) {
-            log.info().attr("subscriptionTopicName", subscriptionTopicName)
-                    .attr("oldPartitionHint", this.partitionHint)
-                    .attr("newPartitionHint", sanitized)
-                    .log("Updating shared retry/DLQ provider partition hint; already-created producers "
-                            + "keep their existing maxPendingMessages value");
-            this.partitionHint = sanitized;
         }
     }
 
@@ -443,19 +464,25 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
         }
         List<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
         if (retrySnapshot != null) {
-            closeFutures.add(retrySnapshot.thenCompose(Producer::closeAsync).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing shared retry letter producer");
-                }
-            }));
+            closeFutures.add(retrySnapshot.thenCompose(Producer::closeAsync)
+                    .exceptionally(ex -> {
+                        log.warn().exception(ex).log("Exception ignored in closing shared retry letter producer");
+                        return null;
+                    }));
         }
         if (deadLetterSnapshot != null) {
-            closeFutures.add(deadLetterSnapshot.thenCompose(Producer::closeAsync).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing shared dead letter producer");
-                }
-            }));
+            closeFutures.add(deadLetterSnapshot.thenCompose(Producer::closeAsync)
+                    .exceptionally(ex -> {
+                        log.warn().exception(ex).log("Exception ignored in closing shared dead letter producer");
+                        return null;
+                    }));
         }
-        return FutureUtil.waitForAll(closeFutures);
+        // Swallow every failure: an in-flight creation captured above can fail (e.g. a future that
+        // was still waiting out its backoff), and propagating it would make the owning consumer's
+        // close() abort before it could mark itself Closed / release pending receives.
+        return FutureUtil.waitForAll(closeFutures).exceptionally(ex -> {
+            log.warn().exception(ex).log("Exception ignored in closing shared retry/DLQ producers");
+            return null;
+        });
     }
 }
