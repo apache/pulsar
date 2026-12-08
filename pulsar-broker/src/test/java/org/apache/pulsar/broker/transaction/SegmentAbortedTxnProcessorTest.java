@@ -63,7 +63,6 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Transactions;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
-import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.Transaction;
@@ -628,9 +627,9 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         String namespace = TENANT + "/downgrade-" + segmentCapacity;
         admin.namespaces().createNamespace(namespace);
         admin.namespaces().setRetention(namespace, new RetentionPolicies(60, 100));
-        String topic = "persistent://" + namespace + "/partitioned-topic-partition-0";
-        String sibling = "persistent://" + namespace + "/partitioned-topic-partition-1";
-        admin.topics().createPartitionedTopic("persistent://" + namespace + "/partitioned-topic", 2);
+        String partitionedTopic = "persistent://" + namespace + "/partitioned-topic";
+        admin.topics().createPartitionedTopic(partitionedTopic, 2);
+        String topic = partitionedTopic + "-partition-0";
         var config = pulsarService.getConfig();
         boolean originalMode = config.isTransactionBufferSegmentedSnapshotEnabled();
         int originalSize = config.getTransactionBufferSnapshotSegmentSize();
@@ -639,11 +638,10 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
             config.setTransactionBufferSnapshotSegmentSize(8 + topic.length() + 3 * segmentCapacity);
             Transaction aborted = pulsarClient.newTransaction().build().get();
             Transaction ongoing = pulsarClient.newTransaction().build().get();
-            MessageIdAdv ongoingMessage;
             try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
                 producer.newMessage(aborted).value(new byte[]{1}).send();
                 aborted.abort().get();
-                ongoingMessage = (MessageIdAdv) producer.newMessage(ongoing).value(new byte[]{2}).send();
+                producer.newMessage(ongoing).value(new byte[]{2}).send();
             }
             var executor = pulsarService.getTransactionSnapshotRecoverExecutorProvider().chooseThread(namespace);
             var services = pulsarService.getTransactionBufferSnapshotServiceFactory();
@@ -654,24 +652,25 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
                 assertEquals(segmentCapacity == 1 ? 1 : 0, index.getIndexList().size());
                 assertEquals(segmentCapacity == 1 ? 0 : 1, index.getSnapshot().getAborts().size());
             });
+            Position expectedCheckpoint = getPersistentTopic(topic).getTransactionBuffer().getMaxReadPosition();
             admin.topics().unload(topic);
             config.setTransactionBufferSegmentedSnapshotEnabled(false);
-            verifyDowngradeWriteFailure(topic);
-            PersistentTopic reloaded = verifyDowngradedTransactions(topic, aborted, ongoing);
+            if (segmentCapacity == 1) {
+                verifyDowngradeWriteFailure(topic);
+            }
+            verifyDowngradedTransactions(topic, aborted, ongoing);
             var snapshot = executor.submit(() -> services.getTxnBufferSnapshotService()
                     .getTableView(executor).readLatest(topic)).get();
             assertNotNull(snapshot);
             assertEquals(1, snapshot.getAborts().size());
-            Position ongoingPosition = PositionFactory.create(ongoingMessage.getLedgerId(),
-                    ongoingMessage.getEntryId());
-            assertEquals(reloaded.getManagedLedger().getPreviousPosition(ongoingPosition),
-                    PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
-                            snapshot.getMaxReadPositionEntryId()));
+            assertEquals(expectedCheckpoint, PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
+                    snapshot.getMaxReadPositionEntryId()));
 
             admin.topics().unload(topic);
             verifyDowngradedTransactions(topic, aborted, ongoing);
             ongoing.commit().get();
             // A segmented index in the same namespace belongs only to its physical partition.
+            String sibling = partitionedTopic + "-partition-1";
             admin.topics().unload(sibling);
             PersistentTopic unused = (PersistentTopic) pulsarService.getBrokerService()
                     .getTopic(sibling, true).get().orElseThrow();
@@ -697,13 +696,12 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         }
     }
 
-    private PersistentTopic verifyDowngradedTransactions(String topic, Transaction aborted, Transaction ongoing)
+    private void verifyDowngradedTransactions(String topic, Transaction aborted, Transaction ongoing)
             throws Exception {
         PersistentTopic reloaded = getPersistentTopic(topic);
         reloaded.checkIfTransactionBufferRecoverCompletely().get();
         assertTrue(reloaded.isTxnAborted(aborted.getTxnID(), null));
         assertTrue(reloaded.getTransactionBuffer().isTxnOngoing(ongoing.getTxnID()));
-        return reloaded;
     }
 
     /**

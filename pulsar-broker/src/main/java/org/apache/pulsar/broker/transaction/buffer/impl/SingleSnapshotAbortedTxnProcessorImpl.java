@@ -32,7 +32,6 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
-import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.broker.transaction.buffer.metadata.AbortTxnMetadata;
 import org.apache.pulsar.broker.transaction.buffer.metadata.TransactionBufferSnapshot;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -102,25 +101,22 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
         if (isClosed()) {
             return null;
         }
-        if (snapshot == null) {
-            // Segments lack individual abort marker positions. Rebuild those from retained topic entries.
-            return hasSegmentedSnapshot(executor) ? PositionFactory.EARLIEST : null;
+        if (snapshot != null) {
+            handleSnapshot(snapshot);
+            return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
         }
-        handleSnapshot(snapshot);
-        return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
-    }
 
-    private boolean hasSegmentedSnapshot(ScheduledExecutorService executor) throws Exception {
-        // Avoid creating an index system topic on clusters that only use single snapshots.
-        var pulsar = topic.getBrokerService().getPulsar();
+        // Check the index only if it already exists, to avoid creating a system topic in single-snapshot mode.
         var namespace = TopicName.get(topic.getName()).getNamespaceObject();
         if (!NamespaceEventsSystemTopicFactory.checkSystemTopicExists(namespace,
                 EventType.TRANSACTION_BUFFER_SNAPSHOT_INDEXES, pulsar)
                 .get(pulsar.getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS) || isClosed()) {
-            return false;
+            return null;
         }
-        return pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
-                .getTableView(executor).readLatest(topic.getName()) != null;
+        var index = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
+                .getTableView(executor).readLatest(topic.getName());
+        // A segmented index has transaction IDs but lacks the individual abort marker positions.
+        return index == null ? null : PositionFactory.EARLIEST;
     }
 
     @Override
@@ -130,14 +126,11 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
             clearingSnapshot = true;
             pendingWrite = rebuiltSnapshotWrite;
         }
-        return pendingWrite.handle((__, error) -> null).thenCompose(__ -> deleteSnapshot());
-    }
-
-    private CompletableFuture<Void> deleteSnapshot() {
         NamespaceName namespaceName = TopicName.get(topic.getName()).getNamespaceObject();
         PulsarService pulsar = topic.getBrokerService().getPulsar();
-        return NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
-                    namespaceName, EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar)
+        return pendingWrite.handle((__, error) -> null)
+            .thenCompose(__ -> NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
+                    namespaceName, EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar))
             .thenCompose(exists -> {
                 if (exists) {
                     return this.takeSnapshotWriter.getFuture().thenCompose(writer -> {
@@ -154,12 +147,7 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
 
     @Override
     public CompletableFuture<Void> takeAbortedTxnsSnapshot(Position maxReadPosition) {
-        return takeSnapshotWriter.getFuture().thenCompose(writer -> writeSnapshot(writer, maxReadPosition)
-                .exceptionally(e -> {
-                    log.warn().attr("topic", topic.getName()).exception(e)
-                            .log("Transaction buffer take snapshot fail!");
-                    return null;
-                }));
+        return takeAbortedTxnsSnapshot(maxReadPosition, false);
     }
 
     // Downgrade recovery must observe the write acknowledgement before it can mark the buffer ready.
@@ -168,33 +156,40 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
             return CompletableFuture.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
                     "Cannot persist a recovered snapshot while closing or clearing " + topic.getName()));
         }
-        rebuiltSnapshotWrite = takeSnapshotWriter.getFuture().thenCompose(writer -> writeSnapshot(writer,
-                maxReadPosition));
+        rebuiltSnapshotWrite = takeAbortedTxnsSnapshot(maxReadPosition, true);
         return rebuiltSnapshotWrite;
     }
 
-    private CompletableFuture<Void> writeSnapshot(SystemTopicClient.Writer<TransactionBufferSnapshot> writer,
-                                                  Position maxReadPosition) {
-        TransactionBufferSnapshot snapshot = new TransactionBufferSnapshot();
-        snapshot.setTopicName(topic.getName());
-        snapshot.setMaxReadPositionLedgerId(maxReadPosition.getLedgerId());
-        snapshot.setMaxReadPositionEntryId(maxReadPosition.getEntryId());
-        List<AbortTxnMetadata> list = new ArrayList<>();
-        aborts.forEach((k, v) -> {
-            AbortTxnMetadata abortTxnMetadata = new AbortTxnMetadata();
-            abortTxnMetadata.setTxnIdMostBits(k.getMostSigBits());
-            abortTxnMetadata.setTxnIdLeastBits(k.getLeastSigBits());
-            abortTxnMetadata.setLedgerId(v.getLedgerId());
-            abortTxnMetadata.setEntryId(v.getEntryId());
-            list.add(abortTxnMetadata);
-        });
-        snapshot.setAborts(list);
-        return writer.writeAsync(snapshot.getTopicName(), snapshot).thenAccept(messageId -> {
-            this.lastSnapshotTimestamps = System.currentTimeMillis();
-            log.debug()
-                    .attr("topic", topic.getName())
-                    .attr("messageId", messageId)
-                    .log("Transaction buffer take snapshot success");
+    private CompletableFuture<Void> takeAbortedTxnsSnapshot(Position maxReadPosition, boolean propagateWriteFailure) {
+        return takeSnapshotWriter.getFuture().thenCompose(writer -> {
+            TransactionBufferSnapshot snapshot = new TransactionBufferSnapshot();
+            snapshot.setTopicName(topic.getName());
+            snapshot.setMaxReadPositionLedgerId(maxReadPosition.getLedgerId());
+            snapshot.setMaxReadPositionEntryId(maxReadPosition.getEntryId());
+            List<AbortTxnMetadata> list = new ArrayList<>();
+            aborts.forEach((k, v) -> {
+                AbortTxnMetadata abortTxnMetadata = new AbortTxnMetadata();
+                abortTxnMetadata.setTxnIdMostBits(k.getMostSigBits());
+                abortTxnMetadata.setTxnIdLeastBits(k.getLeastSigBits());
+                abortTxnMetadata.setLedgerId(v.getLedgerId());
+                abortTxnMetadata.setEntryId(v.getEntryId());
+                list.add(abortTxnMetadata);
+            });
+            snapshot.setAborts(list);
+            var write = writer.writeAsync(snapshot.getTopicName(), snapshot).thenAccept(messageId -> {
+                this.lastSnapshotTimestamps = System.currentTimeMillis();
+                log.debug()
+                        .attr("topic", topic.getName())
+                        .attr("messageId", messageId)
+                        .log("Transaction buffer take snapshot success");
+            });
+            return propagateWriteFailure ? write : write.exceptionally(e -> {
+                log.warn()
+                        .attr("topic", topic.getName())
+                        .exception(e.getCause())
+                        .log("Transaction buffer take snapshot fail!");
+                return null;
+            });
         });
     }
 
