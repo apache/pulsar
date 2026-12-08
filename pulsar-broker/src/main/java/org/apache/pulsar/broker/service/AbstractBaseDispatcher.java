@@ -136,6 +136,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         long filteredBytesCount = 0;
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
+        try {
         for (int i = 0, entriesSize = entries.size(); i < entriesSize; i++) {
             final Entry entry = entries.get(i);
             if (entry == null) {
@@ -294,6 +295,29 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 interceptor.beforeSendMessage(subscription, entry, ackSet, msgMetadata, consumer);
             }
         }
+        } finally {
+            settleFilteredEntries(entriesToFiltered, entriesToRedeliver, consumer);
+        }
+
+        if (serviceConfig.isDispatchThrottlingForFilteredEntriesEnabled()) {
+            acquirePermitsForDeliveredMessages(subscription.getTopic(), cursor, filteredEntryCount,
+                    filteredMessageCount, filteredBytesCount);
+        }
+
+        sendMessageInfo.setTotalMessages(totalMessages);
+        sendMessageInfo.setTotalBytes(totalBytes);
+        sendMessageInfo.setTotalChunkedMessages(totalChunkedMessages);
+        return totalEntries;
+    }
+
+    /**
+     * Acknowledge the entries the entry filters REJECTed and schedule the redelivery of the entries the entry
+     * filters RESCHEDULEd. This runs when the filtering loop completed, and also when it failed midway: the read
+     * completion only logs a dispatch failure, so without this the decided outcomes of the processed entries would
+     * be lost.
+     */
+    private void settleFilteredEntries(List<Position> entriesToFiltered, List<Position> entriesToRedeliver,
+                                       Consumer consumer) {
         if (CollectionUtils.isNotEmpty(entriesToFiltered)) {
             individualAcknowledgeMessageIfNeeded(entriesToFiltered, Collections.emptyMap());
 
@@ -310,18 +334,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                         subscription
                                 .redeliverUnacknowledgedMessages(consumer, entriesToRedeliver);
                     }, serviceConfig.getDispatcherEntryFilterRescheduledMessageDelay(), TimeUnit.MILLISECONDS);
-
         }
-
-        if (serviceConfig.isDispatchThrottlingForFilteredEntriesEnabled()) {
-            acquirePermitsForDeliveredMessages(subscription.getTopic(), cursor, filteredEntryCount,
-                    filteredMessageCount, filteredBytesCount);
-        }
-
-        sendMessageInfo.setTotalMessages(totalMessages);
-        sendMessageInfo.setTotalBytes(totalBytes);
-        sendMessageInfo.setTotalChunkedMessages(totalChunkedMessages);
-        return totalEntries;
     }
 
     private void individualAcknowledgeMessageIfNeeded(List<Position> positions, Map<String, Long> properties) {
