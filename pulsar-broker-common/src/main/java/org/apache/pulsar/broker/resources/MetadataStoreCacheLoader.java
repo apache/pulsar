@@ -83,7 +83,7 @@ public class MetadataStoreCacheLoader implements Closeable {
 
     private CompletableFuture<Void> reloadBrokers() {
         return loadReportResources.getChildrenAsync(LOADBALANCE_BROKERS_ROOT)
-                .thenComposeAsync(brokerNodes -> updateBrokerList(brokerNodes).thenRun(() ->
+                .thenCompose(brokerNodes -> updateBrokerList(brokerNodes).thenRun(() ->
                         log.info().attr("info", brokerNodes).log("Successfully updated broker info")))
                 .exceptionally(ex -> {
                     log.warn().exception(ex).log("Error updating broker info after broker list changed");
