@@ -196,7 +196,12 @@ public class ScalableTopics extends AdminResource {
             Map<String, String> properties) {
         validateNamespaceName(tenant, namespace);
         String decodedTopic = Codec.decode(encodedTopic);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        TopicName tn;
+        try {
+            tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage());
+        }
         validateCreateTopic(tn);
         try {
             ScalableTopicService.validateScalableTopicName(tn);
