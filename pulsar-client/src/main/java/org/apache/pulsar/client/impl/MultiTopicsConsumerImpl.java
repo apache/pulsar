@@ -953,6 +953,11 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private CompletableFuture<Void> executeSeek(Map<String, SeekTarget<T>> targets) {
+        if (targets.values().stream()
+                .anyMatch(target -> !ConsumerImpl.isSupportedSeekPosition(target.position()))) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
+        }
         beforeSeek(targets);
         List<CompletableFuture<Void>> seeks = new ArrayList<>(targets.size());
         targets.forEach((topic, target) -> {
