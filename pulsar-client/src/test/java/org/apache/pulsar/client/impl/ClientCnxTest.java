@@ -34,6 +34,9 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.EventExecutor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -41,6 +44,13 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.BrokerMetadataException;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
@@ -867,6 +877,67 @@ public class ClientCnxTest {
             fail("Error using reflection on ClientCnx", e);
         } finally {
             eventLoop.shutdownGracefully();
+        }
+    }
+
+    @Test
+    public void testServiceNotReadyLookupLogsWarnNotError() throws Exception {
+        String loggerName = ClientCnx.class.getName();
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(loggerName);
+        List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AbstractAppender appender = new AbstractAppender(
+                "ClientCnxServiceNotReadyLogCapture", null, PatternLayout.createDefaultLayout(), false, null) {
+            @Override
+            public void append(LogEvent event) {
+                if (loggerName.equals(event.getLoggerName())) {
+                    events.add(event.toImmutable());
+                }
+            }
+        };
+        appender.start();
+        loggerConfig.addAppender(appender, Level.WARN, null);
+        context.updateLoggers();
+
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testServiceNotReadyLookupLogsWarnNotError"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setOperationTimeoutMs(10_000);
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+            cnx.state = ClientCnx.State.Ready;
+
+            CompletableFuture<BinaryProtoLookupService.LookupDataResult> future = cnx.newLookup(null, 1L);
+            CommandLookupTopicResponse lookupResponse = new CommandLookupTopicResponse();
+            lookupResponse.setRequestId(1L);
+            lookupResponse.setResponse(CommandLookupTopicResponse.LookupType.Failed);
+            lookupResponse.setError(ServerError.ServiceNotReady);
+            lookupResponse.setMessage("Failed due to pulsar service is not ready");
+            cnx.handleLookupResponse(lookupResponse);
+
+            assertThat(future).failsWithin(2, TimeUnit.SECONDS);
+            verify(ctx).close();
+
+            List<LogEvent> captured;
+            synchronized (events) {
+                captured = new ArrayList<>(events);
+            }
+            assertThat(captured)
+                    .noneMatch(e -> e.getLevel() == Level.ERROR
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+            assertThat(captured)
+                    .anyMatch(e -> e.getLevel() == Level.WARN
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+        } finally {
+            loggerConfig.removeAppender(appender.getName());
+            context.updateLoggers();
+            appender.stop();
+            eventLoop.shutdownGracefully().sync();
         }
     }
 
