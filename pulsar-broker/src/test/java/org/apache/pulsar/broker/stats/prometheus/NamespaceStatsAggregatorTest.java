@@ -114,7 +114,7 @@ public class NamespaceStatsAggregatorTest {
         PersistentSubscription subscription = Mockito.mock(PersistentSubscription.class);
         Consumer consumer = Mockito.mock(Consumer.class);
         ConsumerStatsImpl consumerStats = new ConsumerStatsImpl();
-        when(consumer.getStats()).thenReturn(consumerStats);
+        when(consumer.getStatsWithoutDrainingHashes()).thenReturn(consumerStats);
         when(subscription.getConsumers()).thenReturn(List.of(consumer));
         subscriptionsMaps.put("my-subscription", subscription);
         SubscriptionStatsImpl subStats = new SubscriptionStatsImpl();
@@ -125,7 +125,8 @@ public class NamespaceStatsAggregatorTest {
         topicStats.bytesOutCounter = 9007199254740993L;
         topicStats.bucketDelayedIndexStats.put("bucket", new TopicMetricBean(
                 "pulsar_test_delayed_bucket", 2.5, new String[]{"bucket", "bucket-a"}));
-        GetStatsOptions statsOptions = GetStatsOptions.builder().excludeLastPublishTime(true).build();
+        GetStatsOptions statsOptions = GetStatsOptions.builder().excludeLastPublishTime(true)
+                .skipDrainingHashStats(true).build();
         when(topic.getStats(statsOptions)).thenReturn(topicStats);
         when(topic.getBrokerService()).thenReturn(broker);
         when(topic.getSubscriptions()).thenReturn(subscriptionsMaps);

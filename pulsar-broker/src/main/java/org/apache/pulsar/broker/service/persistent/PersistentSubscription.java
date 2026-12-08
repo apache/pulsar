@@ -1664,7 +1664,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
-                ConsumerStatsImpl consumerStats = consumer.getStats();
+                ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
                     subStats.consumers.add(consumerStats);
                 }
@@ -1685,9 +1685,6 @@ public class PersistentSubscription extends AbstractSubscription {
                             .map(range -> new int[]{range.getStart(), range.getEnd()})
                             .collect(Collectors.toList());
                 }
-                subStats.drainingHashesCount += consumerStats.drainingHashesCount;
-                subStats.drainingHashesClearedTotal += consumerStats.drainingHashesClearedTotal;
-                subStats.drainingHashesUnackedMessages += consumerStats.drainingHashesUnackedMessages;
             });
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
@@ -1774,6 +1771,25 @@ public class PersistentSubscription extends AbstractSubscription {
             subStats.earliestMsgPublishTimeInBacklog = -1;
             return CompletableFuture.completedFuture(subStats);
         }
+    }
+
+    private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
+                                                         GetStatsOptions options, SubscriptionStatsImpl subStats) {
+        if (options.isSkipDrainingHashStats()) {
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        if (options.isExcludeConsumers()) {
+            if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers stickyKeyDispatcher
+                    && stickyKeyDispatcher.getDrainingHashesTracker() != null) {
+                stickyKeyDispatcher.getDrainingHashesTracker().addToSubscriptionStats(consumer, subStats);
+            }
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        ConsumerStatsImpl stats = consumer.getStats();
+        subStats.drainingHashesCount += stats.drainingHashesCount;
+        subStats.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
+        subStats.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
+        return stats;
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(ManagedLedger ml, Position pos) {
