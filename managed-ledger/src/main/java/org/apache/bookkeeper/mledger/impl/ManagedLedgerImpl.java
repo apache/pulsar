@@ -2411,9 +2411,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } else {
             log.info().attr("ledgerId", lh.getId()).log("Created new ledger");
             LedgerInfo newLedger = new LedgerInfo().setLedgerId(lh.getId()).setTimestamp(0);
+            final AtomicBoolean callbackCompleted = new AtomicBoolean();
             final MetaStoreCallback<Void> cb = new MetaStoreCallback<Void>() {
                 @Override
                 public void operationComplete(Void v, Stat stat) {
+                    if (!callbackCompleted.compareAndSet(false, true)) {
+                        return;
+                    }
                     log.debug().attr("version", stat).log("Updating of ledgers list after create complete");
                     ledgersStat = stat;
                     synchronized (ManagedLedgerImpl.this) {
@@ -2460,6 +2464,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
                 @Override
                 public void operationFailed(MetaStoreException e) {
+                    if (!callbackCompleted.compareAndSet(false, true)) {
+                        return;
+                    }
                     log.warn().exceptionMessage(e).log("Error updating meta data with the new list of ledgers");
                     handleBadVersion(e);
                     mbean.startDataLedgerDeleteOp();
@@ -2568,9 +2575,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        log.debug().attr("version", ledgersStat).log("Updating ledgers ids with new ledger");
-        ManagedLedgerInfo mlInfo = getManagedLedgerInfo(newLedger);
-        store.asyncUpdateLedgerIds(name, mlInfo, ledgersStat, callback);
+        try {
+            log.debug().attr("version", ledgersStat).log("Updating ledgers ids with new ledger");
+            ManagedLedgerInfo mlInfo = getManagedLedgerInfo(newLedger);
+            store.asyncUpdateLedgerIds(name, mlInfo, ledgersStat, callback);
+        } catch (Throwable t) {
+            log.warn().attr("ledgerId", lh.getId()).exception(t)
+                    .log("Failed to initiate ledgers list update after rollover");
+            callback.operationFailed(t instanceof MetaStoreException e ? e : new MetaStoreException(t));
+        }
     }
 
     @VisibleForTesting
