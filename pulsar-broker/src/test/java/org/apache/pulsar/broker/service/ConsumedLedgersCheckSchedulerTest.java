@@ -40,9 +40,12 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.logging.log4j.Level;
@@ -411,10 +414,14 @@ public class ConsumedLedgersCheckSchedulerTest {
                 return null;
             }).when(fixture.ledgers.get("topic-0")).trimConsumedLedgersInBackground(any());
             scheduler.start(fixture.timer.executor(), INTERVAL);
-            CompletableFuture<Void> running = CompletableFuture.runAsync(fixture.timer.takeNext());
+            // Use a dedicated executor: the submission blocks by design, and running it and close() on the shared
+            // ForkJoinPool common pool can leave close() queued behind it when the pool has few free workers.
+            @Cleanup("shutdownNow")
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            CompletableFuture<Void> running = CompletableFuture.runAsync(fixture.timer.takeNext(), executor);
             try {
                 assertThat(submitting.await(10, TimeUnit.SECONDS)).isTrue();
-                CompletableFuture.runAsync(scheduler::close).get(10, TimeUnit.SECONDS);
+                CompletableFuture.runAsync(scheduler::close, executor).get(10, TimeUnit.SECONDS);
                 assertThat(running).isNotDone();
             } finally {
                 releaseSubmission.countDown();

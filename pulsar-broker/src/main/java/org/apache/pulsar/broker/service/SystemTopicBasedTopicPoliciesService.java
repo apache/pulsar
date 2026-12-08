@@ -1157,9 +1157,12 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                     TopicPolicyMessageHandlerTracker tracker;
                     try {
                         PulsarEvent value = msg.getValue();
-                        tracker = applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                        boolean ofNamespace = isEventForTopicOfNamespace(namespaceObject, msg.getKey(), value);
+                        tracker = applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value, ofNamespace);
                         if (tracker != null) {
-                            writeTombstoneForLegacyDeleteEvent(value);
+                            if (ofNamespace) {
+                                writeTombstoneForLegacyDeleteEvent(value);
+                            }
                             // Recorded as read, like a live delivery in readMorePoliciesAsync. An update that wrote
                             // its event while the reader was being replaced finds it here: its wait for the
                             // read-back, registered after this pass has applied the event, completes at once instead
@@ -1418,8 +1421,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 .thenAccept(msg -> {
                     try {
                         PulsarEvent value = msg.getValue();
+                        boolean ofNamespace = isEventForTopicOfNamespace(namespaceObject, msg.getKey(), value);
                         TopicPolicyMessageHandlerTracker tracker =
-                                applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                                applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value, ofNamespace);
                         if (tracker == null) {
                             // A reader that was replaced or unloaded can still complete a receive it had handed out
                             // before it was closed. The namespace's state belongs to a newer initialization now (or
@@ -1430,7 +1434,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                     .log("Dropped an event delivered by a superseded system topic reader.");
                             return;
                         }
-                        writeTombstoneForLegacyDeleteEvent(value);
+                        if (ofNamespace) {
+                            writeTombstoneForLegacyDeleteEvent(value);
+                        }
                         try {
                             tracker.handleMessageId((MessageIdAdv) msg.getMessageId());
                         } finally {
@@ -1438,7 +1444,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                             // write above and here. The replay the replacement triggers
                             // (queueListenerReplay) goes to the same per-topic executor and, dispatched
                             // after this in practice, brings them up to date.
-                            notifyListener(msg.getKey(), value);
+                            if (ofNamespace) {
+                                notifyListener(msg.getKey(), value);
+                            }
                         }
                     } finally {
                         msg.release();
@@ -1489,22 +1497,68 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * legacy delete event stay with the caller, and the event is decoded before, since decoding can wait for a schema
      * fetch. The tracker is looked up inside, so that it is the one of the initialization found current.
      *
+     * @param ofNamespace whether the event is for a topic of {@code namespace} (see
+     *                    {@link #isEventForTopicOfNamespace}); an event that is not leaves the caches unchanged, but
+     *                    its delivery is still recorded in the tracker
      * @return the tracker that the delivery is to be recorded in, the one of {@code initFuture}'s initialization, or
      *         {@code null} when the delivery was dropped because the initialization is not the namespace's current one
      */
     @Nullable
     private TopicPolicyMessageHandlerTracker applyEventIfCurrent(@NonNull NamespaceName namespace,
                                                                  @NonNull CompletableFuture<Void> initFuture,
-                                                                 String key, @Nullable PulsarEvent value) {
+                                                                 String key, @Nullable PulsarEvent value,
+                                                                 boolean ofNamespace) {
         MutableObject<TopicPolicyMessageHandlerTracker> tracker = new MutableObject<>();
         policyCacheInitMap.compute(namespace, (__, currentInitFuture) -> {
             if (currentInitFuture == initFuture) {
-                refreshTopicPoliciesCache(key, value);
+                if (ofNamespace) {
+                    refreshTopicPoliciesCache(key, value);
+                }
                 tracker.setValue(getMessageHandlerTracker(namespace));
             }
             return currentInitFuture;
         });
         return tracker.getValue();
+    }
+
+    /**
+     * Whether an event read from the {@code __change_events} topic of {@code namespace} is for a topic of that
+     * namespace. The policies of a topic are written only to the {@code __change_events} topic of the topic's own
+     * namespace, so an event for a topic of another namespace, or one whose topic name cannot be parsed, is not
+     * applied: it changes neither the caches nor the listeners, and no tombstone is written for it. The topic is taken
+     * from the message key for a tombstone and from the event otherwise, as {@link #refreshTopicPoliciesCache} does.
+     */
+    private boolean isEventForTopicOfNamespace(@NonNull NamespaceName namespace, String key,
+                                               @Nullable PulsarEvent value) {
+        if (value != null && !EventType.TOPIC_POLICY.equals(value.getEventType())) {
+            // No topic policy is applied from other event types.
+            return true;
+        }
+        TopicName topicName;
+        try {
+            if (value == null) {
+                topicName = TopicPoliciesService.unwrapEventKey(key);
+            } else {
+                TopicPoliciesEvent event = value.getTopicPoliciesEvent();
+                topicName = TopicName.get(event.getDomain(), event.getTenant(), event.getNamespace(),
+                        event.getTopic());
+            }
+        } catch (RuntimeException e) {
+            log.warn()
+                    .attr("namespace", namespace)
+                    .attr("key", key)
+                    .exceptionMessage(e)
+                    .log("Ignoring a topic policy event whose topic name is not valid");
+            return false;
+        }
+        if (namespace.equals(topicName.getNamespaceObject())) {
+            return true;
+        }
+        log.warn()
+                .attr("namespace", namespace)
+                .attr("topic", topicName)
+                .log("Ignoring a topic policy event for a topic of another namespace");
+        return false;
     }
 
     private void refreshTopicPoliciesCache(String key, @Nullable PulsarEvent value) {
