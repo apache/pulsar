@@ -639,7 +639,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_SERVER,
         dynamic = true,
-        doc = "Flag to skip broker shutdown when broker handles Out of memory error"
+        doc = "Flag to skip broker shutdown when broker handles Out of memory error."
+                + " The flag does not stop the JVM exit of -Dpulsar.allocator.exit_on_oom=true, which bin/pulsar"
+                + " sets. To keep the broker running after such an error, also add"
+                + " -Dpulsar.allocator.exit_on_oom=false to PULSAR_EXTRA_OPTS."
     )
     private boolean skipBrokerShutdownOnOOM = false;
 
