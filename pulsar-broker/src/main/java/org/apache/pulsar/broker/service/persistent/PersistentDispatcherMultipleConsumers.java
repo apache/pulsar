@@ -775,8 +775,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .orElseGet(() -> CompletableFuture.completedFuture(null));
         dispatchRateLimiter.ifPresent(DispatchRateLimiter::close);
 
-        return closeTrackerFuture.thenCompose(__ -> disconnectConsumers
-                ? disconnectAllConsumers(false, assignedBrokerLookupData) : CompletableFuture.completedFuture(null));
+        return closeTrackerFuture.thenCompose(__ -> {
+            if (!disconnectConsumers) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // A pending tracker close can resume on another thread. Use the same lock order as consumer removal.
+            synchronized (subscription) {
+                return disconnectAllConsumers(false, assignedBrokerLookupData);
+            }
+        });
     }
 
     @Override
