@@ -42,6 +42,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.core.MediaType;
 import java.lang.reflect.Field;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1090,6 +1091,7 @@ public class PersistentMessageFinderTest extends MockedBookKeeperTestCase {
         when(mock.getLastPosition()).thenReturn(PositionFactory.EARLIEST);
         BrokerService brokerService = mock(BrokerService.class);
         doReturn(brokerService).when(mock).getBrokerService();
+        doReturn(Clock.systemUTC()).when(brokerService).getClock();
         doReturn(executor).when(mock).getOrderedExecutor();
         PulsarService pulsarService = mock(PulsarService.class);
         doReturn(pulsarService).when(brokerService).pulsar();
