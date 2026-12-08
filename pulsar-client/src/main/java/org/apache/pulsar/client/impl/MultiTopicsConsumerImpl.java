@@ -855,7 +855,21 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     @Override
     public CompletableFuture<Void> seekAsync(Function<String, Object> function) {
-        return seekAllAsync(consumer -> consumer.seekAsync(function));
+        if (function == null) {
+            return FutureUtil.failedFuture(new PulsarClientException("Function must be set"));
+        }
+        // Validate every position before the seek drops the queued and unacknowledged messages
+        Map<ConsumerImpl<T>, Object> positions = new IdentityHashMap<>();
+        for (Map.Entry<String, ConsumerImpl<T>> entry : consumers.entrySet()) {
+            Object position = function.apply(entry.getKey());
+            if (position != null && !ConsumerImpl.isSupportedSeekPosition(position)) {
+                return FutureUtil.failedFuture(
+                        new PulsarClientException("Only support seek by messageId or timestamp"));
+            }
+            positions.put(entry.getValue(), position);
+        }
+        return seekAsyncInternal(positions.keySet(),
+                consumer -> consumer.seekAsync(__ -> positions.get(consumer)));
     }
 
     @Override
