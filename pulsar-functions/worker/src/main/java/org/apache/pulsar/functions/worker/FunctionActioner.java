@@ -370,6 +370,14 @@ public class FunctionActioner {
             consumerSpecMap.entrySet().forEach(new Consumer<Map.Entry<String, Function.ConsumerSpec>>() {
                 @Override
                 public void accept(Map.Entry<String, Function.ConsumerSpec> stringConsumerSpecEntry) {
+                    if (!isInTenant(stringConsumerSpecEntry.getKey(), details.getTenant())) {
+                        // subscriptions on topics of other tenants are left to that tenant to manage
+                        if (log.isDebugEnabled()) {
+                            log.debug("{} Skipping subscription cleanup for input topic {} outside the function's"
+                                    + " tenant", fqfn, stringConsumerSpecEntry.getKey());
+                        }
+                        return;
+                    }
 
                     Function.ConsumerSpec consumerSpec = stringConsumerSpecEntry.getValue();
                     String topic = stringConsumerSpecEntry.getKey();
@@ -389,6 +397,14 @@ public class FunctionActioner {
 
         // clean up done for batch sources if necessary
         cleanupBatchSource(details);
+    }
+
+    private static boolean isInTenant(String topic, String tenant) {
+        try {
+            return TopicName.get(topic).getTenant().equals(tenant);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private void deleteSubscription(String topic, Function.ConsumerSpec consumerSpec,
