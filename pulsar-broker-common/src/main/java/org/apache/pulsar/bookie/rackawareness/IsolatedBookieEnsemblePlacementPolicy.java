@@ -68,6 +68,10 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
 
     private volatile BookiesRackConfiguration cachedRackConfiguration = null;
 
+    // The metadata store this policy created itself, which it closes in uninitalize(); null when the store was passed
+    // in with METADATA_STORE_INSTANCE, which leaves it to its owner
+    private MetadataStore ownedStore;
+
     /**
      * Completes once the rack configuration load started by
      * {@link #initialize(ClientConfiguration, Optional, HashedWheelTimer, FeatureProvider, StatsLogger,
@@ -95,6 +99,9 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
         MetadataStore store;
         try {
             store = BookieRackAffinityMapping.getMetadataStore(conf);
+            if (!BookieRackAffinityMapping.isMetadataStoreProvided(conf)) {
+                ownedStore = store;
+            }
         } catch (MetadataException e) {
             throw new RuntimeException(METADATA_STORE_INSTANCE + " failed initialized: " + e.getMessage(), e);
         }
@@ -131,7 +138,42 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
             }
             defaultIsolationGroups = ImmutablePair.of(primaryIsolationGroups, secondaryIsolationGroups);
         }
-        return super.initialize(conf, optionalDnsResolver, timer, featureProvider, statsLogger, bookieAddressResolver);
+        try {
+            return super.initialize(conf, optionalDnsResolver, timer, featureProvider, statsLogger,
+                    bookieAddressResolver);
+        } catch (RuntimeException e) {
+            closeOwnedStore();
+            throw e;
+        }
+    }
+
+    /**
+     * Uninitialize the policy, and close the metadata store if this policy created it.
+     */
+    @Override
+    public void uninitalize() {
+        try {
+            super.uninitalize();
+        } finally {
+            closeOwnedStore();
+        }
+    }
+
+    private void closeOwnedStore() {
+        MetadataStore store = ownedStore;
+        ownedStore = null;
+        if (store != null) {
+            try {
+                store.close();
+            } catch (Exception e) {
+                log.warn().exception(e).log("Failed to close the metadata store of the isolation placement policy");
+            }
+        }
+    }
+
+    @VisibleForTesting
+    MetadataStore getOwnedStore() {
+        return ownedStore;
     }
 
     @Override
