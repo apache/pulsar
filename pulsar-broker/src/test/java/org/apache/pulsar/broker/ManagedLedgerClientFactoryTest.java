@@ -19,19 +19,28 @@
 package org.apache.pulsar.broker;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.channel.EventLoopGroup;
 import io.opentelemetry.api.OpenTelemetry;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl.BookkeeperFactoryForCustomEnsemblePlacementPolicy;
+import org.apache.pulsar.bookie.rackawareness.IsolatedBookieEnsemblePlacementPolicy;
+import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
@@ -39,6 +48,80 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class ManagedLedgerClientFactoryTest {
+
+    @Test
+    public void testFailedLazyClientCanBeCreatedOnNextRequest() throws Exception {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setBookkeeperClientExposeStatsToPrometheus(false);
+        BookKeeper defaultClient = mock(BookKeeper.class);
+        BookKeeper policyClient = mock(BookKeeper.class);
+        RuntimeException loadFailure = new RuntimeException("rack metadata unavailable");
+        CompletableFuture<BookKeeper> firstClient = new CompletableFuture<>();
+        BookKeeperClientFactory bookkeeperProvider = mock(BookKeeperClientFactory.class);
+        when(bookkeeperProvider.create(any(), any(), any(), any(), isNull(), any()))
+                .thenReturn(CompletableFuture.completedFuture(defaultClient));
+        when(bookkeeperProvider.create(any(), any(), any(), any(), anyMap(), any()))
+                .thenReturn(firstClient, CompletableFuture.completedFuture(policyClient));
+
+        try (ManagedLedgerClientFactory factory = spy(new ManagedLedgerClientFactory())) {
+            doReturn(mock(ManagedLedgerFactoryImpl.class)).when(factory)
+                    .createManagedLedgerFactory(any(), any(), any(), any(), any());
+            factory.initialize(conf, mock(MetadataStoreExtended.class), bookkeeperProvider,
+                    mock(EventLoopGroup.class), OpenTelemetry.noop());
+            ArgumentCaptor<BookkeeperFactoryForCustomEnsemblePlacementPolicy> policyFactory =
+                    ArgumentCaptor.forClass(BookkeeperFactoryForCustomEnsemblePlacementPolicy.class);
+            verify(factory).createManagedLedgerFactory(any(), any(), policyFactory.capture(), any(), any());
+            EnsemblePlacementPolicyConfig config = new EnsemblePlacementPolicyConfig(
+                    IsolatedBookieEnsemblePlacementPolicy.class,
+                    Map.of(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, "group1"));
+
+            CompletableFuture<BookKeeper> failedClient = policyFactory.getValue().get(config);
+            assertThat(failedClient).isNotDone();
+            firstClient.completeExceptionally(loadFailure);
+            assertThatThrownBy(() -> failedClient.get(5, TimeUnit.SECONDS)).cause().isSameAs(loadFailure);
+
+            assertThat(policyFactory.getValue().get(config).get(5, TimeUnit.SECONDS)).isSameAs(policyClient);
+            verify(bookkeeperProvider, times(2)).create(any(), any(), any(), any(), anyMap(), any());
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testShutdownClosesLatePolicyClientWithoutCancellingItsBuild() throws Exception {
+        var conf = new ServiceConfiguration();
+        conf.setBookkeeperClientExposeStatsToPrometheus(false);
+        var provider = mock(BookKeeperClientFactory.class);
+        var defaultClient = mock(BookKeeper.class);
+        var lateClient = mock(BookKeeper.class);
+        var build = new CompletableFuture<BookKeeper>();
+        when(provider.create(any(), any(), any(), any(), isNull(), any()))
+                .thenReturn(CompletableFuture.completedFuture(defaultClient));
+        when(provider.create(any(), any(), any(), any(), anyMap(), any())).thenReturn(build);
+        var policyConfig = new EnsemblePlacementPolicyConfig(IsolatedBookieEnsemblePlacementPolicy.class, Map.of());
+
+        try (var factory = spy(new ManagedLedgerClientFactory())) {
+            var ml = mock(ManagedLedgerFactoryImpl.class);
+            doReturn(ml).when(factory).createManagedLedgerFactory(any(), any(), any(), any(), any());
+            factory.initialize(conf, mock(MetadataStoreExtended.class), provider,
+                    mock(EventLoopGroup.class), OpenTelemetry.noop());
+            var captor = ArgumentCaptor.forClass(BookkeeperFactoryForCustomEnsemblePlacementPolicy.class);
+            verify(factory).createManagedLedgerFactory(any(), any(), captor.capture(), any(), any());
+            var clients = captor.getValue();
+
+            var waiting = clients.get(policyConfig);
+            var cancelled = clients.get(policyConfig);
+            assertThat(cancelled.cancel(false)).isTrue();
+            assertThat(waiting).isNotDone();
+            assertThat(build).isNotDone();
+
+            factory.close();
+            assertThat(build.complete(lateClient)).isTrue();
+            verify(lateClient, timeout(5_000)).close();
+            verify(ml).shutdown();
+            verify(defaultClient).close();
+            verify(provider).create(any(), any(), any(), any(), anyMap(), any());
+        }
+    }
+
     @DataProvider
     public Object[][] cacheExtensionSettings() {
         return new Object[][] {{null, 5}, {false, 2}, {true, 0}, {true, 5}};

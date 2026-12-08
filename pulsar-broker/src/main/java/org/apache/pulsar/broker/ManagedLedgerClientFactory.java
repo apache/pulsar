@@ -31,6 +31,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.EnsemblePlacementPolicy;
 import org.apache.bookkeeper.conf.ClientConfiguration;
@@ -54,6 +55,7 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 @CustomLog
 public class ManagedLedgerClientFactory implements ManagedLedgerStorage {
     private static final String DEFAULT_STORAGE_CLASS_NAME = "bookkeeper";
+    private static final String CLIENT_CACHE_NAME = "managed-ledger-bk-ensemble-client-cache";
     private BookkeeperManagedLedgerStorageClass defaultStorageClass;
     @VisibleForTesting
     protected ManagedLedgerFactory managedLedgerFactory;
@@ -63,8 +65,7 @@ public class ManagedLedgerClientFactory implements ManagedLedgerStorage {
     private StatsProvider statsProvider = new NullStatsProvider();
 
     public ManagedLedgerClientFactory() {
-        CacheMetricsCollector.CAFFEINE.addCache("managed-ledger-bk-ensemble-client-cache",
-                bkEnsemblePolicyToBkClientMap);
+        CacheMetricsCollector.CAFFEINE.addCache(CLIENT_CACHE_NAME, bkEnsemblePolicyToBkClientMap);
     }
 
     @Override
@@ -140,36 +141,50 @@ public class ManagedLedgerClientFactory implements ManagedLedgerStorage {
             statsProvider = new PrometheusMetricsProvider();
         }
 
-        statsProvider.start(configuration);
-        StatsLogger statsLogger = statsProvider.getStatsLogger("pulsar_managedLedger_client");
-
-        this.defaultBkClient =
-                bookkeeperProvider.create(conf, metadataStore, eventLoopGroup, Optional.empty(), null, statsLogger)
-                        .get();
-
-        BookkeeperFactoryForCustomEnsemblePlacementPolicy bkFactory = (
-                EnsemblePlacementPolicyConfig ensemblePlacementPolicyConfig) -> {
-            if (ensemblePlacementPolicyConfig == null || ensemblePlacementPolicyConfig.getPolicyClass() == null) {
-                return CompletableFuture.completedFuture(defaultBkClient);
-            }
-
-            // find or create bk-client in cache for a specific ensemblePlacementPolicy
-            @SuppressWarnings("unchecked")
-            Optional<Class<? extends EnsemblePlacementPolicy>> policyClass =
-                    (Optional) Optional.ofNullable(ensemblePlacementPolicyConfig.getPolicyClass());
-            return bkEnsemblePolicyToBkClientMap.get(ensemblePlacementPolicyConfig,
-                    (config, executor) -> bookkeeperProvider.create(conf, metadataStore, eventLoopGroup,
-                            policyClass,
-                            ensemblePlacementPolicyConfig.getProperties(), statsLogger));
-        };
-
+        CompletableFuture<BookKeeper> defaultClientBuild = null;
         try {
-            this.managedLedgerFactory =
+            statsProvider.start(configuration);
+            StatsLogger statsLogger = statsProvider.getStatsLogger("pulsar_managedLedger_client");
+            defaultClientBuild = bookkeeperProvider.create(
+                    conf, metadataStore, eventLoopGroup, Optional.empty(), null, statsLogger);
+            defaultBkClient = defaultClientBuild.get();
+
+            BookkeeperFactoryForCustomEnsemblePlacementPolicy bkFactory = policyConfig -> {
+                if (policyConfig == null || policyConfig.getPolicyClass() == null) {
+                    return CompletableFuture.completedFuture(defaultBkClient);
+                }
+
+                var clients = bkEnsemblePolicyToBkClientMap.asMap();
+                var failed = clients.get(policyConfig);
+                if (failed != null && failed.isCompletedExceptionally()) {
+                    // A borrower can observe the failure before Caffeine evicts the cached future.
+                    clients.remove(policyConfig, failed);
+                }
+
+                @SuppressWarnings("unchecked")
+                Optional<Class<? extends EnsemblePlacementPolicy>> policyClass =
+                        (Optional) Optional.of(policyConfig.getPolicyClass());
+                // A borrower cannot cancel the shared build and release its resolver subscription.
+                return bkEnsemblePolicyToBkClientMap.get(policyConfig,
+                        (config, executor) -> bookkeeperProvider.create(conf, metadataStore, eventLoopGroup,
+                                policyClass, policyConfig.getProperties(), statsLogger)).copy();
+            };
+
+            managedLedgerFactory =
                     createManagedLedgerFactory(metadataStore, openTelemetry, bkFactory, managedLedgerFactoryConfig,
                             statsLogger);
         } catch (Exception e) {
-            statsProvider.stop();
-            defaultBkClient.close();
+            if (e instanceof InterruptedException && defaultBkClient == null && defaultClientBuild != null) {
+                defaultClientBuild.thenAcceptAsync(ManagedLedgerClientFactory::closeClientQuietly);
+            }
+            try {
+                close();
+            } catch (IOException closeError) {
+                e.addSuppressed(closeError);
+            }
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw e;
         }
 
@@ -232,42 +247,63 @@ public class ManagedLedgerClientFactory implements ManagedLedgerStorage {
 
     @Override
     public void close() throws IOException {
-        try {
-            if (null != managedLedgerFactory) {
+        try (AutoCloseable closePolicyClients = this::closePolicyClients;
+             AutoCloseable closeDefaultClient = this::closeDefaultClient;
+             AutoCloseable stopStats = statsProvider::stop) {
+            if (managedLedgerFactory != null) {
                 managedLedgerFactory.shutdown();
                 log.info("Closed managed ledger factory");
             }
-
-            if (null != statsProvider) {
-                statsProvider.stop();
-            }
-            try {
-                if (null != defaultBkClient) {
-                    defaultBkClient.close();
-                }
-            } catch (RejectedExecutionException ree) {
-                // when closing bookkeeper client, it will error outs all pending metadata operations.
-                // those callbacks of those operations will be triggered, and submitted to the scheduler
-                // in managed ledger factory. but the managed ledger factory has been shutdown before,
-                // so `RejectedExecutionException` will be thrown there. we can safely ignore this exception.
-                //
-                // an alternative solution is to close bookkeeper client before shutting down managed ledger
-                // factory, however that might be introducing more unknowns.
-                log.warn().attr("client", ree).log("Encountered exceptions on closing bookkeeper client");
-            }
-            bkEnsemblePolicyToBkClientMap.synchronous().asMap().forEach((policy, bk) -> {
-                try {
-                    if (bk != null) {
-                        bk.close();
-                    }
-                } catch (Exception e) {
-                    log.warn().attr("policy", policy).exception(e).log("Failed to close bookkeeper-client for policy");
-                }
-            });
-            log.info("Closed BookKeeper client");
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             log.warn().exception(e).log("Failed to close ManagedLedgerClientFactory");
             throw new IOException(e);
+        } finally {
+            CacheMetricsCollector.removeCache(CLIENT_CACHE_NAME, bkEnsemblePolicyToBkClientMap);
+        }
+    }
+
+    private void closeDefaultClient() throws BKException, InterruptedException {
+        if (defaultBkClient != null) {
+            closeClient(defaultBkClient);
+        }
+    }
+
+    private void closePolicyClients() {
+        var clients = bkEnsemblePolicyToBkClientMap.asMap();
+        clients.forEach((policy, client) -> {
+            if (clients.remove(policy, client)) {
+                if (client.isDone()) {
+                    client.thenAccept(ManagedLedgerClientFactory::closeClientQuietly);
+                } else {
+                    // Keep ownership of the result until a pending build can release its resolver subscription.
+                    client.thenAcceptAsync(ManagedLedgerClientFactory::closeClientQuietly);
+                }
+            }
+        });
+    }
+
+    private static void closeClientQuietly(BookKeeper client) {
+        try {
+            closeClient(client);
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.warn().exception(e).log("Failed to close a BookKeeper client");
+        }
+    }
+
+    private static void closeClient(BookKeeper client) throws BKException, InterruptedException {
+        try {
+            client.close();
+        } catch (RejectedExecutionException e) {
+            // Closing BookKeeper can complete metadata callbacks after the Managed Ledger scheduler has stopped.
+            log.warn().attr("client", e).log("Encountered exceptions on closing bookkeeper client");
+        } finally {
+            BookKeeperClientFactoryImpl.releaseClientResources(client);
         }
     }
 }
