@@ -31,6 +31,7 @@ import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.opentelemetry.semconv.ServiceAttributes;
 import java.lang.management.ManagementFactory;
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -80,7 +81,6 @@ public class OpenTelemetryServiceTest {
                 autoConfigurationCustomizer.addMeterProviderCustomizer(
                         (sdkMeterProviderBuilder, __) -> sdkMeterProviderBuilder.registerMetricReader(extraReader));
             }
-            autoConfigurationCustomizer.disableShutdownHook();
             // disable all autoconfigured exporters
             autoConfigurationCustomizer.addPropertiesSupplier(() ->
                     Map.of("otel.metrics.exporter", "none",
@@ -123,6 +123,23 @@ public class OpenTelemetryServiceTest {
                     .hasAttribute(OpenTelemetryAttributes.PULSAR_CLUSTER, "testServiceNameAndVersion")
                     .hasAttribute(ServiceAttributes.SERVICE_NAME, "openTelemetryServiceTestService")
                     .hasAttribute(ServiceAttributes.SERVICE_VERSION, "1.0.0")));
+    }
+
+    @Test
+    public void testOpenTelemetryIsNotRetainedAfterClose() {
+        var ots = OpenTelemetryService.builder()
+                .builderCustomizer(getBuilderCustomizer(null,
+                        Map.of(OpenTelemetryService.OTEL_SDK_DISABLED_KEY, "false")))
+                .clusterName("testOpenTelemetryIsNotRetainedAfterClose")
+                .build();
+        var openTelemetryRef = new WeakReference<>(ots.getOpenTelemetry());
+        ots.close();
+        ots = null;
+
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            System.gc();
+            assertThat(openTelemetryRef.get()).isNull();
+        });
     }
 
     @Test
