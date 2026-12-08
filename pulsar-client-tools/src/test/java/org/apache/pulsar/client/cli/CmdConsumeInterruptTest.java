@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.cli;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -35,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -52,6 +54,8 @@ import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -108,8 +112,21 @@ public class CmdConsumeInterruptTest {
         }
     }
 
-    @Test
-    public void testInterruptedWebSocketHandshakeDoesNotLogError() throws Exception {
+    @DataProvider
+    public static Object[][] webSocketCommands() {
+        return new Object[][]{
+                {PulsarClientTool.class, new String[]{
+                        "consume", "-s", "sub", "-n", "0", "persistent://public/default/interrupted"}},
+                {PulsarClientTool.class, new String[]{
+                        "read", "-n", "0", "persistent://public/default/interrupted"}},
+                {CmdProduce.class, new String[]{
+                        "produce", "-m", "hello", "persistent://public/default/interrupted"}},
+        };
+    }
+
+    @Test(dataProvider = "webSocketCommands")
+    public void testInterruptedWebSocketHandshakeDoesNotLogError(Class<?> loggerOwner, String[] args)
+            throws Exception {
         // A server that accepts the connection but never answers the WebSocket upgrade, so the command
         // stays blocked waiting for the session to be created.
         final CountDownLatch accepted = new CountDownLatch(1);
@@ -129,10 +146,10 @@ public class CmdConsumeInterruptTest {
             properties.setProperty("serviceUrl", "ws://127.0.0.1:" + server.getLocalPort() + "/");
             final PulsarClientTool tool = new PulsarClientTool(properties);
 
+            final Set<Thread> threadsBefore = Thread.getAllStackTraces().keySet();
             final AtomicInteger exitCode = new AtomicInteger(Integer.MIN_VALUE);
-            final Thread command = new Thread(() -> exitCode.set(tool.run(new String[]{
-                    "consume", "-s", "sub", "-n", "0", "persistent://public/default/interrupted"})));
-            try (ErrorCapture errors = ErrorCapture.attach(PulsarClientTool.class)) {
+            final Thread command = new Thread(() -> exitCode.set(tool.run(args)));
+            try (ErrorCapture errors = ErrorCapture.attach(loggerOwner)) {
                 command.start();
                 assertTrue(accepted.await(10, TimeUnit.SECONDS));
                 command.interrupt();
@@ -143,7 +160,18 @@ public class CmdConsumeInterruptTest {
             } finally {
                 acceptor.interrupt();
             }
+            // The command must stop its Jetty clients on this early exit too, or their threads leak.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(jettyClientThreadNames(threadsBefore)).isEmpty());
         }
+    }
+
+    private static List<String> jettyClientThreadNames(Set<Thread> threadsBefore) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> !threadsBefore.contains(thread))
+                .map(Thread::getName)
+                .filter(name -> name.startsWith("WebSocket@") || name.startsWith("HttpClient@"))
+                .toList();
     }
 
     /** Collects the ERROR events logged through one logger while attached. */
