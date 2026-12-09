@@ -105,43 +105,45 @@ public class IsolatedBookieEnsemblePlacementPolicy extends RackawareEnsemblePlac
         } catch (MetadataException e) {
             throw new RuntimeException(METADATA_STORE_INSTANCE + " failed initialized: " + e.getMessage(), e);
         }
-        // The rack configuration is loaded even without default isolation groups, because the groups of a namespace
-        // bookie affinity group reach this policy through the custom metadata of each ledger.
-        bookieMappingCache = store.getMetadataCache(BookiesRackConfiguration.class);
-        CompletableFuture<Void> rackConfigurationLoad = bookieMappingCache
-                .get(BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH).thenAccept(opt -> opt.ifPresent(
-                        bookiesRackConfiguration -> cachedRackConfiguration = bookiesRackConfiguration));
-        // Initialization continues when the load fails; isolation is simply not applied until a later refresh.
-        rackConfigurationLoad.exceptionally(e -> {
-            log.warn().exception(e)
-                    .log("Failed to load bookies rack configuration while initialize the PlacementPolicy.");
-            return null;
-        });
-        initialRackConfigurationLoadFuture = rackConfigurationLoad;
-
-        // Without default isolation groups, ledgers that carry no isolation groups in their metadata are not isolated
-        defaultIsolationGroups = null;
-        if (conf.getProperty(ISOLATION_BOOKIE_GROUPS) != null) {
-            Set<String> primaryIsolationGroups = new HashSet<>();
-            Set<String> secondaryIsolationGroups = new HashSet<>();
-            String isolationGroupsString = ConfigurationStringUtil
-                    .castToString(conf.getProperty(ISOLATION_BOOKIE_GROUPS));
-            if (!isolationGroupsString.isEmpty()) {
-                Collections.addAll(primaryIsolationGroups, isolationGroupsString.split(","));
-            }
-            if (conf.getProperty(SECONDARY_ISOLATION_BOOKIE_GROUPS) != null) {
-                String secondaryIsolationGroupsString = ConfigurationStringUtil
-                        .castToString(conf.getProperty(SECONDARY_ISOLATION_BOOKIE_GROUPS));
-                if (!secondaryIsolationGroupsString.isEmpty()) {
-                    Collections.addAll(secondaryIsolationGroups, secondaryIsolationGroupsString.split(","));
-                }
-            }
-            defaultIsolationGroups = ImmutablePair.of(primaryIsolationGroups, secondaryIsolationGroups);
-        }
         try {
+            // The rack configuration is loaded even without default isolation groups, because the groups of a namespace
+            // bookie affinity group reach this policy through the custom metadata of each ledger.
+            bookieMappingCache = store.getMetadataCache(BookiesRackConfiguration.class);
+            CompletableFuture<Void> rackConfigurationLoad = bookieMappingCache
+                    .get(BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH).thenAccept(opt -> opt.ifPresent(
+                            bookiesRackConfiguration -> cachedRackConfiguration = bookiesRackConfiguration));
+            // Initialization continues when the load fails; isolation is simply not applied until a later refresh.
+            rackConfigurationLoad.exceptionally(e -> {
+                log.warn().exception(e)
+                        .log("Failed to load bookies rack configuration while initialize the PlacementPolicy.");
+                return null;
+            });
+            initialRackConfigurationLoadFuture = rackConfigurationLoad;
+
+            // Without default isolation groups, ledgers that carry no isolation groups in their metadata are not
+            // isolated
+            defaultIsolationGroups = null;
+            if (conf.getProperty(ISOLATION_BOOKIE_GROUPS) != null) {
+                Set<String> primaryIsolationGroups = new HashSet<>();
+                Set<String> secondaryIsolationGroups = new HashSet<>();
+                String isolationGroupsString = ConfigurationStringUtil
+                        .castToString(conf.getProperty(ISOLATION_BOOKIE_GROUPS));
+                if (!isolationGroupsString.isEmpty()) {
+                    Collections.addAll(primaryIsolationGroups, isolationGroupsString.split(","));
+                }
+                if (conf.getProperty(SECONDARY_ISOLATION_BOOKIE_GROUPS) != null) {
+                    String secondaryIsolationGroupsString = ConfigurationStringUtil
+                            .castToString(conf.getProperty(SECONDARY_ISOLATION_BOOKIE_GROUPS));
+                    if (!secondaryIsolationGroupsString.isEmpty()) {
+                        Collections.addAll(secondaryIsolationGroups, secondaryIsolationGroupsString.split(","));
+                    }
+                }
+                defaultIsolationGroups = ImmutablePair.of(primaryIsolationGroups, secondaryIsolationGroups);
+            }
             return super.initialize(conf, optionalDnsResolver, timer, featureProvider, statsLogger,
                     bookieAddressResolver);
         } catch (RuntimeException e) {
+            // Any failure after the store was created releases it, since nothing would close it later
             closeOwnedStore();
             throw e;
         }

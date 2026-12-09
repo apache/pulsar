@@ -1280,6 +1280,23 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
     }
 
     @Test
+    public void testInitializeFailureClosesTheStoreItCreated() {
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:local");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        // Isolation groups that are not strings fail the configuration after the store was created
+        bkClientConf.setProperty(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, List.of(1, 2));
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = newIsolationPolicy();
+
+        assertThatThrownBy(() -> isolationPolicy.initialize(bkClientConf, Optional.empty(), timer,
+                SettableFeatureProvider.DISABLE_ALL, NullStatsLogger.INSTANCE,
+                BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER)).isInstanceOf(ClassCastException.class);
+
+        // The store is closed and cleared on failure, so a store left set here would have stayed open
+        assertThat(isolationPolicy.getOwnedStore()).isNull();
+    }
+
+    @Test
     public void testUninitializeLeavesAProvidedStoreOpen() throws Exception {
         store.put(BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH, "{}".getBytes(), Optional.empty()).join();
         ClientConfiguration bkClientConf = new ClientConfiguration();
