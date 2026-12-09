@@ -22,11 +22,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
@@ -49,6 +51,9 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
     private final LinkedMap<TxnID, Position> aborts = new LinkedMap<>();
 
     private volatile long lastSnapshotTimestamps;
+    // Serialize the downgrade checkpoint with a snapshot tombstone or release of the writer on unload.
+    private CompletableFuture<Void> rebuiltSnapshotWrite = CompletableFuture.completedFuture(null);
+    private boolean clearingSnapshot;
 
     public SingleSnapshotAbortedTxnProcessorImpl(PersistentTopic topic) {
         super(topic.getBrokerService().getPulsar().getTransactionSnapshotRecoverExecutorProvider()
@@ -93,19 +98,39 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
         final var pulsar = topic.getBrokerService().getPulsar();
         final var snapshot = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
                 .getTableView(executor).readLatest(topic.getName());
-        if (isClosed() || snapshot == null) {
+        if (isClosed()) {
             return null;
         }
-        handleSnapshot(snapshot);
-        return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
+        if (snapshot != null) {
+            handleSnapshot(snapshot);
+            return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
+        }
+
+        // Check the index only if it already exists, to avoid creating a system topic in single-snapshot mode.
+        var namespace = TopicName.get(topic.getName()).getNamespaceObject();
+        if (!NamespaceEventsSystemTopicFactory.checkSystemTopicExists(namespace,
+                EventType.TRANSACTION_BUFFER_SNAPSHOT_INDEXES, pulsar)
+                .get(pulsar.getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS) || isClosed()) {
+            return null;
+        }
+        var index = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
+                .getTableView(executor).readLatest(topic.getName());
+        // A segmented index has transaction IDs but lacks the individual abort marker positions.
+        return index == null ? null : PositionFactory.EARLIEST;
     }
 
     @Override
     public CompletableFuture<Void> clearAbortedTxnSnapshot() {
+        CompletableFuture<Void> pendingWrite;
+        synchronized (this) {
+            clearingSnapshot = true;
+            pendingWrite = rebuiltSnapshotWrite;
+        }
         NamespaceName namespaceName = TopicName.get(topic.getName()).getNamespaceObject();
         PulsarService pulsar = topic.getBrokerService().getPulsar();
-        return NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
-                    namespaceName, EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar)
+        return pendingWrite.handle((__, error) -> null)
+            .thenCompose(__ -> NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
+                    namespaceName, EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar))
             .thenCompose(exists -> {
                 if (exists) {
                     return this.takeSnapshotWriter.getFuture().thenCompose(writer -> {
@@ -122,6 +147,20 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
 
     @Override
     public CompletableFuture<Void> takeAbortedTxnsSnapshot(Position maxReadPosition) {
+        return takeAbortedTxnsSnapshot(maxReadPosition, false);
+    }
+
+    // Downgrade recovery must observe the write acknowledgement before it can mark the buffer ready.
+    synchronized CompletableFuture<Void> persistRebuiltSnapshot(Position maxReadPosition) {
+        if (isClosed() || clearingSnapshot) {
+            return CompletableFuture.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
+                    "Cannot persist a recovered snapshot while closing or clearing " + topic.getName()));
+        }
+        rebuiltSnapshotWrite = takeAbortedTxnsSnapshot(maxReadPosition, true);
+        return rebuiltSnapshotWrite;
+    }
+
+    private CompletableFuture<Void> takeAbortedTxnsSnapshot(Position maxReadPosition, boolean propagateWriteFailure) {
         return takeSnapshotWriter.getFuture().thenCompose(writer -> {
             TransactionBufferSnapshot snapshot = new TransactionBufferSnapshot();
             snapshot.setTopicName(topic.getName());
@@ -137,13 +176,14 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
                 list.add(abortTxnMetadata);
             });
             snapshot.setAborts(list);
-            return writer.writeAsync(snapshot.getTopicName(), snapshot).thenAccept(messageId -> {
+            var write = writer.writeAsync(snapshot.getTopicName(), snapshot).thenAccept(messageId -> {
                 this.lastSnapshotTimestamps = System.currentTimeMillis();
-                    log.debug()
-                            .attr("topic", topic.getName())
-                            .attr("messageId", messageId)
-                            .log("Transaction buffer take snapshot success");
-                            }).exceptionally(e -> {
+                log.debug()
+                        .attr("topic", topic.getName())
+                        .attr("messageId", messageId)
+                        .log("Transaction buffer take snapshot success");
+            });
+            return propagateWriteFailure ? write : write.exceptionally(e -> {
                 log.warn()
                         .attr("topic", topic.getName())
                         .exception(e.getCause())
@@ -163,8 +203,10 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
 
     @Override
     CompletableFuture<Void> closeResources() {
-        takeSnapshotWriter.release();
-        return CompletableFuture.completedFuture(null);
+        return rebuiltSnapshotWrite.handle((__, error) -> {
+            takeSnapshotWriter.release();
+            return null;
+        });
     }
 
     private void handleSnapshot(TransactionBufferSnapshot snapshot) {

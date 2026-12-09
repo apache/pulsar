@@ -1006,11 +1006,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             return topicTransactionBuffer.checkIfClosed();
         }
 
-        private void replayTransactionBuffer(Position recoveredPosition) {
+        private void replayTransactionBuffer(Position recoveredPosition) throws ManagedLedgerException {
             if (shouldStopRecovery()) {
                 return;
             }
-            // Transaction is not used for this topic, so just make maxReadPosition as LAC.
             if (recoveredPosition == null) {
                 callBack.noNeedToRecover();
                 return;
@@ -1060,9 +1059,20 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 fillEntryQueueCallback.stopAndReleasePendingEntries();
                 closeCursor(SUBSCRIPTION_NAME);
             }
-            if (!shouldStopRecovery()) {
-                callBack.recoverComplete();
+            if (shouldStopRecovery()) {
+                return;
             }
+            if (!(abortedTxnProcessor instanceof SingleSnapshotAbortedTxnProcessorImpl single)
+                    || !PositionFactory.EARLIEST.equals(recoveredPosition)) {
+                callBack.recoverComplete();
+                return;
+            }
+            if (lastConfirmedEntry.getEntryId() >= 0 && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
+                throw new ManagedLedgerException("Incomplete transaction buffer replay for " + topic.getName()
+                        + ": stopped at " + currentLoadPosition + " before " + lastConfirmedEntry);
+            }
+            single.persistRebuiltSnapshot(topicTransactionBuffer.maxReadPosition)
+                    .thenRun(callBack::recoverComplete).exceptionally(this::handleRecoveryFailure);
         }
 
         private void closeCursor(String subscriptionName) {
