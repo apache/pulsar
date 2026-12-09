@@ -899,6 +899,106 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testQueuedSendsDoNotWaitForTheTransactionOfTheSendBeforeThem() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .enableBatching(false)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .create();
+        final Transaction txn = newTransaction(client);
+        // The topic cannot be registered with the transaction while the only thread of the internal executor is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> List.of(
+                    producer.newMessage(txn).key("1").value("transactional".getBytes()).sendAsync(),
+                    producer.newMessage().key("1").value("ordinary".getBytes()).sendAsync()));
+
+            // As with a created producer, only the transactional send waits for the registration
+            assertNotNull(sends.get(1).get(10, TimeUnit.SECONDS));
+            assertFalse(sends.get(0).isDone());
+            release.countDown();
+            assertNotNull(sends.get(0).get(10, TimeUnit.SECONDS));
+            txn.commit().get(10, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testFlushDoesNotWaitForTheTransactionOfAQueuedSend() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .create();
+        final Transaction txn = newTransaction(client);
+        // The topic cannot be registered with the transaction while the only thread of the internal executor is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> List.of(
+                    producer.newMessage(txn).key("1").value("transactional".getBytes()).sendAsync(),
+                    producer.newMessage().key("1").value("ordinary".getBytes()).sendAsync()));
+
+            // Only a flush sends the batch of the ordinary send before its delay
+            producer.flushAsync().get(10, TimeUnit.SECONDS);
+            assertNotNull(sends.get(1).get(10, TimeUnit.SECONDS));
+            assertFalse(sends.get(0).isDone());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testQueuedTransactionalSendsKeepTheirOrder() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(TopicName.get(topic).getPartition(1).toString())
+                .subscriptionName("sub")
+                .subscribe();
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>)
+                newLazyStartProducer(client, topic)
+                        .enableBatching(false)
+                        .sendTimeout(0, TimeUnit.SECONDS)
+                        .create();
+        final Transaction txn = newTransaction(client);
+        // The topic cannot be registered with the transaction while the only thread of the internal executor is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> {
+                final List<CompletableFuture<MessageId>> started = new ArrayList<>();
+                for (int i = 0; i < 5; i++) {
+                    started.add(producer.newMessage(txn).key("1").value(("msg-" + i).getBytes()).sendAsync());
+                }
+                return started;
+            });
+            // The producer takes the queued sends once it is created, and they wait for the registration then
+            Awaitility.await().until(() -> producer.getProducers().get(1).producerCreatedFuture().isDone());
+            release.countDown();
+
+            FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
+            txn.commit().get(10, TimeUnit.SECONDS);
+            for (int i = 0; i < 5; i++) {
+                assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), "msg-" + i);
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
     public void testQueuedTransactionalSendDoesNotWaitForARequestPermitOfTheCoordinator() throws Throwable {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
