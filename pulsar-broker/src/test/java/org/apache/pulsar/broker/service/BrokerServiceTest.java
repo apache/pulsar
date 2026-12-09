@@ -1932,8 +1932,11 @@ public class BrokerServiceTest extends BrokerTestBase {
         brokerService.addTopicEventListener(listener);
         try {
             Map<String, CompletableFuture<Optional<Topic>>> topicFutures = Map.of(topicName, oldTopicFuture);
+            // The cleanup blocks on the old future, so it doesn't run on the common pool
+            @Cleanup("shutdownNow")
+            ExecutorService cleanupExecutor = Executors.newSingleThreadExecutor();
             CompletableFuture<Void> cleanupFuture = CompletableFuture.runAsync(
-                    () -> brokerService.cleanUnloadedTopicFromCache(bundle, topicFutures));
+                    () -> brokerService.cleanUnloadedTopicFromCache(bundle, topicFutures), cleanupExecutor);
             assertTrue(oldTopicFuture.awaitIsDone(5, TimeUnit.SECONDS),
                     "cleanup should capture the old future before it is replaced");
 
