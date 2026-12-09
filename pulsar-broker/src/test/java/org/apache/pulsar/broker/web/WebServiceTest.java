@@ -36,11 +36,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -496,6 +501,30 @@ public class WebServiceTest {
         } finally {
             Closeables.close(response, false);
         }
+    }
+
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        setupEnv(false, false, false, false, -1, false);
+        String baseUrl = "http://localhost:" + pulsar.getListenPortHTTP().get();
+        HttpClient httpClient = HttpClient.newHttpClient();
+        // setupEnv on this branch does not create the tenant
+        @Cleanup
+        PulsarAdmin pulsarAdmin = PulsarAdmin.builder().serviceHttpUrl(baseUrl).build();
+        pulsarAdmin.tenants().createTenant("my-property", TenantInfo.builder()
+                .allowedClusters(Sets.newHashSet(pulsar.getConfiguration().getClusterName())).build());
+
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/my-property")).isEqualTo(200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/../my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/./my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/%2e%2e/my-property")).isEqualTo(400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     private void setupEnv(boolean enableFilter, boolean enableTls, boolean enableAuth, boolean allowInsecure,
