@@ -744,7 +744,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             return CompletableFuture.completedFuture(Optional.empty());
         }
         final CompletableFuture<Boolean> preparedFuture = prepareInitPoliciesCacheAsync(topicName.getNamespaceObject());
-        // switch thread to avoid potential metadata thread cost and recursive deadlock
+        // switch thread to avoid potential metadata thread cost and recursive deadlock. Use the broker executor, not
+        // the common pool, which can have a single worker that blocking tasks of other components would hold up.
         return preparedFuture.thenComposeAsync(inserted -> {
             if (closed.get()) {
                 return CompletableFuture.failedFuture(
@@ -784,7 +785,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 return getTopicPoliciesAsync(topicName, type);
             }
             return CompletableFuture.completedFuture(p.getRight());
-        });
+        }, pulsarService.getExecutor());
     }
 
     public void addOwnedNamespaceBundleAsync(NamespaceBundle namespaceBundle) {
