@@ -161,6 +161,34 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         processor.closeAsync().get(5, TimeUnit.SECONDS);
     }
 
+    @Test(timeOut = 30_000)
+    public void testTrimExpiredSegmentKeepsLaterRetainedAbort() throws Exception {
+        String topicName = "persistent://" + NAMESPACE1 + "/retry-abort";
+        PersistentTopic topic = (PersistentTopic) pulsarService.getBrokerService()
+                .getTopic(topicName, true).get().orElseThrow();
+        AbortedTxnProcessor processor = new SnapshotSegmentAbortedTxnProcessorImpl(topic);
+        try {
+            long retainedLedger = topic.getManagedLedger().getLedgersInfo().firstKey();
+            long expiredLedger = retainedLedger - 1;
+            TxnID retained = new TxnID(1, 2);
+            // Fill one expired segment with distinct transaction IDs. Duplicate abort IDs are ignored.
+            long capacity = processor.generateSnapshotStats(true).segmentsStats.currentSegmentCapacity;
+            assertThat(capacity).isPositive();
+            for (int i = 0; i < capacity; i++) {
+                processor.putAbortedTxnAndPosition(new TxnID(0, i), PositionFactory.create(expiredLedger, i));
+            }
+            processor.putAbortedTxnAndPosition(retained, PositionFactory.create(retainedLedger, 1));
+            assertThat(processor.checkAbortedTransaction(retained)).isTrue();
+
+            processor.trimExpiredAbortedTxns();
+            assertThat(processor.checkAbortedTransaction(new TxnID(0, 0))).isFalse();
+            assertThat(processor.checkAbortedTransaction(new TxnID(0, capacity - 1))).isFalse();
+            assertThat(processor.checkAbortedTransaction(retained)).isTrue();
+        } finally {
+            processor.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
     @DataProvider
     public Object[][] snapshotReadOutcomes() {
         return new Object[][] {{"success"}, {"timeout"}, {"interrupt"}};

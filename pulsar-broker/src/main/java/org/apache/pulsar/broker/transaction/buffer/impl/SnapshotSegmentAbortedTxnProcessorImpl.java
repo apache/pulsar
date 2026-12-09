@@ -121,6 +121,13 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
      */
     private final LinkedMap<Position, TransactionBufferSnapshotIndex> indexes = new LinkedMap<>();
 
+    /**
+     * Held while snapshot recovery writes {@link #unsealedTxnIds}, {@link #segmentIndex}, {@link #aborts} and
+     * {@link #indexes}, and while {@link #generateSnapshotStats(boolean)} reads them. Recovery runs on the recovery
+     * executor without the transaction buffer's monitor, and stats can be requested before recovery finishes.
+     */
+    private final Object recoveryLock = new Object();
+
     private final PersistentTopic topic;
 
     private volatile long lastSnapshotTimestamps;
@@ -280,6 +287,9 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         final var snapshot = indexes.getSnapshot();
         final var startReadCursorPosition = PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
                 snapshot.getMaxReadPositionEntryId());
+        synchronized (recoveryLock) {
+            this.unsealedTxnIds = convertTypeToTxnID(snapshot.getAborts());
+        }
         // Read snapshot segment to recover aborts
         final var snapshotSegmentTopicName = TopicName.get(TopicDomain.persistent.toString(),
                 TopicName.get(topic.getName()).getNamespaceObject(),
@@ -297,8 +307,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         // Keep it in the tail with an unknown bound until the tail is sealed.
         Set<TxnID> tailTxnIds = new LinkedHashSet<>(convertTypeToTxnID(snapshot.getAborts()));
         tailTxnIds.forEach(txnID -> recordRecoveredAbort(recoveredAborts, txnID, null));
-        this.unsealedTxnIds = new LinkedList<>(tailTxnIds);
-        this.aborts = recoveredAborts;
+        synchronized (recoveryLock) {
+            this.unsealedTxnIds = new LinkedList<>(tailTxnIds);
+            this.aborts = recoveredAborts;
+        }
         return startReadCursorPosition;
     }
 
@@ -319,8 +331,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 try {
                     final var entry = readEntry(managedLedger, position);
                     try {
-                        handleSnapshotSegmentEntry(entry, recoveredAborts);
-                        this.indexes.put(abortedPosition, index);
+                        synchronized (recoveryLock) {
+                            handleSnapshotSegmentEntry(entry, recoveredAborts);
+                            this.indexes.put(abortedPosition, index);
+                        }
                     } finally {
                         entry.release();
                     }
@@ -440,8 +454,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             });
         }
         // The old data will be written into the first segment.
-        unsealedTxnIds = new LinkedList<>(recoveredAborts.keySet());
-        aborts = recoveredAborts;
+        synchronized (recoveryLock) {
+            unsealedTxnIds = new LinkedList<>(recoveredAborts.keySet());
+            aborts = recoveredAborts;
+        }
     }
 
     @Override
@@ -451,24 +467,26 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     }
 
     public TransactionBufferStats generateSnapshotStats(boolean segmentStats) {
-        TransactionBufferStats transactionBufferStats = new TransactionBufferStats();
-        transactionBufferStats.totalAbortedTransactions = this.aborts.size();
-        transactionBufferStats.lastSnapshotTimestamps = this.lastSnapshotTimestamps;
-        SegmentsStats segmentsStats = new SegmentsStats();
-        segmentsStats.currentSegmentCapacity = this.snapshotSegmentCapacity;
-        segmentsStats.lastTookSnapshotSegmentTimestamp = this.lastTakedSnapshotSegmentTimestamp;
-        segmentsStats.unsealedAbortTxnIDSize = this.unsealedTxnIds.size();
-        segmentsStats.segmentsSize = indexes.size();
-        if (segmentStats) {
-            List<SegmentStats> statsList = new ArrayList<>();
-            segmentIndex.forEach((position, txnID) -> {
-                SegmentStats stats = new SegmentStats(txnID.toString(), position.toString());
-                statsList.add(stats);
-            });
-            segmentsStats.segmentStats = statsList;
+        synchronized (recoveryLock) {
+            TransactionBufferStats transactionBufferStats = new TransactionBufferStats();
+            transactionBufferStats.totalAbortedTransactions = this.aborts.size();
+            transactionBufferStats.lastSnapshotTimestamps = this.lastSnapshotTimestamps;
+            SegmentsStats segmentsStats = new SegmentsStats();
+            segmentsStats.currentSegmentCapacity = this.snapshotSegmentCapacity;
+            segmentsStats.lastTookSnapshotSegmentTimestamp = this.lastTakedSnapshotSegmentTimestamp;
+            segmentsStats.unsealedAbortTxnIDSize = this.unsealedTxnIds.size();
+            segmentsStats.segmentsSize = indexes.size();
+            if (segmentStats) {
+                List<SegmentStats> statsList = new ArrayList<>();
+                segmentIndex.forEach((position, txnID) -> {
+                    SegmentStats stats = new SegmentStats(txnID.toString(), position.toString());
+                    statsList.add(stats);
+                });
+                segmentsStats.segmentStats = statsList;
+            }
+            transactionBufferStats.segmentsStats = segmentsStats;
+            return transactionBufferStats;
         }
-        transactionBufferStats.segmentsStats = segmentsStats;
-        return transactionBufferStats;
     }
 
     @Override
