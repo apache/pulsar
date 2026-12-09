@@ -27,6 +27,8 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -1042,6 +1044,9 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         // The handler of a coordinator takes a request only with a permit, and gets the permit back when the request
         // is answered or times out. Both happen on the only thread of the internal executor, which is busy, so the
         // requests made here keep every permit of the handler of this transaction.
+        // The answer that opened the transaction gives its permit back on that thread, after the test was given the
+        // transaction. It has done so once the thread has run another task.
+        client.getInternalExecutorService().submit(() -> { }).get(10, TimeUnit.SECONDS);
         final CountDownLatch release = hold(client.getInternalExecutorService());
         try {
             final Map<TransactionMetaStoreHandler, Integer> permits = new ConcurrentHashMap<>();
@@ -1174,6 +1179,9 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             CompletableFuture.runAsync(
                             () -> failedCreation.completeExceptionally(new PulsarClientException("creation failed")))
                     .get(10, TimeUnit.SECONDS);
+            // The retry has started the replacement, which is never created
+            verify(client, timeout(10000).times(2))
+                    .newProducerImpl(any(), eq(1), any(), any(), any(), any(), any());
             assertFalse(retried.isDone());
             producer.close();
 
