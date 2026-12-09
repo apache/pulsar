@@ -142,6 +142,9 @@ public interface LedgerOffloader {
      * ensuring that subsequent calls will not attempt to offload the same ledger
      * again.
      *
+     * <p>If the destination cannot accept writes for other ledgers either, the driver can fail the future with
+     * {@link ManagedLedgerException.OffloadStorageException} to request backoff for automatic offload.
+     *
      * @param ledger the ledger to offload
      * @param uid unique id to identity this offload attempt
      * @param extraMetadata metadata to be stored with the offloaded ledger for informational

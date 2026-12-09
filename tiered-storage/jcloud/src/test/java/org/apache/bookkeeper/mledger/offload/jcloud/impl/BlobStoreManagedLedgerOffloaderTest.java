@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.offload.jcloud.impl;
 
 import static org.apache.bookkeeper.client.api.BKException.Code.NoSuchLedgerExistsException;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -42,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -52,6 +54,7 @@ import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerOffloaderStatsImpl;
 import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlock;
@@ -61,9 +64,13 @@ import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfig
 import org.apache.pulsar.common.naming.TopicName;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.options.CopyOptions;
+import org.jclouds.http.HttpResponse;
+import org.jclouds.http.HttpResponseException;
+import org.jclouds.rest.AuthorizationException;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Maps;
 
@@ -247,6 +254,35 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
         assertTrue(offloaderStats.getReadOffloadBytes(topic) > 0);
         assertTrue(offloaderStats.getReadOffloadDataLatency(topic).getCount() > 0);
         assertTrue(offloaderStats.getReadOffloadIndexLatency(topic).getCount() > 0);
+    }
+
+    @DataProvider
+    public Object[][] storageWriteFailures() {
+        return new Object[][] {
+                {new AuthorizationException("access denied"), true},
+                {httpError(403), true}, {httpError(429), true}, {httpError(503), true},
+                {httpError(400), false}, {new IOException("ledger read failed"), false}
+        };
+    }
+
+    private static HttpResponseException httpError(int status) {
+        return new HttpResponseException("storage response", null, HttpResponse.builder().statusCode(status).build());
+    }
+
+    @Test(dataProvider = "storageWriteFailures")
+    public void testClassifyUploadFailure(Throwable cause, boolean destinationFailure) throws Exception {
+        @Cleanup ReadHandle read = buildReadHandle();
+        BlobStore store = mock(BlobStore.class, delegatesTo(blobStore));
+        RuntimeException failure = new RuntimeException(cause);
+        Mockito.doThrow(failure).when(store).uploadMultipartPart(any(), anyInt(), any());
+        @Cleanup BlobStoreManagedLedgerOffloader offloader = getOffloader(store);
+        ExecutionException error = Assert.expectThrows(ExecutionException.class,
+                () -> offloader.offload(read, UUID.randomUUID(), Map.of()).get(10, TimeUnit.SECONDS));
+        if (destinationFailure) {
+            assertThat(error.getCause()).isInstanceOf(OffloadStorageException.class).hasCause(failure);
+        } else {
+            assertThat(error.getCause()).isSameAs(failure);
+        }
     }
 
     @Test

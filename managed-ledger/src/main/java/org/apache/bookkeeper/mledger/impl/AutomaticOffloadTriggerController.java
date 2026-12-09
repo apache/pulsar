@@ -18,69 +18,84 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.time.Duration;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.common.util.Backoff;
 
 /**
  * Coalesces repeated automatic offload triggers into at most one active run and one follow-up run.
  */
 final class AutomaticOffloadTriggerController {
-    private static final int IDLE = 0;
-    private static final int RUNNING = 1;
-    private static final int RUNNING_WITH_PENDING_TRIGGER = 2;
+    private enum State { IDLE, RUNNING, PENDING, BACKING_OFF, CLOSED }
 
-    private final AtomicInteger state = new AtomicInteger(IDLE);
+    private State state = State.IDLE;
+    private Backoff backoff;
+    private ScheduledFuture<?> retry;
 
-    /**
-     * Records an automatic offload trigger.
-     *
-     * @return true when the caller must start a new automatic offload run
-     */
-    boolean requestRun() {
-        while (true) {
-            int current = state.get();
-            switch (current) {
-                case IDLE:
-                    if (state.compareAndSet(IDLE, RUNNING)) {
-                        return true;
+    synchronized boolean requestRun() {
+        if (state == State.IDLE) {
+            state = State.RUNNING;
+            return true;
+        }
+        if (state == State.RUNNING) {
+            state = State.PENDING;
+        }
+        return false;
+    }
+
+    synchronized boolean completeRun() {
+        if (state == State.PENDING) {
+            state = State.RUNNING;
+            return true;
+        }
+        if (state == State.RUNNING) {
+            state = State.IDLE;
+        }
+        backoff = null;
+        return false;
+    }
+
+    /** The delayed scan also serves all triggers received before it starts. */
+    synchronized void backOff(ScheduledExecutorService scheduler, Runnable startRun) {
+        if (state == State.CLOSED) {
+            return;
+        }
+        if (backoff == null) {
+            backoff = Backoff.builder().initialDelay(Duration.ofSeconds(5)).maxBackoff(Duration.ofMinutes(10)).build();
+        }
+        // The client backoff applies jitter even at the bounds.
+        long delay = Math.max(backoff.getInitial().toMillis(),
+                Math.min(backoff.getMax().toMillis(), backoff.next().toMillis()));
+        state = State.BACKING_OFF;
+        try {
+            retry = scheduler.schedule(() -> {
+                synchronized (this) {
+                    if (state != State.BACKING_OFF) {
+                        return;
                     }
-                    break;
-                case RUNNING:
-                    if (state.compareAndSet(RUNNING, RUNNING_WITH_PENDING_TRIGGER)) {
-                        return false;
-                    }
-                    break;
-                case RUNNING_WITH_PENDING_TRIGGER:
-                    return false;
-                default:
-                    throw new IllegalStateException("Unknown automatic offload trigger state: " + current);
-            }
+                    state = State.RUNNING;
+                    retry = null;
+                }
+                startRun.run();
+            }, delay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            state = State.IDLE;
+            throw e;
         }
     }
 
-    /**
-     * Records completion of the current automatic offload run.
-     *
-     * @return true when the caller must immediately start one coalesced follow-up run
-     */
-    boolean completeRun() {
-        while (true) {
-            int current = state.get();
-            switch (current) {
-                case IDLE:
-                    return false;
-                case RUNNING:
-                    if (state.compareAndSet(RUNNING, IDLE)) {
-                        return false;
-                    }
-                    break;
-                case RUNNING_WITH_PENDING_TRIGGER:
-                    if (state.compareAndSet(RUNNING_WITH_PENDING_TRIGGER, RUNNING)) {
-                        return true;
-                    }
-                    break;
-                default:
-                    throw new IllegalStateException("Unknown automatic offload trigger state: " + current);
-            }
+    synchronized void resetBackoff() {
+        backoff = null;
+    }
+
+    synchronized void close() {
+        state = State.CLOSED;
+        if (retry != null) {
+            retry.cancel(false);
+            retry = null;
         }
     }
 }
