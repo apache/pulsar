@@ -255,6 +255,7 @@ public class ProxySaslAuthenticationTest extends ProducerConsumerBase {
         proxyConfig.setAuthenticationProviders(providers);
 
         proxyConfig.setForwardAuthorizationCredentials(true);
+        @Cleanup
         AuthenticationService authenticationService = new AuthenticationService(
                         PulsarConfigurationLoader.convertFrom(proxyConfig));
         @Cleanup
@@ -262,6 +263,7 @@ public class ProxySaslAuthenticationTest extends ProducerConsumerBase {
                 AuthenticationFactory.create(proxyConfig.getBrokerClientAuthenticationPlugin(),
                 proxyConfig.getBrokerClientAuthenticationParameters());
         proxyClientAuthentication.start();
+        @Cleanup
         ProxyService proxyService = new ProxyService(proxyConfig, authenticationService, proxyClientAuthentication);
 
         proxyService.start();
@@ -298,8 +300,6 @@ public class ProxySaslAuthenticationTest extends ProducerConsumerBase {
         // Acknowledge the consumption of all messages at once
         consumer.acknowledgeCumulative(msg);
         consumer.close();
-
-        proxyService.close();
     }
 
     private PulsarClient createProxyClient(String proxyServiceUrl, int numberOfConnections)
