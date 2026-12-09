@@ -3199,13 +3199,20 @@ public class BrokerService implements Closeable {
                 pulsar.getNamespaceService().isNamespaceBundleOwned(bundle).thenAccept(isExist -> {
                     if (isExist) {
                         this.pulsar().getExecutor().execute(() -> {
+                            // Don't block the executor while the bundle unloads: the unload needs this executor
+                            // to close the bundle's topics, and it may have a single thread.
+                            CompletableFuture<Void> unloadFuture;
                             try {
-                                pulsar().getAdminClient().namespaces().unloadNamespaceBundle(namespace.toString(),
-                                        bundle.getBundleRange());
+                                unloadFuture = pulsar().getAdminClient().namespaces()
+                                        .unloadNamespaceBundleAsync(namespace.toString(), bundle.getBundleRange());
                             } catch (Exception e) {
+                                unloadFuture = CompletableFuture.failedFuture(e);
+                            }
+                            unloadFuture.exceptionally(e -> {
                                 log.error("Failed to unload namespace-bundle {} that not owned by {}, {}",
                                         bundle.toString(), localCluster, e.getMessage());
-                            }
+                                return null;
+                            });
                         });
                     }
                 });
