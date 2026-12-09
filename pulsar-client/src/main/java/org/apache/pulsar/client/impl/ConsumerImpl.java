@@ -2541,8 +2541,28 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
+     * Returns the max uncompressed size of a payload assembled from the given number of chunks. Each chunk may be up
+     * to the larger of maxMessageUncompressedSize and the broker's maxMessageSize: a message the broker accepts is not
+     * rejected because the limit is configured below maxMessageSize. A value less than or equal to 0 means no limit.
+     *
+     * @param maxMessageUncompressedSize the resolved limit, see {@link #resolveMaxMessageUncompressedSize}
+     * @param maxMessageSize the max message size the broker sent when the connection was opened
+     * @param numChunks the number of chunks, 1 for a message that isn't chunked
+     */
+    @VisibleForTesting
+    static long effectiveMaxMessageUncompressedSize(long maxMessageUncompressedSize, int maxMessageSize,
+                                                    int numChunks) {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        long maxChunkUncompressedSize = Math.max(maxMessageUncompressedSize, maxMessageSize);
+        return maxChunkUncompressedSize > Long.MAX_VALUE / numChunks
+                ? Long.MAX_VALUE : maxChunkUncompressedSize * numChunks;
+    }
+
+    /**
      * @param numChunks the number of chunks the payload was assembled from, 1 for a message that isn't chunked; the
-     *                  max uncompressed size applies to each chunk
+     *                  max uncompressed size applies to each chunk, see {@link #effectiveMaxMessageUncompressedSize}
      * @param chargedPermits the permits the broker charged for the message, returned when it is discarded or
      *                       cannot be decompressed
      * @param redeliveryCount the redelivery count of the message, logged when it cannot be decompressed
@@ -2562,11 +2582,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
             return null;
         }
-        long maxUncompressedSize = this.maxMessageUncompressedSize;
-        if (maxUncompressedSize > 0 && numChunks > 1) {
-            maxUncompressedSize = maxUncompressedSize > Long.MAX_VALUE / numChunks
-                    ? Long.MAX_VALUE : maxUncompressedSize * numChunks;
-        }
+        long maxUncompressedSize = effectiveMaxMessageUncompressedSize(this.maxMessageUncompressedSize,
+                getConnectionHandler().getMaxMessageSize(), numChunks);
         try {
             ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
             return uncompressedPayload;

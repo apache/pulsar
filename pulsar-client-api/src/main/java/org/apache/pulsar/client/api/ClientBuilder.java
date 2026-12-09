@@ -505,6 +505,9 @@ public interface ClientBuilder extends Serializable, Cloneable {
      * limit applies to the uncompressed payload of the whole batch. A chunked message may be up to this size for
      * each of its chunks.
      * <p>
+     * The limit is never lower than the broker's maxMessageSize, which the client receives when it connects: a lower
+     * value is raised to it, so a message the broker accepts is not rejected because of this setting.
+     * <p>
      * When this is not set, the limit is 256 MB or 50% of the JVM's max direct memory, whichever is lower.
      * <p>
      * Setting this to 0 or a negative value will disable the limit.

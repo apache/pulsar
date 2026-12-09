@@ -25,6 +25,7 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -46,10 +47,7 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             throws Exception {
         String topic = newTopicName();
         try (Producer<byte[]> producer = newCompressedProducer(topic)) {
-            try (PulsarClient client = PulsarClient.builder()
-                         .serviceUrl(getBrokerServiceUrl())
-                         .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
-                         .build();
+            try (PulsarClient client = newClientWithMaxUncompressedSize(1000);
                  Consumer<byte[]> consumer = client.newConsumer()
                          .topic(topic)
                          .subscriptionName("sub")
@@ -114,10 +112,7 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             SubscriptionType subscriptionType) throws Exception {
         String topic = newTopicName();
         int receiverQueueSize = 10;
-        try (PulsarClient client = PulsarClient.builder()
-                     .serviceUrl(getBrokerServiceUrl())
-                     .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
-                     .build();
+        try (PulsarClient client = newClientWithMaxUncompressedSize(1000);
              Consumer<byte[]> consumer = client.newConsumer()
                      .topic(topic)
                      .subscriptionName("sub")
@@ -202,10 +197,7 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             }
 
             int receiverQueueSize = 10;
-            try (PulsarClient client = PulsarClient.builder()
-                         .serviceUrl(getBrokerServiceUrl())
-                         .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
-                         .build();
+            try (PulsarClient client = newClientWithMaxUncompressedSize(1000);
                  Consumer<byte[]> consumer = newSharedConsumer(client, topic)
                          .receiverQueueSize(receiverQueueSize)
                          .subscribe()) {
@@ -264,10 +256,7 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
     private void assertReceivedPayloadSizes(String topic, Producer<byte[]> producer, byte[] chunkedPayload,
                                             long maxMessageUncompressedSize, int... expectedSizes)
             throws Exception {
-        try (PulsarClient client = PulsarClient.builder()
-                     .serviceUrl(getBrokerServiceUrl())
-                     .maxMessageUncompressedSize(maxMessageUncompressedSize, SizeUnit.BYTES)
-                     .build();
+        try (PulsarClient client = newClientWithMaxUncompressedSize(maxMessageUncompressedSize);
              Consumer<byte[]> consumer = client.newConsumer()
                      .topic(topic)
                      .subscriptionName("sub-" + maxMessageUncompressedSize)
@@ -284,6 +273,59 @@ public class MaxMessageUncompressedSizeTest extends SharedPulsarBaseTest {
             }
             assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
         }
+    }
+
+    /**
+     * The limit is never lower than the broker's maxMessageSize: a message above a lower limit is still received when
+     * it is not above maxMessageSize.
+     */
+    @Test(timeOut = 60000)
+    public void testMaxUncompressedSizeIsAtLeastMaxMessageSize() throws Exception {
+        String topic = newTopicName();
+        try (PulsarClient client = PulsarClient.builder()
+                     .serviceUrl(getBrokerServiceUrl())
+                     .maxMessageUncompressedSize(1000, SizeUnit.BYTES)
+                     .build();
+             Consumer<byte[]> consumer = client.newConsumer()
+                     .topic(topic)
+                     .subscriptionName("sub")
+                     .subscribe();
+             Producer<byte[]> producer = newCompressedProducer(topic)) {
+            int maxMessageSize = getConfig().getMaxMessageSize();
+            producer.send(new byte[maxMessageSize]);
+            producer.send(new byte[maxMessageSize + 1]);
+            producer.send(new byte[10]);
+
+            for (int expectedSize : new int[] {maxMessageSize, 10}) {
+                Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(message.getData()).hasSize(expectedSize);
+                consumer.acknowledge(message);
+            }
+        }
+    }
+
+    /**
+     * Creates a client with the given maxMessageUncompressedSize, connected while the broker has the same
+     * maxMessageSize, so that the limit is not raised to the broker's default maxMessageSize. The broker reads
+     * maxMessageSize when a connection opens and tells the client; it is restored right away.
+     */
+    private PulsarClient newClientWithMaxUncompressedSize(long maxMessageUncompressedSize) throws Exception {
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .maxMessageUncompressedSize(maxMessageUncompressedSize, SizeUnit.BYTES)
+                .build();
+        int previousMaxMessageSize = getConfig().getMaxMessageSize();
+        getConfig().setMaxMessageSize((int) maxMessageUncompressedSize);
+        try {
+            client.getConnectionToServiceUrl().get();
+        } catch (Exception e) {
+            client.close();
+            throw e;
+        } finally {
+            getConfig().setMaxMessageSize(previousMaxMessageSize);
+        }
+        return client;
     }
 
     private Producer<byte[]> newCompressedProducer(String topic) throws PulsarClientException {

@@ -222,6 +222,9 @@ public interface PulsarClientBuilder {
      * limit applies to the uncompressed payload of the whole batch. A chunked message may be up to this size for
      * each of its chunks. A size of 0 disables the limit.
      *
+     * <p>The limit is never lower than the broker's maxMessageSize, which the client receives when it connects: a
+     * lower value is raised to it, so a message the broker accepts is not rejected because of this setting.
+     *
      * <p>When this is not set, the limit is 256 MB or 50% of the JVM's max direct memory, whichever is lower.
      *
      * @param size the maximum uncompressed size of a message payload

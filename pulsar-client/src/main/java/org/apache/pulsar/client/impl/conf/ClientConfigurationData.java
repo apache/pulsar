@@ -462,8 +462,10 @@ public class ClientConfigurationData implements Serializable, Cloneable {
                     + " whose uncompressed size is larger is not delivered and is left unacknowledged, the same way"
                     + " as a message that cannot be decompressed. For a batch, the limit applies to the"
                     + " uncompressed payload of the whole batch. A chunked message may be up to this size"
-                    + " for each of its chunks. Setting this to 0 or a negative value disables the limit. When it"
-                    + " is not set, the limit is 256 MB or 50% of the JVM's max direct memory, whichever is lower."
+                    + " for each of its chunks. The limit is never lower than the broker's maxMessageSize, which"
+                    + " the client receives when it connects: a lower value is raised to it. Setting this to 0 or a"
+                    + " negative value disables the limit. When it is not set, the limit is 256 MB or 50% of the"
+                    + " JVM's max direct memory, whichever is lower."
     )
     private Long maxMessageUncompressedSize = null;
 

@@ -1886,4 +1886,23 @@ public class ConsumerImplTest {
         conf.setMaxMessageUncompressedSize(0L);
         assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory)).isZero();
     }
+
+    @Test
+    public void testEffectiveMaxMessageUncompressedSize() {
+        int maxMessageSize = 5 * 1024 * 1024;
+        // a limit below maxMessageSize is raised to it, for each chunk
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(1000, maxMessageSize, 1))
+                .isEqualTo(maxMessageSize);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(1000, maxMessageSize, 3))
+                .isEqualTo(3L * maxMessageSize);
+        // a limit above maxMessageSize is kept, for each chunk
+        long limit = 256L * 1024 * 1024;
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(limit, maxMessageSize, 1)).isEqualTo(limit);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(limit, maxMessageSize, 3)).isEqualTo(3 * limit);
+        // no limit stays no limit, and the product doesn't overflow
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(0, maxMessageSize, 3)).isZero();
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(-1, maxMessageSize, 3)).isEqualTo(-1);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(Long.MAX_VALUE / 2, maxMessageSize, 3))
+                .isEqualTo(Long.MAX_VALUE);
+    }
 }
