@@ -27,8 +27,6 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -80,6 +78,7 @@ import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.client.impl.customroute.PartialRoundRobinMessageRouterImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionCoordinatorClientImpl;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -947,6 +946,41 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testTransactionalSendDoesNotWaitForTheRegistrationOfAnotherTransaction() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .enableBatching(false)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .create();
+        final Transaction waiting = newTransaction(client);
+        final Transaction registered = newTransaction(client);
+        ((TransactionImpl) registered).registerProducedTopic(TopicName.get(topic).getPartition(1).toString())
+                .get(10, TimeUnit.SECONDS);
+        // The topic cannot be registered with another transaction while the only thread of the internal executor
+        // is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final CompletableFuture<MessageId> queued = onIoThread(client,
+                    () -> producer.newMessage(waiting).key("1").value("waiting".getBytes()).sendAsync());
+            // Nothing is queued anymore once that send waits for the registration
+            producer.flushAsync().get(10, TimeUnit.SECONDS);
+
+            // Only the sends of its own transaction follow the send that waits
+            final CompletableFuture<MessageId> sent = CompletableFuture
+                    .supplyAsync(() -> producer.newMessage(registered).key("1").value("msg".getBytes()).sendAsync())
+                    .get(10, TimeUnit.SECONDS);
+            assertNotNull(sent.get(10, TimeUnit.SECONDS));
+            assertFalse(queued.isDone());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
     public void testFlushDoesNotWaitForTheTransactionOfAQueuedSend() throws Throwable {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
@@ -994,8 +1028,10 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             // Nothing is queued anymore once the transactional send waits for the registration
             producer.flushAsync().get(10, TimeUnit.SECONDS);
 
-            // The IO thread hands the queued sends over, so its send is still queued when it asks for the flush
+            // A send of the transaction is queued behind the one that waits, and an ordinary send behind that. The
+            // IO thread hands the queued sends over, so they are still queued when it asks for the flush.
             final List<CompletableFuture<?>> sendAndFlush = onIoThread(client, () -> {
+                producer.newMessage(txn).key("1").value("transactional-2".getBytes()).sendAsync();
                 final CompletableFuture<MessageId> send =
                         producer.newMessage().key("1").value("ordinary".getBytes()).sendAsync();
                 final CompletableFuture<Void> flush = producer.flushAsync();
@@ -1046,13 +1082,13 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             // The sends of the transaction that follow must not overtake them, whatever thread makes them
             sends.add(onIoThread(client,
                     () -> producer.newMessage(txn).key("1").value("msg-5".getBytes()).sendAsync()));
-            final CompletableFuture<MessageId> fromApplicationThread = CompletableFuture
+            // A thread of the application does not wait for the registration either: its send is queued as well
+            sends.add(CompletableFuture
                     .supplyAsync(() -> producer.newMessage(txn).key("1").value("msg-6".getBytes()).sendAsync())
-                    .thenCompose(sent -> sent);
+                    .get(10, TimeUnit.SECONDS));
             release.countDown();
 
             FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
-            fromApplicationThread.get(10, TimeUnit.SECONDS);
             txn.commit().get(10, TimeUnit.SECONDS);
             for (int i = 0; i < 7; i++) {
                 assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), "msg-" + i);
@@ -1208,18 +1244,22 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         doReturn(failed, neverCreated).when(client).newProducerImpl(any(), eq(1), any(), any(), any(), any(), any());
         final Producer<byte[]> producer = newLazyStartProducer(client).topic(topic).enableBatching(false).create();
         try {
+            final CountDownLatch retryMade = new CountDownLatch(1);
             final CompletableFuture<MessageId> retried = onIoThread(client,
                     () -> producer.newMessage().key("1").value("first".getBytes()).sendAsync()
-                            .exceptionallyCompose(failure ->
-                                    producer.newMessage().key("1").value("retry".getBytes()).sendAsync()));
+                            .exceptionallyCompose(failure -> {
+                                final CompletableFuture<MessageId> retry =
+                                        producer.newMessage().key("1").value("retry".getBytes()).sendAsync();
+                                retryMade.countDown();
+                                return retry;
+                            }));
             // The queued send fails once the creation has failed, on the thread that hands the queue over. The
             // retry that its callback makes there must not wait for the replacement either.
             CompletableFuture.runAsync(
                             () -> failedCreation.completeExceptionally(new PulsarClientException("creation failed")))
                     .get(10, TimeUnit.SECONDS);
-            // The retry has started the replacement, which is never created
-            verify(client, timeout(10000).times(2))
-                    .newProducerImpl(any(), eq(1), any(), any(), any(), any(), any());
+            // The retry is queued for the replacement, which is never created
+            assertTrue(retryMade.await(10, TimeUnit.SECONDS));
             assertFalse(retried.isDone());
             producer.close();
 
