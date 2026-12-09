@@ -975,6 +975,44 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testFlushCoversASendQueuedWhileATransactionalSendWaits() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .create();
+        final Transaction txn = newTransaction(client);
+        // The topic cannot be registered with the transaction while the only thread of the internal executor is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final CompletableFuture<MessageId> transactional = onIoThread(client,
+                    () -> producer.newMessage(txn).key("1").value("transactional".getBytes()).sendAsync());
+            // Nothing is queued anymore once the transactional send waits for the registration
+            producer.flushAsync().get(10, TimeUnit.SECONDS);
+
+            // The IO thread hands the queued sends over, so its send is still queued when it asks for the flush
+            final List<CompletableFuture<?>> sendAndFlush = onIoThread(client, () -> {
+                final CompletableFuture<MessageId> send =
+                        producer.newMessage().key("1").value("ordinary".getBytes()).sendAsync();
+                final CompletableFuture<Void> flush = producer.flushAsync();
+                assertFalse(flush.isDone());
+                return List.of(send, flush);
+            });
+
+            // Only a flush sends the batch of the ordinary send before its delay
+            sendAndFlush.get(1).get(10, TimeUnit.SECONDS);
+            assertNotNull(sendAndFlush.get(0).get(10, TimeUnit.SECONDS));
+            assertFalse(transactional.isDone());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
     public void testQueuedTransactionalSendsKeepTheirOrder() throws Throwable {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);

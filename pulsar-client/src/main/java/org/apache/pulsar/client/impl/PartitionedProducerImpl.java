@@ -428,6 +428,10 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                     queue.sends.add(new QueuedSend(message, payloadSize, registered, sent));
                     if (newQueue) {
                         lazyStartQueues.put(producer, queue);
+                    } else if (queue.drained.isDone()) {
+                        // The queue was only left for the sends that stepped aside, see handOver(). A flush and the
+                        // sends of the other threads wait for this send as for the ones before.
+                        queue.drained = new CompletableFuture<>();
                     }
                 }
             }
@@ -480,6 +484,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 final QueuedSend send;
                 boolean stepsAside = false;
                 boolean queueRemoved = false;
+                CompletableFuture<Void> drained = null;
                 synchronized (lazyStartQueues) {
                     // A producer that failed or was closed sends nothing, so no send waits for a registration then
                     final boolean sendable = failureAfterLazyStart(producer) == null;
@@ -487,6 +492,9 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                     if (next == null) {
                         next = queue.sends.poll();
                         if (next == null) {
+                            // Completed below, outside the lock. A send that is queued from here on renews it.
+                            drained = queue.drained;
+                            queue.drained = LazyStartQueue.NOTHING_QUEUED;
                             if (queue.registering.isEmpty()) {
                                 // A later send finds no queue and goes to the created producer directly
                                 lazyStartQueues.remove(producer, queue);
@@ -502,7 +510,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                     send = next;
                 }
                 if (send == null) {
-                    queue.drained.complete(null);
+                    drained.complete(null);
                     if (queueRemoved) {
                         queue.handedOver.complete(null);
                     }
@@ -567,8 +575,12 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         // The sends that the hand-over took from the queue while their topic was being registered with their
         // transaction, see handOver(). Changed while holding the lock of lazyStartQueues, like the queue.
         private final ArrayDeque<QueuedSend> registering = new ArrayDeque<>();
-        // Completes once the queue is empty. The sends that are still registering are not waited for.
-        private final CompletableFuture<Void> drained = new CompletableFuture<>();
+        private static final CompletableFuture<Void> NOTHING_QUEUED = CompletableFuture.completedFuture(null);
+
+        // Completes once the queue is empty. The sends that are still registering are not waited for. Replaced
+        // while holding the lock of lazyStartQueues: when the queue is found empty, and when a send is queued after
+        // that, while the queue is still there for the sends that are registering.
+        private volatile CompletableFuture<Void> drained = new CompletableFuture<>();
         // Completes once the queue is gone: it is empty and no send is registering anymore
         private final CompletableFuture<Void> handedOver = new CompletableFuture<>();
         // Whether a registration has completed, or the producer was closed, since the hand-over last looked at the
