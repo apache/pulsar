@@ -149,6 +149,13 @@ Test JVMs default to a `1300m` heap and up to four forks per task. Override thes
 concurrent workers across projects. Task-specific limits, such as the integration tests' single
 fork and `1G` heap, take precedence.
 
+`-PtestCpuCount=1` (or `TEST_CPU_COUNT=1`) makes test JVMs see a single CPU by passing
+`-XX:ActiveProcessorCount=1`, and the integration tests limit the CPUs of the Pulsar containers to
+the same count, like `docker run --cpus=1`. Thread pools, the common `ForkJoinPool` and Netty event
+loops size themselves by the CPU count, so this catches code that stalls or deadlocks on hosts with
+few CPUs. The scheduled JDK 25 CI run uses one CPU; the `test_cpu_count` input of a manually
+dispatched Pulsar CI or Pulsar CI Flaky run sets it.
+
 A test task deals its classes to its forks round-robin, in class name order, before any of them runs,
 so a few slow classes can end up on one fork. CI therefore runs most unit test groups as `testShards`.
 With `-PtestShards=4 -PtestShardDurations=<file>` (lines of `<seconds> <class name>`, which CI takes
