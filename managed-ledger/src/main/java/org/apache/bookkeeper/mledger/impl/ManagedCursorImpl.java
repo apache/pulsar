@@ -3710,8 +3710,6 @@ public class ManagedCursorImpl implements ManagedCursor {
         synchronized (pendingMarkDeleteOps) {
             queuedMarkDeletes = drainPendingMarkDeletes();
         }
-        failMarkDeletes(queuedMarkDeletes,
-                new CursorAlreadyClosedException("Cursor closed before queued mark-deletes were persisted"));
         persistPositionWhenClosing(entry.newPosition, entry.properties,
                 new AsyncCallbacks.CloseCallback(){
 
@@ -3732,6 +3730,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                         callback.closeFailed(exception, ctx);
                     }
                 }, ctx);
+        // Fail the queued callbacks only after the close position persist has started, so a
+        // throwing callback cannot stop the close from completing. failMarkDeletes also
+        // isolates each callback, so one failure cannot skip the rest.
+        failMarkDeletes(queuedMarkDeletes,
+                new CursorAlreadyClosedException("Cursor closed before queued mark-deletes were persisted"));
     }
 
     protected void closeWaitingCursor() {
@@ -3939,7 +3942,13 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private void failMarkDeletes(List<MarkDeleteEntry> entries, ManagedLedgerException exception) {
         for (MarkDeleteEntry entry : entries) {
-            entry.callback.markDeleteFailed(exception, entry.ctx);
+            try {
+                entry.callback.markDeleteFailed(exception, entry.ctx);
+            } catch (RuntimeException e) {
+                // Callers run arbitrary code here (e.g. submitting to an executor that may already
+                // be shut down), so a throwing callback must not skip the remaining failures.
+                log.warn().exception(e).log("Failed to notify mark-delete failure");
+            }
         }
     }
 

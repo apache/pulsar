@@ -299,6 +299,105 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
+    @Test(timeOut = 20000)
+    void testCloseCompletesWhenQueuedMarkDeleteCallbackThrows() throws Exception {
+        CompletableFuture<Void> releaseReads = new CompletableFuture<>();
+        AtomicBoolean holdReads = new AtomicBoolean(false);
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) ->
+                holdReads.get() ? releaseReads.thenApply(__ -> entries) : CompletableFuture.completedFuture(entries));
+
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxUnackedRangesToPersistInMetadataStore(0);
+        config.setThrottleMarkDelete(0);
+        ManagedLedger ledger = factory.open("my_test_ledger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        cursor.setInactive(); // disable caching when adding entries, so reads go to the bookie
+        List<Position> positions = new ArrayList<>();
+        positions.add(ledger.addEntry("dummy-entry-1".getBytes(Encoding)));
+        positions.add(ledger.addEntry("dummy-entry-2".getBytes(Encoding)));
+        // An initial mark-delete installs the cursor ledger, so the mark-deletes below queue
+        // behind the in-flight read instead of flushing through the NoLedger switch.
+        cursor.markDelete(positions.get(0));
+
+        // Keep a read in flight at the BookKeeper level, so the mark-deletes below queue
+        // instead of persisting at once.
+        holdReads.set(true);
+        CompletableFuture<List<Entry>> readFuture = new CompletableFuture<>();
+        cursor.asyncReadEntries(1, new ReadEntriesCallback() {
+            @Override
+            public void readEntriesComplete(List<Entry> entries, Object ctx) {
+                readFuture.complete(entries);
+            }
+
+            @Override
+            public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                readFuture.completeExceptionally(exception);
+            }
+        }, null, PositionFactory.LATEST);
+        Awaitility.await().until(() -> cursor.getPendingReadOpsCount() == 1);
+
+        // A mark-delete whose failure callback throws, queued ahead of the clear: without
+        // per-callback isolation it skips the clear's failure and breaks the close.
+        cursor.asyncMarkDelete(positions.get(1), new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                throw new RuntimeException("boom");
+            }
+        }, null);
+
+        AtomicReference<ManagedLedgerException> clearFailure = new AtomicReference<>();
+        CountDownLatch clearDone = new CountDownLatch(1);
+        cursor.asyncClearBacklog(new AsyncCallbacks.ClearBacklogCallback() {
+            @Override
+            public void clearBacklogComplete(Object ctx) {
+                clearDone.countDown();
+            }
+
+            @Override
+            public void clearBacklogFailed(ManagedLedgerException exception, Object ctx) {
+                clearFailure.set(exception);
+                clearDone.countDown();
+            }
+        }, null);
+        // Both mark-deletes must still be queued behind the gated read when close starts.
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 2);
+        assertEquals(cursor.pendingMarkDeleteOps.size(), 2);
+
+        CountDownLatch closeDone = new CountDownLatch(1);
+        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
+            @Override
+            public void closeComplete(Object ctx) {
+                closeDone.countDown();
+            }
+
+            @Override
+            public void closeFailed(ManagedLedgerException exception, Object ctx) {
+                fail(exception.getMessage());
+            }
+        }, null);
+
+        try {
+            // Without the fix the throwing callback skips the clear failure and the close
+            // never completes, so both waits time out.
+            assertTrue(clearDone.await(10, TimeUnit.SECONDS));
+            assertNotNull(clearFailure.get());
+            assertTrue(clearFailure.get() instanceof ManagedLedgerException.CursorAlreadyClosedException);
+            assertTrue(closeDone.await(10, TimeUnit.SECONDS));
+        } finally {
+            releaseReads.complete(null);
+            try {
+                readFuture.get(10, TimeUnit.SECONDS).forEach(Entry::release);
+            } catch (Exception e) {
+                // The gated read may fail once the cursor is closed; the assertions above already ran.
+            }
+        }
+        ledger.close();
+    }
+
     @Test
     public void testOpenCursorWithNullInitialPosition() throws Exception {
         ManagedLedgerConfig config = defaultConfig();
