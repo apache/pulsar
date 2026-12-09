@@ -421,7 +421,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             if (created.isDone() && (existing == null || existing.letsPass(txn))) {
                 queue = null;
             } else {
-                // The producer applies its limits only once it is created, and this thread cannot wait for room.
+                // The producer applies its limits only once it is created, and a queued send cannot wait for room.
                 // So the send takes its permit and its memory from the producer now, or fails, even with
                 // blockIfQueueFull, and brings both along when it is handed over.
                 rejected = producer.tryAdmit(message.getSequenceId(), payloadSize);
