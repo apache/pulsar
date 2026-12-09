@@ -647,7 +647,8 @@ public interface ProducerBuilder<T> extends Cloneable {
      * {@link PulsarClientException.MemoryBufferIsFullError}, also with {@link #blockIfQueueFull(boolean)}. If it is
      * part of a transaction, it does not wait for the transaction coordinator client either: when that has too many
      * requests pending to register the partition with the transaction, the send fails with a
-     * {@link TransactionCoordinatorClientException}.
+     * {@link TransactionCoordinatorClientException}. While it still waits for that registration after the producer
+     * has started, the later sends of its transaction to the partition follow it in the same way, from any thread.
      *
      * @param lazyStartPartitionedProducers
      *            enable or disable starting partition producers lazily
