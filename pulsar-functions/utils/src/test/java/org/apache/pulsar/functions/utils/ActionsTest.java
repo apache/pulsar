@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.functions.utils;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -208,5 +210,41 @@ public class ActionsTest {
       verify(onFail, times(0)).accept(any());
       verify(onSuccess, times(1)).accept(any());
       verify(supplier2, times(1)).get();
+    }
+
+    // An interrupt stops the run: the interrupted action is not retried and the remaining actions do not run
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testActionsStopWhenInterrupted() {
+        Supplier<Actions.ActionResult> supplier1 = mock(Supplier.class);
+        when(supplier1.get()).thenReturn(Actions.ActionResult.builder().success(false).build());
+        Supplier<Actions.ActionResult> supplier2 = mock(Supplier.class);
+        when(supplier2.get()).thenReturn(Actions.ActionResult.builder().success(true).build());
+        java.util.function.Consumer<Actions.ActionResult> onFail = mock(java.util.function.Consumer.class);
+
+        Actions actions = Actions.newBuilder()
+                .addAction(Actions.Action.builder()
+                        .actionName("action1")
+                        .numRetries(10)
+                        .sleepBetweenInvocationsMs(10_000)
+                        .supplier(supplier1)
+                        .onFail(onFail)
+                        .build())
+                .addAction(Actions.Action.builder()
+                        .actionName("action2")
+                        .supplier(supplier2)
+                        .build());
+
+        // the sleep before the first retry throws right away
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(actions::run).isInstanceOf(InterruptedException.class);
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(supplier1, times(1)).get();
+        verify(onFail, never()).accept(any());
+        verify(supplier2, never()).get();
     }
 }
