@@ -151,7 +151,8 @@ public class RangeEntryCacheImpl implements EntryCache {
 
     @Override
     public boolean insert(Entry entry) {
-        return insert(entry, manager.isCopyEntriesInCache(), addedEntriesInserter);
+        return insert(entry, manager.isCopyEntriesInCache(), manager.isMarkSharedPublishEntries(),
+                addedEntriesInserter);
     }
 
     /**
@@ -171,7 +172,7 @@ public class RangeEntryCacheImpl implements EntryCache {
         int inserted = 0;
         for (Entry entry : entriesToInsert) {
             if (!inserter.updateIfCached(entry.getPosition(), cached -> takeExpectedReadCount(cached, entry))
-                    && insert(entry, shouldCopy, inserter)) {
+                    && insert(entry, shouldCopy, false, inserter)) {
                 inserted++;
             }
         }
@@ -186,10 +187,11 @@ public class RangeEntryCacheImpl implements EntryCache {
      * @param entry the entry to cache
      * @param copy whether to copy the entry data into a cache owned buffer, always the case when the cache is
      *             configured to copy entries
+     * @param markIfShared whether a shared entry is eligible for publish-pressure cleanup
      * @param inserter the inserter of the entries that this entry is inserted in order with
      * @return whether the entry was inserted
      */
-    private boolean insert(Entry entry, boolean copy, RangeCache.Inserter inserter) {
+    private boolean insert(Entry entry, boolean copy, boolean markIfShared, RangeCache.Inserter inserter) {
         if (!cacheEntries) {
             return false;
         }
@@ -218,6 +220,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                 EntryImpl.createWithRetainedDuplicate(position, cachedData, entry.getReadCountHandler(),
                             copy ? null : entry.getMessageMetadata());
         cachedData.release();
+        cacheEntry.setSharedPublishCacheEntry(!copy && markIfShared);
         if (inserter.put(position, cacheEntry, entryLength)) {
             totalAddedEntriesSize.add(entryLength);
             totalAddedEntriesCount.increment();
@@ -287,6 +290,11 @@ public class RangeEntryCacheImpl implements EntryCache {
                 .log("Invalidating all entries on ledger");
         removeRangeAndNotify(firstPosition, lastPosition);
         pendingReadsManager.invalidateLedger(ledgerId);
+    }
+
+    void clearSharedPublishEntries() {
+        var removed = entries.removeSharedPublishEntries();
+        manager.entriesRemoved(removed.getRight(), removed.getLeft());
     }
 
     private void removeRangeAndNotify(Position firstPosition, Position lastPosition) {

@@ -214,6 +214,7 @@ import org.apache.pulsar.common.util.StringInterner;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 import org.apache.pulsar.common.util.netty.NettyChannelUtil;
 import org.apache.pulsar.common.util.netty.NettyFutureUtil;
+import org.apache.pulsar.common.util.netty.PulsarFlowControlHandler;
 import org.apache.pulsar.functions.utils.Exceptions;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
@@ -277,6 +278,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final boolean schemaValidationEnforced;
     private String authMethod = "none";
     private final int maxMessageSize;
+    private boolean readyForReads;
+    private RequestFrameMemoryController requestMemory;
+    private PulsarFlowControlHandler requestFlowControl;
+
     private boolean preciseDispatcherFlowControl;
 
     private boolean encryptionRequireOnProducer;
@@ -323,8 +328,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             if (maxPendingBytesPerThread > 0 && pendingBytes > maxPendingBytesPerThread
                     && !limitExceeded) {
                 limitExceeded = true;
-                cnxsPerThread.get().forEach(cnx -> cnx.throttleTracker.markThrottled(
-                        ThrottleType.IOThreadMaxPendingPublishBytesExceeded));
+                cnxsPerThread.get().forEach(this::applyTo);
             }
         }
 
@@ -334,8 +338,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             // we resume all connections sharing the same thread
             if (limitExceeded && pendingBytes <= resumeThresholdPendingBytesPerThread) {
                 limitExceeded = false;
-                cnxsPerThread.get().forEach(cnx -> cnx.throttleTracker.unmarkThrottled(
-                        ThrottleType.IOThreadMaxPendingPublishBytesExceeded));
+                cnxsPerThread.get().forEach(this::applyTo);
+            }
+        }
+
+        void applyTo(ServerCnx cnx) {
+            // Resuming a channel can deliver a buffered publish inline and cross the limit again mid-sweep.
+            if (limitExceeded) {
+                cnx.throttleTracker.markThrottled(ThrottleType.IOThreadMaxPendingPublishBytesExceeded);
+            } else {
+                cnx.throttleTracker.unmarkThrottled(ThrottleType.IOThreadMaxPendingPublishBytesExceeded);
             }
         }
     }
@@ -438,10 +450,50 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 new PulsarCommandSenderImpl(brokerInterceptor, this, this.service.getMaxTopicListInFlightLimiter());
         this.service.getPulsarStats().recordConnectionCreate();
         cnxsPerThread.get().add(this);
+        PendingBytesPerThreadTracker.getInstance().applyTo(this);
         service.getPulsar().runWhenReadyForIncomingRequests(() -> {
-            // enable auto read after PulsarService is ready to accept incoming requests
-            ctx.channel().config().setAutoRead(true);
+            if (ctx.executor().inEventLoop()) {
+                brokerReady();
+            } else {
+                ctx.executor().execute(this::brokerReady);
+            }
         });
+    }
+
+    private void brokerReady() {
+        readyForReads = true;
+        updateReadPermission();
+    }
+
+    PulsarFlowControlHandler configureRequestMemory(RequestFrameMemoryController controller) {
+        requestMemory = controller;
+        requestFlowControl = new PulsarFlowControlHandler(this::canDeliver);
+        return requestFlowControl;
+    }
+
+    static void requestMemoryChanged(RequestFrameMemoryController controller) {
+        if (!controller.isClosed()) {
+            cnxsPerThread.get().forEach(cnx -> {
+                if (cnx.requestMemory == controller) {
+                    cnx.updateReadPermission();
+                }
+            });
+        }
+    }
+
+    private boolean canDeliver() {
+        return readyForReads && isActive && ctx.channel().isActive() && !throttleTracker.hasThrottled()
+                && (requestMemory == null || !requestMemory.isClosed());
+    }
+
+    void updateReadPermission() {
+        if (ctx == null || !isActive || !ctx.channel().isActive()) {
+            return;
+        }
+        ctx.channel().config().setAutoRead(canDeliver() && (requestMemory == null || !requestMemory.isThrottled()));
+        if (requestFlowControl != null) {
+            requestFlowControl.requestDrain();
+        }
     }
 
     @Override
