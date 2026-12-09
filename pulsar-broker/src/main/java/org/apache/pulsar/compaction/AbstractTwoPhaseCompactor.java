@@ -478,7 +478,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
     if (log.isDebugEnabled()) {
       log.debug("Rebatching message {} for topic {}", msg.getMessageId(), topic);
     }
-    return RawBatchConverter.rebatchMessage(msg, metadata, filter, retainNullKey);
+    return RawBatchConverter.rebatchMessage(msg, metadata, filter, retainNullKey,
+        conf.getMaxMessageUncompressedSize());
   }
 
   protected static class PhaseOneResult<T> {

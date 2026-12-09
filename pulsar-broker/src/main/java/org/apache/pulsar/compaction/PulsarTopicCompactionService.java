@@ -47,11 +47,23 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
 
     private final Supplier<Compactor> compactorSupplier;
 
+    private final long maxUncompressedSize;
+
     public PulsarTopicCompactionService(String topic, BookKeeper bookKeeper,
                                         Supplier<Compactor> compactorSupplier) {
+        this(topic, bookKeeper, compactorSupplier, Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
+    }
+
+    /**
+     * @param maxUncompressedSize the largest accepted uncompressed size of a compacted batch payload; a value less
+     *                            than or equal to 0 disables the limit
+     */
+    public PulsarTopicCompactionService(String topic, BookKeeper bookKeeper,
+                                        Supplier<Compactor> compactorSupplier, long maxUncompressedSize) {
         this.topic = topic;
         this.compactedTopic = new CompactedTopicImpl(bookKeeper);
         this.compactorSupplier = compactorSupplier;
+        this.maxUncompressedSize = maxUncompressedSize;
     }
 
     @Override
