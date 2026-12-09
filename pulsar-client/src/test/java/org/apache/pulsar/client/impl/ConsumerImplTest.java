@@ -1580,8 +1580,8 @@ public class ConsumerImplTest {
     /**
      * When the final chunk's decompression fails, the assembled buffer has already been detached from its context, so
      * nothing but this path can release it or dispose of the earlier chunks' message ids. The buffer must be released,
-     * all the chunks negatively acknowledged rather than acknowledged, all bookkeeping left empty, and nothing must
-     * escape {@code messageReceived}.
+     * the chunks left unacknowledged (neither acknowledged nor negatively acknowledged), all bookkeeping left empty,
+     * and nothing must escape {@code messageReceived}.
      */
     @Test(dataProvider = "decompressionFailures", timeOut = 30000)
     public void testFinalChunkDecompressionFailureThroughMessageReceived(String failure) throws Exception {
@@ -1616,10 +1616,10 @@ public class ConsumerImplTest {
         assertThat(consumer.numMessagesInQueue()).as("no message delivered").isZero();
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("nothing registered with the unack tracker")
                 .isEmpty();
-        // Both chunks are negatively acknowledged, so the message is delivered again; nothing is acked. Two chunks are
+        // Both chunks stay unacknowledged in the subscription: nothing is acked or negatively acked. Two chunks are
         // far below the flow-control threshold, so nothing is written on the connection.
         assertThat(interceptor.acked).isEmpty();
-        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isEqualTo(2);
+        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isZero();
         verify(cnx.ctx(), never()).writeAndFlush(any(), any());
     }
 

@@ -1704,10 +1704,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         ByteBuf uncompressedPayload = (isMessageUndecryptable || isChunkedMessage) ? decryptedPayload.retain()
                 : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true, 1,
                         ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages,
-                        redeliveryCount, msgId);
+                        redeliveryCount);
         decryptedPayload.release();
         if (uncompressedPayload == null) {
-            // Message was discarded, or negatively acknowledged when it could not be decompressed
+            // Message was discarded, or skipped and left unacknowledged when it could not be decompressed
             return;
         }
 
@@ -1778,14 +1778,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 try {
                     uncompressedPayload = uncompressPayloadIfNeeded(messageId, msgMetadata, compressedAssembledPayload,
-                            cnx, false, chunkedMessageIds.length, 1, redeliveryCount, chunkedMessageIds);
+                            cnx, false, chunkedMessageIds.length, 1, redeliveryCount);
                 } finally {
                     // The assembled buffer is detached from any ctx, so nothing else can release it: do so here even
                     // if decompression throws.
                     compressedAssembledPayload.release();
                 }
                 if (uncompressedPayload == null) {
-                    // uncompressPayloadIfNeeded negatively acknowledged all the chunks, so they are delivered again
+                    // uncompressPayloadIfNeeded left all the chunks unacknowledged, so they stay in the subscription
                     return;
                 }
             }
@@ -2545,13 +2545,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      *                  max uncompressed size applies to each chunk
      * @param chargedPermits the permits the broker charged for the message, returned when it is discarded or
      *                       cannot be decompressed
-     * @param redeliveryCount the redelivery count of the message
-     * @param entryIds the ids of the entries the message was received in, negatively acknowledged when it cannot be
-     *                 decompressed
+     * @param redeliveryCount the redelivery count of the message, logged when it cannot be decompressed
      */
     private ByteBuf uncompressPayloadIfNeeded(MessageIdData messageId, MessageMetadata msgMetadata, ByteBuf payload,
             ClientCnx currentCnx, boolean checkMaxMessageSize, int numChunks, int chargedPermits,
-            int redeliveryCount, MessageIdImpl... entryIds) {
+            int redeliveryCount) {
         CompressionType compressionType = msgMetadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = msgMetadata.getUncompressedSize();
@@ -2575,9 +2573,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } catch (IOException | RuntimeException e) {
             // A codec reports a payload it cannot decode, or an uncompressed size above the limit, as an
             // IOException, and a payload that the Airlift decompressors reject as an unchecked exception. Either
-            // way the message is not delivered to the application and doesn't escape the IO thread. It is
-            // negatively acknowledged rather than acknowledged, so it stays in the subscription: it can be received
-            // by a consumer with a higher maxMessageUncompressedSize, or skipped by an operator.
+            // way the message is not delivered to the application and doesn't escape the IO thread. It is neither
+            // acknowledged nor negatively acknowledged: it stays unacknowledged in the subscription, so it isn't
+            // lost, and it isn't redelivered in a loop. It is delivered again when the consumer reconnects or the
+            // unacknowledged messages are redelivered, so it can be received by a consumer with a higher
+            // maxMessageUncompressedSize, or skipped by an operator.
             var logEvent = log.error().attr("compressionType", compressionType)
                     .attr("messageId", messageId)
                     .attr("uncompressedSize", uncompressedSize)
@@ -2587,12 +2587,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (e instanceof RuntimeException) {
                 logEvent = logEvent.exception(e);
             }
-            logEvent.log("Failed to decompress message, negatively acknowledging it");
-            for (MessageIdImpl entryId : entryIds) {
-                if (entryId != null) {
-                    negativeAcksTracker.add(entryId, redeliveryCount);
-                }
-            }
+            logEvent.log("Failed to decompress message, skipping it and leaving it unacknowledged");
             increaseAvailablePermits(currentCnx, chargedPermits);
             stats.incrementNumReceiveFailed();
             return null;
