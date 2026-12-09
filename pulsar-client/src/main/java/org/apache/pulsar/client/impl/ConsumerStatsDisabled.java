@@ -22,7 +22,6 @@ import io.netty.util.Timeout;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.pulsar.client.api.ConsumerStats;
-import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.ProducerStats;
 
 @SuppressWarnings("deprecation")
@@ -32,7 +31,7 @@ public class ConsumerStatsDisabled implements ConsumerStatsRecorder {
     static final ConsumerStatsRecorder INSTANCE = new ConsumerStatsDisabled();
 
     @Override
-    public void updateNumMsgsReceived(Message<?> message) {
+    public void updateNumMsgsReceived(int size) {
         // Do nothing
     }
 

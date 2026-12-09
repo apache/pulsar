@@ -108,8 +108,9 @@ public interface Reader<T> extends Closeable {
      * <p>Wait for the returned future to complete before calling this method again to avoid a backlog of requests.
      *
      * <p>{@link CompletableFuture#cancel(boolean) cancel(false)} and
-     * {@link CompletableFuture#orTimeout(long, TimeUnit)} can end a pending read before delivery claims it.
-     * Once delivery claims the request, cancellation returns {@code false} and the caller timeout has no effect.
+     * {@link CompletableFuture#orTimeout(long, TimeUnit)} can complete the future exceptionally
+     * before it yields a batch, including during assembly. Messages from that read remain
+     * available to the next read at the current position. The reader acknowledges only delivered messages.
      *
      * @return a future that yields the messages or fails if the read cannot be performed. Implementations without
      *         batch support return a future that fails with {@link UnsupportedOperationException}.

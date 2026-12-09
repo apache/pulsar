@@ -63,6 +63,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -205,6 +206,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
     // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
     private final AtomicLong seekCount = new AtomicLong();
+    // Serializes Reader batch ACK submission and grouped writes with the start/reset of a seek.
+    final Object readerPositionLock = new Object();
+    private final List<ReaderBatchAck> readerAcksDuringSeek = new ArrayList<>();
+
+    private record ReaderBatchAck(MessageId id, List<MessageIdAdv> chunks, CompletableFuture<Void> result) {
+    }
+
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -656,12 +664,31 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
                                                     Map<String, Long> properties,
                                                     TransactionImpl txn) {
-        return doAcknowledge(messageId, ackType, properties, txn, List.of());
+        return doAcknowledge(messageId, ackType, properties, txn, null);
     }
 
-    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId, List<MessageIdAdv> chunkedIds) {
+    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId, List<MessageIdAdv> chunkedIds,
+                                                              long generation) {
+        synchronized (readerPositionLock) {
+            if (generation != getSeekCount()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (seekStatus.get() == SeekStatus.IN_PROGRESS) {
+                CompletableFuture<Void> result = new CompletableFuture<>();
+                readerAcksDuringSeek.add(new ReaderBatchAck(messageId, chunkedIds, result));
+                return result;
+            }
+            return submitReaderBatchAck(messageId, chunkedIds);
+        }
+    }
+
+    private CompletableFuture<Void> submitReaderBatchAck(MessageId messageId, List<MessageIdAdv> chunkedIds) {
         return FutureUtil.supplySafely(() ->
                 doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null, chunkedIds));
+    }
+
+    boolean isReaderBatchReceiveEnabled() {
+        return conf.isReaderBatchReceiveEnabled();
     }
 
     private CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
@@ -687,7 +714,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
             return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
         }
-        if (!chunkedIds.isEmpty()
+        if (chunkedIds != null
                 && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
             return tracker.addCumulativeBatchAcknowledgment(messageId, chunkedIds);
         }
@@ -1012,7 +1039,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.info("Subscribing to topic");
 
         long requestId = client.newRequestId();
-        if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+        if (!isReaderBatchReceiveEnabled() && seekStatus.get() != SeekStatus.NOT_STARTED) {
             acknowledgmentsGroupingTracker.flushAndClean();
         }
 
@@ -1274,7 +1301,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 startMessageId = seekMessageId;
             }
             if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
-                internalPinnedExecutor.execute(() -> seekFuture.complete(null));
+                // Reader batch callbacks may be running on the receiver executor while this seek finishes.
+                if (isReaderBatchReceiveEnabled()) {
+                    externalPinnedExecutor.get().execute(() -> seekFuture.complete(null));
+                } else {
+                    internalPinnedExecutor.execute(() -> seekFuture.complete(null));
+                }
             }
             return;
         } else if (subscriptionMode == SubscriptionMode.Durable) {
@@ -1579,6 +1611,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
         final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
+            if (isReaderBatchReceiveEnabled() && seekCountOnArrival != seekCount.get()) {
+                messagesPrefetchedGauge.decrement();
+                bytesPrefetchedGauge.subtract(message.size());
+                message.release();
+                return;
+            }
             if (!isValidConsumerEpoch(message)) {
                 increaseAvailablePermits(cnx());
                 return;
@@ -2248,27 +2286,40 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     @Override
     protected synchronized void messageProcessed(Message<?> msg) {
-        ClientCnx currentCnx = cnx();
-        ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        lastDequeuedMessageId = msg.getMessageId();
+        recordMessageProcessed(msg.getMessageId(), ((MessageImpl<?>) msg).getCnx(), msg.size(),
+                msg.getRedeliveryCount(), true);
+    }
 
+    @Override
+    protected synchronized void readerBatchMessageProcessed(ReaderBatchMessage<T> entry) {
+        recordMessageProcessed(entry.id, entry.connection, entry.size, entry.redeliveryCount, entry.isCurrent());
+    }
+
+    @Override
+    protected void readerBatchMessageDiscarded(int size) {
+        messagesPrefetchedGauge.decrement();
+        bytesPrefetchedGauge.subtract(size);
+    }
+
+    private void recordMessageProcessed(MessageId id, ClientCnx msgCnx, int size, int redeliveryCount,
+                                        boolean currentPosition) {
+        if (currentPosition) {
+            lastDequeuedMessageId = id;
+        }
         messagesPrefetchedGauge.decrement();
         messagesReceivedCounter.increment();
+        bytesPrefetchedGauge.subtract(size);
+        bytesReceivedCounter.add(size);
 
-        bytesPrefetchedGauge.subtract(msg.size());
-        bytesReceivedCounter.add(msg.size());
-
-        if (msgCnx != currentCnx) {
-            // The processed message did belong to the old queue that was cleared after reconnection.
-        } else {
+        ClientCnx currentCnx = cnx();
+        if (currentPosition && msgCnx == currentCnx) {
             if (listener == null && !parentConsumerHasListener) {
                 increaseAvailablePermits(currentCnx);
             }
-            stats.updateNumMsgsReceived(msg);
-
-            trackMessage(msg);
+            stats.updateNumMsgsReceived(size);
+            trackMessage(id, redeliveryCount);
         }
-        decreaseIncomingMessageSize(msg);
+        decreaseIncomingMessageSize(size);
     }
 
     protected void trackMessage(Message<?> msg) {
@@ -3024,7 +3075,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .maxBackoff(Duration.ofMillis(opTimeoutMs.get() * 2))
                 .build();
 
-        if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        synchronized (readerPositionLock) {
+            if (seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
+                seekFuture = future;
+            } else {
+                seek.release();
+                future = null;
+            }
+        }
+        if (future == null) {
             final String message = String.format(
                     "[%s][%s] attempting to seek operation that is already in progress (seek by %s)",
                     topic, subscription, seekBy);
@@ -3032,9 +3092,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Attempting to seek operation that is already in progress, cancelling");
             return FutureUtil.failedFuture(new IllegalStateException(message));
         }
-        seekFuture = new CompletableFuture<>();
         seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, opTimeoutMs);
-        return seekFuture;
+        return future;
     }
 
     private void seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId, Long seekTimestamp, String seekBy,
@@ -3048,17 +3107,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
             final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
             hasSoughtByTimestamp = (seekTimestamp != null);
-            cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
+            sendSeekRequest(cnx, seek, requestId).thenRun(() -> {
                 log.info().attr("seekBy", seekBy)
                         .log("Successfully reset subscription to");
-                acknowledgmentsGroupingTracker.flushAndClean();
-
-                lastDequeuedMessageId = MessageId.earliest;
-
-                seekCount.incrementAndGet();
+                List<ReaderBatchAck> discarded;
+                synchronized (readerPositionLock) {
+                    acknowledgmentsGroupingTracker.flushAndClean();
+                    seekCount.incrementAndGet();
+                    if (isReaderBatchReceiveEnabled()) {
+                        unAckedChunkedMessageIdSequenceMap.clear();
+                    }
+                    discarded = new ArrayList<>(readerAcksDuringSeek);
+                    readerAcksDuringSeek.clear();
+                }
+                discarded.forEach(ack -> ack.result().complete(null));
                 clearIncomingMessages();
                 CompletableFuture<Void> future = null;
                 synchronized (this) {
+                    lastDequeuedMessageId = MessageId.earliest;
                     if (!hasParentConsumer && cnx() == null) {
                         // It's during reconnection, complete the seek future after connection is established
                         seekStatus.set(SeekStatus.COMPLETED);
@@ -3086,6 +3152,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } else {
             long nextDelay = Math.min(backoff.next().toMillis(), remainingTime.get());
             if (nextDelay <= 0) {
+                seek.release();
                 failSeek(
                         new PulsarClientException.TimeoutException(
                                 String.format("The subscription %s of the topic %s could not seek "
@@ -3103,11 +3170,45 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    private void failSeek(Throwable throwable) {
-        CompletableFuture<Void> seekFuture = this.seekFuture;
-        if (seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
-            seekFuture.completeExceptionally(throwable);
+    private CompletableFuture<ProducerResponse> sendSeekRequest(ClientCnx cnx, ByteBuf seek, long requestId) {
+        if (!isReaderBatchReceiveEnabled()) {
+            return cnx.sendRequestWithId(seek, requestId);
         }
+
+        // Even when invoked on the connection thread, enqueue behind ACK writes already submitted from other threads.
+        CompletableFuture<ProducerResponse> result = new CompletableFuture<>();
+        try {
+            cnx.ctx().executor().execute(() ->
+                    FutureUtil.completeAfter(result, cnx.sendRequestWithId(seek, requestId)));
+        } catch (RejectedExecutionException error) {
+            seek.release();
+            result.completeExceptionally(error);
+        }
+        return result;
+    }
+
+    private void failSeek(Throwable throwable) {
+        CompletableFuture<Void> failed;
+        synchronized (readerPositionLock) {
+            failed = seekFuture;
+            if (!seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+                return;
+            }
+            for (ReaderBatchAck ack : readerAcksDuringSeek) {
+                submitReaderBatchAck(ack.id(), ack.chunks()).whenComplete((ignored, error) -> {
+                    if (error == null) {
+                        ack.result().complete(null);
+                    } else {
+                        ack.result().completeExceptionally(error);
+                    }
+                });
+            }
+            readerAcksDuringSeek.clear();
+            if (isReaderBatchReceiveEnabled()) {
+                acknowledgmentsGroupingTracker.flush();
+            }
+        }
+        failed.completeExceptionally(throwable);
     }
 
     long getSeekCount() {
@@ -3159,7 +3260,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     public CompletableFuture<Boolean> hasMessageAvailableAsync() {
         final CompletableFuture<Boolean> booleanFuture = new CompletableFuture<>();
 
-        if (incomingMessages != null && !incomingMessages.isEmpty()) {
+        if (reservedReaderMessages() > 0 || (incomingMessages != null && !incomingMessages.isEmpty())) {
             return CompletableFuture.completedFuture(true);
         }
 
@@ -3247,7 +3348,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void completehasMessageAvailableWithValue(CompletableFuture<Boolean> future, boolean value) {
         internalPinnedExecutor.execute(() -> {
-            future.complete(value);
+            future.complete(value || reservedReaderMessages() > 0);
         });
     }
 

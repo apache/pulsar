@@ -19,29 +19,23 @@
 package org.apache.pulsar.client.impl;
 
 import com.google.common.util.concurrent.Uninterruptibles;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.util.ExceptionHandler;
 
-/** Coordinates Reader cancellation and timeout with the consumer's claim before dequeuing a batch. */
+/** Coordinates dequeueing and blocking interruption. Async completion follows CompletableFuture semantics. */
 final class ReaderBatchReceiveFuture<T> extends CompletableFuture<Messages<T>> {
-    private final AtomicBoolean claimed = new AtomicBoolean();
-    private final AtomicReference<Runnable> pendingRemoval = new AtomicReference<>();
-    // Only the thread that claims the request uses this action.
-    private Consumer<Messages<T>> acknowledge;
+    private static final int PENDING = 0;
+    private static final int ASSEMBLING = 1;
+    private static final int INTERRUPTED = 2;
 
-    private ReaderBatchReceiveFuture(Consumer<Messages<T>> acknowledge) {
-        this.acknowledge = acknowledge;
-    }
+    private final AtomicInteger delivery = new AtomicInteger(PENDING);
 
-    static <T> ReaderBatchReceiveFuture<T> start(ConsumerBase<T> consumer, Consumer<Messages<T>> acknowledge) {
-        ReaderBatchReceiveFuture<T> future = new ReaderBatchReceiveFuture<>(acknowledge);
+    static <T> ReaderBatchReceiveFuture<T> start(ConsumerBase<T> consumer) {
+        ReaderBatchReceiveFuture<T> future = new ReaderBatchReceiveFuture<>();
         consumer.receiveReaderBatch(future);
         return future;
     }
@@ -51,10 +45,11 @@ final class ReaderBatchReceiveFuture<T> extends CompletableFuture<Messages<T>> {
             try {
                 return get();
             } catch (InterruptedException e) {
-                if (cancel(false)) {
+                if (delivery.compareAndSet(PENDING, INTERRUPTED)) {
+                    cancel(false);
                     throw e;
                 }
-                // Delivery already claimed the request. Wait for its result and preserve interruption.
+                // Assembly already started. Wait for its result and preserve interruption.
                 Thread.currentThread().interrupt();
                 return Uninterruptibles.getUninterruptibly(this);
             }
@@ -64,72 +59,7 @@ final class ReaderBatchReceiveFuture<T> extends CompletableFuture<Messages<T>> {
         }
     }
 
-    private boolean tryClaim() {
-        return !isDone() && claimed.compareAndSet(false, true);
-    }
-
     boolean claimDelivery() {
-        if (!tryClaim()) {
-            return false;
-        }
-        // The delivering executor has already removed the queue entry.
-        clearPendingRemoval();
-        return true;
-    }
-
-    void setPendingRemoval(Runnable remove) {
-        pendingRemoval.set(remove);
-        if (claimed.get()) {
-            removePendingRequest();
-        }
-    }
-
-    void clearPendingRemoval() {
-        pendingRemoval.set(null);
-    }
-
-    private void removePendingRequest() {
-        Runnable remove = pendingRemoval.getAndSet(null);
-        if (remove != null) {
-            remove.run();
-        }
-    }
-
-    private boolean claimPendingRequest() {
-        if (!tryClaim()) {
-            return false;
-        }
-        acknowledge = null;
-        removePendingRequest();
-        return true;
-    }
-
-    @Override
-    public boolean cancel(boolean mayInterruptIfRunning) {
-        return claimPendingRequest() ? super.cancel(mayInterruptIfRunning) : isCancelled();
-    }
-
-    @Override
-    public boolean completeExceptionally(Throwable error) {
-        // CompletableFuture.orTimeout calls this when the caller's timer expires.
-        Objects.requireNonNull(error);
-        return claimPendingRequest() && super.completeExceptionally(error);
-    }
-
-    @Override
-    public boolean complete(Messages<T> messages) {
-        return claimPendingRequest() && super.complete(messages);
-    }
-
-    void deliver(Messages<T> messages) {
-        Consumer<Messages<T>> action = acknowledge;
-        acknowledge = null;
-        action.accept(messages);
-        super.complete(messages);
-    }
-
-    void failDelivery(Throwable error) {
-        acknowledge = null;
-        super.completeExceptionally(error);
+        return delivery.compareAndSet(PENDING, ASSEMBLING) && !isDone();
     }
 }

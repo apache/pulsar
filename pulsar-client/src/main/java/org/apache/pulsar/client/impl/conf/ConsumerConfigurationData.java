@@ -94,6 +94,9 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
     private SubscriptionMode subscriptionMode = SubscriptionMode.Durable;
 
     @JsonIgnore
+    private boolean readerBatchReceiveEnabled;
+
+    @JsonIgnore
     private transient MessageListenerExecutor messageListenerExecutor;
     @JsonIgnore
     private MessageListener<T> messageListener;

@@ -20,7 +20,10 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -28,7 +31,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Message;
@@ -133,23 +138,40 @@ public class ReaderBatchAcknowledgmentTest {
                             List<Ack> expected, boolean async, boolean multiTopic) throws Exception {
         List<Ack> acknowledgments = new ArrayList<>();
         List<MessageId> ownerlessAttempts = new ArrayList<>();
+        Map<String, ConsumerImpl<byte[]>> owners = new HashMap<>();
+        List<ReaderBatchMessage<byte[]>> entries = new ArrayList<>();
+        for (Message<byte[]> message : batch) {
+            Message<byte[]> raw = message;
+            if (message.getMessageId() instanceof TopicMessageId topicId) {
+                ConsumerImpl<byte[]> owner = owners.computeIfAbsent(topicId.getOwnerTopic(), ignored -> mock());
+                raw = new TopicMessageImpl<>(topicId.getOwnerTopic(), ((TopicMessageImpl<byte[]>) message).getMessage(),
+                        owner);
+            }
+            entries.add(ReaderBatchMessage.of(consumer, raw));
+        }
+        if (!multiTopic) {
+            owners.put(TOPIC_A, (ConsumerImpl<byte[]>) consumer);
+        }
+        for (ConsumerImpl<byte[]> owner : owners.values()) {
+            when(owner.acknowledgeCumulativeBatchAsync(any(), anyList(), anyLong())).thenAnswer(invocation -> {
+                acknowledgments.add(ack(invocation.getArgument(0), multiTopic));
+                return CompletableFuture.completedFuture(null);
+            });
+        }
+        doCallRealMethod().when(consumer).acknowledgeReaderBatch(anyList());
         doAnswer(invocation -> {
             ReaderBatchReceiveFuture<byte[]> request = invocation.getArgument(0);
             assertThat(request.claimDelivery()).isTrue();
-            request.deliver(batch);
+            if (request.complete(batch)) {
+                consumer.acknowledgeReaderBatch(entries);
+            }
             return null;
         }).when(consumer).receiveReaderBatch(any());
-        doAnswer(invocation -> {
-            Message<?> message = invocation.getArgument(0);
-            MessageId id = message.getMessageId();
-            if (multiTopic && !(id instanceof TopicMessageId)) {
-                ownerlessAttempts.add(id);
-                return CompletableFuture.failedFuture(new PulsarClientException.NotAllowedException(
-                        "Missing owner topic"));
-            }
-            acknowledgments.add(ack(id, multiTopic));
-            return CompletableFuture.completedFuture(null);
-        }).when(consumer).acknowledgeCumulativeAsync(any(Message.class));
+        when(consumer.acknowledgeCumulativeAsync(any(MessageId.class))).thenAnswer(invocation -> {
+            ownerlessAttempts.add(invocation.getArgument(0));
+            return CompletableFuture.failedFuture(new PulsarClientException.NotAllowedException(
+                    "Missing owner topic"));
+        });
 
         Messages<byte[]> result = async ? reader.readNextBatchAsync().get(5, TimeUnit.SECONDS)
                 : reader.readNextBatch();
@@ -167,8 +189,7 @@ public class ReaderBatchAcknowledgmentTest {
             }
             assertThat(ownerlessAttempts).containsExactlyElementsOf(expectedOwnerless);
         }
-        verify(consumer, times(expected.size() + ownerlessAttempts.size()))
-                .acknowledgeCumulativeAsync(any(Message.class));
+        verify(consumer, times(ownerlessAttempts.size())).acknowledgeCumulativeAsync(any(MessageId.class));
         verify(consumer, never()).acknowledgeAsync(any(Messages.class));
     }
 
@@ -184,10 +205,9 @@ public class ReaderBatchAcknowledgmentTest {
                 advancedId.getPartitionIndex(), advancedId.getBatchIndex());
     }
 
-    @SuppressWarnings("unchecked")
     private Message<byte[]> message(String topic, int partition, int entry, boolean multiTopic) {
         String partitionTopic = partition < 0 ? topic : topic + "-partition-" + partition;
-        Message<byte[]> message = mock(Message.class);
+        MessageImpl<byte[]> message = mock();
         when(message.getTopicName()).thenReturn(partitionTopic);
         when(message.getMessageId()).thenReturn(new MessageIdImpl(1, entry, partition));
         return multiTopic ? new TopicMessageImpl<>(partitionTopic, message, null) : message;

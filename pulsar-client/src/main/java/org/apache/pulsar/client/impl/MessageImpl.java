@@ -88,6 +88,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
     private long consumerEpoch;
     // The number of seeks that the consumer which received the message had completed when the message arrived
     private long consumerSeekCount;
+    ReaderBatchMessage<T> readerBatchMessage;
 
     /**
      * OpenTelemetry tracing span associated with this message.
@@ -769,6 +770,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         poolMessage = false;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         consumerSeekCount = 0;
+        readerBatchMessage = null;
 
         if (recyclerHandle != null) {
             recyclerHandle.recycle(this);

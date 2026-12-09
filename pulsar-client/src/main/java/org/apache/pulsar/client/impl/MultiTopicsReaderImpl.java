@@ -21,9 +21,7 @@ package org.apache.pulsar.client.impl;
 
 import io.github.merlimat.slog.Logger;
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -46,12 +44,10 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
-import org.apache.pulsar.client.impl.ReaderImpl.BatchAcknowledgment;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
-import org.apache.pulsar.common.util.FutureUtil;
 
 public class MultiTopicsReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(MultiTopicsReaderImpl.class);
@@ -78,6 +74,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
         consumerConfiguration.setSubscriptionType(SubscriptionType.Exclusive);
         consumerConfiguration.setSubscriptionMode(SubscriptionMode.NonDurable);
         consumerConfiguration.setReceiverQueueSize(readerConfiguration.getReceiverQueueSize());
+        consumerConfiguration.setReaderBatchReceiveEnabled(true);
         consumerConfiguration.setBatchReceivePolicy(readerConfiguration.getBatchReceivePolicy());
         consumerConfiguration.setReadCompacted(readerConfiguration.isReadCompacted());
         consumerConfiguration.setPoolMessages(readerConfiguration.isPoolMessages());
@@ -191,7 +188,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
 
     @Override
     public Messages<T> readNextBatch() throws PulsarClientException {
-        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch).awaitResult();
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer).awaitResult();
     }
 
     @Override
@@ -224,50 +221,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
 
     @Override
     public CompletableFuture<Messages<T>> readNextBatchAsync() {
-        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch);
-    }
-
-    private void acknowledgeBatch(Messages<T> messages) {
-        if (messages.size() == 0) {
-            return;
-        }
-        Map<String, BatchAcknowledgment<T>> acknowledgments = new HashMap<>();
-        for (Message<T> message : messages) {
-            String owner = message.getMessageId() instanceof TopicMessageId id ? id.getOwnerTopic() : null;
-            if (owner != null) {
-                acknowledgments.computeIfAbsent(owner, ignored -> new BatchAcknowledgment<>())
-                        .add(message);
-            } else {
-                acknowledgeMessage(message);
-            }
-        }
-        acknowledgments.forEach((topic, acknowledgment) -> {
-            Message<T> lastMessage = acknowledgment.lastMessage;
-            if (acknowledgment.chunkedIds == null) {
-                acknowledgeMessage(lastMessage);
-            } else {
-                ConsumerImpl<T> owner = multiTopicsConsumer.getConsumerForBatchAcknowledgment(topic);
-                MessageId lastId = lastMessage.getMessageId();
-                CompletableFuture<Void> ack = owner == null
-                        ? FutureUtil.failedFuture(new PulsarClientException.NotConnectedException())
-                        : owner.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
-                logAcknowledgmentFailure(ack, lastId);
-            }
-        });
-    }
-
-    private void acknowledgeMessage(Message<T> message) {
-        logAcknowledgmentFailure(FutureUtil.supplySafely(() -> multiTopicsConsumer.acknowledgeCumulativeAsync(message)),
-                message.getMessageId());
-    }
-
-    private void logAcknowledgmentFailure(CompletableFuture<Void> ack, MessageId messageId) {
-        ack.exceptionally(ex -> {
-            log.warn().attr("messageId", messageId)
-                    .exception(ex)
-                    .log("acknowledge message cumulative fail");
-            return null;
-        });
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer);
     }
 
     @Override
@@ -277,7 +231,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
 
     @Override
     public boolean hasReachedEndOfTopic() {
-        return multiTopicsConsumer.hasReachedEndOfTopic();
+        return multiTopicsConsumer.hasReachedEndOfTopic() && multiTopicsConsumer.numMessagesInQueue() == 0;
     }
 
     @Override

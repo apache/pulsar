@@ -303,13 +303,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     if (listener != null) {
                         consumer.increaseAvailablePermits(cnx);
                     }
-                } else if (skipDueToSeek) {
-                    log.info().attr("messageId", msg.getMessageId())
+                    msg.release();
+                } else {
+                    log.debug().attr("messageId", msg.getMessageId())
                             .log("Skip processing message received during seek");
+                    msg.release();
                 }
             });
 
-            int size = incomingMessages.size();
+            int size = getTotalIncomingMessages();
             int maxReceiverQueueSize = getCurrentReceiverQueueSize();
             int sharedQueueResumeThreshold = maxReceiverQueueSize / 2;
             if (size >= maxReceiverQueueSize
@@ -372,6 +374,19 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     @Override
+    protected synchronized void readerBatchMessageProcessed(ReaderBatchMessage<T> entry) {
+        if (entry.isCurrent()) {
+            unAckedMessageTracker.add(entry.id, entry.redeliveryCount);
+        }
+        super.readerBatchMessageProcessed(entry);
+    }
+
+    @Override
+    protected void readerBatchSettled() {
+        resumeReceivingFromPausedConsumersIfNeeded();
+    }
+
+    @Override
     protected void discardIncomingMessage(Message<?> message) {
         TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
         if (listener != null && !seekingConsumers.contains(topicMessage.receivedByconsumer)) {
@@ -388,7 +403,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         if (pausedConsumers.isEmpty()) {
             return;
         }
-        int size = incomingMessages.size();
+        int size = getTotalIncomingMessages();
         int maxReceiverQueueSize = getCurrentReceiverQueueSize();
         // A batch receive waits for more messages than the queue holds, and nothing takes from the queue until it
         // completes: without a resume below the full queue, a batch larger than half of the queue would wait for
@@ -936,7 +951,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         removeTopicMessagesFromUnackedTracker(sought);
         List<Message<T>> discarded = new ArrayList<>();
         incomingMessages.removeIf(message -> {
-            if (sought.test((TopicMessageId) message.getMessageId())) {
+            if (sought.test((TopicMessageId) message.getMessageId())
+                    && ReaderBatchMessage.unwrap(message).readerBatchMessage == null) {
                 discarded.add(message);
                 return true;
             }
@@ -950,6 +966,18 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     private void afterSeek(Set<ConsumerImpl<T>> soughtConsumers, CompletableFuture<Void> seekFuture,
                            @Nullable Throwable throwable) {
+        List<Message<T>> staleMessages = new ArrayList<>();
+        incomingMessages.removeIf(message -> {
+            TopicMessageImpl<T> topicMessage = (TopicMessageImpl<T>) message;
+            ConsumerImpl<T> owner = topicMessage.receivedByconsumer;
+            if (soughtConsumers.contains(owner)
+                    && ReaderBatchMessage.unwrap(message).getConsumerSeekCount() != owner.getSeekCount()) {
+                staleMessages.add(message);
+                return true;
+            }
+            return false;
+        });
+        staleMessages.forEach(this::discardIncomingMessage);
         seekingConsumers.removeAll(soughtConsumers);
         List<String> soughtTopics = soughtConsumers.stream().map(ConsumerImpl::getTopic).collect(Collectors.toList());
         log.info().attr("topics", soughtTopics)
@@ -1024,7 +1052,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     @Override
     public int numMessagesInQueue() {
-        return incomingMessages.size() + consumers.values().stream().mapToInt(ConsumerImpl::numMessagesInQueue).sum();
+        return getTotalIncomingMessages()
+                + consumers.values().stream().mapToInt(ConsumerImpl::numMessagesInQueue).sum();
     }
 
     @Override
@@ -1475,10 +1504,6 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // get partitioned topics name
     public List<String> getPartitions() {
         return consumers.keySet().stream().collect(Collectors.toList());
-    }
-
-    ConsumerImpl<T> getConsumerForBatchAcknowledgment(String ownerTopic) {
-        return getState() == State.Ready ? consumers.get(ownerTopic) : null;
     }
 
     // get partitioned consumers

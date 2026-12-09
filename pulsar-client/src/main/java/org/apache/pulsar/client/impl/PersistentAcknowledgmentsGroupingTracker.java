@@ -80,7 +80,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     // Guarded by pendingAcksLock: cleanup invalidates restoration of ACKs taken by earlier flushes.
     private long ackGeneration;
     // Guarded by pendingAcksLock; these IDs are covered by the pending cumulative position.
-    private final Set<MessageIdAdv> pendingCumulativeChunkedIds = new HashSet<>();
+    private final Map<MessageIdAdv, MessageIdImpl[]> pendingCumulativeChunks = new HashMap<>();
+    private MessageIdAdv confirmedCumulativePosition = LastCumulativeAck.DEFAULT_MESSAGE_ID;
+    private boolean trackCumulativeWrites;
 
     /**
      * This is a set of all the individual acks that the application has issued and that were not already sent to
@@ -257,7 +259,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                         batchMessageId,
                         properties, false);
             case Cumulative:
-                return addCumulativeAcknowledgment(msgId, batchMessageId, properties, List.of());
+                return addCumulativeAcknowledgment(msgId, batchMessageId, properties, null);
             default:
                 throw new IllegalStateException("Unknown AckType: " + ackType);
         }
@@ -353,8 +355,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     private CompletableFuture<Void> doCumulativeAck(MessageIdAdv messageId, Map<String, Long> properties,
                                                     BitSetRecyclable bitSet, List<MessageIdAdv> chunkedIds) {
         consumer.getStats().incrementNumAcksSent(consumer.getUnAckedMessageTracker().removeMessagesTill(messageId));
-        if (isImmediateAck(properties)) {
-            return doImmediateAck(messageId, AckType.Cumulative, properties, bitSet, chunkedIds);
+        if (chunkedIds == null && isImmediateAck(properties)) {
+            return doImmediateAck(messageId, AckType.Cumulative, properties, bitSet, List.of());
         } else {
             Optional<Lock> readLock = acquireReadLock();
             try {
@@ -418,21 +420,30 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     private void groupCumulativeAcknowledgment(MessageIdAdv messageId, BitSetRecyclable bitSet,
                                                 List<MessageIdAdv> chunkedIds) {
-        if (chunkedIds.isEmpty()) {
+        if (chunkedIds == null) {
             doCumulativeAckAsync(messageId, bitSet);
             return;
         }
         synchronized (pendingAcksLock) {
-            if (lastCumulativeAck.isFlushedThrough(messageId)) {
-                retireChunkMappings(messageId, chunkedIds);
-            } else {
-                for (MessageIdAdv chunkedId : chunkedIds) {
-                    if (chunkedId.compareTo(messageId) <= 0) {
-                        pendingCumulativeChunkedIds.add(chunkedId);
-                    }
+            trackCumulativeWrites = true;
+            for (MessageIdAdv chunkedId : chunkedIds) {
+                if (chunkedId.compareTo(messageId) <= 0) {
+                    trackCumulativeChunk(chunkedId);
                 }
             }
             doCumulativeAckAsync(messageId, bitSet);
+        }
+    }
+
+    private void trackCumulativeChunk(MessageIdAdv id) {
+        MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);
+        if (chunks == null) {
+            return;
+        }
+        if (id.compareTo(confirmedCumulativePosition) <= 0) {
+            consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+        } else {
+            pendingCumulativeChunks.putIfAbsent(id, chunks);
         }
     }
 
@@ -447,9 +458,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     private CompletableFuture<Void> doCumulativeBatchIndexAck(MessageIdAdv batchMessageId,
                                                               Map<String, Long> properties,
                                                               List<MessageIdAdv> chunkedIds) {
-        if (isImmediateAck(properties)) {
+        if (chunkedIds == null && isImmediateAck(properties)) {
             return doImmediateBatchIndexAck(batchMessageId, batchMessageId.getBatchIndex(),
-                    batchMessageId.getBatchSize(), AckType.Cumulative, properties, chunkedIds);
+                    batchMessageId.getBatchSize(), AckType.Cumulative, properties, List.of());
         } else {
             BitSetRecyclable bitSet = BitSetRecyclable.create();
             bitSet.set(0, batchMessageId.getBatchSize());
@@ -530,6 +541,18 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
      */
     @Override
     public void flush() {
+        if (consumer.isReaderBatchReceiveEnabled()) {
+            synchronized (consumer.readerPositionLock) {
+                if (consumer.seekStatus.get() == ConsumerImpl.SeekStatus.NOT_STARTED) {
+                    flushPending();
+                }
+            }
+        } else {
+            flushPending();
+        }
+    }
+
+    private void flushPending() {
         ClientCnx cnx = getSubscribedCnx();
 
         if (cnx == null) {
@@ -553,6 +576,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         final Map<MessageIdAdv, MessageIdImpl[]> chunkedMessageIdsToRestore;
         final List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush;
         final long generation;
+        final boolean readerCumulativeAck;
         final boolean supportsMultiMessageAcknowledgment =
                 Commands.peerSupportsMultiMessageAcknowledgment(cnx.getRemoteEndpointProtocolVersion());
         synchronized (pendingAcksLock) {
@@ -566,10 +590,15 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 // An ack added after these checks waits for the next flush, as one added after the acks are taken does.
                 return;
             }
+            readerCumulativeAck = lastCumulativeAckToFlush != null
+                    && (trackCumulativeWrites || consumer.isReaderBatchReceiveEnabled());
             if (lastCumulativeAckToFlush != null) {
-                this.consumer.unAckedChunkedMessageIdSequenceMap.remove(lastCumulativeAckToFlush.getMessageId());
-                pendingCumulativeChunkedIds.forEach(consumer.unAckedChunkedMessageIdSequenceMap::remove);
-                pendingCumulativeChunkedIds.clear();
+                MessageIdAdv position = lastCumulativeAckToFlush.getMessageId();
+                if (readerCumulativeAck) {
+                    trackCumulativeChunk(position);
+                } else {
+                    consumer.unAckedChunkedMessageIdSequenceMap.remove(position);
+                }
             }
 
             entriesToAck = new ArrayList<>(pendingIndividualAcks.size());
@@ -615,7 +644,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             newMessageAckCommandAndWrite(cnx, consumer.consumerId, messageId.getLedgerId(), messageId.getEntryId(),
                     lastCumulativeAckToFlush.getBitSetRecyclable(), AckType.Cumulative,
                     Collections.emptyMap(), false,
-                    (TimedCompletableFuture<Void>) this.currentCumulativeAckFuture, null, null, null);
+                    (TimedCompletableFuture<Void>) this.currentCumulativeAckFuture, null, null,
+                    readerCumulativeAck ? () -> retryReaderCumulativeAck(generation, messageId) : null,
+                    readerCumulativeAck ? () -> confirmReaderCumulativeAck(generation, messageId) : null);
         }
 
         if (!supportsMultiMessageAcknowledgment) {
@@ -655,7 +686,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             ackGeneration++;
             acksPending = false;
             lastCumulativeAck.reset();
-            pendingCumulativeChunkedIds.clear();
+            pendingCumulativeChunks.clear();
+            confirmedCumulativePosition = LastCumulativeAck.DEFAULT_MESSAGE_ID;
             pendingIndividualAcks.clear();
             ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> previousBatchIndexAcks =
                     pendingIndividualBatchIndexAcks;
@@ -715,6 +747,18 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             List<MessageIdAdv> entriesToAck,
             List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush,
             Runnable writeFailureCallback) {
+        return newMessageAckCommandAndWrite(cnx, consumerId, ledgerId, entryId, ackSet, ackType, properties, flush,
+                timedCompletableFuture, entriesToAck, batchIndexAcksToFlush, writeFailureCallback, null);
+    }
+
+    private CompletableFuture<Void> newMessageAckCommandAndWrite(
+            ClientCnx cnx, long consumerId, long ledgerId,
+            long entryId, BitSetRecyclable ackSet, AckType ackType,
+            Map<String, Long> properties, boolean flush,
+            TimedCompletableFuture<Void> timedCompletableFuture,
+            List<MessageIdAdv> entriesToAck,
+            List<Map.Entry<MessageIdAdv, ConcurrentBitSet>> batchIndexAcksToFlush,
+            Runnable writeFailureCallback, Runnable writeSuccessCallback) {
         if (consumer.isAckReceiptEnabled()) {
             final long requestId = consumer.getClient().newRequestId();
             final ByteBuf cmd;
@@ -733,6 +777,15 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     this.currentCumulativeAckFuture = new TimedCompletableFuture<>();
                 }
                 cnx.newAckForReceiptWithFuture(cmd, requestId, timedCompletableFuture);
+                if (writeSuccessCallback != null) {
+                    timedCompletableFuture.whenComplete((ignored, error) -> {
+                        if (error == null) {
+                            writeSuccessCallback.run();
+                        } else {
+                            writeFailureCallback.run();
+                        }
+                    });
+                }
                 return timedCompletableFuture;
             }
         } else {
@@ -762,6 +815,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     cnx.ctx().writeAndFlush(cmd).addListener(writeFuture -> {
                         if (!writeFuture.isSuccess()) {
                             writeFailureCallback.run();
+                        } else if (writeSuccessCallback != null) {
+                            writeSuccessCallback.run();
                         }
                     });
                 }
@@ -772,11 +827,39 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     cnx.ctx().write(cmd).addListener(writeFuture -> {
                         if (!writeFuture.isSuccess()) {
                             writeFailureCallback.run();
+                        } else if (writeSuccessCallback != null) {
+                            writeSuccessCallback.run();
                         }
                     });
                 }
             }
             return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    private void confirmReaderCumulativeAck(long generation, MessageIdAdv position) {
+        synchronized (pendingAcksLock) {
+            if (generation != ackGeneration || position.compareTo(confirmedCumulativePosition) <= 0) {
+                return;
+            }
+            confirmedCumulativePosition = position;
+            pendingCumulativeChunks.entrySet().removeIf(entry -> {
+                if (entry.getKey().compareTo(position) > 0) {
+                    return false;
+                }
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(entry.getKey(), entry.getValue());
+                return true;
+            });
+        }
+    }
+
+    private void retryReaderCumulativeAck(long generation, MessageIdAdv position) {
+        synchronized (pendingAcksLock) {
+            if (generation != ackGeneration || position.compareTo(confirmedCumulativePosition) <= 0) {
+                return;
+            }
+            lastCumulativeAck.requestFlush();
+            markAcksPending();
         }
     }
 
@@ -873,8 +956,8 @@ class LastCumulativeAck {
         }
     }
 
-    synchronized boolean isFlushedThrough(MessageIdAdv messageId) {
-        return !flushRequired && compareTo(messageId) >= 0;
+    synchronized void requestFlush() {
+        flushRequired = true;
     }
 
     public synchronized void reset() {

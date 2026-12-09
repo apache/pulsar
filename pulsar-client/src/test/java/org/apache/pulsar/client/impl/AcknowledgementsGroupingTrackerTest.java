@@ -290,8 +290,13 @@ public class AcknowledgementsGroupingTrackerTest {
         tracker.close();
     }
 
-    @Test
-    public void testCumulativeBatchChunkMappingsFollowGroupedPosition() {
+    @DataProvider
+    public Object[][] readerBatchAckWrites() {
+        return new Object[][]{{false, false}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "readerBatchAckWrites")
+    public void testCumulativeBatchChunkMappingsFollowGroupedPosition(boolean delayed, boolean reset) throws Exception {
         ConsumerImpl<?> batchConsumer = mock(ConsumerImpl.class);
         batchConsumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
         doReturn(new ConsumerStatsRecorderImpl()).when(batchConsumer).getStats();
@@ -299,6 +304,18 @@ public class AcknowledgementsGroupingTrackerTest {
         ClientCnx batchCnx = mock(ClientCnx.class);
         ChannelHandlerContext context = ClientTestFixtures.mockChannelHandlerContext();
         doReturn(context).when(batchCnx).ctx();
+        ChannelFuture pendingWrite = mock(ChannelFuture.class);
+        AtomicReference<GenericFutureListener<Future<Void>>> completion = new AtomicReference<>();
+        if (delayed) {
+            doAnswer(invocation -> {
+                completion.set(invocation.getArgument(0));
+                return pendingWrite;
+            }).when(pendingWrite).addListener(any());
+            doAnswer(invocation -> {
+                ReferenceCountUtil.release(invocation.getArgument(0));
+                return pendingWrite;
+            }).when(context).write(any());
+        }
         doReturn(batchCnx).when(batchConsumer).getClientCnx();
 
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
@@ -318,9 +335,24 @@ public class AcknowledgementsGroupingTrackerTest {
             assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
 
             tracker.flush();
+            if (delayed) {
+                assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
+                if (reset) {
+                    tracker.flushAndClean();
+                }
+                completion.get().operationComplete(mock(ChannelFuture.class));
+                ChannelHandlerContext retryContext = ClientTestFixtures.mockChannelHandlerContext();
+                doReturn(retryContext).when(batchCnx).ctx();
+                tracker.flush();
+                verify(retryContext, times(reset ? 0 : 1)).write(any());
+            }
 
-            assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(unrelated);
-            verify(context, times(1)).write(any(), any());
+            if (reset) {
+                assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
+            } else {
+                assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(unrelated);
+            }
+            verify(context, times(1)).write(any());
             verify(context, times(1)).flush();
         }
     }

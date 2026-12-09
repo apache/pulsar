@@ -26,7 +26,13 @@ import org.apache.pulsar.client.api.ProducerStats;
 
 @SuppressWarnings("deprecation")
 public interface ConsumerStatsRecorder extends ConsumerStats {
-    void updateNumMsgsReceived(Message<?> message);
+    default void updateNumMsgsReceived(Message<?> message) {
+        if (message != null) {
+            updateNumMsgsReceived(message.size());
+        }
+    }
+
+    void updateNumMsgsReceived(int size);
 
     void incrementNumAcksSent(long numAcks);
 

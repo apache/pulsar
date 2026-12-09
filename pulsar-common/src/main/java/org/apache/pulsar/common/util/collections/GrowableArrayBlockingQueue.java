@@ -57,6 +57,9 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
             .newUpdater(GrowableArrayBlockingQueue.class, "size");
     private volatile int size = 0;
 
+    // Guarded by headLock. The pinned receiver may reserve a prefix while blocking readers wait.
+    private boolean blockingPollsPaused;
+
     private volatile boolean terminated = false;
 
     private volatile Consumer<T> itemAfterTerminatedHandler;
@@ -191,12 +194,48 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
         return true;
     }
 
+    public void pauseBlockingPolls() {
+        headLock.lock();
+        try {
+            blockingPollsPaused = true;
+        } finally {
+            headLock.unlock();
+        }
+    }
+
+    /**
+     * Restore a reserved prefix before making the queue visible to blocking readers again.
+     * The predicate is evaluated under the queue lock so it can observe invalidation ordered with queue clearing.
+     */
+    public void resumeBlockingPolls(List<T> prefix, Predicate<T> restore) {
+        long stamp = tailLock.writeLock();
+        headLock.lock();
+        try {
+            for (int i = prefix.size() - 1; i >= 0; i--) {
+                T item = prefix.get(i);
+                if (restore.test(item)) {
+                    if (size == data.length) {
+                        expandArray();
+                    }
+                    headIndex.value = (headIndex.value - 1) & (data.length - 1);
+                    data[headIndex.value] = item;
+                    SIZE_UPDATER.incrementAndGet(this);
+                }
+            }
+        } finally {
+            blockingPollsPaused = false;
+            isNotEmpty.signalAll();
+            headLock.unlock();
+            tailLock.unlockWrite(stamp);
+        }
+    }
+
     @Override
     public T take() throws InterruptedException {
         headLock.lockInterruptibly();
 
         try {
-            while (SIZE_UPDATER.get(this) == 0) {
+            while (blockingPollsPaused || SIZE_UPDATER.get(this) == 0) {
                 if (terminated) {
                     throw new InterruptedException("Queue is terminated");
                 }
@@ -222,7 +261,7 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
         try {
             long timeoutNanos = unit.toNanos(timeout);
-            while (SIZE_UPDATER.get(this) == 0) {
+            while (blockingPollsPaused || SIZE_UPDATER.get(this) == 0) {
                 if (timeoutNanos <= 0) {
                     return null;
                 }

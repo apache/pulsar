@@ -20,7 +20,6 @@ package org.apache.pulsar.client.impl;
 
 import io.github.merlimat.slog.Logger;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -34,7 +33,6 @@ import org.apache.pulsar.client.api.DecryptFailListener;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
-import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -49,7 +47,6 @@ import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
-import org.apache.pulsar.common.util.FutureUtil;
 
 public class ReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(ReaderImpl.class);
@@ -77,6 +74,7 @@ public class ReaderImpl<T> implements Reader<T> {
         consumerConfiguration.setSubscriptionMode(readerConfiguration.getSubscriptionMode());
         consumerConfiguration.setSubscriptionInitialPosition(readerConfiguration.getSubscriptionInitialPosition());
         consumerConfiguration.setReceiverQueueSize(readerConfiguration.getReceiverQueueSize());
+        consumerConfiguration.setReaderBatchReceiveEnabled(true);
         consumerConfiguration.setBatchReceivePolicy(readerConfiguration.getBatchReceivePolicy());
         consumerConfiguration.setReadCompacted(readerConfiguration.isReadCompacted());
         consumerConfiguration.setPoolMessages(readerConfiguration.isPoolMessages());
@@ -185,7 +183,7 @@ public class ReaderImpl<T> implements Reader<T> {
 
     @Override
     public boolean hasReachedEndOfTopic() {
-        return consumer.hasReachedEndOfTopic();
+        return consumer.hasReachedEndOfTopic() && consumer.getTotalIncomingMessages() == 0;
     }
 
     @Override
@@ -207,7 +205,7 @@ public class ReaderImpl<T> implements Reader<T> {
 
     @Override
     public Messages<T> readNextBatch() throws PulsarClientException {
-        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch).awaitResult();
+        return ReaderBatchReceiveFuture.start(consumer).awaitResult();
     }
 
     @Override
@@ -248,42 +246,7 @@ public class ReaderImpl<T> implements Reader<T> {
 
     @Override
     public CompletableFuture<Messages<T>> readNextBatchAsync() {
-        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch);
-    }
-
-    private void acknowledgeBatch(Messages<T> messages) {
-        if (messages.size() == 0) {
-            return;
-        }
-        BatchAcknowledgment<T> acknowledgment = new BatchAcknowledgment<>();
-        for (Message<T> message : messages) {
-            acknowledgment.add(message);
-        }
-        MessageId lastId = acknowledgment.lastMessage.getMessageId();
-        CompletableFuture<Void> future = acknowledgment.chunkedIds == null
-                ? FutureUtil.supplySafely(() -> consumer.acknowledgeCumulativeAsync(acknowledgment.lastMessage))
-                : consumer.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
-        future.exceptionally(ex -> {
-            log.warn().attr("messageId", lastId)
-                    .exception(ex)
-                    .log("acknowledge message cumulative fail");
-            return null;
-        });
-    }
-
-    static final class BatchAcknowledgment<T> {
-        Message<T> lastMessage;
-        List<MessageIdAdv> chunkedIds;
-
-        void add(Message<T> message) {
-            lastMessage = message;
-            if (message.getMessageId() instanceof MessageIdAdv id && id.getFirstChunkMessageId() != null) {
-                if (chunkedIds == null) {
-                    chunkedIds = new ArrayList<>();
-                }
-                chunkedIds.add(id);
-            }
-        }
+        return ReaderBatchReceiveFuture.start(consumer);
     }
 
     @Override

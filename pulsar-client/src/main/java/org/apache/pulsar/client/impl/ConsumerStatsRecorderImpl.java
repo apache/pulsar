@@ -33,7 +33,6 @@ import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerStats;
-import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.ProducerStats;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -182,11 +181,9 @@ public class ConsumerStatsRecorderImpl implements ConsumerStatsRecorder {
     }
 
     @Override
-    public void updateNumMsgsReceived(Message<?> message) {
-        if (message != null) {
-            numMsgsReceived.increment();
-            numBytesReceived.add(message.size());
-        }
+    public void updateNumMsgsReceived(int size) {
+        numMsgsReceived.increment();
+        numBytesReceived.add(size);
     }
 
     @Override

@@ -44,6 +44,10 @@ public class MessagesImpl<T> implements Messages<T> {
     }
 
     protected boolean canAdd(Message<T> message) {
+        return canAdd(message.size());
+    }
+
+    private boolean canAdd(int size) {
         if (currentNumberOfMessages == 0) {
             // It's ok to add at least one message into a batch.
             return true;
@@ -52,7 +56,7 @@ public class MessagesImpl<T> implements Messages<T> {
             return false;
         }
 
-        if (maxSizeOfMessages > 0 && currentSizeOfMessages + message.size() > maxSizeOfMessages) {
+        if (maxSizeOfMessages > 0 && currentSizeOfMessages + size > maxSizeOfMessages) {
             return false;
         }
 
@@ -63,9 +67,13 @@ public class MessagesImpl<T> implements Messages<T> {
         if (message == null) {
             return;
         }
-        checkArgument(canAdd(message), "No more space to add messages.");
+        add(message, message.size());
+    }
+
+    void add(Message<T> message, int size) {
+        checkArgument(canAdd(size), "No more space to add messages.");
         currentNumberOfMessages++;
-        currentSizeOfMessages += message.size();
+        currentSizeOfMessages += size;
         messageList.add(message);
     }
 

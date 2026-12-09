@@ -27,6 +27,7 @@ import io.netty.util.Timeout;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -99,6 +100,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     private final ListenerTaskScheduler listenerTaskScheduler;
     protected final UnAckedMessageTracker unAckedMessageTracker;
     final GrowableArrayBlockingQueue<Message<T>> incomingMessages;
+    // Reserved messages still hold their memory reservation and flow permits.
+    private volatile ReaderBatchDelivery readerBatchDelivery;
+
     protected Map<MessageIdAdv, MessageIdImpl[]> unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
     protected final ConcurrentLinkedQueue<CompletableFuture<Message<T>>> pendingReceives;
     protected final int maxReceiverQueueSize;
@@ -296,6 +300,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                     "Cannot use receive() when a listener has been set");
         }
         verifyConsumerState();
+        settleDeliveredReaderBatch();
         return internalReceive();
     }
 
@@ -329,6 +334,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
 
         verifyConsumerState();
+        settleDeliveredReaderBatch();
         return internalReceive(timeout, unit);
     }
 
@@ -422,9 +428,6 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             OpBatchReceive<T> opBatchReceive = nextBatchReceive();
             if (opBatchReceive == null || opBatchReceive.future == null) {
                 break;
-            }
-            if (opBatchReceive.future instanceof ReaderBatchReceiveFuture<T> readerRequest) {
-                readerRequest.clearPendingRemoval();
             }
             if (!opBatchReceive.future.isDone()) {
                 opBatchReceive.future.completeExceptionally(
@@ -1000,6 +1003,18 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected Message<T> beforeConsume(Message<T> message) {
+        MessageImpl<T> raw = conf.isReaderBatchReceiveEnabled() ? ReaderBatchMessage.unwrap(message) : null;
+        if (raw != null && raw.readerBatchMessage != null) {
+            ReaderBatchMessage<T> retained = raw.readerBatchMessage;
+            raw.readerBatchMessage = null;
+            if (retained.result != null) {
+                return retained.result;
+            }
+        }
+        return interceptBeforeConsume(message);
+    }
+
+    final Message<T> interceptBeforeConsume(Message<T> message) {
         if (interceptors != null) {
             return interceptors.beforeConsume(this, message);
         } else {
@@ -1137,13 +1152,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         OpBatchReceive<T> op = new OpBatchReceive<>(future);
         pendingBatchReceives.add(op);
         Runnable remove = () -> pendingBatchReceives.remove(op);
-        if (future instanceof ReaderBatchReceiveFuture<T> readerRequest) {
-            readerRequest.setPendingRemoval(remove);
-        } else {
-            CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
-            handler.attachToFuture(future);
-            handler.setCancelAction(remove);
-        }
+        CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
+        handler.attachToFuture(future);
+        handler.setCancelAction(remove);
         if (hasNextBatchReceive()) {
             triggerBatchReceiveTimeoutTask();
         }
@@ -1162,7 +1173,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     protected void notifyPendingBatchReceivedCallBack() {
         OpBatchReceive<T> op;
         while ((op = nextBatchReceive()) != null) {
-            if (notifyPendingBatchReceivedCallBack(op.future)) {
+            if (notifyPendingBatchReceivedCallBack(op.future)
+                    && (!(op.future instanceof ReaderBatchReceiveFuture<?>) || !hasEnoughMessagesForBatchReceive())) {
                 return;
             }
         }
@@ -1194,44 +1206,187 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (future.isDone()) {
             return false;
         }
-        ReaderBatchReceiveFuture<T> readerRequest = future instanceof ReaderBatchReceiveFuture<T> reader
-                ? reader : null;
-        if (readerRequest != null) {
-            if (!readerRequest.claimDelivery()) {
-                return false;
-            }
-            try {
-                verifyConsumerState();
-            } catch (PulsarClientException e) {
-                readerRequest.failDelivery(e);
-                return true;
-            }
+        if (future instanceof ReaderBatchReceiveFuture<T> readerRequest) {
+            return deliverReaderBatch(readerRequest);
         }
+
         try {
             MessagesImpl<T> messages = getNewMessagesImpl();
-            // The head message is checked and dequeued atomically. A message checked with peek() could be dequeued
-            // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
-            // message than the one that was checked.
+            // Check and remove the same message even when another thread is clearing the queue.
             Message<T> msg;
             while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
                 messageProcessed(msg);
-                Message<T> interceptMsg = beforeConsume(msg);
-                messages.add(interceptMsg);
+                messages.add(beforeConsume(msg));
             }
-            if (readerRequest == null) {
-                completePendingBatchReceive(future, messages);
-            } else {
-                readerRequest.deliver(messages);
-            }
+            completePendingBatchReceive(future, messages);
         } catch (RuntimeException | Error e) {
-            if (readerRequest == null) {
-                future.completeExceptionally(e);
-            } else {
-                readerRequest.failDelivery(e);
-            }
+            future.completeExceptionally(e);
             throw e;
         }
         return true;
+    }
+
+    private boolean deliverReaderBatch(ReaderBatchReceiveFuture<T> request) {
+        if (!request.claimDelivery()) {
+            return false;
+        }
+        ReaderBatchDelivery delivery = new ReaderBatchDelivery(request);
+        List<ReaderBatchMessage<T>> reserved = delivery.reserved;
+        MessagesImpl<T> messages = delivery.messages;
+        boolean delivered = false;
+        incomingMessages.pauseBlockingPolls();
+        readerBatchDelivery = delivery;
+        try {
+            verifyConsumerState();
+            String batchTopic = null;
+            while (!request.isDone()) {
+                String firstTopic = batchTopic;
+                Message<T> raw = incomingMessages.pollIf(message ->
+                        messages.canAdd(message)
+                                && (batchReceivePolicy.isMessagesFromMultiTopicsEnabled() || firstTopic == null
+                                        || firstTopic.equals(message.getTopicName())));
+                if (raw == null) {
+                    break;
+                }
+                ReaderBatchMessage<T> entry = ReaderBatchMessage.of(this, raw);
+                reserved.add(entry);
+                delivery.reservedCount++;
+                if (batchTopic == null) {
+                    batchTopic = raw.getTopicName();
+                }
+                entry.intercept(this);
+                messages.add(entry.result, entry.size);
+            }
+
+            verifyConsumerState();
+            // The interceptor and seek can run concurrently. Discard entries invalidated during assembly.
+            for (int i = reserved.size() - 1; i >= 0; i--) {
+                ReaderBatchMessage<T> entry = reserved.get(i);
+                if (!entry.isCurrent()) {
+                    messages.getMessageList().remove(i);
+                    reserved.remove(i);
+                    delivery.reservedCount--;
+                    discardReaderBatchMessage(entry);
+                }
+            }
+
+            delivered = request.complete(messages);
+        } catch (PulsarClientException e) {
+            request.completeExceptionally(e);
+        } catch (RuntimeException | Error e) {
+            request.completeExceptionally(e);
+            throw e;
+        } finally {
+            delivery.settle(delivered);
+            readerBatchSettled();
+        }
+        if (delivered) {
+            acknowledgeReaderBatch(reserved);
+        }
+        return true;
+    }
+
+    private void restoreReaderBatch(List<ReaderBatchMessage<T>> reserved) {
+        List<Message<T>> prefix = new ArrayList<>(reserved.size());
+        for (ReaderBatchMessage<T> entry : reserved) {
+            entry.message.readerBatchMessage = entry;
+            prefix.add(entry.raw);
+        }
+        List<ReaderBatchMessage<T>> discarded = new ArrayList<>();
+        incomingMessages.resumeBlockingPolls(prefix, raw -> {
+            ReaderBatchMessage<T> entry = ReaderBatchMessage.unwrap(raw).readerBatchMessage;
+            if (getState() == State.Closing || getState() == State.Closed || !entry.isCurrent()) {
+                discarded.add(entry);
+                return false;
+            }
+            return true;
+        });
+        discarded.forEach(this::discardReaderBatchMessage);
+    }
+
+    private void discardReaderBatchMessage(ReaderBatchMessage<?> entry) {
+        entry.message.readerBatchMessage = null;
+        readerBatchMessageDiscarded(entry.size);
+        decreaseIncomingMessageSize(entry.size);
+        entry.release();
+    }
+
+    void acknowledgeReaderBatch(List<ReaderBatchMessage<T>> entries) {
+        Map<ConsumerImpl<T>, ReaderBatchMessage.Acknowledgment<T>> owners = new IdentityHashMap<>();
+        for (ReaderBatchMessage<T> entry : entries) {
+            if (entry.owner == null) {
+                logReaderBatchAckFailure(entry.id, FutureUtil.supplySafely(() -> acknowledgeCumulativeAsync(entry.id)));
+            } else {
+                owners.computeIfAbsent(entry.owner, ignored -> new ReaderBatchMessage.Acknowledgment<>()).add(entry);
+            }
+        }
+        owners.forEach((owner, acknowledgment) -> {
+            ReaderBatchMessage<T> last = acknowledgment.last;
+            logReaderBatchAckFailure(last.id,
+                    owner.acknowledgeCumulativeBatchAsync(last.id, acknowledgment.chunkedIds, last.generation));
+        });
+    }
+
+    private void logReaderBatchAckFailure(MessageId id, CompletableFuture<Void> acknowledgment) {
+        acknowledgment.exceptionally(error -> {
+            log.warn().attr("messageId", id).exception(error).log("acknowledge message cumulative fail");
+            return null;
+        });
+    }
+
+    protected void readerBatchMessageProcessed(ReaderBatchMessage<T> entry) {
+        decreaseIncomingMessageSize(entry.size);
+    }
+
+    protected void readerBatchMessageDiscarded(int size) {
+    }
+
+    protected void readerBatchSettled() {
+    }
+
+    final int reservedReaderMessages() {
+        ReaderBatchDelivery delivery = readerBatchDelivery;
+        return delivery == null || delivery.isHandedOff() ? 0 : delivery.reservedCount;
+    }
+
+    private void settleDeliveredReaderBatch() {
+        ReaderBatchDelivery delivery = readerBatchDelivery;
+        if (delivery != null && delivery.isHandedOff()) {
+            // CompletableFuture invokes callbacks inline. A callback can read from the same queue.
+            delivery.settle(true);
+        }
+    }
+
+    private final class ReaderBatchDelivery {
+        final ReaderBatchReceiveFuture<T> request;
+        final MessagesImpl<T> messages = getNewMessagesImpl();
+        final List<ReaderBatchMessage<T>> reserved = new ArrayList<>();
+        volatile int reservedCount;
+        private boolean settled;
+
+        ReaderBatchDelivery(ReaderBatchReceiveFuture<T> request) {
+            this.request = request;
+        }
+
+        boolean isHandedOff() {
+            return request.isDone() && !request.isCompletedExceptionally() && request.getNow(null) == messages;
+        }
+
+        synchronized void settle(boolean delivered) {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            try {
+                if (delivered) {
+                    // Callbacks can release pooled messages or seek. Use the original metadata for accounting.
+                    reserved.forEach(ConsumerBase.this::readerBatchMessageProcessed);
+                }
+            } finally {
+                restoreReaderBatch(delivered ? List.of() : reserved);
+                readerBatchDelivery = null;
+            }
+        }
     }
 
     private boolean canAddToBatchReceive(MessagesImpl<T> messages, Message<T> msg) {
@@ -1273,42 +1428,44 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
 
         long timeToWaitMs;
         boolean hasPendingReceives = false;
-        synchronized (this) {
-            // If it's closing/closed we need to ignore this timeout and not schedule next timeout.
-            if (getState() == State.Closing || getState() == State.Closed) {
-                return;
-            }
+        // If it's closing/closed we need to ignore this timeout and not schedule next timeout.
+        if (getState() == State.Closing || getState() == State.Closed) {
+            return;
+        }
 
-            timeToWaitMs = batchReceivePolicy.getTimeoutMs();
-            OpBatchReceive<T> opBatchReceive = pendingBatchReceives.peek();
+        timeToWaitMs = batchReceivePolicy.getTimeoutMs();
+        OpBatchReceive<T> opBatchReceive = pendingBatchReceives.peek();
 
-            while (opBatchReceive != null) {
-                // If there is at least one batch receive, calculate the diff between the batch receive timeout
-                // and the elapsed time since the operation was created.
-                long diff = batchReceivePolicy.getTimeoutMs()
-                        - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - opBatchReceive.createdAt);
+        while (opBatchReceive != null) {
+            // If there is at least one batch receive, calculate the diff between the batch receive timeout
+            // and the elapsed time since the operation was created.
+            long diff = batchReceivePolicy.getTimeoutMs()
+                    - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - opBatchReceive.createdAt);
 
-                if (diff <= 0) {
-                    // Cancellation can remove this operation while the timeout task is handling it.
-                    if (pendingBatchReceives.remove(opBatchReceive)) {
-                        completeOpBatchReceive(opBatchReceive);
-                    }
-
-                } else {
-                    // The diff is greater than zero, set the timeout to the diff value
-                    timeToWaitMs = diff;
-                    hasPendingReceives = true;
-                    break;
+            if (diff <= 0) {
+                // Cancellation can remove this operation while the timeout task is handling it.
+                if (pendingBatchReceives.remove(opBatchReceive)) {
+                    completeOpBatchReceive(opBatchReceive);
                 }
 
-                opBatchReceive = pendingBatchReceives.peek();
-            }
-            if (hasPendingReceives) {
-                batchReceiveTimeout = client.timer().newTimeout(this::pendingBatchReceiveTask,
-                        timeToWaitMs, TimeUnit.MILLISECONDS);
             } else {
-                batchReceiveTimeout = null;
+                // The diff is greater than zero, set the timeout to the diff value
+                timeToWaitMs = diff;
+                hasPendingReceives = true;
+                break;
             }
+
+            opBatchReceive = pendingBatchReceives.peek();
+        }
+        if (hasPendingReceives && getState() != State.Closing && getState() != State.Closed) {
+            Timeout next = client.timer().newTimeout(this::pendingBatchReceiveTask,
+                    timeToWaitMs, TimeUnit.MILLISECONDS);
+            batchReceiveTimeout = next;
+            if (getState() == State.Closing || getState() == State.Closed) {
+                next.cancel();
+            }
+        } else {
+            batchReceiveTimeout = null;
         }
     }
 
@@ -1458,8 +1615,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected void decreaseIncomingMessageSize(final Message<?> message) {
-        INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -message.size());
-        getMemoryLimitController().ifPresent(limiter -> limiter.releaseMemory(message.size()));
+        decreaseIncomingMessageSize(message.size());
+    }
+
+    protected void decreaseIncomingMessageSize(int size) {
+        INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -size);
+        getMemoryLimitController().ifPresent(limiter -> limiter.releaseMemory(size));
     }
 
     protected void increaseIncomingMessageSize(final Message<?> message) {
@@ -1472,7 +1633,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     public int getTotalIncomingMessages() {
-        return incomingMessages.size();
+        return incomingMessages.size() + reservedReaderMessages();
     }
 
     /**
@@ -1500,8 +1661,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
      * give back its size to the incoming message size and the memory limit, and release it if it is pooled.
      */
     protected void discardIncomingMessage(Message<?> message) {
-        decreaseIncomingMessageSize(message);
-        message.release();
+        MessageImpl<?> raw = ReaderBatchMessage.unwrap(message);
+        if (raw != null && raw.readerBatchMessage != null) {
+            discardReaderBatchMessage(raw.readerBatchMessage);
+        } else {
+            decreaseIncomingMessageSize(message);
+            message.release();
+        }
     }
 
     /**
