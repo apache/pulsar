@@ -23,8 +23,11 @@ import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertNull;
 import static org.testng.AssertJUnit.assertTrue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -85,7 +88,10 @@ public class PulsarServiceCloseTest extends MockedPulsarServiceBaseTest {
 
         // Start waitUntilClosed() in a separate thread BEFORE close completes.
         // This thread will enter mutex.lock() -> await() and block there,
-        // relying on signalAll() to be woken up when close finishes.
+        // relying on signalAll() to be woken up when close finishes. It isn't a common pool thread, since the close
+        // can need the common pool, which can have a single worker.
+        @Cleanup("shutdownNow")
+        ExecutorService waitExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> waitFuture = CompletableFuture.runAsync(() -> {
             try {
                 pulsar.waitUntilClosed();
@@ -93,7 +99,7 @@ public class PulsarServiceCloseTest extends MockedPulsarServiceBaseTest {
                 Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
             }
-        });
+        }, waitExecutor);
 
         try {
             closeFuture.get(30, TimeUnit.SECONDS);
