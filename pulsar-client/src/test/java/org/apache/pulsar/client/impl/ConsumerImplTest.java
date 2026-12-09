@@ -22,12 +22,13 @@ import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
-import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -55,12 +56,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -72,6 +76,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -92,6 +97,8 @@ import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -162,7 +169,7 @@ public class ConsumerImplTest {
 
     /**
      * Reproduces the chunked-message bookkeeping data race in {@link ConsumerImpl}, using the real
-     * production cross-thread pair:
+     * production cross-thread pair.
      * <ul>
      *   <li>{@code processMessageChunk(...)} on the Netty IO event-loop thread (here: the "receiver" thread);</li>
      *   <li>{@code removeExpireIncompleteChunkedMessages()} on the internalPinnedExecutor (here: the "expirer"
@@ -823,6 +830,24 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testCloseRetainsSharedSchema() throws Exception {
+        Schema<byte[]> schema = mock();
+        when(schema.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        createConsumer(new ConsumerConfigurationData<>(), topic, interceptor, schema);
+
+        consumer.closeAsync(false).get(5, TimeUnit.SECONDS);
+
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+        verify(interceptor).close();
+        verify(schema, never()).closeAsync();
+
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        verify(schema).closeAsync();
+        verify(interceptor).close();
+    }
+
+    @Test
     public void testMessageEnqueuedAfterCloseIsDiscarded() {
         consumerConf = new ConsumerConfigurationData<>();
         consumerConf.setAutoScaledReceiverQueueSizeEnabled(true);
@@ -1026,32 +1051,198 @@ public class ConsumerImplTest {
 
     @Test
     public void testSeekAsyncInternal() {
-        // given
         ClientCnx cnx = mock(ClientCnx.class);
         CompletableFuture<ProducerResponse> clientReq = new CompletableFuture<>();
-        when(cnx.sendRequestWithId(any(ByteBuf.class), anyLong())).thenReturn(clientReq);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return clientReq;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
 
         ScheduledExecutorProvider provider = mock(ScheduledExecutorProvider.class);
         ScheduledExecutorService scheduledExecutorService = mock(ScheduledExecutorService.class);
         when(provider.getExecutor()).thenReturn(scheduledExecutorService);
         when(consumer.getClient().getScheduledExecutorProvider()).thenReturn(provider);
 
-        CompletableFuture<Void> result = consumer.seekAsync(1L);
-        verify(scheduledExecutorService, atLeast(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            CompletableFuture<Void> firstResult = consumer.seekAsync(1L);
+            ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+            verify(scheduledExecutorService).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
 
-        consumer.setClientCnx(cnx);
+            consumer.setClientCnx(cnx);
+            consumer.setState(HandlerState.State.Ready);
+            retry.getValue().run();
+
+            CompletableFuture<Void> secondResult = consumer.seekAsync(1L);
+            clientReq.complete(null);
+
+            assertThat(firstResult).isCompleted();
+            assertTrue(secondResult.isCompletedExceptionally());
+            verify(cnx, times(1)).sendRequestWithId(any(ByteBuf.class), anyLong());
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), times(1));
+        }
+    }
+
+    @Test
+    public void testSeekRetriesWhenConnectionDetachesBeforeStateChanges() {
+        ConsumerImpl<byte[]> seekingConsumer = spy(consumer);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(seekingConsumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ClientCnx detachedConnection = mock(ClientCnx.class);
+        seekingConsumer.setClientCnx(detachedConnection);
+        AtomicBoolean detachOnReadyRead = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            HandlerState.State state = (HandlerState.State) invocation.callRealMethod();
+            if (state == HandlerState.State.Ready && detachOnReadyRead.getAndSet(false)) {
+                // Disconnect clears the connection before publishing the Connecting state.
+                seekingConsumer.getConnectionHandler().setClientCnx(null);
+            }
+            return state;
+        }).when(seekingConsumer).getState();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotConnectedException());
+        }).when(detachedConnection).sendRequestWithId(any(ByteBuf.class), anyLong());
+
+        CompletableFuture<Void> seek = seekingConsumer.seekAsync(1L);
+
+        verify(detachedConnection, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+
+        ClientCnx reconnected = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+        seekingConsumer.setClientCnx(reconnected);
+        retry.getValue().run();
+
+        assertThat(seek).isCompleted();
+        verify(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+    }
+
+    @Test
+    public void testSeekRetriesWhenConnectionDetachesDuringCommandEncoding() {
+        PulsarClientImpl client = consumer.getClient();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ClientCnx detachedConnection = mock(ClientCnx.class);
+        consumer.setClientCnx(detachedConnection);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotConnectedException());
+        }).when(detachedConnection).sendRequestWithId(any(ByteBuf.class), anyLong());
+
+        AtomicReference<ByteBuf> unsentCommand = new AtomicReference<>();
+        CompletableFuture<Void> seek;
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, invocation -> {
+            Object result = invocation.callRealMethod();
+            if ("newSeek".equals(invocation.getMethod().getName())) {
+                unsentCommand.set((ByteBuf) result);
+                consumer.connectionClosed(detachedConnection, Optional.of(0L), Optional.empty());
+            }
+            return result;
+        })) {
+            seek = consumer.seekAsync(1L);
+        }
+
+        verify(detachedConnection, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        assertThat(unsentCommand.get().refCnt()).isZero();
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+
+        ClientCnx reconnected = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(reconnected);
         consumer.setState(HandlerState.State.Ready);
-        consumer.seekStatus.set(ConsumerImpl.SeekStatus.NOT_STARTED);
+        retry.getValue().run();
 
-        // when
-        CompletableFuture<Void> firstResult = consumer.seekAsync(1L);
-        CompletableFuture<Void> secondResult = consumer.seekAsync(1L);
+        assertThat(seek).isCompleted();
+        verify(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+    }
 
-        clientReq.complete(null);
+    @Test
+    public void testSeekFailsWhenRetrySchedulingIsRejected() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        RejectedExecutionException rejection = new RejectedExecutionException("Executor is shutting down");
+        when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+                .thenThrow(rejection);
 
-        assertTrue(firstResult.isDone());
-        assertTrue(secondResult.isCompletedExceptionally());
-        verify(cnx, times(1)).sendRequestWithId(any(ByteBuf.class), anyLong());
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            assertThatThrownBy(consumer.seekAsync(1L)::join)
+                    .hasCauseInstanceOf(PulsarClientException.class).hasRootCause(rejection);
+            // Another seek can enter the retry path after the rejected attempt.
+            assertThatThrownBy(consumer.seekAsync(2L)::join)
+                    .hasCauseInstanceOf(PulsarClientException.class).hasRootCause(rejection);
+            verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
+        }
+    }
+
+    @Test
+    public void testSeekAsyncTimesOutWithoutAllocatingCommand() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            CompletableFuture<Void> seek = consumer.seekAsync(1L);
+            assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.TimeoutException.class);
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
+        }
+    }
+
+    @Test
+    public void testSeekPropagatesPositionFunctionFailure() {
+        IllegalArgumentException failure = new IllegalArgumentException("invalid seek position");
+        Function<String, Object> position = topic -> {
+            throw failure;
+        };
+
+        assertThatThrownBy(() -> consumer.seek(position)).isSameAs(failure);
+        CompletableFuture<Void> seek = consumer.seekAsync(position);
+        assertThatThrownBy(seek::join).isInstanceOf(CompletionException.class).hasCause(failure);
+    }
+
+    @Test(timeOut = 10000)
+    public void testSeekFailsWhenConsumerClosesBeforeRetry() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        CompletableFuture<Void> disconnectedSeek = consumer.seekAsync(1L);
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(disconnectedSeek).isNotDone();
+
+        // Hold the broker's close response so the scheduled retry runs while the child is closing.
+        ClientCnx cnx = mock(ClientCnx.class);
+        CompletableFuture<ProducerResponse> closeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return closeResponse;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Void> close = consumer.closeAsync();
+        retry.getValue().run();
+        assertThat(disconnectedSeek).isCompletedExceptionally();
+        assertThatThrownBy(disconnectedSeek::join)
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+
+        closeResponse.complete(null);
+        close.join();
+        CompletableFuture<Void> closedSeek = consumer.seekAsync(MessageId.earliest);
+        assertThat(closedSeek).isCompletedExceptionally();
+        assertThatThrownBy(closedSeek::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
     @Test(invocationTimeOut = 1000)
@@ -1090,6 +1281,38 @@ public class ConsumerImplTest {
         Assert.assertTrue(consumer.scaleReceiverQueueHint.get(),
                 "Hint must reflect the post-enqueue state (pipeline had >=1 message); "
                         + "a concurrent drain of the just-enqueued message must not clear it.");
+    }
+
+    @Test
+    public void testEnqueueReservesMemoryBeforeMessageIsVisible() {
+        // receive() takes a message without incomingQueueLock and releases its size. If the enqueue made the
+        // message visible before reserving its size, such a receive could release it first and drop the shared
+        // memory usage below what the queues hold: a consumer sharing the controller then sees usage under the
+        // expansion threshold, and the late reservation crosses the shrink threshold from below.
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setAutoScaledReceiverQueueSizeEnabled(true);
+        createConsumer(consumerConf);
+        MemoryLimitController memoryLimitController = spy(new MemoryLimitController(300));
+        when(consumer.client.getMemoryLimitController()).thenReturn(memoryLimitController);
+        // Memory held by the queue of another consumer sharing the controller.
+        memoryLimitController.forceReserveMemory(300);
+
+        AtomicLong lowestUsage = new AtomicLong(memoryLimitController.currentUsage());
+        doAnswer(invocation -> {
+            // A receive() on the application thread, racing with the enqueue.
+            Message<byte[]> taken = consumer.incomingMessages.poll();
+            if (taken != null) {
+                consumer.decreaseIncomingMessageSize(taken);
+                lowestUsage.accumulateAndGet(memoryLimitController.currentUsage(), Math::min);
+            }
+            return invocation.callRealMethod();
+        }).when(memoryLimitController).forceReserveMemory(anyLong());
+
+        consumer.enqueueMessageAndCheckBatchReceive(mockIncomingMessage(0));
+
+        assertThat(lowestUsage.get()).isEqualTo(300);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        assertThat(memoryLimitController.currentUsage()).isEqualTo(400);
     }
 
     @Test(invocationTimeOut = 1000)
@@ -1613,6 +1836,33 @@ public class ConsumerImplTest {
 
         // Verify the flow command was sent
         verify(ctx, times(1)).writeAndFlush(any(ByteBuf.class), any(ChannelPromise.class));
+    }
+
+    @Test
+    public void testZeroQueueConsumerWithPayloadProcessorReleasesRejectedBatch() {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        assertThat(consumer)
+                .as("a consumer with receiverQueueSize 0 should be a zero queue consumer")
+                .isInstanceOf(ZeroQueueConsumerImpl.class);
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(2);
+        // The consumer rejects the batch without parsing it, so an empty payload is enough.
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
+                Unpooled.EMPTY_BUFFER);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, ClientTestFixtures.mockClientCnx());
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        assertThat(headersAndPayload.refCnt())
+                .as("the zero queue consumer should release the batch it rejects")
+                .isZero();
     }
 
 }

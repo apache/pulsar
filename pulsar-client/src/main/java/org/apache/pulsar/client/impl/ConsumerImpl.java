@@ -42,11 +42,15 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +63,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,6 +75,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.AccessLevel;
@@ -197,6 +203,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     final AtomicReference<SeekStatus> seekStatus;
     private volatile CompletableFuture<Void> seekFuture;
+    // The number of seeks that the broker confirmed. Updated on the connection's thread, which receives the messages in
+    // order with the seek response: each message records the count when it arrives, so a message that arrived before
+    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
+    private final AtomicLong seekCount = new AtomicLong();
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -508,39 +518,51 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
-        if (getState() == State.Closing || getState() == State.Closed) {
-            return FutureUtil
-                    .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+        final ClientCnx cnx;
+        final long cnxEpoch;
+        synchronized (this) {
+            if (getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil
+                        .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            }
+            cnx = cnx();
+            if (!isConnected(cnx)) {
+                return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException(
+                        String.format("The client is not connected to the broker when unsubscribing the "
+                                + "subscription %s of the topic %s", subscription, topicName.toString())));
+            }
+            setState(State.Closing);
+            cnxEpoch = connectionHandler.getEpoch();
         }
         final CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
-        if (isConnected()) {
-            setState(State.Closing);
-            long requestId = client.newRequestId();
-            ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
-            ClientCnx cnx = cnx();
-            cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
-                closeConsumerTasks();
-                deregisterFromClientCnx();
-                client.cleanupConsumer(this);
-                log.info("Successfully unsubscribed from topic");
-                setState(State.Closed);
-                unsubscribeFuture.complete(null);
-            }).exceptionally(e -> {
-                log.error().exceptionMessage(e.getCause())
-                        .log("Failed to unsubscribe");
-                setState(State.Ready);
-                unsubscribeFuture.completeExceptionally(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to unsubscribe the subscription %s of topic %s",
-                                        subscription, topicName.toString())));
-                return null;
-            });
-        } else {
+        long requestId = client.newRequestId();
+        ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
+        cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
+            closeConsumerTasks();
+            deregisterFromClientCnx();
+            client.cleanupConsumer(this);
+            log.info("Successfully unsubscribed from topic");
+            setState(State.Closed);
+            unsubscribeFuture.complete(null);
+        }).exceptionally(e -> {
+            log.error().exceptionMessage(e.getCause())
+                    .log("Failed to unsubscribe");
+            synchronized (ConsumerImpl.this) {
+                if (getState() == State.Closing) {
+                    setState(State.Ready);
+                    // This subscription remains usable after a broker rejection. Return credits deferred
+                    // by listener completion or resume(), unless a new connection attempt has replaced it.
+                    if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                        flushAvailablePermitsToBroker(cnx);
+                    }
+                }
+            }
             unsubscribeFuture.completeExceptionally(
-                    new PulsarClientException.NotConnectedException(
-                            String.format("The client is not connected to the broker when unsubscribing the "
-                                    + "subscription %s of the topic %s", subscription, topicName.toString())));
-        }
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to unsubscribe the subscription %s of topic %s",
+                                    subscription, topicName.toString())));
+            return null;
+        });
         return unsubscribeFuture;
     }
 
@@ -668,8 +690,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         if (txn != null) {
-            return doTransactionAcknowledgeForResponse(messageId, ackType, null, properties,
-                    new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
+            List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
+                    prepareDeadLetterAcknowledgments(Collections.singletonList(messageId), ackType);
+            CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageId, ackType, null,
+                    properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
+            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }
@@ -690,11 +715,83 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return FutureUtil.failedFuture(exception);
         }
         if (txn != null) {
-            return doTransactionAcknowledgeForResponse(messageIdList, ackType,
+            List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
+                    prepareDeadLetterAcknowledgments(messageIdList, ackType);
+            CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageIdList, ackType,
                     properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
+            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
         } else {
             return this.acknowledgmentsGroupingTracker.addListAcknowledgment(messageIdList, ackType, properties);
         }
+    }
+
+    private record DeadLetterAcknowledgment(MessageIdAdv entryId, Set<MessageIdAdv> candidateIds) {
+    }
+
+    private List<DeadLetterAcknowledgment> prepareDeadLetterAcknowledgments(List<MessageId> messageIds,
+                                                                           AckType ackType) {
+        if (possibleSendToDeadLetterTopicMessages == null || possibleSendToDeadLetterTopicMessages.isEmpty()
+                || ackType != AckType.Individual) {
+            return Collections.emptyList();
+        }
+        Map<MessageIdAdv, Set<Integer>> acknowledgedIndexes = new HashMap<>();
+        for (MessageId messageId : messageIds) {
+            MessageIdAdv acknowledgedId = (MessageIdAdv) messageId;
+            MessageIdAdv entryId = MessageIdAdvUtils.discardBatch(acknowledgedId);
+            if (possibleSendToDeadLetterTopicMessages.containsKey(entryId)) {
+                acknowledgedIndexes.computeIfAbsent(entryId, ignored -> new HashSet<>())
+                        .add(MessageIdAdvUtils.isBatch(acknowledgedId) ? acknowledgedId.getBatchIndex() : -1);
+            }
+        }
+        List<DeadLetterAcknowledgment> acknowledgments = new ArrayList<>(acknowledgedIndexes.size());
+        for (Map.Entry<MessageIdAdv, Set<Integer>> acknowledgment : acknowledgedIndexes.entrySet()) {
+            MessageIdAdv entryId = acknowledgment.getKey();
+            List<MessageImpl<T>> candidates = possibleSendToDeadLetterTopicMessages.get(entryId);
+            if (candidates == null) {
+                continue;
+            }
+            // IDs identify this delivery without retaining its payloads. A later delivery creates different IDs.
+            Set<MessageIdAdv> candidateIds = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (MessageImpl<T> candidate : candidates) {
+                MessageIdAdv candidateId = (MessageIdAdv) candidate.getMessageId();
+                if (acknowledgment.getValue().contains(-1)
+                        || acknowledgment.getValue().contains(candidateId.getBatchIndex())) {
+                    candidateIds.add(candidateId);
+                }
+            }
+            if (!candidateIds.isEmpty()) {
+                acknowledgments.add(new DeadLetterAcknowledgment(entryId, candidateIds));
+            }
+        }
+        return acknowledgments;
+    }
+
+    private CompletableFuture<Void> registerDeadLetterCommitCleanup(TransactionImpl txn,
+            CompletableFuture<Void> ackFuture, List<DeadLetterAcknowledgment> acknowledgments) {
+        if (acknowledgments.isEmpty()) {
+            return ackFuture;
+        }
+        // ConsumerBase registers this dependent future as the ACK operation: commit cannot overtake registration.
+        return ackFuture.thenRun(() -> txn.registerCommitAction(() -> {
+            for (DeadLetterAcknowledgment acknowledgment : acknowledgments) {
+                for (MessageIdAdv candidateId : acknowledgment.candidateIds()) {
+                    // A pending DLQ operation may already have captured the old candidate list.
+                    MessageIdAdvUtils.acknowledge(candidateId, true);
+                }
+                possibleSendToDeadLetterTopicMessages.computeIfPresent(acknowledgment.entryId(), (key, candidates) -> {
+                    List<MessageImpl<T>> remaining = new ArrayList<>(candidates.size());
+                    for (MessageImpl<T> candidate : candidates) {
+                        if (!acknowledgment.candidateIds().contains(candidate.getMessageId())) {
+                            remaining.add(candidate);
+                        }
+                    }
+                    if (remaining.size() == candidates.size()) {
+                        return candidates;
+                    }
+                    return remaining.isEmpty() ? null : remaining;
+                });
+            }
+        }));
     }
 
     private static void copyMessageKeysIfNeeded(Message<?> message, TypedMessageBuilder<?> typedMessageBuilderNew) {
@@ -1252,7 +1349,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public synchronized CompletableFuture<Void> closeAsync() {
+    public CompletableFuture<Void> closeAsync() {
+        return closeAsync(true);
+    }
+
+    // A parent retaining another child with this schema owns its eventual close.
+    synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
         ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
@@ -1271,7 +1373,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
             }));
         }
-        if (schema != null) {
+        if (closeSchema && schema != null) {
             closeFutures.add(schema.closeAsync().whenComplete((ignore, ex) -> {
                 if (ex != null) {
                     log.warn().exception(ex).log("Exception ignored in closing schema of consumer");
@@ -1349,8 +1451,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void closeConsumerTasks() {
         unAckedMessageTracker.close();
-        if (possibleSendToDeadLetterTopicMessages != null) {
-            possibleSendToDeadLetterTopicMessages.clear();
+        synchronized (this) {
+            if (possibleSendToDeadLetterTopicMessages != null) {
+                possibleSendToDeadLetterTopicMessages.clear();
+            }
         }
         acknowledgmentsGroupingTracker.close();
         if (batchReceiveTimeout != null) {
@@ -1368,7 +1472,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        externalPinnedExecutor.execute(() -> {
+        externalPinnedExecutor.get().execute(() -> {
             if (isActive) {
                 consumerEventListener.becameActive(this, partitionIndex);
             } else {
@@ -1478,12 +1582,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // Enqueue the message so that it can be retrieved when application calls receive()
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
+        final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
             if (!isValidConsumerEpoch(message)) {
                 increaseAvailablePermits(cnx());
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
+            if (interceptMsg instanceof MessageImpl) {
+                ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
+            }
             if (hasNextPendingReceive()) {
                 notifyPendingReceivedCallback(interceptMsg, null);
             } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
@@ -1717,10 +1825,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (deadLetterPolicy != null && possibleSendToDeadLetterTopicMessages != null) {
                 if (redeliveryCount >= deadLetterPolicy.getMaxRedeliverCount()) {
                     // The application may release a pooled message before it is sent to the DLQ
-                    possibleSendToDeadLetterTopicMessages.put((MessageIdImpl) message.getMessageId(),
-                            Collections.singletonList(message.unpooledCopy()));
+                    if (!cachePossibleDeadLetterMessages(msgId,
+                            Collections.singletonList(message.unpooledCopy()), cnx)) {
+                        message.release();
+                        return;
+                    }
                     if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
-                        redeliverUnacknowledgedMessages(Collections.singleton(message.getMessageId()));
+                        redeliverUnacknowledgedMessages(Collections.singleton(msgId));
                         // The message is not delivered to the application, which would otherwise release it
                         message.release();
                         // The message is skipped due to reaching the max redelivery count,
@@ -1733,10 +1844,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             executeNotifyCallback(message);
         } else {
             // handle batch message enqueuing; uncompressed payload has all messages in batch
-            receiveIndividualMessagesFromBatch(brokerEntryMetadata, msgMetadata, redeliveryCount, ackSet,
-                    uncompressedPayload, messageId, cnx, consumerEpoch, isMessageUndecryptable);
-
-            uncompressedPayload.release();
+            try {
+                receiveIndividualMessagesFromBatch(brokerEntryMetadata, msgMetadata, redeliveryCount, ackSet,
+                        uncompressedPayload, messageId, cnx, consumerEpoch, isMessageUndecryptable);
+            } finally {
+                uncompressedPayload.release();
+            }
         }
         tryTriggerListener();
 
@@ -2027,6 +2140,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (deadLetterPolicy != null && redeliveryCount >= deadLetterPolicy.getMaxRedeliverCount()) {
             possibleToDeadLetter = new ArrayList<>();
         }
+        Deque<MessageImpl<T>> pendingDeadLetterDeliveries = possibleToDeadLetter != null
+                && redeliveryCount == deadLetterPolicy.getMaxRedeliverCount() ? new ArrayDeque<>() : null;
 
         BitSet ackSetInMessageId = BatchMessageIdImpl.newAckSet(batchSize);
         BitSetRecyclable ackBitSet = null;
@@ -2053,9 +2168,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     }
                     continue;
                 }
+                if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
+                    message.release();
+                    skippedMessages++;
+                    continue;
+                }
                 if (possibleToDeadLetter != null) {
-                    // The application may release a pooled message before it is sent to the DLQ
-                    possibleToDeadLetter.add(message.unpooledCopy());
+                    try {
+                        possibleToDeadLetter.add(message.unpooledCopy());
+                    } catch (Throwable t) {
+                        message.release();
+                        throw t;
+                    }
                     // Skip the message which reaches the max redelivery count.
                     if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
                         message.release();
@@ -2063,28 +2187,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         continue;
                     }
                 }
-                if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
-                    skippedMessages++;
-                    continue;
+                if (pendingDeadLetterDeliveries != null) {
+                    pendingDeadLetterDeliveries.add(message);
+                } else {
+                    executeNotifyCallback(message);
                 }
-                executeNotifyCallback(message);
             }
-            if (ackBitSet != null) {
-                ackBitSet.recycle();
+            if (possibleToDeadLetter != null) {
+                // Publish the complete batch before an application callback can acknowledge it or close the consumer.
+                boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
+                if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
+                    if (cached) {
+                        redeliverUnacknowledgedMessages(Collections.singleton(batchMessage));
+                    }
+                } else if (cached) {
+                    while (!pendingDeadLetterDeliveries.isEmpty()) {
+                        if (cnx != cnx() || getState() == State.Closing || getState() == State.Closed) {
+                            break;
+                        }
+                        executeNotifyCallback(pendingDeadLetterDeliveries.peekFirst());
+                        pendingDeadLetterDeliveries.removeFirst();
+                    }
+                }
             }
         } catch (IllegalStateException e) {
             log.warn().exception(e)
                     .log("unable to obtain message in batch");
             discardCorruptedMessage(messageId, cnx, ValidationError.BatchDeSerializeError);
-        }
-
-        if (deadLetterPolicy != null && possibleSendToDeadLetterTopicMessages != null) {
-            if (redeliveryCount >= deadLetterPolicy.getMaxRedeliverCount()) {
-                possibleSendToDeadLetterTopicMessages.put(batchMessage,
-                        possibleToDeadLetter);
-                if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
-                    redeliverUnacknowledgedMessages(Collections.singleton(batchMessage));
-                }
+        } finally {
+            if (pendingDeadLetterDeliveries != null) {
+                pendingDeadLetterDeliveries.forEach(MessageImpl::release);
+            }
+            if (ackBitSet != null) {
+                ackBitSet.recycle();
             }
         }
 
@@ -2188,8 +2323,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         increaseAvailablePermits(currentCnx, 1);
     }
 
+    /**
+     * Accumulate permit credit without sending FLOW; return the updated balance.
+     */
+    int addAvailablePermits(int delta) {
+        return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
+    }
+
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
-        int available = AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
+        int available = addAvailablePermits(delta);
         while (available >= getCurrentReceiverQueueSize() / 2 && !paused) {
             if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
                 log.debug().attr("available", available)
@@ -2252,10 +2394,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public void resume() {
+    public synchronized void resume() {
         if (paused) {
             paused = false;
-            flushAvailablePermitsToBroker(cnx());
+            // A new connection can be installed before SUBSCRIBE completes. Its initial permit grant
+            // replaces the old available permits after flushing pending ACKs under this same lock.
+            if (isConnected()) {
+                flushAvailablePermitsToBroker(cnx());
+            }
         }
     }
 
@@ -2630,81 +2776,79 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @SuppressWarnings("unchecked")
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
-        // The map is always keyed by the entry-level message id, while messageId may still carry a batch index
-        final MessageIdAdv deadLetterMessagesKey = MessageIdAdvUtils.discardBatch(messageId);
-        List<MessageImpl<T>> deadLetterMessages = null;
-        if (possibleSendToDeadLetterTopicMessages != null) {
-            deadLetterMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterMessagesKey);
+        if (possibleSendToDeadLetterTopicMessages == null) {
+            return CompletableFuture.completedFuture(false);
         }
-        CompletableFuture<Boolean> result = new CompletableFuture<>();
-        if (deadLetterMessages != null) {
-            List<MessageImpl<T>> finalDeadLetterMessages = deadLetterMessages;
-            initDeadLetterProducerIfNeeded().thenAcceptAsync(producerDLQ -> {
-                for (MessageImpl<T> message : finalDeadLetterMessages) {
-                    try {
-                        String originMessageIdStr = message.getMessageId().toString();
-                        String originTopicNameStr = getOriginTopicNameStr(message);
-                        AutoProduceBytesSchema<byte[]> deadLetterMessageSchema =
-                            (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(message.getReaderSchema().get());
-                        deadLetterMessageSchema.setRequireSchemaValidation(false);
-                        TypedMessageBuilder<byte[]> typedMessageBuilderNew =
-                                producerDLQ.newMessage(deadLetterMessageSchema)
-                                        .value(message.getData())
-                                        .properties(getPropertiesMap(message, originMessageIdStr, originTopicNameStr));
-                        copyMessageKeysIfNeeded(message, typedMessageBuilderNew);
-                        copyMessageEventTime(message, typedMessageBuilderNew);
-                        typedMessageBuilderNew.sendAsync()
-                                .thenAccept(messageIdInDLQ -> {
-                                    possibleSendToDeadLetterTopicMessages.remove(deadLetterMessagesKey);
-                                    acknowledgeAsync(messageId).whenComplete((v, ex) -> {
-                                        if (ex != null) {
-                                            log.warn().attr("messageId", messageId)
-                                                    .exception(ex)
-                                                    .log("Failed to acknowledge the"
-                                                            + " message of the original topic"
-                                                            + " but send to the DLQ"
-                                                            + " successfully.");
-                                            result.complete(false);
-                                        } else {
-                                            result.complete(true);
-                                        }
-                                    });
-                                }).exceptionally(ex -> {
-                                    if (ex instanceof PulsarClientException.ProducerQueueIsFullError) {
-                                        log.warn().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                                .attr("messageId", messageId)
-                                                .exceptionMessage(ex)
-                                                .log("Failed to send DLQ message to"
-                                                        + " with ProducerQueueIsFullError"
-                                                        + " for message id");
-                                    } else {
-                                        log.warn().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                                .attr("messageId", messageId)
-                                                .exception(ex)
-                                                .log("Failed to send DLQ message to for message id");
-                                    }
-                                    result.complete(false);
-                                    return null;
-                                });
-                    } catch (Exception e) {
-                        log.warn().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                .attr("messageId", messageId)
-                                .exception(e)
-                                .log("Failed to process DLQ message to for message id");
-                        result.complete(false);
+        MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
+        List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
+        if (cachedMessages == null) {
+            return CompletableFuture.completedFuture(false);
+        }
+
+        // Producer customizers can throw before returning a future; handle them as send failures.
+        CompletableFuture<Producer<byte[]>> producerFuture =
+                FutureUtil.supplySafely(this::initDeadLetterProducerIfNeeded);
+        CompletableFuture<Void> sendFuture = producerFuture.thenComposeAsync(producerDLQ -> {
+            List<CompletableFuture<MessageId>> sendFutures = new ArrayList<>(cachedMessages.size());
+            try {
+                for (MessageImpl<T> message : cachedMessages) {
+                    MessageIdAdv candidateId = (MessageIdAdv) message.getMessageId();
+                    BitSet ackSet = candidateId.getAckSet();
+                    if (MessageIdAdvUtils.isBatch(candidateId) && ackSet != null) {
+                        synchronized (ackSet) {
+                            if (!ackSet.get(candidateId.getBatchIndex())) {
+                                continue;
+                            }
+                        }
                     }
+                    String originMessageIdStr = message.getMessageId().toString();
+                    String originTopicNameStr = getOriginTopicNameStr(message);
+                    AutoProduceBytesSchema<byte[]> deadLetterMessageSchema =
+                            (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(message.getReaderSchema().get());
+                    deadLetterMessageSchema.setRequireSchemaValidation(false);
+                    TypedMessageBuilder<byte[]> builder = producerDLQ.newMessage(deadLetterMessageSchema)
+                            .value(message.getData())
+                            .properties(getPropertiesMap(message, originMessageIdStr, originTopicNameStr));
+                    copyMessageKeysIfNeeded(message, builder);
+                    copyMessageEventTime(message, builder);
+                    sendFutures.add(builder.sendAsync());
                 }
-            }, internalPinnedExecutor).exceptionally(ex -> {
-                log.error().attr("topic", deadLetterPolicy.getDeadLetterTopic())
-                        .exception(ex)
-                        .log("Dead letter producer exception with topic");
-                result.complete(false);
-                return null;
+            } catch (Throwable t) {
+                // Wait for previously submitted sends even if a later submission fails.
+                sendFutures.add(FutureUtil.failedFuture(t));
+            }
+            return FutureUtil.waitForAll(sendFutures);
+        }, internalPinnedExecutor);
+
+        return sendFuture.thenCompose(ignored -> {
+            possibleSendToDeadLetterTopicMessages.remove(deadLetterKey, cachedMessages);
+            return acknowledgeAsync(deadLetterKey).handle((v, ex) -> {
+                if (ex != null) {
+                    log.warn().attr("messageId", messageId).exception(ex)
+                            .log("Failed to acknowledge the message of the original topic"
+                                    + " but send to the DLQ successfully.");
+                    return false;
+                }
+                return true;
             });
-        } else {
-            result.complete(false);
+        }).exceptionally(ex -> {
+            log.warn().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
+                    .attr("messageId", messageId).exception(FutureUtil.unwrapCompletionException(ex))
+                    .log("Failed to send DLQ message for message id");
+            return false;
+        });
+    }
+
+    // Use the same monitor as reconnect/close cleanup so an old delivery cannot repopulate the cache.
+    private synchronized boolean cachePossibleDeadLetterMessages(MessageIdAdv messageId,
+                                                                 List<MessageImpl<T>> messages,
+                                                                 ClientCnx sourceConnection) {
+        if (sourceConnection != cnx() || getState() == State.Closing || getState() == State.Closed
+                || messages.isEmpty()) {
+            return false;
         }
-        return result;
+        possibleSendToDeadLetterTopicMessages.put(messageId, messages);
+        return true;
     }
 
     private void customizeDeadLetterProducerBuilder(DeadLetterProducerBuilderCustomizer customizer,
@@ -2770,7 +2914,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier, int failureCount,
             Supplier<String> logDescription) {
         if (failureCount == 0) {
-            return producerSupplier.get();
+            return FutureUtil.supplySafely(producerSupplier);
         } else {
             // calculate backoff time for given failure count
             Backoff backoff = Backoff.builder()
@@ -2786,9 +2930,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.info().attr("creating", logDescription.get())
                     .attr("backoffTimeMillis", backoffTimeMillis)
                     .log("Creating with backoff time of ms");
-            executor.schedule(() -> {
-                FutureUtil.completeAfter(newProducer, producerSupplier.get());
-            }, backoffTimeMillis, TimeUnit.MILLISECONDS);
+            executor.schedule(() -> FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier)),
+                    backoffTimeMillis, TimeUnit.MILLISECONDS);
             return newProducer;
         }
     }
@@ -2854,7 +2997,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     public void seek(Function<String, Object> function) throws PulsarClientException {
         try {
-            seekAsync(function).get();
+            seekByFunction(function).get();
         } catch (Exception e) {
             throw PulsarClientException.unwrap(e);
         }
@@ -2862,28 +3005,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> seekAsync(Function<String, Object> function) {
+        return FutureUtil.supplySafely(() -> seekByFunction(function));
+    }
+
+    private CompletableFuture<Void> seekByFunction(Function<String, Object> function) {
         if (function == null) {
             return FutureUtil.failedFuture(new PulsarClientException("Function must be set"));
         }
-        Object seekPosition = function.apply(topic);
+        return seekAsyncAtPosition(function.apply(topic));
+    }
+
+    CompletableFuture<Void> seekAsyncAtPosition(Object seekPosition) {
         if (seekPosition == null) {
             return CompletableFuture.completedFuture(null);
         }
-        if (seekPosition instanceof MessageId) {
-            return seekAsync((MessageId) seekPosition);
-        } else if (seekPosition.getClass().getTypeName()
-                .equals(Long.class.getTypeName())) {
-            return seekAsync((long) seekPosition);
+        if (!isSupportedSeekPosition(seekPosition)) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
         }
-        return FutureUtil.failedFuture(
-                new PulsarClientException("Only support seek by messageId or timestamp"));
+        if (seekPosition instanceof MessageIdAdv messageId) {
+            return seekAsync(messageId);
+        }
+        return seekAsync(((Long) seekPosition).longValue());
     }
 
-    private CompletableFuture<Void> seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId,
-                                                      Long seekTimestamp, String seekBy) {
-        AtomicLong opTimeoutMs = new AtomicLong(client.getConfiguration().getOperationTimeoutMs());
+    static boolean isSupportedSeekPosition(Object position) {
+        return position instanceof MessageIdAdv || position instanceof Long;
+    }
+
+    private CompletableFuture<Void> startSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
+                                              LongFunction<ByteBuf> encodeCommand) {
+        long opTimeoutMs = client.getConfiguration().getOperationTimeoutMs();
         Backoff backoff = Backoff.builder()
-                .maxBackoff(Duration.ofMillis(opTimeoutMs.get() * 2))
+                .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
         if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
@@ -2894,74 +3048,106 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Attempting to seek operation that is already in progress, cancelling");
             return FutureUtil.failedFuture(new IllegalStateException(message));
         }
-        seekFuture = new CompletableFuture<>();
-        seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, opTimeoutMs);
-        return seekFuture;
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        seekFuture = future;
+        attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, opTimeoutMs);
+        return future;
     }
 
-    private void seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId, Long seekTimestamp, String seekBy,
-                                   final Backoff backoff, final AtomicLong remainingTime) {
+    private void attemptSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
+                             LongFunction<ByteBuf> encodeCommand, Backoff backoff, long remainingTime) {
         ClientCnx cnx = cnx();
-        if (isConnected() && cnx != null) {
-            MessageIdAdv originSeekMessageId = seekMessageId;
-            seekMessageId = (MessageIdAdv) seekId;
-            log.info().attr("seekBy", seekBy)
-                    .log("Seeking subscription to");
-
-            final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
-            hasSoughtByTimestamp = (seekTimestamp != null);
-            cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
-                log.info().attr("seekBy", seekBy)
-                        .log("Successfully reset subscription to");
-                acknowledgmentsGroupingTracker.flushAndClean();
-
-                lastDequeuedMessageId = MessageId.earliest;
-
-                clearIncomingMessages();
-                CompletableFuture<Void> future = null;
-                synchronized (this) {
-                    if (!hasParentConsumer && cnx() == null) {
-                        // It's during reconnection, complete the seek future after connection is established
-                        seekStatus.set(SeekStatus.COMPLETED);
-                    } else {
-                        future = seekFuture;
-                        startMessageId = seekMessageId;
-                        seekStatus.set(SeekStatus.NOT_STARTED);
-                    }
-                }
-                if (future != null) {
-                    future.complete(null);
-                }
-            }).exceptionally(e -> {
-                seekMessageId = originSeekMessageId;
-                hasSoughtByTimestamp = originalHasSoughtByTimestamp;
-                log.error().exceptionMessage(e.getCause())
-                        .log("Failed to reset subscription");
-
-                failSeek(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to seek the subscription %s of the topic %s to %s",
-                                        subscription, topicName.toString(), seekBy)));
-                return null;
-            });
-        } else {
-            long nextDelay = Math.min(backoff.next().toMillis(), remainingTime.get());
-            if (nextDelay <= 0) {
-                failSeek(
-                        new PulsarClientException.TimeoutException(
-                                String.format("The subscription %s of the topic %s could not seek "
-                                        + "withing configured timeout", subscription, topicName.toString())));
+        State state = getState();
+        // Disconnect clears the connection before changing the state to Connecting.
+        if (cnx != null && state == State.Ready && cnx == cnx()) {
+            // The retry task holds only the seek position. Allocate the buffer at the point of sending it.
+            final long requestId;
+            final ByteBuf seek;
+            try {
+                requestId = client.newRequestId();
+                seek = encodeCommand.apply(requestId);
+            } catch (Throwable t) {
+                failSeek(t);
                 return;
             }
+            // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
+            state = getState();
+            if (state == State.Ready && cnx == cnx()) {
+                sendSeek(cnx, requestId, seek, seekId, byTimestamp, seekBy);
+                return;
+            }
+            seek.release();
+        }
+        if (state == State.Closing || state == State.Closed) {
+            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            return;
+        }
 
+        long nextDelay = Math.min(backoff.next().toMillis(), remainingTime);
+        if (nextDelay <= 0) {
+            failSeek(new PulsarClientException.TimeoutException(
+                    String.format("The subscription %s of the topic %s could not seek "
+                            + "withing configured timeout", subscription, topicName.toString())));
+            return;
+        }
+        try {
             ((ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor()).schedule(() -> {
                 log.warn().attr("handler", getHandlerName())
                         .attr("nextDelay", nextDelay)
                         .log("Could not get connection while seek -- Will try again in ms");
-                remainingTime.addAndGet(-nextDelay);
-                seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, remainingTime);
+                attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, remainingTime - nextDelay);
             }, nextDelay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            failSeek(new PulsarClientException(
+                    String.format("Seek retry for subscription %s of topic %s was rejected",
+                            subscription, topicName.toString()), e));
         }
+    }
+
+    private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
+                          boolean byTimestamp, String seekBy) {
+        MessageIdAdv originSeekMessageId = seekMessageId;
+        seekMessageId = seekId;
+        log.info().attr("seekBy", seekBy)
+                .log("Seeking subscription to");
+
+        final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
+        hasSoughtByTimestamp = byTimestamp;
+        cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
+            log.info().attr("seekBy", seekBy)
+                    .log("Successfully reset subscription to");
+            acknowledgmentsGroupingTracker.flushAndClean();
+
+            lastDequeuedMessageId = MessageId.earliest;
+
+            seekCount.incrementAndGet();
+            clearIncomingMessages();
+            CompletableFuture<Void> future = null;
+            synchronized (this) {
+                if (!hasParentConsumer && cnx() == null) {
+                    // It's during reconnection, complete the seek future after connection is established
+                    seekStatus.set(SeekStatus.COMPLETED);
+                } else {
+                    future = seekFuture;
+                    startMessageId = seekMessageId;
+                    seekStatus.set(SeekStatus.NOT_STARTED);
+                }
+            }
+            if (future != null) {
+                future.complete(null);
+            }
+        }).exceptionally(e -> {
+            seekMessageId = originSeekMessageId;
+            hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            log.error().exceptionMessage(e.getCause())
+                    .log("Failed to reset subscription");
+
+            failSeek(
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to seek the subscription %s of the topic %s to %s",
+                                    subscription, topicName.toString(), seekBy)));
+            return null;
+        });
     }
 
     private void failSeek(Throwable throwable) {
@@ -2971,38 +3157,40 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    long getSeekCount() {
+        return seekCount.get();
+    }
+
     @Override
     public CompletableFuture<Void> seekAsync(long timestamp) {
         String seekBy = String.format("the timestamp %d", timestamp);
-        long requestId = client.newRequestId();
-        return seekAsyncInternal(requestId, Commands.newSeek(consumerId, requestId, timestamp),
-                MessageId.earliest, timestamp, seekBy);
+        return startSeek((MessageIdAdv) MessageId.earliest, true, seekBy,
+                requestId -> Commands.newSeek(consumerId, requestId, timestamp));
     }
 
     @Override
     public CompletableFuture<Void> seekAsync(MessageId messageId) {
         String seekBy = String.format("the message %s", messageId.toString());
-        long requestId = client.newRequestId();
-        final MessageIdAdv msgId = (MessageIdAdv) messageId;
-        final MessageIdAdv firstChunkMsgId = msgId.getFirstChunkMessageId();
-        final ByteBuf seek;
-        if (msgId.getFirstChunkMessageId() != null) {
-            seek = Commands.newSeek(consumerId, requestId, firstChunkMsgId.getLedgerId(),
-                    firstChunkMsgId.getEntryId(), EMPTY_ACK_SET);
-        } else {
-            final long[] ackSetArr;
-            if (MessageIdAdvUtils.isBatch(msgId)) {
-                final BitSetRecyclable ackSet = BitSetRecyclable.create();
-                ackSet.set(0, msgId.getBatchSize());
-                ackSet.clear(0, Math.max(msgId.getBatchIndex(), 0));
+        MessageIdAdv seekId = (MessageIdAdv) messageId;
+        MessageIdAdv firstChunkMsgId = seekId.getFirstChunkMessageId();
+        MessageIdAdv commandMessageId = firstChunkMsgId != null ? firstChunkMsgId : seekId;
+        long ledgerId = commandMessageId.getLedgerId();
+        long entryId = commandMessageId.getEntryId();
+        final long[] ackSetArr;
+        if (firstChunkMsgId == null && MessageIdAdvUtils.isBatch(seekId)) {
+            BitSetRecyclable ackSet = BitSetRecyclable.create();
+            try {
+                ackSet.set(0, seekId.getBatchSize());
+                ackSet.clear(0, Math.max(seekId.getBatchIndex(), 0));
                 ackSetArr = ackSet.toLongArray();
+            } finally {
                 ackSet.recycle();
-            } else {
-                ackSetArr = EMPTY_ACK_SET;
             }
-            seek = Commands.newSeek(consumerId, requestId, msgId.getLedgerId(), msgId.getEntryId(), ackSetArr);
+        } else {
+            ackSetArr = EMPTY_ACK_SET;
         }
-        return seekAsyncInternal(requestId, seek, messageId, null, seekBy);
+        return startSeek(seekId, false, seekBy,
+                requestId -> Commands.newSeek(consumerId, requestId, ledgerId, entryId, ackSetArr));
     }
 
     public boolean hasMessageAvailable() throws PulsarClientException {

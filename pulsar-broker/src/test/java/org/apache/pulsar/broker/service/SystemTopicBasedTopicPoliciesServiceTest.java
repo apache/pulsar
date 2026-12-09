@@ -19,8 +19,6 @@
 package org.apache.pulsar.broker.service;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.AssertJUnit.assertEquals;
@@ -29,6 +27,7 @@ import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.assertNull;
 import static org.testng.AssertJUnit.assertSame;
 import static org.testng.AssertJUnit.assertTrue;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +35,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -43,17 +43,22 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.events.ActionType;
+import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.events.PulsarEvent;
+import org.apache.pulsar.common.events.TopicPoliciesEvent;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
@@ -63,6 +68,7 @@ import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
+import org.jspecify.annotations.Nullable;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -323,6 +329,163 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         assertNull(listMap.get(topicName));
     }
 
+    @Test
+    public void testPolicyUpdateEventIsAppliedOnlyToTopicsOfItsNamespace() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        List<TopicPolicies> updates = setPoliciesAndListenToTopicOfNamespace2();
+        service.updateTopicPoliciesAsync(TOPIC1, false, false, policies -> policies.setMaxConsumerPerTopic(1))
+                .get();
+
+        // Events for a topic of NAMESPACE2 in the __change_events topic of NAMESPACE1, read by its running reader:
+        // one with the key of the topic it names, and one with the key of a topic of NAMESPACE1.
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3.toString(), TOPIC3, ActionType.UPDATE,
+                localPoliciesWithMaxConsumers(30));
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC2.toString(), TOPIC3, ActionType.UPDATE,
+                localPoliciesWithMaxConsumers(31));
+        awaitEventsRead(TOPIC1);
+
+        assertMaxConsumers(TOPIC3, 3);
+        Assertions.assertThat(updates).isEmpty();
+    }
+
+    @Test
+    public void testPolicyDeleteEventIsAppliedOnlyToTopicsOfItsNamespace() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        List<TopicPolicies> updates = setPoliciesAndListenToTopicOfNamespace2();
+        service.updateTopicPoliciesAsync(TOPIC1, false, false, policies -> policies.setMaxConsumerPerTopic(1))
+                .get();
+
+        // A deletion keyed by a topic of NAMESPACE2, and a DELETE event in the format written before deletions were
+        // written as tombstones, in the __change_events topic of NAMESPACE1.
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3, ActionType.DELETE, null);
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3, ActionType.DELETE, localPoliciesWithMaxConsumers(3));
+        awaitEventsRead(TOPIC1);
+        // The broker writes the deletions of NAMESPACE2 with the writer that this update uses, so any deletion it
+        // has written for TOPIC3 is read before this update completes.
+        awaitEventsRead(TOPIC4);
+
+        assertMaxConsumers(TOPIC3, 3);
+        Assertions.assertThat(updates).isEmpty();
+        Assertions.assertThat(TopicPolicyTestUtils.getTopicPoliciesBypassCache(service, TOPIC3, false))
+                .hasValueSatisfying(policies -> Assertions.assertThat(policies.getMaxConsumerPerTopic()).isEqualTo(3));
+    }
+
+    @Test
+    public void testPolicyEventIsAppliedOnlyToTopicsOfItsNamespaceWhenCacheIsInitialized() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        NamespaceName namespace = TOPIC5.getNamespaceObject();
+        TopicName otherTopicOfNamespace2 = TopicName.get("persistent", NamespaceName.get(NAMESPACE2), "topic-3");
+        service.prepareInitPoliciesCacheAsync(namespace).get();
+        writeEvent(namespace, TOPIC4, ActionType.UPDATE, localPoliciesWithMaxConsumers(40));
+        writeEvent(namespace, TOPIC3, ActionType.DELETE, null);
+        writeEvent(namespace, otherTopicOfNamespace2, ActionType.DELETE, localPoliciesWithMaxConsumers(6));
+        writeEvent(namespace, TOPIC5, ActionType.UPDATE, localPoliciesWithMaxConsumers(5));
+        awaitEventsRead(TOPIC6);
+        // Set after the running reader of NAMESPACE3 has read the events above, so that the policies are as set
+        // whatever that reader did with the events.
+        service.updateTopicPoliciesAsync(TOPIC3, false, false, policies -> policies.setMaxConsumerPerTopic(3))
+                .get();
+        service.updateTopicPoliciesAsync(TOPIC4, false, false, policies -> policies.setMaxConsumerPerTopic(4))
+                .get();
+        service.updateTopicPoliciesAsync(otherTopicOfNamespace2, false, false,
+                policies -> policies.setMaxConsumerPerTopic(6)).get();
+        assertMaxConsumers(TOPIC3, 3);
+        assertMaxConsumers(TOPIC4, 4);
+        assertMaxConsumers(otherTopicOfNamespace2, 6);
+
+        // The events above are read again from the start of the topic when the policies cache of NAMESPACE3 is
+        // initialized next.
+        CompletableFuture<Void> previousInit = service.getPoliciesCacheInit(namespace);
+        assertNotNull(previousInit);
+        admin.namespaces().unload(namespace.toString());
+        Awaitility.await().until(() -> service.getPoliciesCacheInit(namespace) != previousInit);
+        service.prepareInitPoliciesCacheAsync(namespace).get(30, TimeUnit.SECONDS);
+        CompletableFuture<Void> init = service.getPoliciesCacheInit(namespace);
+        Assertions.assertThat(init).isNotNull().isNotSameAs(previousInit);
+        init.get();
+        awaitEventsRead(TOPIC4);
+
+        assertMaxConsumers(TOPIC5, 5);
+        assertMaxConsumers(TOPIC4, 4);
+        assertMaxConsumers(TOPIC3, 3);
+        assertMaxConsumers(otherTopicOfNamespace2, 6);
+    }
+
+    /**
+     * Sets the local policies of {@code TOPIC3}, a topic of NAMESPACE2, and returns the policies that its listener
+     * gets from then on.
+     */
+    private List<TopicPolicies> setPoliciesAndListenToTopicOfNamespace2() throws Exception {
+        List<TopicPolicies> updates = new CopyOnWriteArrayList<>();
+        systemTopicBasedTopicPoliciesService.registerListenerAsync(TOPIC3, updates::add).get();
+        systemTopicBasedTopicPoliciesService.updateTopicPoliciesAsync(TOPIC3, false, false,
+                policies -> policies.setMaxConsumerPerTopic(3)).get();
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(updates).hasSize(1));
+        updates.clear();
+        return updates;
+    }
+
+    /**
+     * Waits until the reader of the namespace of {@code topicName} has read the events written before, by updating
+     * a policy of {@code topicName} that the tests do not check, which completes once the reader has read the
+     * update, and until the listener notifications of {@code TOPIC3} dispatched until then have run.
+     */
+    private void awaitEventsRead(TopicName topicName) throws Exception {
+        systemTopicBasedTopicPoliciesService.updateTopicPoliciesAsync(topicName, false, false,
+                policies -> policies.setMaxProducerPerTopic(100)).get();
+        CompletableFuture.runAsync(() -> { },
+                pulsar.getBrokerService().getTopicPoliciesNotifyThread(TOPIC3)).get();
+    }
+
+    private void assertMaxConsumers(TopicName topicName, int maxConsumers) throws Exception {
+        Assertions.assertThat(TopicPolicyTestUtils.getTopicPolicies(systemTopicBasedTopicPoliciesService, topicName))
+                .describedAs("local policies of %s", topicName)
+                .isNotNull()
+                .extracting(TopicPolicies::getMaxConsumerPerTopic)
+                .isEqualTo(maxConsumers);
+    }
+
+    private static TopicPolicies localPoliciesWithMaxConsumers(int maxConsumers) {
+        TopicPolicies policies = new TopicPolicies();
+        policies.setIsGlobal(false);
+        policies.setMaxConsumerPerTopic(maxConsumers);
+        return policies;
+    }
+
+    private void writeEvent(NamespaceName namespace, TopicName topicName, ActionType actionType,
+                            @Nullable TopicPolicies policies) throws Exception {
+        writeEvent(namespace, topicName.toString(), topicName, actionType, policies);
+    }
+
+    /**
+     * Writes a local policy event for {@code topicName} with the message key {@code key} to the
+     * {@code __change_events} topic of {@code namespace}. A {@code DELETE} without policies writes the tombstone of a
+     * deletion.
+     */
+    private void writeEvent(NamespaceName namespace, String key, TopicName topicName, ActionType actionType,
+                            @Nullable TopicPolicies policies) throws Exception {
+        PulsarEvent event = PulsarEvent.builder()
+                .replicateTo(new HashSet<>(Set.of(conf.getClusterName())))
+                .actionType(actionType)
+                .eventType(EventType.TOPIC_POLICY)
+                .topicPoliciesEvent(TopicPoliciesEvent.builder()
+                        .domain(topicName.getDomain().toString())
+                        .tenant(topicName.getTenant())
+                        .namespace(topicName.getNamespaceObject().getLocalName())
+                        .topic(topicName.getLocalName())
+                        .policies(policies)
+                        .build())
+                .build();
+        @Cleanup
+        SystemTopicClient.Writer<PulsarEvent> writer = new NamespaceEventsSystemTopicFactory(pulsar.getClient())
+                .createTopicPoliciesSystemTopicClient(namespace).newWriter();
+        if (actionType == ActionType.DELETE && policies == null) {
+            writer.delete(key, event);
+        } else {
+            writer.write(key, event);
+        }
+    }
+
     private void prepareData() throws PulsarAdminException {
         admin.clusters().createCluster("test", ClusterData.builder()
                 .serviceUrl(brokerUrl.toString()).build());
@@ -352,70 +515,67 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         service.deleteTopicPoliciesAsync(TOPIC1).get();
     }
 
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testGetTopicPoliciesWithCleanCache() throws Exception {
+    @Test(timeOut = 120_000)
+    public void testGetTopicPoliciesWhileNamespaceIsUnloaded() throws Exception {
+        // A namespace unload is what drops a namespace's cached topic policies in a broker: the policies are loaded
+        // again by a new __change_events reader when the namespace is served again. Reads that run while the
+        // namespace is unloaded over and over may fail with a retriable error while it is not served, but they must
+        // never answer "no policies" (or other policies) for a topic that has a policy. The exact interleaving of a
+        // read with the replacement of the cache is pinned by
+        // testGetTopicPoliciesWhenBundleBounceReplacesPolicyCacheGeneration.
         final String topic = "persistent://" + NAMESPACE1 + "/test" + UUID.randomUUID();
-        pulsarClient.newProducer().topic(topic).create().close();
-
-        SystemTopicBasedTopicPoliciesService topicPoliciesService =
-                (SystemTopicBasedTopicPoliciesService) pulsar.getTopicPoliciesService();
-
-        ConcurrentHashMap<TopicName, TopicPolicies> spyPoliciesCache =
-                spy(new ConcurrentHashMap<TopicName, TopicPolicies>());
-        FieldUtils.writeDeclaredField(topicPoliciesService, "policiesCache", spyPoliciesCache, true);
-
-        Awaitility.await().untilAsserted(() -> Assertions.assertThat(
-                TopicPolicyTestUtils.getTopicPolicies(topicPoliciesService, TopicName.get(topic))).isNull());
-
+        final TopicName topicName = TopicName.get(topic);
+        admin.topics().createNonPartitionedTopic(topic);
         admin.topicPolicies().setMaxConsumersPerSubscription(topic, 1);
-        Awaitility.await().untilAsserted(() -> {
-                Assertions.assertThat(TopicPolicyTestUtils.getTopicPolicies(pulsar.getTopicPoliciesService(),
-                        TopicName.get(topic))).isNotNull();
-            });
+        final TopicPoliciesService service = pulsar.getTopicPoliciesService();
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(
+                TopicPolicyTestUtils.getTopicPolicies(service, topicName)).isNotNull());
 
-        Map<NamespaceName, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>> readers =
-                (Map<NamespaceName, CompletableFuture<SystemTopicClient.Reader<PulsarEvent>>>)
-                        FieldUtils.readDeclaredField(topicPoliciesService, "readerCaches", true);
-
-        Mockito.doAnswer(invocation -> {
-            Thread.sleep(1000);
-            return invocation.callRealMethod();
-        }).when(spyPoliciesCache).get(Mockito.any());
-
-        CompletableFuture<Void> result = new CompletableFuture<>();
-        Thread thread = new Thread(() -> {
+        final int unloads = 10;
+        final AtomicBoolean unloading = new AtomicBoolean(true);
+        final CompletableFuture<Void> unloader = CompletableFuture.runAsync(() -> {
             try {
-                for (int i = 0; i < 10; i++) {
-                    final var policies = TopicPolicyTestUtils.getTopicPolicies(topicPoliciesService,
-                            TopicName.get(topic));
-                    if (policies == null) {
-                        throw new Exception("null policies for " + i + "th get");
-                    }
+                for (int i = 0; i < unloads; i++) {
+                    admin.namespaces().unload(NAMESPACE1);
                 }
-                result.complete(null);
-            } catch (Exception e) {
-                result.completeExceptionally(e);
+            } catch (PulsarAdminException e) {
+                throw new CompletionException(e);
+            } finally {
+                unloading.set(false);
             }
         });
-
-        Thread thread2 = new Thread(() -> {
-            for (int i = 0; i < 10; i++) {
-                CompletableFuture<SystemTopicClient.Reader<PulsarEvent>> readerCompletableFuture =
-                        readers.get(TopicName.get(topic).getNamespaceObject());
-                if (readerCompletableFuture != null) {
-                    readerCompletableFuture.join().closeAsync().join();
+        final List<String> wrongAnswers = new ArrayList<>();
+        final List<String> errors = new ArrayList<>();
+        int answered = 0;
+        while (unloading.get()) {
+            try {
+                final Optional<TopicPolicies> policies =
+                        service.getTopicPoliciesAsync(topicName, TopicPoliciesService.GetType.LOCAL_ONLY)
+                                .get(30, TimeUnit.SECONDS);
+                if (policies.isEmpty()
+                        || !Integer.valueOf(1).equals(policies.get().getMaxConsumersPerSubscription())) {
+                    wrongAnswers.add(String.valueOf(policies));
+                } else {
+                    answered++;
                 }
+            } catch (ExecutionException e) {
+                // Not served at this moment (the namespace is being unloaded); a caller retries.
+                errors.add(String.valueOf(e.getCause()));
             }
-        });
+        }
+        unloader.get(60, TimeUnit.SECONDS);
 
-        thread.start();
-        thread2.start();
-
-        thread.join();
-        thread2.join();
-
-        result.join();
+        Assertions.assertThat(wrongAnswers)
+                .describedAs("reads answered without the topic's policy while its namespace was unloaded")
+                .isEmpty();
+        Assertions.assertThat(answered)
+                .describedAs("no read was answered while the namespace was unloaded, so the assertion above holds"
+                        + " vacuously; errors: %s", errors)
+                .isPositive();
+        // Served again once the unloads are over.
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(
+                TopicPolicyTestUtils.getTopicPolicies(service, topicName).getMaxConsumersPerSubscription())
+                .isEqualTo(1));
     }
 
     @Test
@@ -614,7 +774,7 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
                 logEvent.getMessage().toString().contains("Failed to check the move events for the system topic"));
         assertTrue(logFound2);
         verify(spyService, times(0)).cleanPoliciesCacheInitMap(any());
-        verify(spyService, times(2)).cleanupFailedPolicyCacheInit(any(), any(), anyBoolean());
+        verify(spyService, times(2)).cleanupFailedPolicyCacheInit(any(), any());
 
         // make sure not occur Recursive update
         boolean logFound3 = testLogAppender.getEvents().stream().anyMatch(logEvent ->
@@ -682,7 +842,7 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
                 logEvent.getMessage().toString().contains("Failed to check the move events for the system topic")
                         || logEvent.getMessage().toString().contains("Failed to read event from the system topic"));
         assertFalse(logFound2);
-        verify(spyService, times(1)).cleanupFailedPolicyCacheInit(any(), any(), anyBoolean());
+        verify(spyService, times(1)).cleanupFailedPolicyCacheInit(any(), any());
         verify(spyService, times(0)).cleanPoliciesCacheInitMap(any());
     }
 
@@ -724,6 +884,71 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         Mockito.verify(stuckReader, Mockito.atLeastOnce()).closeAsync();
     }
 
+    @Test(timeOut = 60_000)
+    public void testFailedInitClosesReaderWhetherOrNotBrokerOwnsBundleOfNamespace() throws Exception {
+        final NamespaceName ownedNamespace = NamespaceName.get(NAMESPACE4);
+        final NamespaceName unownedNamespace = NamespaceName.get(NAMESPACE5);
+        admin.namespaces().createNamespace(NAMESPACE4);
+        admin.namespaces().createNamespace(NAMESPACE5);
+
+        // In both namespaces the first read of __change_events fails, and no real reader is created, so only the
+        // lookup below can make this broker the owner of a bundle.
+        pulsar.getTopicPoliciesService().close();
+        SystemTopicBasedTopicPoliciesService spyService =
+                Mockito.spy(new SystemTopicBasedTopicPoliciesService(pulsar));
+        SystemTopicClient.Reader<PulsarEvent> laggingReader = readerWhoseFirstReadFails(ownedNamespace);
+        SystemTopicClient.Reader<PulsarEvent> leakedReader = readerWhoseFirstReadFails(unownedNamespace);
+        Mockito.doReturn(CompletableFuture.completedFuture(laggingReader))
+                .when(spyService).createSystemTopicClient(ownedNamespace);
+        Mockito.doReturn(CompletableFuture.completedFuture(leakedReader))
+                .when(spyService).createSystemTopicClient(unownedNamespace);
+        pulsar.setTopicPoliciesService(spyService);
+        spyService.start(pulsar);
+
+        // The lookup makes this broker the owner of NAMESPACE4's bundle, and loading the bundle initializes the
+        // policy cache. The retry that the next topic load makes must get a new reader, which reads the topic from
+        // the start: the reader of the failed initialization would continue from its position, and after a
+        // reconnect into a newer compaction of the topic it would miss the deletions compacted away meanwhile.
+        admin.lookups().lookupTopic("persistent://" + NAMESPACE4 + "/topic");
+        Mockito.verify(laggingReader, Mockito.timeout(30_000).atLeastOnce()).hasMoreEventsAsync();
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(spyService.getPoliciesCacheInit(ownedNamespace))
+                .describedAs("the failed initialization of %s must not stay registered", ownedNamespace)
+                .isNull());
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(spyService.getReaderCaches())
+                .describedAs("a broker that serves the namespace must not keep the reader for the retry")
+                .doesNotContainKey(ownedNamespace));
+        Mockito.verify(laggingReader, Mockito.timeout(30_000).atLeastOnce()).closeAsync();
+
+        // Nothing looked a topic up in NAMESPACE5, so this broker owns none of its bundles, and a policy read
+        // reaches it all the same, as it can during a bundle move. No topic load retries the initialization and no
+        // bundle unload follows, so nothing but the failure itself can close the reader.
+        Assertions.assertThat(spyService.getTopicPoliciesAsync(
+                        TopicName.get("persistent://" + NAMESPACE5 + "/topic"),
+                        TopicPoliciesService.GetType.LOCAL_ONLY))
+                .describedAs("the policy read must report the failed initialization")
+                .failsWithin(30, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(spyService.getReaderCaches())
+                .describedAs("the reader stays cached and subscribed, and nothing reads from it or closes it until"
+                        + " the broker restarts")
+                .doesNotContainKey(unownedNamespace));
+        Mockito.verify(leakedReader).closeAsync();
+    }
+
+    /** A reader that fails the way a disconnect during {@code getLastMessageId} does: not with AlreadyClosed. */
+    @SuppressWarnings("unchecked")
+    private static SystemTopicClient.Reader<PulsarEvent> readerWhoseFirstReadFails(NamespaceName namespace) {
+        SystemTopicClient<PulsarEvent> systemTopic = Mockito.mock(SystemTopicClient.class);
+        Mockito.doReturn(TopicName.get("persistent", namespace, SystemTopicNames.NAMESPACE_EVENTS_LOCAL_NAME))
+                .when(systemTopic).getTopicName();
+        SystemTopicClient.Reader<PulsarEvent> reader = Mockito.mock(SystemTopicClient.Reader.class);
+        Mockito.doReturn(systemTopic).when(reader).getSystemTopic();
+        Mockito.doReturn(CompletableFuture.failedFuture(
+                        new PulsarClientException("Disconnected while getting the last message id")))
+                .when(reader).hasMoreEventsAsync();
+        Mockito.doReturn(CompletableFuture.completedFuture(null)).when(reader).closeAsync();
+        return reader;
+    }
+
     @Test
     public void testCleanPoliciesCacheInitMapCompletesPendingInitFuture() {
         SystemTopicBasedTopicPoliciesService service =
@@ -758,23 +983,31 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         Mockito.doReturn(CompletableFuture.completedFuture(null)).when(newerReader).closeAsync();
         service.policyCacheInitMap.put(namespace, newerInitFuture);
         service.getReaderCaches().put(namespace, CompletableFuture.completedFuture(newerReader));
+        final TopicName cachedTopic = TopicName.get("persistent", namespace, "identity-guarded-cleanup");
+        service.policiesCache.put(cachedTopic, new TopicPolicies());
 
         // A stale init attempt (A) whose reader was already torn down (e.g. by the timeout cleanup) fires its failure
-        // callback late. Cleaning it up by identity must be a no-op: it must not clobber B's future or close B's reader
-        // (issue #25294 follow-up).
+        // callback late. Cleaning it up by identity must be a no-op: it must not clobber B's future, close B's reader
+        // or drop the policies B's reader has cached (issue #25294 follow-up).
         CompletableFuture<Void> staleInitFuture = new CompletableFuture<>();
-        service.cleanupFailedPolicyCacheInit(namespace, staleInitFuture, true);
+        service.cleanupFailedPolicyCacheInit(namespace, staleInitFuture);
         assertSame(newerInitFuture, service.getPoliciesCacheInit(namespace));
         assertFalse(newerInitFuture.isDone());
         assertNotNull(service.getReaderCaches().get(namespace));
         Mockito.verify(newerReader, Mockito.never()).closeAsync();
+        Assertions.assertThat(service.policiesCache)
+                .describedAs("a stale cleanup must not drop the policies the newer attempt's reader has cached")
+                .containsKey(cachedTopic);
 
         // Cleaning up the owning attempt does drop its future and close its reader.
-        service.cleanupFailedPolicyCacheInit(namespace, newerInitFuture, true);
+        service.cleanupFailedPolicyCacheInit(namespace, newerInitFuture);
         assertNull(service.getPoliciesCacheInit(namespace));
         assertTrue(newerInitFuture.isCompletedExceptionally());
         assertNull(service.getReaderCaches().get(namespace));
         Mockito.verify(newerReader, Mockito.times(1)).closeAsync();
+        Assertions.assertThat(service.policiesCache)
+                .describedAs("the cleanup of the owning attempt must drop the policies its reader has cached")
+                .doesNotContainKey(cachedTopic);
     }
 
     @Test
