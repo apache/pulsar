@@ -428,6 +428,12 @@ public class FunctionActioner {
         //cleanup subscriptions
         if (details.getSource().isCleanupSubscription()) {
             details.getSource().forEachInputSpecs((topic, consumerSpec) -> {
+                if (!isInTenant(topic, details.getTenant())) {
+                    // subscriptions on topics of other tenants are left to that tenant to manage
+                    log.debug().attr("function", fqfn).attr("topic", topic)
+                            .log("Skipping subscription cleanup for an input topic outside the function's tenant");
+                    return;
+                }
                 String subscriptionName = isBlank(details.getSource().getSubscriptionName())
                         ? InstanceUtils.getDefaultSubscriptionName(details)
                         : details.getSource().getSubscriptionName();
@@ -440,6 +446,14 @@ public class FunctionActioner {
 
         // clean up done for batch sources if necessary
         cleanupBatchSource(details);
+    }
+
+    private static boolean isInTenant(String topic, String tenant) {
+        try {
+            return TopicName.get(topic).getTenant().equals(tenant);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private void deleteSubscription(String topic, ConsumerSpec consumerSpec,

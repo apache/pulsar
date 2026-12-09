@@ -427,6 +427,25 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         }
     }
 
+    @Test
+    public void testRegisterSinkRequiresConsumePermissionOnInputs() throws Exception {
+        mockInstanceUtils();
+        mockWorkerUtils();
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(false);
+        ComponentRegistration registration = (inputTopics, topicsPattern, subscriptionName, authParams) -> {
+            SinkConfig sinkConfig = createDefaultSinkConfig();
+            sinkConfig.setTopicToSerdeClassName(null);
+            sinkConfig.setInputs(inputTopics);
+            sinkConfig.setTopicsPattern(topicsPattern);
+            sinkConfig.setSourceSubscriptionName(subscriptionName);
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+                resource.registerSink(TENANT, NAMESPACE, sink, inputStream, mockedFormData, null, sinkConfig,
+                        authParams);
+            }
+        };
+        verifyRegistrationRequiresConsumePermissionOnInputs(sink, registration);
+    }
+
     @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Sink test-sink already exists")
     public void testRegisterExistedSink() throws IOException {
         try {

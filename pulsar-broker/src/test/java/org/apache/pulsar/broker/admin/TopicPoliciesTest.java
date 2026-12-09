@@ -50,6 +50,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -186,9 +188,13 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         // topic deletion in the cascade races with concurrent topic loading; the helper retries and treats an
         // already-deleted namespace as success.
         // Deleting a namespace takes many metadata updates, each waiting for the metadata store's next batch, so
-        // delete and create the two namespaces concurrently.
-        FutureUtil.waitForAll(List.of(deleteNamespaceWithRetryAsync(myNamespace),
-                deleteNamespaceWithRetryAsync(myNamespaceV1))).get();
+        // delete and create the two namespaces concurrently. The deletions block their threads, so they run on a
+        // dedicated executor: on the common pool, which has a single worker on a host with 2 CPUs, they'd hold back
+        // the tasks that the deletion runs on that pool, such as the mocked BookKeeper's reads of a schema ledger.
+        @Cleanup("shutdownNow")
+        ExecutorService deleteExecutor = Executors.newFixedThreadPool(2);
+        FutureUtil.waitForAll(List.of(deleteNamespaceWithRetryAsync(myNamespace, deleteExecutor),
+                deleteNamespaceWithRetryAsync(myNamespaceV1, deleteExecutor))).get();
         FutureUtil.waitForAll(List.of(
                 admin.namespaces().createNamespaceAsync(testTenant + "/" + testNamespace, Set.of("test")),
                 admin.namespaces().createNamespaceAsync(myNamespaceV1))).get();
@@ -199,14 +205,14 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         admin.lookups().lookupTopic(testTopic + "-partition-0");
     }
 
-    private CompletableFuture<Void> deleteNamespaceWithRetryAsync(String namespace) {
+    private CompletableFuture<Void> deleteNamespaceWithRetryAsync(String namespace, ExecutorService executor) {
         return CompletableFuture.runAsync(() -> {
             try {
                 deleteNamespaceWithRetry(namespace, true);
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
-        });
+        }, executor);
     }
 
     @AfterMethod(alwaysRun = true)

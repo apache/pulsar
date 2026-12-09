@@ -22,6 +22,7 @@ package org.apache.pulsar.broker.service;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -40,6 +41,7 @@ import static org.mockito.Mockito.same;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -47,6 +49,8 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
@@ -125,6 +129,9 @@ import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerWrapper;
+import org.apache.pulsar.broker.lookup.LookupResult;
+import org.apache.pulsar.broker.lookup.TopicLookupBase;
+import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
@@ -152,6 +159,7 @@ import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.AuthMethod;
 import org.apache.pulsar.common.api.proto.BaseCommand;
@@ -163,6 +171,7 @@ import org.apache.pulsar.common.api.proto.CommandAddSubscriptionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAuthChallenge;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnPartitionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscriptionResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
@@ -172,6 +181,7 @@ import org.apache.pulsar.common.api.proto.CommandGetSchemaResponse;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace;
 import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespaceResponse;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
+import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse.LookupType;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadataResponse;
 import org.apache.pulsar.common.api.proto.CommandPing;
 import org.apache.pulsar.common.api.proto.CommandProducerSuccess;
@@ -200,6 +210,7 @@ import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Commands.ChecksumType;
@@ -211,6 +222,7 @@ import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.topics.TopicList;
+import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -506,6 +518,38 @@ public class ServerCnxTest {
         assertEquals(serverCnx.getState(), State.Connected);
         assertTrue(getResponse() instanceof CommandConnected);
         channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testOutOfMemoryErrorInExceptionCaughtNotifiesOomListeners() throws Exception {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        resetChannel();
+        // A buffer that fails to grow throws from inside Netty, so the error does not pass the allocator
+        OutOfMemoryError oom = new OutOfMemoryError("failed to allocate 4194304 byte(s) of direct memory");
+
+        channel.pipeline().fireExceptionCaught(oom);
+
+        assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
+        assertThat(channel.isActive()).as("channel is active after the OutOfMemoryError").isFalse();
+    }
+
+    @Test(timeOut = 30000)
+    public void testOutOfMemoryErrorThatAnAllocatorReportedNotifiesOomListenersOnce() throws Exception {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        resetChannel();
+        OutOfMemoryError oom = new OutOfMemoryError("failed to allocate 4194304 byte(s) of direct memory");
+        try (var construction = Mockito.mockConstruction(PooledByteBufAllocator.class,
+                (allocator, context) -> when(allocator.directBuffer(anyInt(), anyInt())).thenThrow(oom))) {
+            ByteBufAllocator allocator = PulsarByteBufAllocator.getOrCreate("allocator-reported-oom-test");
+            assertThatThrownBy(() -> allocator.directBuffer(128)).isSameAs(oom);
+        }
+
+        channel.pipeline().fireExceptionCaught(oom);
+
+        assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
+        assertThat(channel.isActive()).as("channel is active after the OutOfMemoryError").isFalse();
     }
 
     private static ByteBuf newConnect(AuthMethod authMethod, String authData, int protocolVersion) {
@@ -1145,6 +1189,116 @@ public class ServerCnxTest {
         assertEquals(serverCnx.getState(), State.Failed);
         assertFalse(serverCnx.isActive());
         channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] lookupAuthorizationRoles() {
+        String denied = "Client is not authorized to Lookup";
+        String providerFailure = "Exception occurred while trying to authorize lookup";
+        return new Object[][]{
+                {"pass.pass", null, null},
+                {"pass.fail", null, denied},
+                {"pass.error", null, providerFailure},
+                {"pass.throw", null, providerFailure},
+                {"pass.proxy", "pass.pass", null},
+                {"pass.fail", "pass.pass", denied},
+                {"pass.proxy", "pass.fail", denied}
+        };
+    }
+
+    @Test(dataProvider = "lookupAuthorizationRoles")
+    public void testLookupAuthorizesEachRoleOnce(String role, String originalRole, String errorMessage)
+            throws Exception {
+        AuthenticationProvider authenticationProvider = new MockAuthenticationProvider();
+        String authMethod = authenticationProvider.getAuthMethodName();
+        AuthenticationService authenticationService = mock(AuthenticationService.class);
+        when(authenticationService.getAuthenticationProvider(authMethod)).thenReturn(authenticationProvider);
+        when(brokerService.getAuthenticationService()).thenReturn(authenticationService);
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthenticateOriginalAuthData(true);
+        if (originalRole != null) {
+            svcConfig.setProxyRoles(Set.of(role));
+        }
+        svcConfig.setAuthorizationEnabled(true);
+        svcConfig.setAuthorizationProvider(MockAuthorizationProvider.class.getName());
+        MockAuthorizationProvider provider;
+        try (var construction = Mockito.mockConstruction(MockAuthorizationProvider.class,
+                Mockito.withSettings().defaultAnswer(CALLS_REAL_METHODS))) {
+            AuthorizationService authorizationService = new AuthorizationService(svcConfig,
+                    pulsarTestContext.getPulsarResources());
+            doReturn(authorizationService).when(brokerService).getAuthorizationService();
+            provider = ownMock(construction.constructed().get(0));
+        }
+
+        TopicName topic = TopicName.get(successTopicName);
+        CompletableFuture<Boolean> proxyPermission = new CompletableFuture<>();
+        doReturn(proxyPermission).when(provider)
+                .allowTopicOperationAsync(eq(topic), eq("pass.proxy"), eq(TopicOperation.LOOKUP), any());
+        Mockito.doThrow(new IllegalStateException("Provider failed before returning a future")).when(provider)
+                .allowTopicOperationAsync(eq(topic), eq("pass.throw"), eq(TopicOperation.LOOKUP), any());
+        Policies policies = new Policies();
+        policies.replication_clusters.add(svcConfig.getClusterName());
+        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(topic.getNamespaceObject(),
+                policies);
+        LookupResult owner = LookupResult.builder().type(LookupResult.Type.BrokerUrl)
+                .brokerServiceUrl("pulsar://owner:6650").build();
+        CompletableFuture<LookupOptions> lookupStarted = new CompletableFuture<>();
+        CompletableFuture<Optional<LookupResult>> ownerFuture = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            lookupStarted.complete(invocation.getArgument(1));
+            return ownerFuture;
+        }).when(namespaceService).getBrokerServiceUrlAsync(eq(topic), any());
+
+        resetChannel();
+        serverCnx.cancelKeepAliveTask();
+        channel.writeInbound(originalRole == null
+                ? Commands.newConnect(authMethod, role, "test")
+                : Commands.newConnect(authMethod, role, "test", "localhost", originalRole, originalRole, authMethod));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        var lookupSemaphore = brokerService.getLookupRequestSemaphore();
+        int permits = lookupSemaphore.availablePermits();
+        Map<String, String> properties = Map.of("key", "first");
+        channel.writeInbound(Commands.newLookup(topic.toString(), "first-listener", true, 123, properties));
+        if ("pass.proxy".equals(role)) {
+            // Decode a second LOOKUP on the same channel while the first is waiting for the proxy's permission.
+            channel.writeInbound(Commands.newLookup("invalid/topic/with/four-parts", "second-listener", false, 124,
+                    Map.of("key", "second")));
+            CommandLookupTopicResponse invalid = (CommandLookupTopicResponse) getResponse();
+            assertThat(invalid.getRequestId()).isEqualTo(124L);
+            assertThat(invalid.getError()).isEqualTo(ServerError.InvalidTopicName);
+            assertThat(lookupStarted.isDone()).isFalse();
+            assertThat(channel.outboundMessages()).isEmpty();
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits - 1);
+            proxyPermission.complete(true);
+        }
+        if (errorMessage == null) {
+            LookupOptions options = lookupStarted.get(10, TimeUnit.SECONDS);
+            assertThat(options.isAuthoritative()).isTrue();
+            assertThat(options.getAdvertisedListenerName()).isEqualTo("first-listener");
+            assertThat(options.getProperties()).isEqualTo(properties);
+            assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits - 1);
+            assertThat(channel.outboundMessages()).isEmpty();
+            ownerFuture.complete(Optional.of(owner));
+        }
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) getResponse();
+        assertThat(response.getRequestId()).isEqualTo(123L);
+        Awaitility.await().untilAsserted(() -> assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits));
+        if (errorMessage == null) {
+            assertThat(response.getResponse()).isEqualTo(LookupType.Connect);
+            assertThat(response.getBrokerServiceUrl()).isEqualTo("pulsar://owner:6650");
+            assertThat(response.hasError()).isFalse();
+        } else {
+            assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+            assertThat(response.getError()).isEqualTo(ServerError.AuthorizationError);
+            assertThat(response.getMessage()).isEqualTo(errorMessage);
+            verify(namespaceService, never()).getBrokerServiceUrlAsync(eq(topic), any());
+        }
+        verify(provider, times(originalRole == null ? 1 : 2)).allowTopicOperationAsync(any(), any(), any(), any());
+        verify(provider).allowTopicOperationAsync(topic, role, TopicOperation.LOOKUP, serverCnx.getAuthData());
+        if (originalRole != null) {
+            verify(provider).allowTopicOperationAsync(topic, originalRole, TopicOperation.LOOKUP,
+                    serverCnx.getOriginalAuthData());
+        }
     }
 
     // This test used to be in the ServerCnxAuthorizationTest class, but it was migrated here because the mocking
@@ -3136,6 +3290,71 @@ public class ServerCnxTest {
     }
 
     @Test(timeOut = 30000)
+    public void testConsumerStatsResponseSkipsDrainingHashes() throws Exception {
+        resetChannel();
+        try {
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+
+            long consumerId = 1;
+            long requestId = 2;
+            channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, consumerId, 1,
+                    SubType.Key_Shared, 0, "consumer", 0));
+            assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+            Consumer consumer = serverCnx.getConsumers().get(consumerId).getNow(null);
+
+            // Cache the flow-control fields before setting different live values below.
+            ConsumerStatsImpl consumerStats = consumer.getStatsWithoutDrainingHashes();
+            ConsumerStatsImpl initialStats = new ConsumerStatsImpl();
+            initialStats.msgOutCounter = 2;
+            initialStats.bytesOutCounter = 128;
+            initialStats.availablePermits = 10;
+            initialStats.unackedMessages = 7;
+            initialStats.blockedConsumerOnUnackedMsgs = true;
+            consumer.updateStats(initialStats);
+            consumer.updateRates();
+            doReturn(12L).when(cursorMock).getNumberOfEntriesInBacklog(false);
+
+            var drainingHashesUpdater = consumer.getDrainingHashesConsumerStatsUpdater();
+            assertThat(drainingHashesUpdater).isNotNull();
+            AtomicBoolean drainingHashesUpdated = new AtomicBoolean();
+            consumer.setDrainingHashesConsumerStatsUpdater((c, stats) -> {
+                drainingHashesUpdated.set(true);
+                drainingHashesUpdater.accept(c, stats);
+            });
+
+            BaseCommand cmd = new BaseCommand().setType(Type.CONSUMER_STATS);
+            cmd.setConsumerStats().setRequestId(requestId).setConsumerId(consumerId);
+            channel.writeInbound(Commands.serializeWithSize(cmd));
+            assertThat(getResponse()).isInstanceOfSatisfying(CommandConsumerStatsResponse.class, response -> {
+                assertThat(response.getRequestId()).isEqualTo(requestId);
+                assertThat(response.hasErrorCode()).isFalse();
+                assertThat(response.getMsgRateOut()).isEqualTo(consumerStats.msgRateOut);
+                assertThat(response.getMsgThroughputOut()).isEqualTo(consumerStats.msgThroughputOut);
+                assertThat(response.hasMsgRateRedeliver()).isTrue();
+                assertThat(response.getMsgRateRedeliver()).isEqualTo(consumerStats.msgRateRedeliver);
+                assertThat(response.getConsumerName()).isEqualTo("consumer");
+                assertThat(response.getAvailablePermits()).isEqualTo(10);
+                assertThat(response.getUnackedMessages()).isEqualTo(7);
+                assertThat(response.isBlockedConsumerOnUnackedMsgs()).isTrue();
+                assertThat(response.getAddress()).isEqualTo(consumerStats.getAddress());
+                assertThat(response.getConnectedSince()).isEqualTo(consumerStats.getConnectedSince());
+                assertThat(response.getMsgBacklog()).isEqualTo(12);
+                assertThat(response.hasMsgRateExpired()).isTrue();
+                assertThat(response.getMsgRateExpired()).isEqualTo(consumer.getSubscription().getExpiredMessageRate());
+                assertThat(response.hasMessageAckRate()).isTrue();
+                assertThat(response.getMessageAckRate()).isEqualTo(consumerStats.messageAckRate);
+                assertThat(response.getType()).isEqualTo("Key_Shared");
+            });
+            assertThat(drainingHashesUpdated).as("draining hash stats updated by CONSUMER_STATS").isFalse();
+            consumer.getStats();
+            assertThat(drainingHashesUpdated).as("draining hash stats updated by full stats").isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testSubscribeReturnsMigrationErrorWhenMigrationUrlLookupFails() throws Exception {
         resetChannel();
         try {
@@ -4061,6 +4280,87 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @DataProvider
+    public Object[][] lookupValidationFailures() {
+        String namespace = "persistent://tenant/missing/";
+        return new Object[][]{
+                {namespace + "-partition-0", null, null},
+                {namespace + "topic", ServerError.TopicNotFound, "Namespace not found"}
+        };
+    }
+
+    @Test(dataProvider = "lookupValidationFailures", timeOut = 30000)
+    public void testLookupValidationFailure(String topic, ServerError expectedError, String expectedMessage)
+            throws Exception {
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        var lookupSemaphore = brokerService.getLookupRequestSemaphore();
+        int permits = lookupSemaphore.availablePermits();
+
+        channel.writeInbound(Commands.newLookup(topic, false, 17));
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) getResponse();
+        assertThat(response.getRequestId()).isEqualTo(17L);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        // The malformed partition row only exercises the response and permit release.
+        if (expectedError != null) {
+            assertThat(response.getError()).isEqualTo(expectedError);
+            assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(lookupSemaphore.availablePermits()).isEqualTo(permits));
+    }
+
+    @DataProvider
+    public Object[][] lookupTopicHelperAuthorizationFailures() {
+        return new Object[][]{
+                {CompletableFuture.completedFuture(false), ServerError.AuthorizationError,
+                        "Don't have permission to connect to this namespace"},
+                {CompletableFuture.failedFuture(new RuntimeException("Provider failed")), ServerError.ServiceNotReady,
+                        "Provider failed"}
+        };
+    }
+
+    @Test(dataProvider = "lookupTopicHelperAuthorizationFailures")
+    public void testLookupTopicHelperPreservesAuthorizationErrors(CompletableFuture<Boolean> authorization,
+                                                                  ServerError expectedError, String expectedMessage)
+            throws Exception {
+        svcConfig.setAuthorizationEnabled(true);
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+        TopicName topic = TopicName.get(successTopicName);
+        String role = "client";
+        AuthenticationDataSource authData = AuthenticationDataAnonymous.INSTANCE;
+        doReturn(authorization).when(authorizationService)
+                .allowTopicOperationAsync(topic, TopicOperation.LOOKUP, null, role, null, authData);
+
+        ByteBuf frame = TopicLookupBase.lookupTopicAsync(pulsar, topic, false, role, null, authData, null, 18,
+                null, Collections.emptyMap()).get(10, TimeUnit.SECONDS);
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) clientChannelHelper.getCommand(frame);
+        assertThat(response.getRequestId()).isEqualTo(18L);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        assertThat(response.getError()).isEqualTo(expectedError);
+        assertThat(response.getMessage()).isEqualTo(expectedMessage);
+        verify(authorizationService).allowTopicOperationAsync(topic, TopicOperation.LOOKUP, null, role, null, authData);
+        verify(namespaceService, never()).getBrokerServiceUrlAsync(eq(topic), any());
+    }
+
+    @Test
+    public void testLookupTopicHelperRejectsDisabledScalableTopicBeforeAuthorization() throws Exception {
+        svcConfig.setScalableTopicsEnabled(false);
+        svcConfig.setAuthorizationEnabled(true);
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+
+        TopicName topic = TopicName.get("topic://tenant/namespace/scalable");
+        ByteBuf frame = TopicLookupBase.lookupTopicAsync(pulsar, topic, false, "client", null,
+                AuthenticationDataAnonymous.INSTANCE, null, 18, null, Collections.emptyMap())
+                .get(10, TimeUnit.SECONDS);
+        CommandLookupTopicResponse response = (CommandLookupTopicResponse) clientChannelHelper.getCommand(frame);
+        assertThat(response.getResponse()).isEqualTo(LookupType.Failed);
+        assertThat(response.getError()).isEqualTo(ServerError.InvalidTopicName);
+        verifyNoInteractions(authorizationService);
+    }
+
     @Test(timeOut = 30000)
     public void testInvalidTopicOnProducer() throws Exception {
         resetChannel();
@@ -4290,6 +4590,161 @@ public class ServerCnxTest {
         assertEquals(response.getTopicsHash(), TopicList.calculateHash(matchingTopics));
         assertEquals(response.getWatcherId(), 3);
 
+        channel.finish();
+    }
+
+    @Test
+    public void testDynamicSubscriptionPatternConfigsOnExistingConnection() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setEnableBrokerTopicListWatcher(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.RE2J_WITH_JDK_FALLBACK);
+        resetChannel();
+        @Cleanup
+        BackGroundExecutor backGroundExecutor = startBackgroundExecutorForEmbeddedChannel(channel);
+        setChannelConnected();
+
+        String pattern = "use/ns-abc/topic-.*";
+        String jdkOnlyPattern = "use/ns-abc/topic-(?!2).*";
+
+        // 1. Dynamically disable and re-enable enableBrokerSideSubscriptionPatternEvaluation on existing connection
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(false);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 2, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(3, 10, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 3);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 4, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        // 2. Dynamically change subscriptionPatternMaxLength on existing connection
+        svcConfig.setSubscriptionPatternMaxLength(10);
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 5, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(6, 11, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 6);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(7, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+
+        // 3. Dynamically disable and re-enable enableBrokerTopicListWatcher on existing connection:
+        //    existing active watcher (12) can still reconcile, while new watcher registration (13) is rejected
+        svcConfig.setEnableBrokerTopicListWatcher(false);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(8, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 18)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(9, 13, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 9);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+            assertThat(err.getMessage()).contains("Topic list watcher is disabled");
+        });
+
+        // GetTopicsOfNamespace filtering still works when only topic list watcher is disabled
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 10, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        svcConfig.setEnableBrokerTopicListWatcher(true);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(11, 14, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 14);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(14, 12)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        // 4. Dynamically change topicsPatternRegexImplementation on existing connection
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.RE2J);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(13, 15, "use/ns-abc", jdkOnlyPattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 13);
+            assertEquals(err.getError(), ServerError.InvalidTopicName);
+        });
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 14, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null, null));
+        assertThat(getResponse()).isInstanceOf(CommandError.class);
+
+        svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.JDK);
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(15, 16, "use/ns-abc", jdkOnlyPattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 16);
+            assertEquals(success.getTopicsList(), List.of("persistent://use/ns-abc/topic-1"));
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(16, 16)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 17, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), List.of("persistent://use/ns-abc/topic-1"));
+
+        channel.finish();
+    }
+
+    @Test
+    public void testDynamicEnableBrokerTopicListWatcherOnNewConnection() throws Exception {
+        svcConfig.setEnableBrokerTopicListWatcher(false);
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandConnected.class, connected -> {
+            assertFalse(connected.getFeatureFlags().isSupportsTopicWatchers());
+            assertFalse(connected.getFeatureFlags().isSupportsTopicWatcherReconcile());
+        });
+        channel.finish();
+
+        svcConfig.setEnableBrokerTopicListWatcher(true);
+        resetChannel();
+        channel.writeInbound(Commands.newConnect("none", "", null));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandConnected.class, connected -> {
+            assertTrue(connected.getFeatureFlags().isSupportsTopicWatchers());
+            assertTrue(connected.getFeatureFlags().isSupportsTopicWatcherReconcile());
+        });
         channel.finish();
     }
 

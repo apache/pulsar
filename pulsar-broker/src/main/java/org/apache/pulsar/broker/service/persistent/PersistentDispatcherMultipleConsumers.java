@@ -775,8 +775,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .orElseGet(() -> CompletableFuture.completedFuture(null));
         dispatchRateLimiter.ifPresent(DispatchRateLimiter::close);
 
-        return closeTrackerFuture.thenCompose(__ -> disconnectConsumers
-                ? disconnectAllConsumers(false, assignedBrokerLookupData) : CompletableFuture.completedFuture(null));
+        return closeTrackerFuture.thenCompose(__ -> {
+            if (!disconnectConsumers) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // A pending tracker close can resume on another thread. Use the same lock order as consumer removal.
+            synchronized (subscription) {
+                return disconnectAllConsumers(false, assignedBrokerLookupData);
+            }
+        });
     }
 
     @Override
@@ -1035,9 +1042,31 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForThisConsumer.size());
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entriesForThisConsumer.size());
 
-            totalEntries += filterEntriesForConsumer(metadataArray, start,
-                    entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
-                    readType == ReadType.Replay, c);
+            int batchEnd = start + entriesForThisConsumer.size();
+            try {
+                totalEntries += filterEntriesForConsumer(metadataArray, start,
+                        entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
+                        readType == ReadType.Replay, c);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory.
+                // The batches already handed off to consumers in the previous iterations still count against the
+                // dispatch rate: charge their quota like the normal exit does. The replayed entries are not
+                // counted as delivered. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                replayUndispatchedEntries(entriesForThisConsumer);
+                replayUndispatchedEntries(entries.subList(batchEnd, entries.size()));
+                return true;
+            }
             totalEntriesProcessed += entriesForThisConsumer.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
@@ -1099,6 +1128,19 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         boolean addedToReplay = addMessageToReplay(entry.getLedgerId(), entry.getEntryId(), stickyKeyHash);
         entry.release();
         return addedToReplay;
+    }
+
+    /**
+     * Put the entries that were not dispatched back to the replay list, so that a following replay read delivers
+     * them. Null entries were already settled by the entry filter handling: they were released and their outcome
+     * (acknowledge or redelivery) was recorded, so only their settlement must survive, not a replay.
+     */
+    private void replayUndispatchedEntries(List<? extends Entry> entries) {
+        for (Entry entry : entries) {
+            if (entry != null) {
+                addEntryToReplay(entry);
+            }
+        }
     }
 
     private boolean sendChunkedMessagesToConsumers(ReadType readType,

@@ -1438,9 +1438,7 @@ public class PersistentSubscription extends AbstractSubscription {
             this.close(true, Optional.empty()).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(ex -> {
-                log.error()
-                        .exception(ex)
-                        .log("Error disconnecting and closing subscription");
+                logDeleteFailure("Error disconnecting and closing subscription", ex, true);
                 closeSubscriptionFuture.completeExceptionally(ex);
                 return null;
             });
@@ -1448,9 +1446,7 @@ public class PersistentSubscription extends AbstractSubscription {
             this.closeCursor(true).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
-                log.error()
-                        .exception(exception)
-                        .log("Error closing subscription");
+                logDeleteFailure("Error closing subscription", exception, true);
                 closeSubscriptionFuture.completeExceptionally(exception);
                 return null;
             });
@@ -1477,14 +1473,37 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }).exceptionally(exception -> {
             IS_FENCED_UPDATER.set(this, FALSE);
-            log.error()
-                    .exception(exception)
-                    .log("Error deleting subscription");
+            logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
         });
 
         return deleteFuture;
+    }
+
+    /**
+     * Log a failure of one of the stages of the subscription delete.
+     *
+     * <p>Deleting a subscription that still has connected consumers is an expected precondition failure: the
+     * request is rejected with {@code 412 Precondition Failed} and the caller either closes the consumers first
+     * or repeats the delete with {@code force}. It says nothing about the health of the broker, so it is logged
+     * as a warning without a stack trace rather than as an error, which would page on a client-side mistake.
+     *
+     * <p>{@code logSubscriptionBusy} is set by the stage where the {@link SubscriptionBusyException} originates,
+     * so that it is reported once; the terminal stage logs it at debug level only, since it merely forwards the
+     * same failure to the caller.
+     */
+    private void logDeleteFailure(String message, Throwable exception, boolean logSubscriptionBusy) {
+        Throwable cause = FutureUtil.unwrapCompletionException(exception);
+        if (cause instanceof SubscriptionBusyException) {
+            if (logSubscriptionBusy) {
+                log.warn().exceptionMessage(cause).log(message);
+            } else {
+                log.debug().exceptionMessage(cause).log(message);
+            }
+        } else {
+            log.error().exception(cause).log(message);
+        }
     }
 
     /**
@@ -1645,7 +1664,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
-                ConsumerStatsImpl consumerStats = consumer.getStats();
+                ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
                     subStats.consumers.add(consumerStats);
                 }
@@ -1666,9 +1685,6 @@ public class PersistentSubscription extends AbstractSubscription {
                             .map(range -> new int[]{range.getStart(), range.getEnd()})
                             .collect(Collectors.toList());
                 }
-                subStats.drainingHashesCount += consumerStats.drainingHashesCount;
-                subStats.drainingHashesClearedTotal += consumerStats.drainingHashesClearedTotal;
-                subStats.drainingHashesUnackedMessages += consumerStats.drainingHashesUnackedMessages;
             });
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
@@ -1755,6 +1771,25 @@ public class PersistentSubscription extends AbstractSubscription {
             subStats.earliestMsgPublishTimeInBacklog = -1;
             return CompletableFuture.completedFuture(subStats);
         }
+    }
+
+    private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
+                                                         GetStatsOptions options, SubscriptionStatsImpl subStats) {
+        if (options.isSkipDrainingHashStats()) {
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        if (options.isExcludeConsumers()) {
+            if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers stickyKeyDispatcher
+                    && stickyKeyDispatcher.getDrainingHashesTracker() != null) {
+                stickyKeyDispatcher.getDrainingHashesTracker().addToSubscriptionStats(consumer, subStats);
+            }
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        ConsumerStatsImpl stats = consumer.getStats();
+        subStats.drainingHashesCount += stats.drainingHashesCount;
+        subStats.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
+        subStats.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
+        return stats;
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(ManagedLedger ml, Position pos) {
