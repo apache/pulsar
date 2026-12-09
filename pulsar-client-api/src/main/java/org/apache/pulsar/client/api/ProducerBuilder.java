@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerQueueIsFullError;
+import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.common.classification.InterfaceAudience;
 import org.apache.pulsar.common.classification.InterfaceStability;
 
@@ -643,7 +644,10 @@ public interface ProducerBuilder<T> extends Cloneable {
      * thread of the client itself, for example in the callback of another send. Such a send does not wait: it is
      * sent once the producer has started, and it has to fit the pending message and memory limits when it is made.
      * If it does not, it fails with {@link PulsarClientException.ProducerQueueIsFullError} or
-     * {@link PulsarClientException.MemoryBufferIsFullError}, also with {@link #blockIfQueueFull(boolean)}.
+     * {@link PulsarClientException.MemoryBufferIsFullError}, also with {@link #blockIfQueueFull(boolean)}. If it is
+     * part of a transaction, it does not wait for the transaction coordinator client either: when that has too many
+     * requests pending to register the partition with the transaction, the send fails with a
+     * {@link TransactionCoordinatorClientException}.
      *
      * @param lazyStartPartitionedProducers
      *            enable or disable starting partition producers lazily

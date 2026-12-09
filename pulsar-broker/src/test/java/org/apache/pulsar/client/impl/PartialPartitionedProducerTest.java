@@ -73,7 +73,9 @@ import org.apache.pulsar.client.api.SizeUnit;
 import org.apache.pulsar.client.api.TopicMetadata;
 import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.client.impl.customroute.PartialRoundRobinMessageRouterImpl;
+import org.apache.pulsar.client.impl.transaction.TransactionCoordinatorClientImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -890,6 +892,58 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             assertTrue(FutureUtil.unwrapCompletionException(failure)
                     instanceof PulsarClientException.AlreadyClosedException, String.valueOf(failure));
             assertEquals(partitionProducer.getSemaphore().orElseThrow().availablePermits(), 1);
+            assertEquals(client.getMemoryLimitController().currentUsage(), 0);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testQueuedTransactionalSendDoesNotWaitForARequestPermitOfTheCoordinator() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>)
+                newLazyStartProducer(client, topic)
+                        .enableBatching(false)
+                        .maxPendingMessages(1)
+                        .sendTimeout(0, TimeUnit.SECONDS)
+                        .create();
+        final Transaction txn = newTransaction(client);
+        final TransactionCoordinatorClientImpl coordinator =
+                (TransactionCoordinatorClientImpl) client.getTransactionCoordinatorClient();
+        final List<String> otherPartition = List.of(TopicName.get(topic).getPartition(0).toString());
+        // The handler of a coordinator takes a request only with a permit, and gets the permit back when the request
+        // is answered or times out. Both happen on the only thread of the internal executor, which is busy, so the
+        // requests made here keep every permit of the handler of this transaction.
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final Map<TransactionMetaStoreHandler, Integer> permits = new ConcurrentHashMap<>();
+            coordinator.getHandlers().forEach(
+                    handler -> permits.put(handler, handler.getAvailableRequestPermits()));
+            coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), otherPartition);
+            final TransactionMetaStoreHandler handler = coordinator.getHandlers().stream()
+                    .filter(candidate -> candidate.getAvailableRequestPermits() < permits.get(candidate))
+                    .findFirst().orElseThrow();
+            while (handler.getAvailableRequestPermits() > 0) {
+                coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), otherPartition);
+            }
+
+            // The IO thread may have to read the answers that give the permits back, so it must not wait for one
+            final CompletableFuture<MessageId> send = onIoThread(client, () -> {
+                final CompletableFuture<MessageId> returned =
+                        producer.newMessage(txn).key("1").value(new byte[1]).sendAsync();
+                // Rejected at once, before it takes a permit of its producer that it would keep until the hand-over
+                assertTrue(returned.isCompletedExceptionally());
+                return returned;
+            });
+
+            final Throwable failure = send.handle((id, e) -> e).get(10, TimeUnit.SECONDS);
+            assertTrue(FutureUtil.unwrapCompletionException(failure)
+                    instanceof TransactionCoordinatorClientException, String.valueOf(failure));
+            assertEquals(producer.getProducers().get(1).getSemaphore().orElseThrow().availablePermits(), 1);
             assertEquals(client.getMemoryLimitController().currentUsage(), 0);
         } finally {
             release.countDown();

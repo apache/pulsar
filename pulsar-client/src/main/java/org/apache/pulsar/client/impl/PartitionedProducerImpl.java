@@ -394,10 +394,16 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private CompletableFuture<MessageId> sendWhenCreated(ProducerImpl<T> producer, CompletableFuture<?> created,
                                                          Message<?> message, Transaction txn) {
         // The topic is registered while the transaction is open, as for a send to a created producer. The queued
-        // send does not check the transaction again, so a commit that follows it at once still waits for it.
+        // send does not check the transaction again, so a commit that follows it at once still waits for it. This
+        // thread cannot wait for the coordinator to take the request either, so the registration fails if it would.
         final CompletableFuture<Void> registered =
-                txn == null ? null : ((TransactionImpl) txn).registerProducedTopic(producer.getTopic());
+                txn == null ? null : ((TransactionImpl) txn).registerProducedTopic(producer.getTopic(), false);
         final ByteBuf payload = ((MessageImpl<?>) message).getDataBuffer();
+        if (registered != null && registered.isCompletedExceptionally()) {
+            // The send fails with the registration, as for a created producer, before it takes anything from its own
+            payload.release();
+            return registered.thenApply(ignored -> null);
+        }
         final int payloadSize = payload.readableBytes();
         final CompletableFuture<MessageId> sent = new CompletableFuture<>();
         final LazyStartQueue queue;
