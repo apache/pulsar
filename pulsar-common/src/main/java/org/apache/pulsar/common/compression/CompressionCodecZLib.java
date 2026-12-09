@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.common.compression;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -33,6 +32,11 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
  * ZLib Compression.
  */
 public class CompressionCodecZLib implements CompressionCodec {
+
+    private static final String CODEC_NAME = "ZLIB";
+
+    // Deflate decodes at most 258 bytes from a length and distance pair of 2 bits
+    private static final long MAX_EXPANSION_RATIO = 1032;
 
     private final ByteBufAllocator allocator;
 
@@ -109,7 +113,13 @@ public class CompressionCodecZLib implements CompressionCodec {
 
     @Override
     public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
-        ByteBuf uncompressed = allocator.heapBuffer(uncompressedLength, uncompressedLength);
+        UncompressedSizeChecks.checkNotNegative(CODEC_NAME, uncompressedLength);
+        // Deflate expands at most MAX_EXPANSION_RATIO times
+        UncompressedSizeChecks.checkInputCanProduce(CODEC_NAME, encoded, uncompressedLength,
+                MAX_EXPANSION_RATIO * encoded.readableBytes());
+        // Room for one more byte than the uncompressed size, to detect input that decompresses to more
+        int outputLength = UncompressedSizeChecks.outputLength(uncompressedLength);
+        ByteBuf uncompressed = allocator.heapBuffer(outputLength, outputLength);
         try {
             int len = encoded.readableBytes();
 
@@ -130,18 +140,18 @@ public class CompressionCodecZLib implements CompressionCodec {
             inflater.setInput(array, offset, len);
 
             try {
-                resultLength = inflater.inflate(uncompressed.array(), uncompressed.arrayOffset(), uncompressedLength);
+                resultLength = inflater.inflate(uncompressed.array(), uncompressed.arrayOffset(), outputLength);
             } catch (DataFormatException e) {
-                throw new IOException(e);
+                throw new IOException("Invalid " + CODEC_NAME + " input", e);
             }
 
-            checkArgument(resultLength == uncompressedLength);
+            UncompressedSizeChecks.checkDecompressedSize(CODEC_NAME, resultLength, uncompressedLength);
 
             uncompressed.writerIndex(uncompressedLength);
             return uncompressed;
         } catch (Throwable t) {
-            // The output buffer is only ever handed to the caller on success: release it on corrupt input (IOException)
-            // and on a decoded size that differs from the advertised one (IllegalArgumentException) alike.
+            // The output buffer is only ever handed to the caller on success: release it on corrupt input and on a
+            // decoded size that differs from the advertised one alike.
             uncompressed.release();
             throw t;
         }
