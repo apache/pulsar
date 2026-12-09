@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -131,16 +132,22 @@ public class BookieRackAffinityMappingTest {
     }
 
     @Test
-    public void testMultipleMetadataServiceUris() {
-        @Cleanup
-        BookieRackAffinityMapping mapping1 = new BookieRackAffinityMapping();
+    public void testMultipleMetadataServiceUris() throws Exception {
         ClientConfiguration bkClientConf1 = new ClientConfiguration();
         bkClientConf1.setProperty("metadataServiceUri", "memory:local,memory:local");
         bkClientConf1.setProperty("zkTimeout", "100000");
 
+        // This previously threw an exception when the metadataServiceUri was a comma delimited list
+        try (MetadataStore uriStore = BookieRackAffinityMapping.getMetadataStore(bkClientConf1)) {
+            assertNotNull(uriStore);
+        }
+
+        // setConf creates its store from the same URI; closing the mapping closes that store
+        @Cleanup
+        BookieRackAffinityMapping mapping1 = new BookieRackAffinityMapping();
         mapping1.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
-        // This previously threw an exception when the metadataServiceUri was a comma delimited list.
         mapping1.setConf(bkClientConf1);
+        assertThat(mapping1.getOwnedStore()).isNotNull();
     }
 
     @Test

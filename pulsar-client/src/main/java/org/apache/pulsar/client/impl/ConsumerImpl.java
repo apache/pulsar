@@ -3019,13 +3019,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (seekPosition == null) {
             return CompletableFuture.completedFuture(null);
         }
-        if (seekPosition instanceof MessageId messageId) {
-            return seekAsync(messageId);
-        } else if (seekPosition instanceof Long timestamp) {
-            return seekAsync(timestamp.longValue());
+        if (!isSupportedSeekPosition(seekPosition)) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
         }
-        return FutureUtil.failedFuture(
-                new PulsarClientException("Only support seek by messageId or timestamp"));
+        if (seekPosition instanceof MessageIdAdv messageId) {
+            return seekAsync(messageId);
+        }
+        return seekAsync(((Long) seekPosition).longValue());
+    }
+
+    static boolean isSupportedSeekPosition(Object position) {
+        return position instanceof MessageIdAdv || position instanceof Long;
     }
 
     private CompletableFuture<Void> startSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
