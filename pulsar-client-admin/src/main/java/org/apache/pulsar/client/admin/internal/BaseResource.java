@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import java.net.URI;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
@@ -47,6 +48,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException.NotAuthorizedExceptio
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ServerSideErrorException;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -72,6 +74,12 @@ public abstract class BaseResource {
     public Builder request(final WebTarget target) throws PulsarAdminException {
         try {
             return requestAsync(target).get();
+        } catch (ExecutionException e) {
+            // requestAsync fails with an IllegalArgumentException only when it rejects the request path
+            if (e.getCause() instanceof IllegalArgumentException) {
+                throw new PulsarAdminException(e.getCause());
+            }
+            throw new GettingAuthenticationDataException(e);
         } catch (Exception e) {
             throw new GettingAuthenticationDataException(e);
         }
@@ -82,6 +90,14 @@ public abstract class BaseResource {
         CompletableFuture<Builder> builderFuture = new CompletableFuture<>();
         CompletableFuture<Map<String, String>> authFuture = new CompletableFuture<>();
         try {
+            URI uri = target.getUri();
+            try {
+                // check the path before the authentication stage, which can send requests to the same URI
+                AsyncHttpConnector.validateRequestPath(uri);
+            } catch (IllegalArgumentException e) {
+                builderFuture.completeExceptionally(e);
+                return builderFuture;
+            }
             AuthenticationDataProvider authData = auth.getAuthData(target.getUri().getHost());
 
             if (authData.hasDataForHttp()) {
