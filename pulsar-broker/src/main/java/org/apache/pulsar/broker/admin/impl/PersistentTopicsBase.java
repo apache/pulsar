@@ -385,11 +385,11 @@ public class PersistentTopicsBase extends AdminResource {
                     if (numPartitions > 0) {
                         for (int i = 0; i < numPartitions; i++) {
                             TopicName topicNamePartition = topicName.getPartition(i);
-                            future = future.thenComposeAsync(unused ->
+                            future = future.thenCompose(unused ->
                                     getAuthorizationService().revokePermissionAsync(topicNamePartition, role));
                         }
                     }
-                    return future.thenComposeAsync(unused ->
+                    return future.thenCompose(unused ->
                                     getAuthorizationService().revokePermissionAsync(topicName, role))
                                  .thenAccept(unused -> asyncResponse.resume(Response.noContent().build()));
                 })
