@@ -48,6 +48,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -557,7 +559,8 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
     @DataProvider
     public static Object[][] clientThreads() {
         return new Object[][] {
-                {"internal executor"}, {"scheduled executor"}, {"lookup executor"}, {"timer"}, {"supplied timer"}};
+                {"internal executor"}, {"scheduled executor"}, {"lookup executor"}, {"timer"}, {"supplied timer"},
+                {"supplied timer with a task executor"}};
     }
 
     @Test(timeOut = 60000, dataProvider = "clientThreads")
@@ -565,10 +568,17 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
 
-        // The test gives the client its lookup executor, to run a task on it, and in one row its timer
+        // The test gives the client its lookup executor, to run a task on it, and in two rows its timer. One of
+        // these timers runs its tasks on the thread of an executor instead of its own thread.
         final ExecutorProvider lookupExecutor = new ExecutorProvider(1, "test-lookup");
-        final Timer suppliedTimer = thread.equals("supplied timer")
-                ? new HashedWheelTimer(new DefaultThreadFactory("test-timer"), 1, TimeUnit.MILLISECONDS) : null;
+        final ExecutorService timerTasks = Executors.newSingleThreadExecutor(new DefaultThreadFactory("test-tasks"));
+        final Timer suppliedTimer = switch (thread) {
+            case "supplied timer" ->
+                    new HashedWheelTimer(new DefaultThreadFactory("test-timer"), 1, TimeUnit.MILLISECONDS);
+            case "supplied timer with a task executor" -> new HashedWheelTimer(
+                    new DefaultThreadFactory("test-timer"), 1, TimeUnit.MILLISECONDS, 512, true, -1, timerTasks);
+            default -> null;
+        };
         try {
             @Cleanup
             final PulsarClientImpl client = PulsarClientImpl.builder()
@@ -605,6 +615,7 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             if (suppliedTimer != null) {
                 suppliedTimer.stop();
             }
+            timerTasks.shutdownNow();
         }
     }
 

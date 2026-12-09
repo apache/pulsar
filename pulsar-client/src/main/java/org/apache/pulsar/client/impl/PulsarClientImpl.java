@@ -140,7 +140,7 @@ public class PulsarClientImpl implements PulsarClient {
     @Getter
     private final Timer timer;
     private boolean needStopTimer;
-    // The thread that the timer runs its tasks on, see recordTimerThread()
+    // The thread that the timer runs a task on, see recordTimerThread()
     private volatile Thread timerThread;
     private boolean serviceUrlProviderInitialized;
     private final ExecutorProvider externalExecutorProvider;
@@ -2166,9 +2166,12 @@ public class PulsarClientImpl implements PulsarClient {
         return internalExecutorProvider.getExecutor();
     }
 
-    // A timer does not tell which thread runs its tasks, so the first task that this client gives it records the
-    // thread, also for a timer that was given to the client. The timer runs its tasks in the order it got them, so
-    // the thread is known before any other task of this client runs.
+    // A timer does not tell which thread runs its tasks, so a task that this client gives it records the thread.
+    // That is the timer thread for a timer that runs every task on one thread: the HashedWheelTimer that this client
+    // creates, and one without a task executor that the client is given, which is what the broker and the shared
+    // client resources give. A Timer promises neither one thread nor an order of its tasks, though. A timer that
+    // runs its tasks on several threads is only known by the thread that ran this task, and a send on another of
+    // its threads waits for its producer as a send of the application does.
     private void recordTimerThread() {
         try {
             timer.newTimeout(timeout -> timerThread = Thread.currentThread(), 0, TimeUnit.MILLISECONDS);
@@ -2181,7 +2184,8 @@ public class PulsarClientImpl implements PulsarClient {
     /**
      * Whether the calling thread is one that this client runs its own tasks on, other than an IO thread: a thread of
      * its internal, lookup or scheduled executors, or the thread of its timer, also when the executors or the timer
-     * were given to the client.
+     * were given to the client. A timer that was given to the client and runs its tasks on several threads is only
+     * recognised on one of them, see {@link #recordTimerThread()}.
      */
     boolean isClientThread() {
         return internalExecutorProvider.isExecutorThread() || lookupExecutorProvider.isExecutorThread()
