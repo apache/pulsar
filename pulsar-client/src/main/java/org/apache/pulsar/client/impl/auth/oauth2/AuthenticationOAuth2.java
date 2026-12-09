@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.auth.oauth2;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.time.Clock;
@@ -25,9 +26,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import lombok.Data;
@@ -91,14 +92,24 @@ public class AuthenticationOAuth2
 
     // Shared executor used when the caller does not supply one. Uses daemon threads and scales down to
     // 0 threads when no instances are actively refreshing tokens.
-    private static final ScheduledExecutorService INTERNAL_SCHEDULER = createInternalScheduler();
+    private static final ScheduledThreadPoolExecutor INTERNAL_SCHEDULER = createInternalScheduler();
 
-    private static ScheduledExecutorService createInternalScheduler() {
+    private static ScheduledThreadPoolExecutor createInternalScheduler() {
         // corePoolSize=0 allows the pool to scale down to zero idle threads (Java 9+).
         // On Java 8 a corePoolSize of 0 means tasks may never execute, so fall back to 1.
         int corePoolSize = SystemUtils.isJavaVersionAtLeast(JavaVersion.JAVA_9) ? 0 : 1;
-        return Executors.newScheduledThreadPool(corePoolSize,
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(corePoolSize,
                 new DefaultThreadFactory("oauth2-token-refresher", true));
+        // The pool keeps a thread while any task is queued, including a cancelled one that is waiting for its
+        // delay to elapse. Remove the refresh that close() cancels from the queue right away, so that the pool
+        // can scale down instead of keeping a thread until the time the cancelled refresh was due.
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
+
+    @VisibleForTesting
+    static ScheduledThreadPoolExecutor getInternalScheduler() {
+        return INTERNAL_SCHEDULER;
     }
 
     private transient ScheduledExecutorService scheduler;
@@ -108,8 +119,8 @@ public class AuthenticationOAuth2
     volatile Flow flow;
     private transient volatile CachedToken cachedToken;
 
-    // Only ever updated in synchronized block on class.
-    private boolean isClosed = false;
+    // Only ever updated in synchronized block on class. Volatile because the scheduler thread reads it.
+    private volatile boolean isClosed = false;
 
     // Only ever updated on the single scheduler thread. Do not need to be volatile.
     private transient Backoff backoff;
@@ -333,8 +344,9 @@ public class AuthenticationOAuth2
      */
     private void authenticate() throws PulsarClientException {
             log.debug("Attempting to retrieve OAuth2 token now.");
+        Instant requestedAt = this.clock.instant();
         TokenResult tr = this.flow.authenticate();
-        this.cachedToken = new CachedToken(tr);
+        this.cachedToken = new CachedToken(tr, requestedAt);
         handleSuccessfulTokenRefresh();
     }
 
@@ -360,6 +372,9 @@ public class AuthenticationOAuth2
      * {@link #backoff} policy.
      */
     private void refreshToken() {
+        if (isClosed) {
+            return;
+        }
         try {
             this.authenticate();
         } catch (PulsarClientException | RuntimeException e) {
@@ -378,7 +393,25 @@ public class AuthenticationOAuth2
      * @param delayMillis the time, in milliseconds, to wait before starting to attempt to refresh the token.
      */
     private void scheduleRefresh(long delayMillis) {
+        // close() cancels nextRefreshAttempt with a task on this thread. A refresh that completes after that task
+        // has run would schedule a refresh that nothing cancels, so don't schedule one once closed.
+        if (isClosed) {
+            return;
+        }
+        // A token fetched by getAuthData() schedules a refresh too, so a refresh may still be pending: replace it
+        // rather than leave it running on its own, out of reach of close().
+        if (nextRefreshAttempt != null) {
+            nextRefreshAttempt.cancel(false);
+        }
         nextRefreshAttempt = scheduler.schedule(this::refreshToken, delayMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * The next scheduled token refresh attempt, or {@code null}. Must be called on the {@link #scheduler} thread.
+     */
+    @VisibleForTesting
+    ScheduledFuture<?> getNextRefreshAttempt() {
+        return nextRefreshAttempt;
     }
 
     private Backoff buildBackoff(int expiresInSeconds) {
@@ -421,9 +454,15 @@ public class AuthenticationOAuth2
         private final Instant expiresAt;
         private final AuthenticationDataOAuth2 authData;
 
-        public CachedToken(TokenResult latest) {
+        /**
+         * @param requestedAt when the token was requested. The identity provider issued it later, and the
+         *                    token's exp claim, in whole seconds, can be up to a second before that issue time
+         *                    plus expires_in. Expiring the token one second before requestedAt plus expires_in
+         *                    stops it being served after the broker sees it expired.
+         */
+        public CachedToken(TokenResult latest, Instant requestedAt) {
             this.latest = latest;
-            this.expiresAt = AuthenticationOAuth2.this.clock.instant().plusSeconds(latest.getExpiresIn());
+            this.expiresAt = requestedAt.plusSeconds(latest.getExpiresIn()).minusSeconds(1);
             this.authData = new AuthenticationDataOAuth2(latest.getAccessToken());
         }
 

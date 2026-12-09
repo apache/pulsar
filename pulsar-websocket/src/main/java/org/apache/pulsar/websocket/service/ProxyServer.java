@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.websocket.service;
 
+import com.google.common.annotations.VisibleForTesting;
 import jakarta.servlet.Servlet;
 import jakarta.servlet.ServletException;
 import java.net.MalformedURLException;
@@ -35,6 +36,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.broker.web.JettyRequestLogFactory;
 import org.apache.pulsar.broker.web.JsonMapperProvider;
+import org.apache.pulsar.broker.web.PathSegmentValidationHandler;
 import org.apache.pulsar.broker.web.WebExecutorThreadPool;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -48,7 +50,6 @@ import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
 import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
-import org.eclipse.jetty.http.UriCompliance;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
 import org.eclipse.jetty.server.Handler;
@@ -91,7 +92,7 @@ public class ProxyServer {
         }
 
         HttpConfiguration httpConfig = new HttpConfiguration();
-        httpConfig.setUriCompliance(UriCompliance.LEGACY);
+        httpConfig.setUriCompliance(PathSegmentValidationHandler.URI_COMPLIANCE);
         if (config.isWebServiceTrustXForwardedFor()) {
             httpConfig.addCustomizer(new ForwardedRequestCustomizer());
         }
@@ -111,6 +112,7 @@ public class ProxyServer {
         }
         // TLS enabled connector
         if (config.getWebServicePortTls().isPresent()) {
+            config.logTlsClientAuthMode("websocket");
             try {
                 // PIP-478: the websocket proxy web listener uses the PulsarTlsFactory SPI (the built-in
                 // file-based factory by default, or a custom tlsFactoryClassName). It owns the refresh
@@ -185,7 +187,7 @@ public class ProxyServer {
 
         ContextHandlerCollection contexts = new ContextHandlerCollection();
         contexts.setHandlers(handlers);
-        Handler serverHandler = contexts;
+        Handler serverHandler = new PathSegmentValidationHandler(contexts);
         if (conf.getMaxConcurrentHttpRequests() > 0) {
             QoSHandler qoSHandler = new QoSHandler(serverHandler);
             qoSHandler.setMaxRequestCount(conf.getMaxConcurrentHttpRequests());
@@ -246,7 +248,7 @@ public class ProxyServer {
             TlsFactorySupport.initializeBlocking(this.tlsFactory, initContext);
             this.reloadableServerTls = JettyTlsFactory.createReloadingServerFactory(this.tlsFactory, TlsPurpose.WEB,
                     scheduledExecutorService,
-                    config.getTlsProvider(), config.isTlsRequireTrustedClientCertOnConnect(),
+                    config.getTlsProvider(), config.resolveTlsClientAuthMode(),
                     config.isTlsAllowInsecureConnection(), config.getWebServiceTlsCiphers(),
                     config.getWebServiceTlsProtocols());
             return this.reloadableServerTls.sslContextFactory();
@@ -282,7 +284,8 @@ public class ProxyServer {
         }
     }
 
-    private static PulsarTlsFactory buildDefaultWebTlsFactory(WebSocketProxyConfiguration config) {
+    @VisibleForTesting
+    static PulsarTlsFactory buildDefaultWebTlsFactory(WebSocketProxyConfiguration config) {
         TlsPolicy.Builder policyBuilder = TlsPolicy.builder()
                 .allowInsecureConnection(config.isTlsAllowInsecureConnection())
                 .protocols(toList(config.getWebServiceTlsProtocols()))
@@ -313,7 +316,7 @@ public class ProxyServer {
         // FileBasedTlsFactorySettings default (JDK engine) applies and keeps netty-handler off this module's
         // compile classpath.
         FileBasedTlsFactorySettings settings = FileBasedTlsFactorySettings.builder()
-                .requireTrustedClientCert(config.isTlsRequireTrustedClientCertOnConnect())
+                .clientAuthMode(config.resolveTlsClientAuthMode())
                 .refreshIntervalSeconds(FileBasedTlsFactorySettings.refreshIntervalSecondsFromConfig(
                         config.getTlsCertRefreshCheckDurationSec()))
                 .build();

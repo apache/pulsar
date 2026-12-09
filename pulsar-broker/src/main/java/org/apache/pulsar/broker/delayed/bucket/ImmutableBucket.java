@@ -30,6 +30,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -68,6 +70,12 @@ class ImmutableBucket {
 
     boolean merging = false;
 
+    // Set when the durable cursor record was confirmed not to reference this bucket's replacement
+    // ledger, so a publication that failed after allocating it may be reclaimed. The deferred
+    // delete path consumes the decision instead of inferring it again from the cached properties.
+    // Volatile: written from the save's completion callbacks, read from the clear() path.
+    private volatile boolean unreferencedConfirmed;
+
     @Setter
     @Getter
     List<Long> firstScheduleTimestamps = new ArrayList<>();
@@ -93,6 +101,15 @@ class ImmutableBucket {
 
     @Setter
     private volatile CompletableFuture<Long> snapshotCreateFuture;
+
+    // Set when a delete has claimed this bucket, so a late create-failure callback does not
+    // requeue indexes the delete is about to remove. Volatile for visibility: the set can be
+    // observed before the delete's synchronized sections run, which is harmless.
+    private volatile boolean deleteStarted;
+
+    boolean isDeleteStarted() {
+        return deleteStarted;
+    }
 
     ImmutableBucket(BucketContext ctx, long startLedgerId, long endLedgerId) {
         this.ctx = ctx;
@@ -126,34 +143,82 @@ class ImmutableBucket {
     }
 
     CompletableFuture<Long> asyncSaveBucketSnapshot(
-            SnapshotMetadata snapshotMetadata, List<SnapshotSegment> bucketSnapshotSegments) {
+            BucketDelayedMessageIndexStats stats, SnapshotMetadata snapshotMetadata,
+            List<SnapshotSegment> bucketSnapshotSegments) {
         final String bucketKey = bucketKey();
         final String cursorName = Codec.decode(ctx.cursor().getName());
         final String dispatcher = ctx.dispatcherName();
         final String topicName = dispatcher.substring(0, dispatcher.lastIndexOf(" / " + cursorName));
-        return executeWithRetry(
-                () -> ctx.bucketSnapshotStorage().createBucketSnapshot(snapshotMetadata, bucketSnapshotSegments,
-                                bucketKey, topicName, cursorName)
-                        .whenComplete((__, ex) -> {
-                            if (ex != null) {
-                                log.warn()
-                                        .attr("dispatcher", dispatcher)
-                                        .attr("bucketKey", bucketKey)
-                                        .exception(ex)
-                                        .log("Failed to create bucket snapshot");
-                            }
-                        }), BucketSnapshotPersistenceException.class, MaxRetryTimes).thenCompose(newBucketId -> {
+        return deleteSupersededSnapshotLedger(bucketKey, stats)
+                .thenCompose(ignored -> executeWithRetry(
+                        () -> ctx.bucketSnapshotStorage().createBucketSnapshot(snapshotMetadata,
+                                        bucketSnapshotSegments, bucketKey, topicName, cursorName)
+                                .whenComplete((__, ex) -> {
+                                    if (ex != null) {
+                                        log.warn()
+                                                .attr("dispatcher", dispatcher)
+                                                .attr("bucketKey", bucketKey)
+                                                .exception(ex)
+                                                .log("Failed to create bucket snapshot");
+                                    }
+                                }), BucketSnapshotPersistenceException.class, MaxRetryTimes))
+                .thenCompose(newBucketId -> {
                     setBucketId(newBucketId);
 
-                    return putBucketKeyId(bucketKey, newBucketId).exceptionally(ex -> {
-                        log.warn()
-                                .attr("dispatcher", dispatcher)
+                    // Durable cursor publication is the success point: the superseded ledger
+                    // is already deleted, so a swallowed failure would leave recovery unable
+                    // to open any snapshot for this bucket. When the durable record proves the
+                    // publication never landed, the replacement ledger is reclaimed, so repeated
+                    // publication failures cannot accumulate orphaned ledgers.
+                    return putBucketKeyId(bucketKey, newBucketId)
+                            .thenApply(ignored -> newBucketId)
+                            .handle((publishedId, ex) -> {
+                                if (ex == null) {
+                                    return CompletableFuture.completedFuture(publishedId);
+                                }
+                                return completeFailedPublication(ex, bucketKey, newBucketId, stats);
+                            })
+                            .thenCompose(future -> future);
+                });
+    }
+
+    /**
+     * The property is the only durable reference to the superseded ledger: delete it before the
+     * replacement is allocated, or fail the save so the reference survives for a retry.
+     */
+    private CompletableFuture<Void> deleteSupersededSnapshotLedger(String bucketKey,
+                                                                   BucketDelayedMessageIndexStats stats) {
+        String supersededBucketIdStr = ctx.cursor().getCursorProperties().get(bucketKey);
+        if (supersededBucketIdStr == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        final long supersededBucketId;
+        try {
+            supersededBucketId = Long.parseLong(supersededBucketIdStr);
+        } catch (NumberFormatException e) {
+            log.warn()
+                    .attr("bucketKey", bucketKey)
+                    .attr("bucketId", supersededBucketIdStr)
+                    .log("Skipping the superseded snapshot ledger delete, the bucket id is malformed");
+            return CompletableFuture.completedFuture(null);
+        }
+        long deleteStartTime = System.currentTimeMillis();
+        stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.delete);
+        return executeWithRetry(() -> ctx.bucketSnapshotStorage().deleteBucketSnapshot(supersededBucketId),
+                BucketSnapshotPersistenceException.class, MaxRetryTimes)
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.error()
+                                .attr("dispatcher", ctx.dispatcherName())
+                                .attr("bucketId", supersededBucketId)
                                 .attr("bucketKey", bucketKey)
-                                .attr("bucketId", newBucketId)
                                 .exception(ex)
-                                .log("Failed to record bucketId to cursor property");
-                        return null;
-                    }).thenApply(__ -> newBucketId);
+                                .log("Failed to delete superseded bucket snapshot");
+                        stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.delete);
+                    } else {
+                        stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.delete,
+                                System.currentTimeMillis() - deleteStartTime);
+                    }
                 });
     }
 
@@ -166,10 +231,20 @@ class ImmutableBucket {
                         ManagedLedgerException.BadVersionException.class, MaxRetryTimes));
     }
 
-    CompletableFuture<Void> removeBucketCursorProperty(String bucketKey) {
-        return ctx.sequencer().sequential(() ->
-                executeWithRetry(() -> ctx.cursor().removeCursorProperty(bucketKey),
-                        ManagedLedgerException.BadVersionException.class, MaxRetryTimes));
+    /**
+     * Removes the property only while it still references the deleted ledger: the check and the
+     * removal are one cursor update, so a save that publishes a replacement for the same bucket
+     * key while the delete is in flight cannot lose its only durable reference.
+     */
+    private CompletableFuture<Void> removeBucketCursorPropertyIfStillReferences(String bucketKey,
+                                                                                long bucketId) {
+        return ctx.sequencer().sequential(() -> executeWithRetry(
+                () -> ctx.cursor().updateCursorProperties(properties -> {
+                    if (String.valueOf(bucketId).equals(properties.get(bucketKey))) {
+                        properties.remove(bucketKey);
+                    }
+                    return properties;
+                }), ManagedLedgerException.BadVersionException.class, MaxRetryTimes));
     }
 
     public Optional<List<SnapshotSegment>> getSnapshotSegments() {
@@ -314,35 +389,201 @@ class ImmutableBucket {
     }
 
     CompletableFuture<Void> asyncDeleteBucketSnapshot(BucketDelayedMessageIndexStats stats) {
-        long deleteStartTime = System.currentTimeMillis();
-        stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.delete);
         String bucketKey = bucketKey();
-        long bucketId = getAndUpdateBucketId();
+        deleteStarted = true;
+        CompletableFuture<Optional<Long>> bucketIdFuture = resolveBucketIdForDelete();
 
-        return executeWithRetry(() -> ctx.bucketSnapshotStorage().deleteBucketSnapshot(bucketId),
-                BucketSnapshotPersistenceException.class, MaxRetryTimes)
-                .whenComplete((__, ex) -> {
-                    if (ex != null) {
-                        log.error()
-                                .attr("dispatcher", ctx.dispatcherName())
-                                .attr("bucketId", bucketId)
-                                .attr("bucketKey", bucketKey)
-                                .exception(ex)
-                                .log("Failed to delete bucket snapshot");
+        return bucketIdFuture.thenCompose(optionalBucketId -> {
+            if (optionalBucketId.isEmpty()) {
+                // A failed creation left no snapshot to delete: not a delete attempt, so no metric.
+                return CompletableFuture.completedFuture(null);
+            }
+            long deleteStartTime = System.currentTimeMillis();
+            stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.delete);
+            long bucketId = optionalBucketId.get();
+            return executeWithRetry(() -> ctx.bucketSnapshotStorage().deleteBucketSnapshot(bucketId),
+                    BucketSnapshotPersistenceException.class, MaxRetryTimes)
+                    .whenComplete((__, ex) -> {
+                        if (ex != null) {
+                            log.error()
+                                    .attr("dispatcher", ctx.dispatcherName())
+                                    .attr("bucketId", bucketId)
+                                    .attr("bucketKey", bucketKey)
+                                    .exception(ex)
+                                    .log("Failed to delete bucket snapshot");
 
-                        stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.delete);
-                    } else {
-                        log.info()
-                                .attr("dispatcher", ctx.dispatcherName())
-                                .attr("bucketId", bucketId)
-                                .attr("bucketKey", bucketKey)
-                                .log("Delete bucket snapshot finish");
+                            stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.delete);
+                        } else {
+                            log.info()
+                                    .attr("dispatcher", ctx.dispatcherName())
+                                    .attr("bucketId", bucketId)
+                                    .attr("bucketKey", bucketKey)
+                                    .log("Delete bucket snapshot finish");
 
-                        stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.delete,
-                                System.currentTimeMillis() - deleteStartTime);
+                            stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.delete,
+                                    System.currentTimeMillis() - deleteStartTime);
+                        }
+                    })
+                    .thenCompose(__ -> removeBucketCursorPropertyIfStillReferences(bucketKey, bucketId));
+        });
+    }
+
+    /**
+     * Settles a failed cursor publication of a replacement snapshot ledger. The cached properties
+     * are only a fast path: a version conflict alone does not prove the write was rejected — the
+     * publication may have committed through a store-side retry and lost its reply, and a later
+     * cursor update then leaves the retry conflicting on version. Before reclaiming the
+     * replacement, the durable record must confirm it is unreferenced; when the record proves the
+     * publication landed, the save completes with the published id.
+     */
+    private CompletableFuture<Long> completeFailedPublication(
+            Throwable ex, String bucketKey, long newBucketId, BucketDelayedMessageIndexStats stats) {
+        if (String.valueOf(newBucketId).equals(ctx.cursor().getCursorProperties().get(bucketKey))) {
+            // The publication landed despite the failure.
+            return CompletableFuture.completedFuture(newBucketId);
+        }
+        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+        if (!(cause instanceof ManagedLedgerException.BadVersionException)) {
+            // The write's outcome is ambiguous: it may have committed even though the callback
+            // reported a failure. Deleting the replacement could remove the ledger the durable
+            // property now references, so keep it for clear() or the residual-snapshot cleanup;
+            // the deferred path retries the durable confirmation.
+            return FutureUtil.failedFuture(wrapPublicationFailure(ex));
+        }
+        CompletionException failure = wrapPublicationFailure(ex);
+        return confirmStoreRecordState(bucketKey, newBucketId)
+                .thenCompose(state -> {
+                    if (state == StoreRecordState.CONFIRMED_REFERENCED) {
+                        // The store record proves the publication landed through a retry whose
+                        // reply was lost: complete the save with the published id.
+                        return CompletableFuture.<Long>completedFuture(newBucketId);
                     }
-                })
-                .thenCompose(__ -> removeBucketCursorProperty(bucketKey));
+                    if (state == StoreRecordState.UNKNOWN) {
+                        // The record could not be confirmed: keep the replacement (nothing may be
+                        // reclaimed or retired on an unconfirmed state) and fail the save, so a
+                        // merge keeps its source snapshots and the deferred cleanup stays
+                        // retriable.
+                        return FutureUtil.failedFuture(failure);
+                    }
+                    // The durable record proves the replacement is unreferenced: reclaim it.
+                    unreferencedConfirmed = true;
+                    long reclaimStartTime = System.currentTimeMillis();
+                    stats.recordTriggerEvent(BucketDelayedMessageIndexStats.Type.delete);
+                    executeWithRetry(
+                            () -> ctx.bucketSnapshotStorage().deleteBucketSnapshot(newBucketId),
+                            BucketSnapshotPersistenceException.class, MaxRetryTimes)
+                            .whenComplete((__, deleteEx) -> {
+                                if (deleteEx != null) {
+                                    log.warn()
+                                            .attr("dispatcher", ctx.dispatcherName())
+                                            .attr("bucketKey", bucketKey)
+                                            .attr("bucketId", newBucketId)
+                                            .exception(deleteEx)
+                                            .log("Failed to reclaim the unpublished snapshot ledger");
+                                    stats.recordFailEvent(BucketDelayedMessageIndexStats.Type.delete);
+                                } else {
+                                    stats.recordSuccessEvent(BucketDelayedMessageIndexStats.Type.delete,
+                                            System.currentTimeMillis() - reclaimStartTime);
+                                    // The unpublished ledger is gone: drop the cached id so the
+                                    // create-failure callback does not also queue this bucket for a
+                                    // redundant clear() retry (resolveBucketIdForDelete would then
+                                    // resolve an already-deleted ledger).
+                                    setBucketId(null);
+                                }
+                            });
+                    return FutureUtil.failedFuture(failure);
+                });
+    }
+
+    /**
+     * The outcome of confirming the cursor record through the store: the record references the
+     * bucket id, it provably does not, or the confirmation could not complete and the truth is
+     * unknown. An unknown publication must stay distinct from a confirmed one: reporting it as
+     * successful would let a merge retire its source snapshots while the replacement has no
+     * durable reference, leaving a reload able to recover none of them.
+     */
+    private enum StoreRecordState {
+        CONFIRMED_REFERENCED, CONFIRMED_UNREFERENCED, UNKNOWN
+    }
+
+    /**
+     * Confirms through the store whether the cursor record references the given bucket id,
+     * without depending on the cached properties. A no-change conditional update probes the
+     * record; when the cached snapshot is stale the compare-and-swap fails with a version
+     * conflict and the cursor's failure refresh runs, so the single retry re-evaluates the probe
+     * against the refreshed snapshot. A probe that still fails reports UNKNOWN: the caller keeps
+     * the ledger and treats the publication as failed, so nothing is deleted or retired on an
+     * unconfirmed state.
+     */
+    private CompletableFuture<StoreRecordState> confirmStoreRecordState(String bucketKey, long bucketId) {
+        AtomicBoolean referenced = new AtomicBoolean();
+        return executeWithRetry(() ->
+                        ctx.cursor().updateCursorProperties(properties -> {
+                            referenced.set(String.valueOf(bucketId).equals(properties.get(bucketKey)));
+                            return properties;
+                        }), ManagedLedgerException.BadVersionException.class, 1)
+                .thenApply(ignored -> referenced.get()
+                        ? StoreRecordState.CONFIRMED_REFERENCED : StoreRecordState.CONFIRMED_UNREFERENCED)
+                .exceptionally(ex -> {
+                    log.warn()
+                            .attr("dispatcher", ctx.dispatcherName())
+                            .attr("bucketKey", bucketKey)
+                            .attr("bucketId", bucketId)
+                            .exception(ex)
+                            .log("Failed to confirm the cursor record before settling a failed"
+                                    + " snapshot publication; the publication stays unconfirmed");
+                    return StoreRecordState.UNKNOWN;
+                });
+    }
+
+    private static CompletionException wrapPublicationFailure(Throwable ex) {
+        return ex instanceof CompletionException ? (CompletionException) ex : new CompletionException(ex);
+    }
+
+    private CompletableFuture<Optional<Long>> resolveBucketIdForDelete() {
+        Optional<CompletableFuture<Long>> snapshotCreateFuture = getSnapshotCreateFuture();
+        if (snapshotCreateFuture.isPresent()) {
+            return snapshotCreateFuture.get().handle((bucketId, ex) -> {
+                if (ex == null) {
+                    setBucketId(bucketId);
+                    return CompletableFuture.completedFuture(Optional.of(bucketId));
+                }
+                // Creation failed. A replacement ledger allocated before the failure is reclaimed
+                // only when the durable record proves the property does not reference it: after a
+                // write whose reply was lost the cached map can still show the pre-write value,
+                // and deleting from that inference can remove the ledger the property points at.
+                Long cached = this.bucketId;
+                if (cached == null) {
+                    return CompletableFuture.completedFuture(Optional.<Long>empty());
+                }
+                if (unreferencedConfirmed) {
+                    // The save's failure path already confirmed it against the durable record.
+                    return CompletableFuture.completedFuture(Optional.of(cached));
+                }
+                return confirmStoreRecordState(bucketKey(), cached)
+                        .thenCompose(state -> {
+                            if (state == StoreRecordState.UNKNOWN) {
+                                // The record could not be confirmed: fail the resolution so the
+                                // bucket stays queued in the cleanup and the next clear() retries,
+                                // instead of reporting the cleanup complete on an unknown state.
+                                return FutureUtil.failedFuture(new ManagedLedgerException(
+                                        "The cursor record for bucket " + bucketKey()
+                                                + " could not be confirmed"));
+                            }
+                            // Both confirmed outcomes delete: an unreferenced ledger is reclaimed,
+                            // and a referenced one is exactly the durable state this cleanup is
+                            // asked to remove — the normal delete path removes the snapshot and
+                            // its cursor property together, so clear() cannot report the cleanup
+                            // complete while the referenced state survives it.
+                            return CompletableFuture.completedFuture(Optional.of(cached));
+                        });
+            }).thenCompose(future -> future);
+        }
+        try {
+            return CompletableFuture.completedFuture(Optional.of(getAndUpdateBucketId()));
+        } catch (Exception e) {
+            return FutureUtil.failedFuture(e);
+        }
     }
 
     CompletableFuture<Void> clear(BucketDelayedMessageIndexStats stats) {

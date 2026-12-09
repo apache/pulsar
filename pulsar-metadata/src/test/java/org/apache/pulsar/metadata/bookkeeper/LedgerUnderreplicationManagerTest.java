@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.bookkeeper;
 
+import static org.apache.pulsar.metadata.bookkeeper.AbstractMetadataDriver.BLOCKING_CALL_TIMEOUT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
@@ -265,14 +266,17 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         try (MetadataStoreExtended otherStore = MetadataStoreExtended.create(zks.getConnectionString(),
                 MetadataStoreConfig.builder().build());
              var other = new PulsarLedgerUnderreplicationManager(new ClientConfiguration(), otherStore, ledgersRoot)) {
+            // The rows that expect the cleanup to time out wait 1 s for it, not the 30 s blocking call timeout
+            long cleanupTimeoutMillis = interrupted ? BLOCKING_CALL_TIMEOUT : 1000;
+            var manager = (PulsarLedgerUnderreplicationManager) lum;
             AtomicReference<Thread> cleanupThread = new AtomicReference<>();
             Future<UnavailableException> firstCleanup = executor.submit(() -> {
                 cleanupThread.set(Thread.currentThread());
                 try {
                     if (close) {
-                        lum.close();
+                        manager.close(cleanupTimeoutMillis, TimeUnit.MILLISECONDS);
                     } else {
-                        lum.releaseUnderreplicatedLedger(ledgerId);
+                        manager.releaseUnderreplicatedLedger(ledgerId, cleanupTimeoutMillis, TimeUnit.MILLISECONDS);
                     }
                     throw new AssertionError("Cleanup must fail while its delete acknowledgement is blocked");
                 } catch (UnavailableException error) {
@@ -1687,6 +1691,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
 
         String missingReplica = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
 
         @Cleanup
@@ -1724,6 +1729,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
 
         String missingReplica = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
 
         @Cleanup
@@ -1946,7 +1952,9 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         methodSetup(urlSupplier);
         String missingReplica1 = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
+        @Cleanup
         LedgerUnderreplicationManager m2 = lmf.newLedgerUnderreplicationManager();
 
         Long ledgerA = 0xfeadeefdacL;
@@ -1980,8 +1988,10 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
             throws Exception {
         methodSetup(urlSupplier);
         String missingReplica1 = "localhost:3181";
+        @Cleanup
         final LedgerUnderreplicationManager m1 = lmf
                 .newLedgerUnderreplicationManager();
+        @Cleanup
         final LedgerUnderreplicationManager m2 = lmf
                 .newLedgerUnderreplicationManager();
         Long ledgerA = 0xfeadeefdacL;

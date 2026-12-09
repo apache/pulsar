@@ -47,6 +47,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -104,12 +105,14 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.MessageRange;
 import org.apache.bookkeeper.mledger.proto.OffloadContext;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
+import org.apache.bookkeeper.mledger.proto.StringProperty;
 import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.apache.bookkeeper.stats.StatsLogger;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.qos.AsyncTokenBucket;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
@@ -128,6 +131,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     private final BookkeeperFactoryForCustomEnsemblePlacementPolicy bookkeeperFactory;
     private final boolean isBookkeeperManaged;
     private final ManagedLedgerFactoryConfig config;
+    @Getter
+    private final AsyncTokenBucket offloadTokenBucket;
     @Getter
     protected final OrderedScheduler scheduledExecutor;
     @Getter
@@ -267,6 +272,17 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 compressionConfigForManagedLedgerInfo,
                 compressionConfigForManagedCursorInfo);
         this.config = config;
+        long offloadFlowPermitsPerSecond = config.getManagedLedgerOffloadFlowPermitsPerSecond();
+        long offloadTokenBucketCapacity = offloadFlowPermitsPerSecond > Long.MAX_VALUE / 2
+                ? Long.MAX_VALUE
+                : 2 * offloadFlowPermitsPerSecond;
+        this.offloadTokenBucket = offloadFlowPermitsPerSecond > 0
+                ? AsyncTokenBucket.builder()
+                        .initialTokens(0)
+                        .capacity(offloadTokenBucketCapacity)
+                        .rate(offloadFlowPermitsPerSecond)
+                        .build()
+                : null;
         this.mbean = new ManagedLedgerFactoryMBeanImpl(this);
         this.entryCacheManager = new RangeEntryCacheManagerImpl(this, scheduledExecutor, openTelemetry);
         this.readEntryTimeoutTracker = new ReadEntryTimeoutTracker(scheduledExecutor);
@@ -725,8 +741,13 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 new AsyncCallbacks.OpenReadOnlyManagedLedgerCallback() {
             @Override
             public void openReadOnlyManagedLedgerComplete(ReadOnlyManagedLedger readOnlyManagedLedger, Object ctx) {
-                callback.openReadOnlyCursorComplete(readOnlyManagedLedger.
-                        createReadOnlyCursor(startPosition), ctx);
+                // The factory-created wrapper can hand out a cursor that owns the ledger. A factory subclass that
+                // returns another implementation keeps the previous cursor-only behavior.
+                ReadOnlyCursor cursor =
+                        readOnlyManagedLedger instanceof ReadOnlyManagedLedgerImplWrapper wrapper
+                                ? wrapper.createOwnedReadOnlyCursor(startPosition)
+                                : readOnlyManagedLedger.createReadOnlyCursor(startPosition);
+                callback.openReadOnlyCursorComplete(cursor, ctx);
             }
 
             @Override
@@ -804,13 +825,21 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         readEntryTimeoutTracker.close();
         cacheEvictionExecutor.shutdownNow();
 
-        CompletableFuture<Void> closeLedgersFuture = closeLedgersOnShutdown();
+        // Runs the shutdown steps that must not run on the threads of the components being closed: the handling
+        // of the ledger close timeouts and the final step, which closes the metadata store, shuts down the
+        // scheduler and closes the BookKeeper client, all blocking. Not the common pool, which can have a single
+        // worker that a blocking task elsewhere holds up. Its thread is started on demand, is a daemon thread and
+        // is stopped by the final step, which runs after all the ledger close timeouts were handled.
+        ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor(
+                new DefaultThreadFactory("bookkeeper-ml-factory-shutdown", true));
+        CompletableFuture<Void> closeLedgersFuture = closeLedgersOnShutdown(shutdownExecutor);
         CompletableFuture<BookKeeper> bookkeeperFuture = isBookkeeperManaged
                 ? bookkeeperFactory.get()
                 : CompletableFuture.completedFuture(null);
         return bookkeeperFuture
                 .thenCompose(__ -> closeLedgersFuture)
                 .whenCompleteAsync((__, ___) -> {
+                    shutdownExecutor.shutdown();
                     //wait for tasks in scheduledExecutor executed.
                     cancelSessionListener.run();
                     store.close();
@@ -826,14 +855,14 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                             log.warn().exception(e).log("Failed to close bookkeeper client");
                         }
                     }
-                });
+                }, shutdownExecutor);
     }
 
     /**
      * Closes all the managed ledgers of the factory, then the ones that opens racing with the shutdown added in the
      * meantime, until none is left.
      */
-    private CompletableFuture<Void> closeLedgersOnShutdown() {
+    private CompletableFuture<Void> closeLedgersOnShutdown(Executor shutdownExecutor) {
         List<String> ledgerNames = new ArrayList<>(ledgers.keySet());
         if (ledgerNames.isEmpty()) {
             return CompletableFuture.completedFuture(null);
@@ -843,14 +872,15 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         for (String ledgerName : ledgerNames) {
             CompletableFuture<ManagedLedgerImpl> ledgerFuture = ledgers.remove(ledgerName);
             if (ledgerFuture != null) {
-                futures.add(closeLedgerOnShutdown(ledgerName, ledgerFuture));
+                futures.add(closeLedgerOnShutdown(ledgerName, ledgerFuture, shutdownExecutor));
             }
         }
-        return Futures.waitForAll(futures).thenCompose(__ -> closeLedgersOnShutdown());
+        return Futures.waitForAll(futures).thenCompose(__ -> closeLedgersOnShutdown(shutdownExecutor));
     }
 
     private CompletableFuture<Void> closeLedgerOnShutdown(String ledgerName,
-                                                          CompletableFuture<ManagedLedgerImpl> ledgerFuture) {
+                                                          CompletableFuture<ManagedLedgerImpl> ledgerFuture,
+                                                          Executor shutdownExecutor) {
         PendingInitializeManagedLedger pendingLedger = pendingInitializeLedgers.get(ledgerName);
         CompletableFuture<Void> future = new CompletableFuture<>();
         ledgerFuture.whenCompleteAsync((managedLedger, throwable) -> {
@@ -903,7 +933,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                     ledgerFuture.completeExceptionally(
                             new ManagedLedgerException.ManagedLedgerFactoryClosedException());
                     return null;
-                });
+                }, shutdownExecutor);
     }
 
     @VisibleForTesting
@@ -1359,6 +1389,32 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     @Override
     public CompletableFuture<Map<String, String>> getManagedLedgerPropertiesAsync(String name) {
         return store.getManagedLedgerPropertiesAsync(name);
+    }
+
+    @Override
+    public CompletableFuture<Map<String, String>> getCursorPropertiesAsync(String ledgerName, String cursorName) {
+        CompletableFuture<Map<String, String>> future = new CompletableFuture<>();
+        store.asyncGetCursorInfo(ledgerName, cursorName, new MetaStoreCallback<ManagedCursorInfo>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                Map<String, String> properties = new TreeMap<>();
+                for (int i = 0; i < info.getCursorPropertiesCount(); i++) {
+                    StringProperty property = info.getCursorPropertyAt(i);
+                    properties.put(property.getName(), property.getValue());
+                }
+                future.complete(properties);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                if (e instanceof MetadataNotFoundException) {
+                    future.complete(Map.of());
+                } else {
+                    future.completeExceptionally(e);
+                }
+            }
+        });
+        return future;
     }
 
     public MetaStore getMetaStore() {
