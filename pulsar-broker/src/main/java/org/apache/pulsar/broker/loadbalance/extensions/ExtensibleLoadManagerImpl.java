@@ -643,7 +643,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                         Set<String> candidateBrokers = availableBrokerCandidates.keySet();
                         return getBrokerSelectionStrategy(bundle).select(candidateBrokers, bundle, context);
                     });
-                });
+                }, pulsar.getExecutor());
     }
 
     /**
