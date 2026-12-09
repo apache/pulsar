@@ -70,6 +70,7 @@ import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.admin.v2.NonPersistentTopics;
 import org.apache.pulsar.broker.admin.v2.PersistentTopics;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -1415,14 +1416,21 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         publishLz4Message(topic, data, data.length);
         assertEquals(admin.topics().examineMessage(topicName, "latest", 1).getData(), data);
 
-        // an uncompressed size above maxMessageUncompressedSize
-        int maxMessageUncompressedSize = pulsar.getConfiguration().getMaxMessageUncompressedSize();
-        pulsar.getConfiguration().setMaxMessageUncompressedSize(data.length - 1);
+        ServiceConfiguration config = pulsar.getConfiguration();
+        int maxMessageUncompressedSize = config.getMaxMessageUncompressedSize();
+        int maxMessageSize = config.getMaxMessageSize();
         try {
+            // a limit below maxMessageSize is raised to it, so the message is returned
+            config.setMaxMessageUncompressedSize(data.length - 1);
+            assertEquals(admin.topics().examineMessage(topicName, "latest", 1).getData(), data);
+
+            // an uncompressed size above maxMessageUncompressedSize, when maxMessageSize is lower too
+            config.setMaxMessageSize(data.length - 1);
             assertThatThrownBy(() -> admin.topics().examineMessage(topicName, "latest", 1))
                     .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
         } finally {
-            pulsar.getConfiguration().setMaxMessageUncompressedSize(maxMessageUncompressedSize);
+            config.setMaxMessageSize(maxMessageSize);
+            config.setMaxMessageUncompressedSize(maxMessageUncompressedSize);
         }
     }
 

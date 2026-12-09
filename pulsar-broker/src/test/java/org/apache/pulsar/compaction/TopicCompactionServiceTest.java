@@ -187,7 +187,10 @@ public class TopicCompactionServiceTest extends MockedPulsarServiceBaseTest {
     @Test
     public void testBatchAboveMaxUncompressedSizeIsKept() throws Exception {
         String topic = "persistent://prop-xyz/ns1/batch-above-max-uncompressed-size";
-        conf.setMaxMessageUncompressedSize(1000);
+        // the limit is never lower than maxMessageSize
+        conf.setMaxMessageSize(1000);
+        conf.setMaxMessageUncompressedSize(100);
+        assertEquals(conf.getMaxMessageUncompressedSize(), 1000);
         PulsarTopicCompactionService service = new PulsarTopicCompactionService(topic, bk, () -> compactor,
                 conf.getMaxMessageUncompressedSize());
 

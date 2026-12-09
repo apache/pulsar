@@ -1934,7 +1934,9 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "Max uncompressed size of a message payload that the broker decompresses, for example when returning"
             + " messages through the admin API or when compacting a topic. A compressed message whose uncompressed"
-            + " size is larger is rejected. Setting this to 0 or a negative value disables the limit.")
+            + " size is larger is rejected. The limit is never lower than maxMessageSize: a lower value is raised to"
+            + " it, so a message the broker accepts is not rejected because of this setting. Setting this to 0 or a"
+            + " negative value disables the limit.")
     private int maxMessageUncompressedSize = Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE;
 
     @FieldContext(
@@ -4889,6 +4891,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     public boolean isDefaultTopicTypePartitioned() {
         return TopicType.PARTITIONED.equals(allowAutoTopicCreationType);
+    }
+
+    /**
+     * Returns the max uncompressed size of a message payload that the broker decompresses: the configured value, but
+     * never lower than {@link #getMaxMessageSize()}. A value less than or equal to 0 means no limit.
+     */
+    public int getMaxMessageUncompressedSize() {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        return Math.max(maxMessageUncompressedSize, maxMessageSize);
     }
 
     public int getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() {
