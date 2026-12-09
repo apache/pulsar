@@ -36,6 +36,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.broker.web.JettyRequestLogFactory;
 import org.apache.pulsar.broker.web.JsonMapperProvider;
+import org.apache.pulsar.broker.web.PathSegmentValidationHandler;
 import org.apache.pulsar.broker.web.WebExecutorThreadPool;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -49,7 +50,6 @@ import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
 import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
-import org.eclipse.jetty.http.UriCompliance;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
 import org.eclipse.jetty.server.Handler;
@@ -92,7 +92,7 @@ public class ProxyServer {
         }
 
         HttpConfiguration httpConfig = new HttpConfiguration();
-        httpConfig.setUriCompliance(UriCompliance.LEGACY);
+        httpConfig.setUriCompliance(PathSegmentValidationHandler.URI_COMPLIANCE);
         if (config.isWebServiceTrustXForwardedFor()) {
             httpConfig.addCustomizer(new ForwardedRequestCustomizer());
         }
@@ -187,7 +187,7 @@ public class ProxyServer {
 
         ContextHandlerCollection contexts = new ContextHandlerCollection();
         contexts.setHandlers(handlers);
-        Handler serverHandler = contexts;
+        Handler serverHandler = new PathSegmentValidationHandler(contexts);
         if (conf.getMaxConcurrentHttpRequests() > 0) {
             QoSHandler qoSHandler = new QoSHandler(serverHandler);
             qoSHandler.setMaxRequestCount(conf.getMaxConcurrentHttpRequests());
