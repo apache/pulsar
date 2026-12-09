@@ -156,13 +156,14 @@ public class BookieRackAffinityMapping extends AbstractDNSToSwitchMapping
             ownedStore = store;
         }
 
-        bookieMappingCache = store.getMetadataCache(BookiesRackConfiguration.class);
-        cancelListener = store.registerCancellableListener(this::handleUpdates);
-        if (conf.getProperty(METADATA_STORE_LISTENER_CLEANUP) instanceof Consumer<?> listenerCleanup) {
-            ((Consumer<Runnable>) listenerCleanup).accept(cancelListener);
-        }
-
+        boolean initialized = false;
         try {
+            bookieMappingCache = store.getMetadataCache(BookiesRackConfiguration.class);
+            cancelListener = store.registerCancellableListener(this::handleUpdates);
+            if (conf.getProperty(METADATA_STORE_LISTENER_CLEANUP) instanceof Consumer<?> listenerCleanup) {
+                ((Consumer<Runnable>) listenerCleanup).accept(cancelListener);
+            }
+
             var racksWithHost = bookieMappingCache.get(BOOKIE_INFO_ROOT_PATH)
                     .thenApply(optRes -> optRes.orElseGet(BookiesRackConfiguration::new))
                     .get();
@@ -176,14 +177,20 @@ public class BookieRackAffinityMapping extends AbstractDNSToSwitchMapping
                         .log("BookieRackAffinityMapping init, bookieAddressListLastTime");
             }
             updateRacksWithHost(racksWithHost);
+            watchAvailableBookies();
+            initialized = true;
         } catch (ExecutionException | InterruptedException e) {
             log.error().exception(e).log("Failed to update rack info");
-            // The placement policy drops a mapping whose configuration fails, so nothing would close it later.
-            close();
             throw new RuntimeException(e);
+        } finally {
+            if (!initialized) {
+                // The placement policy drops a mapping whose configuration fails, so nothing would close it later.
+                // Any failure releases what this call set up, including unchecked ones such as a malformed bookie
+                // address in the rack configuration.
+                close();
+                bookieAddressListLastTime.clear();
+            }
         }
-
-        watchAvailableBookies();
     }
 
     /**

@@ -188,6 +188,25 @@ public class BookieRackAffinityMappingTest {
         assertThat(store.get(BOOKIE_INFO_ROOT_PATH).get(10, TimeUnit.SECONDS)).isPresent();
     }
 
+    @Test
+    public void testSetConfFailureFromMalformedBookieAddressClosesTheStoreItCreated() throws Exception {
+        @Cleanup
+        MetadataStore racksStore = MetadataStoreFactory.create("memory:rack-mapping-malformed-bookie",
+                MetadataStoreConfig.builder().build());
+        String data = "{\"group1\": {\"not a bookie id\": {\"rack\": \"/rack0\"}}}";
+        racksStore.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:rack-mapping-malformed-bookie");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+
+        assertThatThrownBy(() -> mapping.setConf(bkClientConf)).isInstanceOf(IllegalArgumentException.class);
+
+        // close() clears the owned store, so a store left set here would have stayed open
+        assertThat(mapping.getOwnedStore()).isNull();
+    }
+
     private static ClientConfiguration newMetadataServiceUriConf() {
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty("metadataServiceUri", "memory:local");
