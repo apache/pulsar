@@ -202,6 +202,19 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
     }
 
     @Override
+    boolean contains(MessageId messageId) {
+        readLock.lock();
+        UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
+        try {
+            return redeliveryMessageIdPartitionMap.containsKey(messageIdWrapper)
+                    || ackTimeoutMessages.containsKey(messageId);
+        } finally {
+            messageIdWrapper.recycle();
+            readLock.unlock();
+        }
+    }
+
+    @Override
     long size() {
         readLock.lock();
         try {
