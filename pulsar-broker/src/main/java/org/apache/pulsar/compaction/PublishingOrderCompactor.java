@@ -118,7 +118,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
     protected List<ImmutableTriple<MessageId, String, Integer>> extractIdsAndKeysAndSizeFromBatch(
         RawMessage msg, MessageMetadata metadata)
         throws IOException {
-        return RawBatchConverter.extractIdsAndKeysAndSize(msg, metadata);
+        return RawBatchConverter.extractIdsAndKeysAndSize(msg, metadata, conf.getMaxMessageUncompressedSize());
     }
 
 }
