@@ -33,8 +33,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -53,11 +55,22 @@ import org.testng.annotations.Test;
  */
 public class V5RegularTopicInteropTest extends V5ClientBaseTest {
 
-    @Test
-    public void testV5ProducerToPartitionedRegularTopicRoutesV4Compatibly() throws Exception {
+    @DataProvider
+    public Object[][] legacyRoutingModes() {
+        return new Object[][] {
+                // V5 default: Murmur3_32, the routing of a v4 producer with that hashing scheme
+                {false},
+                // opt-in: JavaStringHash, the routing of a v4 producer with the default configuration
+                {true},
+        };
+    }
+
+    @Test(dataProvider = "legacyRoutingModes")
+    public void testV5ProducerToPartitionedRegularTopicRoutesV4Compatibly(boolean javaStringHash)
+            throws Exception {
         // V5 producer writes to a 4-partition regular topic. The broker returns a
         // synthetic layout; the V5 router uses mod-N over segment_id, which matches
-        // v4 partitioned-topic routing. A v4 producer with the default configuration
+        // v4 partitioned-topic routing. A v4 producer with the same hashing scheme
         // publishes the same keys: each key must land in the same partition from both.
         String regular = "persistent://" + getNamespace() + "/regular-"
                 + UUID.randomUUID().toString().substring(0, 8);
@@ -74,15 +87,21 @@ public class V5RegularTopicInteropTest extends V5ClientBaseTest {
                     .subscribe()));
         }
 
-        @Cleanup
-        Producer<String> producer = v5Client.newProducer(Schema.string())
-                .topic(regular)
-                .create();
-        @Cleanup
-        org.apache.pulsar.client.api.Producer<String> v4Producer = pulsarClient
+        ProducerBuilder<String> v5Builder = v5Client.newProducer(Schema.string()).topic(regular);
+        org.apache.pulsar.client.api.ProducerBuilder<String> v4Builder = pulsarClient
                 .newProducer(org.apache.pulsar.client.api.Schema.STRING)
-                .topic(regular)
-                .create();
+                .topic(regular);
+        if (javaStringHash) {
+            // the v4 producer keeps its default hashing scheme
+            v5Builder.useJavaStringHashForLegacyTopics(true);
+        } else {
+            // the V5 producer keeps its default hash
+            v4Builder.hashingScheme(HashingScheme.Murmur3_32Hash);
+        }
+        @Cleanup
+        Producer<String> producer = v5Builder.create();
+        @Cleanup
+        org.apache.pulsar.client.api.Producer<String> v4Producer = v4Builder.create();
 
         final int n = 64;
         for (int i = 0; i < n; i++) {

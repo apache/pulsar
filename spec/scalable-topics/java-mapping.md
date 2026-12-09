@@ -26,7 +26,7 @@ normative contract is in the other documents. Other-language SDKs use this only 
 
 | Spec | Java |
 |------|------|
-| CreateProducer | `ProducerBuilder.create()` / `createAsync()`; `.topic`, `.producerName`, `.accessMode`, `.sendTimeout`, `.blockIfQueueFull`, `.compressionPolicy`, `.batchingPolicy`, `.chunkingPolicy`, `.encryptionPolicy`, `.initialSequenceId`, `.property/properties` |
+| CreateProducer | `ProducerBuilder.create()` / `createAsync()`; `.topic`, `.producerName`, `.accessMode`, `.sendTimeout`, `.blockIfQueueFull`, `.useJavaStringHashForLegacyTopics`, `.compressionPolicy`, `.batchingPolicy`, `.chunkingPolicy`, `.encryptionPolicy`, `.initialSequenceId`, `.property/properties` |
 | Send | `producer.newMessage()` → `MessageBuilder<T>`; `.value`, `.key`, `.property/properties`, `.eventTime`, `.sequenceId`, `.deliverAfter/deliverAt`, `.transaction`, `.replicationClusters`, `.send()` → `MessageId` |
 | Last sequence id | `Producer.lastSequenceId()` |
 | Flush / Close | `AsyncProducer.flushAsync()` ; `Producer.close()` |
