@@ -651,8 +651,15 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         }
     }
 
-    @Test(timeOut = 60000)
-    public void testSendFromAnotherThreadDuringTheHandOverKeepsItsOrder() throws Throwable {
+    @DataProvider
+    public static Object[][] queuedSends() {
+        // With the send that is handed over as the only one, nothing is left in the queue for the later send to
+        // follow, and with two, the second is still queued
+        return new Object[][] {{List.of("first")}, {List.of("first", "second")}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "queuedSends")
+    public void testSendFromAnotherThreadDuringTheHandOverKeepsItsOrder(List<String> queued) throws Throwable {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
 
@@ -666,8 +673,8 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         final AtomicReference<Producer<byte[]>> producer = new AtomicReference<>();
         final AtomicReference<CompletableFuture<MessageId>> third = new AtomicReference<>();
         final AtomicBoolean sentOnce = new AtomicBoolean();
-        // While the IO thread hands the first send over, the internal executor makes a third one. The producer is
-        // created by then, and the second send is still queued.
+        // While the IO thread hands the first send over, the internal executor makes another one. The producer is
+        // created by then, and the first send has not reached it yet.
         final ProducerInterceptor sendFromAnotherThread = new PassThroughInterceptor() {
             @Override
             public Message<?> beforeSend(Producer<?> partitionProducer, Message<?> message) {
@@ -685,13 +692,15 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
                 .intercept(sendFromAnotherThread)
                 .create());
 
-        final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> List.of(
-                producer.get().newMessage().key("1").value("first".getBytes()).sendAsync(),
-                producer.get().newMessage().key("1").value("second".getBytes()).sendAsync()));
+        final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> queued.stream()
+                .map(value -> producer.get().newMessage().key("1").value(value.getBytes()).sendAsync())
+                .toList());
 
         FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
         assertNotNull(third.get().get(10, TimeUnit.SECONDS));
-        for (String value : List.of("first", "second", "third")) {
+        final List<String> expected = new ArrayList<>(queued);
+        expected.add("third");
+        for (String value : expected) {
             assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), value);
         }
     }
@@ -1092,6 +1101,63 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             txn.commit().get(10, TimeUnit.SECONDS);
             for (int i = 0; i < 7; i++) {
                 assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), "msg-" + i);
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testTransactionalSendOfAnApplicationThreadFollowsTheOneBeingHandedOver() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(TopicName.get(topic).getPartition(1).toString())
+                .subscriptionName("sub")
+                .subscribe();
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Transaction txn = newTransaction(client);
+        final AtomicReference<Producer<byte[]>> producer = new AtomicReference<>();
+        final AtomicReference<CompletableFuture<MessageId>> second = new AtomicReference<>();
+        final AtomicBoolean sentOnce = new AtomicBoolean();
+        // While the IO thread hands the first send over, a thread of the application makes the second send of the
+        // transaction. The first send stepped aside before, so nothing is queued that the thread would wait for.
+        final ProducerInterceptor sendFromAnApplicationThread = new PassThroughInterceptor() {
+            @Override
+            public Message<?> beforeSend(Producer<?> partitionProducer, Message<?> message) {
+                if ("1".equals(message.getKey()) && sentOnce.compareAndSet(false, true)) {
+                    second.set(CompletableFuture
+                            .supplyAsync(() -> producer.get().newMessage(txn).key("1").value("second".getBytes())
+                                    .sendAsync())
+                            .orTimeout(10, TimeUnit.SECONDS).join());
+                }
+                return message;
+            }
+        };
+        producer.set(newLazyStartProducer(client, topic)
+                .enableBatching(false)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .intercept(sendFromAnApplicationThread)
+                .create());
+        // The topic cannot be registered with the transaction while the only thread of the internal executor is busy
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            final CompletableFuture<MessageId> first = onIoThread(client,
+                    () -> producer.get().newMessage(txn).key("1").value("first".getBytes()).sendAsync());
+            // The first send steps aside for the registration once the producer is created, so that nothing is
+            // queued anymore, which the flush waits for. It is handed over once the topic is registered.
+            producer.get().flushAsync().get(10, TimeUnit.SECONDS);
+            assertFalse(sentOnce.get());
+            release.countDown();
+
+            assertNotNull(first.get(10, TimeUnit.SECONDS));
+            assertNotNull(second.get().get(10, TimeUnit.SECONDS));
+            txn.commit().get(10, TimeUnit.SECONDS);
+            for (String value : List.of("first", "second")) {
+                assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), value);
             }
         } finally {
             release.countDown();
