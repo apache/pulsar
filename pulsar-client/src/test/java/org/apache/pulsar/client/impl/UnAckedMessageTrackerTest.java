@@ -68,6 +68,7 @@ public class UnAckedMessageTrackerTest  {
         assertTrue(tracker.add(mid));
         assertFalse(tracker.add(mid));
         assertEquals(tracker.size(), 1);
+        assertTrue(tracker.contains(mid));
 
         HashSet<MessageId> headPartition = tracker.timePartitions.removeFirst();
         headPartition.clear();
@@ -79,6 +80,7 @@ public class UnAckedMessageTrackerTest  {
         assertTrue(tracker.remove(mid));
         assertTrue(tracker.isEmpty());
         assertEquals(tracker.size(), 0);
+        assertFalse(tracker.contains(mid));
     }
 
     @Test
