@@ -113,6 +113,41 @@ class ImmutableBucket {
         return deleteStarted;
     }
 
+    // Last position of the segment loaded most recently, used to chain the next segment once the
+    // segment has been consumed by delivery. -1 when no loaded segment is resident. Mutated under
+    // the tracker lock, so the fields are not volatile.
+    private long loadedSegmentLastTimestamp = -1;
+    private long loadedSegmentLastLedgerId = -1;
+    private long loadedSegmentLastEntryId = -1;
+
+    void setLoadedSegmentLastIndex(long timestamp, long ledgerId, long entryId) {
+        this.loadedSegmentLastTimestamp = timestamp;
+        this.loadedSegmentLastLedgerId = ledgerId;
+        this.loadedSegmentLastEntryId = entryId;
+    }
+
+    boolean hasLoadedSegmentLastIndex() {
+        return loadedSegmentLastLedgerId >= 0;
+    }
+
+    long getLoadedSegmentLastTimestamp() {
+        return loadedSegmentLastTimestamp;
+    }
+
+    long getLoadedSegmentLastLedgerId() {
+        return loadedSegmentLastLedgerId;
+    }
+
+    long getLoadedSegmentLastEntryId() {
+        return loadedSegmentLastEntryId;
+    }
+
+    void clearLoadedSegmentLastIndex() {
+        this.loadedSegmentLastTimestamp = -1;
+        this.loadedSegmentLastLedgerId = -1;
+        this.loadedSegmentLastEntryId = -1;
+    }
+
     ImmutableBucket(BucketContext ctx, long startLedgerId, long endLedgerId) {
         this.ctx = ctx;
         this.startLedgerId = startLedgerId;
@@ -280,9 +315,11 @@ class ImmutableBucket {
 
                     SnapshotSegment snapshotSegment =
                             bucketSnapshotSegments.get(0);
-                    List<DelayedIndex> indexList = snapshotSegment.getIndexesList();
-                    this.setCurrentSegmentEntryId(nextSegmentEntryId);
-                    return CompletableFuture.completedFuture(indexList);
+                    // Do not advance currentSegmentEntryId here: the caller must queue the
+                    // indexes and advance the pointer under the tracker lock, or a concurrent
+                    // dispatch round could observe the segment as loaded before its positions
+                    // are deliverable and let later timestamps overtake it.
+                    return CompletableFuture.completedFuture(snapshotSegment.getIndexesList());
                 });
     }
 
@@ -293,7 +330,7 @@ class ImmutableBucket {
      * the normal read path.
      *
      * @return {@code true} if the bucket still holds segments that are not due yet (the bucket is
-     *         kept and lazily armed), {@code false} if every segment is already due (the snapshot
+     *         kept and lazily loaded), {@code false} if every segment is already due (the snapshot
      *         is obsolete and the caller should delete it).
      */
     CompletableFuture<Boolean> asyncRecoverBucketSnapshotEntry(Supplier<Long> cutoffTimeSupplier) {

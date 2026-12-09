@@ -30,6 +30,8 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -85,22 +87,6 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     private static final int MAX_MERGE_NUM = 4;
 
-    /**
-     * Upper bound on the segment reads armed by a single dispatch round. When more buckets are
-     * due than this, the remaining loads are armed by the rounds that the settling batch
-     * re-triggers, spreading catch-up bursts (e.g. after a restart) instead of issuing every
-     * read at once.
-     */
-    private static final int DEFAULT_MAX_ARMED_SEGMENT_LOADS_PER_ROUND = 256;
-
-    @VisibleForTesting
-    private int maxArmedSegmentLoadsPerRound = DEFAULT_MAX_ARMED_SEGMENT_LOADS_PER_ROUND;
-
-    @VisibleForTesting
-    void setMaxArmedSegmentLoadsPerRoundForTesting(int maxArmedSegmentLoadsPerRound) {
-        this.maxArmedSegmentLoadsPerRound = maxArmedSegmentLoadsPerRound;
-    }
-
     private final long minIndexCountPerBucket;
 
     private final long timeStepPerBucketSnapshotSegmentInMillis;
@@ -139,7 +125,7 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     private final BucketDelayedMessageIndexStats stats;
 
-    // Segment loads armed by loadDueSegments that have not settled yet. Delivery waits for the
+    // Segment loads started by loadDueSegments that have not settled yet. Delivery waits for the
     // whole batch (pruned as futures complete), so a round only returns positions that were all
     // resident before it started popping. Mutated under the tracker lock.
     private final Set<CompletableFuture<Void>> pendingLoads = new HashSet<>();
@@ -153,13 +139,20 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     // loadDueSegments fast path is not affected. Mutated under the tracker lock.
     private final Set<ImmutableBucket> drainedDeleteRetries = new HashSet<>();
 
-    // Rotation base for the loadDueSegments scan: with a large due batch each round arms at most
-    // MAX_ARMED_SEGMENT_LOADS_PER_ROUND loads, and always scanning from the same bucket would let
-    // the leading buckets monopolize the rounds while the tail waits. Mutated under the tracker
-    // lock.
-    private int loadScanOffset = 0;
-
     private final Set<CompletableFuture<Void>> pendingDeletes = ConcurrentHashMap.newKeySet();
+
+    // Ledger ids popped by the current dispatch round, for drained cleanup and the consumption
+    // chain. Both containers are reused and cleared under the tracker lock, so the round neither
+    // allocates a set nor creates an iterator; the list holds each ledger once, in pop order.
+    private final LongArrayList poppedLedgers = new LongArrayList();
+    private final LongOpenHashSet poppedLedgerSet = new LongOpenHashSet();
+
+    // Number of clear() calls currently resetting the tracker. Dispatch rounds must not start new
+    // segment loads while any reset is in progress: their completion would publish indexes into a
+    // shared queue that a clear() has already emptied. A counter, not a flag, so overlapping clear()
+    // calls cannot leave a window where the second reset looks like it is not running. Mutated under
+    // the tracker lock.
+    private int clearInProgress;
 
     // Buckets no longer in immutableBuckets whose snapshot is still stored: a failed delete, or the source
     // buckets of a failed merge. clear() deletes them.
@@ -789,8 +782,14 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         // it must take part in the timer target, otherwise the load would never be triggered.
         // The minimum is cached: addMessage calls this via updateTimer on the hot write path, and
         // scanning every bucket does not scale to thousands of sealed buckets. All invalidation
-        // points (bucket added/removed, segment loaded) run under this same lock.
-        long minUnloaded = minUnloadedSegmentTimestamp();
+        // points (bucket added/removed, segment loaded) run under this same lock. Read the cache
+        // here rather than through the wrapper: the bucket scan must stay out of this hot method
+        // so that it inlines into nextDeliveryTime under the tracker lock.
+        long minUnloaded = cachedMinUnloadedSegmentTimestamp;
+        if (minUnloaded == MIN_UNLOADED_DIRTY) {
+            recomputeSegmentHeadState();
+            minUnloaded = cachedMinUnloadedSegmentTimestamp;
+        }
         if (minUnloaded >= 0) {
             timestamp = Math.min(timestamp, minUnloaded);
         }
@@ -810,21 +809,92 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     private long minUnloadedSegmentTimestamp() {
         if (cachedMinUnloadedSegmentTimestamp == MIN_UNLOADED_DIRTY) {
-            long min = MIN_UNLOADED_NONE;
-            for (ImmutableBucket bucket : immutableBuckets.asMapOfRanges().values()) {
-                long nextUnloadedSegmentTimestamp = bucket.getNextUnloadedSegmentTimestamp();
-                if (nextUnloadedSegmentTimestamp >= 0
-                        && (min < 0 || nextUnloadedSegmentTimestamp < min)) {
-                    min = nextUnloadedSegmentTimestamp;
-                }
-            }
-            cachedMinUnloadedSegmentTimestamp = min;
+            recomputeSegmentHeadState();
         }
         return cachedMinUnloadedSegmentTimestamp;
     }
 
     private void invalidateMinUnloadedSegmentTimestamp() {
         cachedMinUnloadedSegmentTimestamp = MIN_UNLOADED_DIRTY;
+    }
+
+    // Position boundary for delivery: the earliest position that may still be undelivered. A
+    // position strictly below this (timestamp, ledgerId, entryId) tuple can be popped without
+    // overtaking an unloaded segment, even when several buckets share one deliverAt. The old
+    // segment-last-index map gave the same guarantee by stopping the whole round at the boundary.
+    private static final long NO_BARRIER = Long.MAX_VALUE;
+    private long cachedBarrierTimestamp = NO_BARRIER;
+    private long cachedBarrierLedgerId = NO_BARRIER;
+    private long cachedBarrierEntryId = NO_BARRIER;
+
+    /** Ensures the cached boundary is current and returns its timestamp. */
+    private long barrierTimestamp() {
+        if (cachedMinUnloadedSegmentTimestamp == MIN_UNLOADED_DIRTY) {
+            recomputeSegmentHeadState();
+        }
+        return cachedBarrierTimestamp;
+    }
+
+    /**
+     * Cold path: rescans every bucket once and refreshes the minimum timestamp and boundary.
+     *
+     * <p>Relies on segments being consecutive slices of the (timestamp, ledgerId, entryId) order:
+     * {@link MutableBucket} splits the queue in pop order, so a loaded segment's last position is a
+     * strict lower bound for every position of the next segment. Merge, recovery and
+     * delayed-index-recovery must preserve that order.
+     */
+    private void recomputeSegmentHeadState() {
+        long min = MIN_UNLOADED_NONE;
+        long bTs = NO_BARRIER;
+        long bLedger = NO_BARRIER;
+        long bEntry = NO_BARRIER;
+        for (ImmutableBucket bucket : immutableBuckets.asMapOfRanges().values()) {
+            long nextUnloadedSegmentTimestamp = bucket.getNextUnloadedSegmentTimestamp();
+            if (nextUnloadedSegmentTimestamp >= 0
+                    && (min < 0 || nextUnloadedSegmentTimestamp < min)) {
+                min = nextUnloadedSegmentTimestamp;
+            }
+            if (nextUnloadedSegmentTimestamp < 0) {
+                // Everything is loaded: no unloaded segment can overtake this bucket's positions.
+                continue;
+            }
+            long cTs;
+            long cLedger;
+            long cEntry;
+            if (bucket.hasLoadedSegmentLastIndex()) {
+                // Positions up to the loaded segment's last index are deliverable; the next one
+                // waits for the next segment.
+                cTs = bucket.getLoadedSegmentLastTimestamp();
+                cLedger = bucket.getLoadedSegmentLastLedgerId();
+                cEntry = bucket.getLoadedSegmentLastEntryId() == Long.MAX_VALUE
+                        ? Long.MAX_VALUE : bucket.getLoadedSegmentLastEntryId() + 1;
+            } else {
+                // No resident segment: the first possible position is at the next segment's
+                // earliest timestamp, in the bucket's ledger range.
+                cTs = nextUnloadedSegmentTimestamp;
+                cLedger = bucket.getStartLedgerId();
+                cEntry = 0;
+            }
+            if (comparePosition(cTs, cLedger, cEntry, bTs, bLedger, bEntry) < 0) {
+                bTs = cTs;
+                bLedger = cLedger;
+                bEntry = cEntry;
+            }
+        }
+        cachedMinUnloadedSegmentTimestamp = min;
+        cachedBarrierTimestamp = bTs;
+        cachedBarrierLedgerId = bLedger;
+        cachedBarrierEntryId = bEntry;
+    }
+
+    private static int comparePosition(long ts1, long ledger1, long entry1,
+                                       long ts2, long ledger2, long entry2) {
+        int compare = Long.compare(ts1, ts2);
+        if (compare != 0) {
+            return compare;
+        }
+        compare = Long.compare(ledger1, ledger2);
+        return compare != 0 ? compare : Long.compare(entry1, entry2);
     }
 
     @Override
@@ -844,34 +914,43 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
         lastMutableBucket.moveScheduledMessageToSharedQueue(cutoffTime, sharedBucketPriorityQueue);
 
-        // Arm another batch of segment loads only when the previous one settled: a bucket whose
-        // load is still in flight must not be re-armed from the same segment pointer.
+        // Start another batch of segment loads only when the previous one settled: a bucket whose
+        // load is still in flight must not load the same segment again while that read is in flight.
         if (checkPendingLoadDone()) {
             loadDueSegments(cutoffTime);
         }
 
-        // Positions strictly below the earliest unloaded segment cannot be overtaken by any
-        // pending or unarmed load, so they are safe to deliver now (progressive catch-up). Equal
-        // timestamps wait for the barrier, so positions with the same deliverAt keep their order.
-        long barrier = minUnloadedSegmentTimestamp();
+        // Positions strictly below the earliest position that may still be undelivered can be
+        // popped safely (progressive catch-up). The boundary is a position, not just a timestamp,
+        // so a shared deliverAt block is delivered bucket by bucket instead of loading the whole
+        // block before the first message goes out.
+        long barrierTimestamp = barrierTimestamp();
+        long barrierLedgerId = cachedBarrierLedgerId;
+        long barrierEntryId = cachedBarrierEntryId;
 
         NavigableSet<Position> positions = new TreeSet<>();
         int n = maxMessages;
-        Set<Long> poppedLedgerIds = new HashSet<>();
+        poppedLedgers.clear();
+        poppedLedgerSet.clear();
 
         while (n > 0 && !sharedBucketPriorityQueue.isEmpty()) {
             long timestamp = sharedBucketPriorityQueue.peekN1();
-            if (timestamp > cutoffTime || (barrier >= 0 && timestamp >= barrier)) {
+            if (timestamp > cutoffTime) {
                 break;
             }
-
             long ledgerId = sharedBucketPriorityQueue.peekN2();
             long entryId = sharedBucketPriorityQueue.peekN3();
+            if (comparePosition(timestamp, ledgerId, entryId,
+                    barrierTimestamp, barrierLedgerId, barrierEntryId) >= 0) {
+                break;
+            }
 
             boolean orphaned = firstLiveLedgerId != null && ledgerId < firstLiveLedgerId;
 
             sharedBucketPriorityQueue.pop();
-            poppedLedgerIds.add(ledgerId);
+            if (poppedLedgerSet.add(ledgerId)) {
+                poppedLedgers.add(ledgerId);
+            }
 
             if (orphaned) {
                 removeIndexBit(ledgerId, entryId);
@@ -887,9 +966,20 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
             }
         }
 
-        maybeDeleteDrainedBuckets(poppedLedgerIds);
+        loadConsumedBucketsNextSegment(cutoffTime);
+        maybeDeleteDrainedBuckets();
 
         updateTimer();
+        // An empty round can be the only round that could have advanced the boundary: the
+        // dispatcher stops when it receives no positions, updateTimer() cancels a due timer
+        // without re-arming it, and no load is in flight to re-trigger the read loop. Schedule an
+        // immediate round so the bucket that now owns the boundary gets loaded.
+        if (positions.isEmpty() && maxMessages > 0 && clearInProgress == 0 && checkPendingLoadDone()) {
+            long minUnloaded = minUnloadedSegmentTimestamp();
+            if (minUnloaded >= 0 && minUnloaded <= cutoffTime) {
+                rescheduleTimer(0);
+            }
+        }
 
         return positions;
     }
@@ -900,69 +990,158 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
      * popped has no later round that would detect it — the timer stops once nothing is due — so
      * the check runs after the delivery loop rather than in the load scan.
      */
-    private void maybeDeleteDrainedBuckets(Set<Long> poppedLedgerIds) {
-        Set<ImmutableBucket> candidates = new HashSet<>(drainedDeleteRetries);
-        for (Long ledgerId : poppedLedgerIds) {
-            ImmutableBucket bucket = immutableBuckets.get(ledgerId);
+    private void maybeDeleteDrainedBuckets() {
+        if (!drainedDeleteRetries.isEmpty()) {
+            // Only populated after a failed delete; copy because a synchronous retry removes itself.
+            for (ImmutableBucket bucket : new ArrayList<>(drainedDeleteRetries)) {
+                maybeDeleteDrainedBucket(bucket);
+            }
+        }
+        for (int i = 0; i < poppedLedgers.size(); i++) {
+            ImmutableBucket bucket = immutableBuckets.get(poppedLedgers.getLong(i));
             // Only a fully loaded bucket can be drained: an unloaded segment may still hold
             // tracked positions.
             if (bucket != null && bucket.getNextUnloadedSegmentTimestamp() < 0) {
-                candidates.add(bucket);
+                maybeDeleteDrainedBucket(bucket);
             }
-        }
-        candidates.removeAll(pendingDrainedDeletes);
-        for (ImmutableBucket bucket : candidates) {
-            maybeDeleteDrainedBucket(bucket);
         }
     }
 
     /**
-     * Loads segments of every bucket whose earliest unloaded timestamp is due, at most
-     * {@link #maxArmedSegmentLoadsPerRound} storage reads per round. The scan starts at a
-     * rotating offset so a large due batch does not let the leading buckets starve the tail.
-     * Delivery is gated by the timestamp barrier in {@link #getScheduledMessages}, not by this
-     * method: a segment whose load is in flight (or unarmed because of the round limit) only
-     * holds back positions at or after its earliest timestamp. Segments of a bucket whose
+     * Releases the segment boundary of every bucket whose loaded segment this round fully
+     * consumed (its last position is no longer tracked), then loads at most the bucket that now
+     * owns the earliest undelivered position. This is the consumption back-pressure that bounds a
+     * bucket to one resident segment: the next segment is fetched only after delivery drained the
+     * current one, and only when its position is the next one to deliver. Other segments load in
+     * later rounds when their position reaches the boundary.
+     */
+    private void loadConsumedBucketsNextSegment(long cutoffTime) {
+        if (clearInProgress > 0) {
+            return;
+        }
+        List<ImmutableBucket> consumedBuckets = null;
+        for (int i = 0; i < poppedLedgers.size(); i++) {
+            long ledgerId = poppedLedgers.getLong(i);
+            ImmutableBucket bucket = immutableBuckets.get(ledgerId);
+            if (bucket == null || !bucket.hasLoadedSegmentLastIndex()
+                    || bucket.getLoadedSegmentLastLedgerId() != ledgerId) {
+                continue;
+            }
+            if (index.contains(ledgerId, bucket.getLoadedSegmentLastEntryId())) {
+                // The loaded segment's last position is still queued and undelivered.
+                continue;
+            }
+            bucket.clearLoadedSegmentLastIndex();
+            if (consumedBuckets == null) {
+                consumedBuckets = new ArrayList<>();
+            }
+            consumedBuckets.add(bucket);
+        }
+        if (consumedBuckets == null) {
+            return;
+        }
+        invalidateMinUnloadedSegmentTimestamp();
+        long boundaryTimestamp = barrierTimestamp();
+        long boundaryLedgerId = cachedBarrierLedgerId;
+        long boundaryEntryId = cachedBarrierEntryId;
+        for (ImmutableBucket bucket : consumedBuckets) {
+            long nextUnloadedSegmentTimestamp = bucket.getNextUnloadedSegmentTimestamp();
+            if (nextUnloadedSegmentTimestamp < 0 || nextUnloadedSegmentTimestamp > cutoffTime
+                    || bucket.merging) {
+                continue;
+            }
+            if (comparePosition(nextUnloadedSegmentTimestamp, bucket.getStartLedgerId(), 0,
+                    boundaryTimestamp, boundaryLedgerId, boundaryEntryId) != 0) {
+                // Another bucket owns the earliest undelivered position; this segment waits.
+                continue;
+            }
+            if (!sharedBucketPriorityQueue.isEmpty()) {
+                long headTimestamp = sharedBucketPriorityQueue.peekN1();
+                long headLedgerId = sharedBucketPriorityQueue.peekN2();
+                long headEntryId = sharedBucketPriorityQueue.peekN3();
+                if (comparePosition(headTimestamp, headLedgerId, headEntryId,
+                        boundaryTimestamp, boundaryLedgerId, boundaryEntryId) < 0) {
+                    // Deliverable positions remain below the boundary.
+                    continue;
+                }
+            }
+            loadNextSegment(bucket);
+            break;
+        }
+    }
+
+    /**
+     * Loads segments for the buckets whose earliest unloaded timestamp is due. Only the bucket
+     * that owns the delivery boundary starts a storage read, so the scan starts at most one read
+     * per round; the post-delivery consumption chain may start one more. Delivery is gated by the
+     * position boundary in {@link #getScheduledMessages}, not by this method, and a segment whose
+     * load is in flight only holds back positions at or after its first possible position. Segments of a bucket whose
      * snapshot creation has not completed yet are served from the resident in-memory segment
      * list synchronously — there is no durable copy to read yet, and delivery must not wait for
      * the persistence to finish. All of a bucket's due resident segments are served in this
      * round: serving one per round could strand the rest when a single deliverAt spans several
-     * segments and the round delivers nothing and arms no load.
+     * segments and the round delivers nothing and starts no load.
      */
     private void loadDueSegments(long cutoffTime) {
-        // Fast path: the cached minimum says the earliest unloaded segment is not due yet, so no
-        // bucket can need a load and the per-bucket scan is skipped. Drained buckets are
-        // detected after the delivery loop, not here.
+        // clear() captured the in-flight loads and is about to empty the shared queue; starting
+        // another load now would make its completion publish entries after the reset.
+        if (clearInProgress > 0) {
+            return;
+        }
+        // Fast path: the cached minimum says no unloaded segment is due — either the earliest one
+        // lies in the future or every segment is loaded — so no bucket can need a load and the
+        // per-bucket scan is skipped. Drained buckets are detected after the delivery loop, not here.
         long minUnloaded = minUnloadedSegmentTimestamp();
-        if (minUnloaded >= 0 && minUnloaded > cutoffTime) {
+        if (minUnloaded < 0 || minUnloaded > cutoffTime) {
             return;
         }
         List<ImmutableBucket> buckets = new ArrayList<>(immutableBuckets.asMapOfRanges().values());
         if (buckets.isEmpty()) {
             return;
         }
-        // Rotate the scan start so a due batch is spread across buckets instead of letting the
-        // leading buckets monopolize the per-round load cap.
-        int offset = loadScanOffset % buckets.size();
-        int armedLoads = 0;
+        // The boundary computed before the scan decides which fully unloaded bucket owns the
+        // earliest undelivered position. Resident segments served during the scan can invalidate
+        // it; a stale (lower) boundary only delays the next load to the following round.
+        long boundaryTimestamp = barrierTimestamp();
+        long boundaryLedgerId = cachedBarrierLedgerId;
+        long boundaryEntryId = cachedBarrierEntryId;
         for (int i = 0; i < buckets.size(); i++) {
-            ImmutableBucket bucket = buckets.get((offset + i) % buckets.size());
+            ImmutableBucket bucket = buckets.get(i);
             long nextUnloadedSegmentTimestamp = bucket.getNextUnloadedSegmentTimestamp();
             if (nextUnloadedSegmentTimestamp > cutoffTime || bucket.merging) {
                 // Not due yet, or the merged bucket owns the segment chain until the merge settles.
                 continue;
             }
-            if (armedLoads >= maxArmedSegmentLoadsPerRound && bucket.getSnapshotSegments().isEmpty()) {
-                // Round limit reached: the remaining due loads are armed by the rounds the
-                // settling batch re-triggers; their earliest timestamps act as delivery barriers.
-                continue;
+            // Resident segments are already in memory and are dropped when the create completes;
+            // serving them does not need a storage read. Storage reads are back-pressured: a bucket
+            // with a loaded segment loads the next one through consumption chaining, and a fully
+            // unloaded bucket loads only when it owns the earliest undelivered position and nothing
+            // deliverable remains below it. Starting a load for every due bucket would grow the
+            // queue to the whole due backlog while consumers lag.
+            if (bucket.getSnapshotSegments().isEmpty()) {
+                if (bucket.hasLoadedSegmentLastIndex()) {
+                    continue;
+                }
+                if (comparePosition(nextUnloadedSegmentTimestamp, bucket.getStartLedgerId(), 0,
+                        boundaryTimestamp, boundaryLedgerId, boundaryEntryId) != 0) {
+                    continue;
+                }
+                if (!sharedBucketPriorityQueue.isEmpty()) {
+                    long headTimestamp = sharedBucketPriorityQueue.peekN1();
+                    long headLedgerId = sharedBucketPriorityQueue.peekN2();
+                    long headEntryId = sharedBucketPriorityQueue.peekN3();
+                    if (comparePosition(headTimestamp, headLedgerId, headEntryId,
+                            boundaryTimestamp, boundaryLedgerId, boundaryEntryId) < 0) {
+                        // Deliverable positions remain below the boundary; load this segment later.
+                        continue;
+                    }
+                }
             }
             // Serve every due resident segment: they are already in memory, so there is no load
             // to wait for and no round gap. A storage read ends the bucket's turn this round.
             while (bucket.getNextUnloadedSegmentTimestamp() >= 0
                     && bucket.getNextUnloadedSegmentTimestamp() <= cutoffTime && !bucket.merging) {
                 if (loadNextSegment(bucket)) {
-                    armedLoads++;
                     break;
                 }
                 if (!bucket.getSnapshotSegments().isPresent()) {
@@ -970,15 +1149,14 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                 }
             }
         }
-        loadScanOffset = (offset + armedLoads) % buckets.size();
     }
 
     /**
      * Makes the next unloaded segment of the bucket deliverable. Resident segments are served
-     * synchronously; storage reads are armed without waiting, and the completion of the batch
+     * synchronously; storage reads are started without waiting, and the completion of the batch
      * re-triggers the dispatch rounds.
      *
-     * @return true when a storage read was armed for this bucket
+     * @return true when a storage read was started for this bucket
      */
     private boolean loadNextSegment(ImmutableBucket bucket) {
         List<SnapshotSegment> residentSegments = bucket.getSnapshotSegments().orElse(null);
@@ -1007,6 +1185,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         int nextSegmentId = bucket.getCurrentSegmentEntryId() + 1;
         SnapshotSegment segment = residentSegments.get(nextSegmentId - 1);
         bucket.setCurrentSegmentEntryId(nextSegmentId);
+        DelayedIndex lastIndex = segment.getIndexeAt(segment.getIndexesCount() - 1);
+        bucket.setLoadedSegmentLastIndex(lastIndex.getTimestamp(), lastIndex.getLedgerId(),
+                lastIndex.getEntryId());
         invalidateMinUnloadedSegmentTimestamp();
         for (DelayedIndex delayedIndex : segment.getIndexesList()) {
             sharedBucketPriorityQueue.add(delayedIndex.getTimestamp(), delayedIndex.getLedgerId(),
@@ -1032,6 +1213,14 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                             sharedBucketPriorityQueue.add(index.getTimestamp(), index.getLedgerId(),
                                     index.getEntryId());
                         }
+                        // Advance the pointer only after the positions are queued: getScheduledMessages
+                        // uses the loaded-segment boundary as an ordering barrier, and advancing it
+                        // outside this lock (or before queueing) would let later timestamps overtake
+                        // the segment that this read is still publishing.
+                        DelayedIndex lastIndex = indexList.get(indexList.size() - 1);
+                        bucket.setLoadedSegmentLastIndex(lastIndex.getTimestamp(), lastIndex.getLedgerId(),
+                                lastIndex.getEntryId());
+                        bucket.setCurrentSegmentEntryId(segmentEntryId);
                         invalidateMinUnloadedSegmentTimestamp();
                     }
                 }).whenComplete((__, ex) -> {
@@ -1106,6 +1295,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     }
 
     private synchronized boolean checkPendingLoadDone() {
+        if (pendingLoads.isEmpty()) {
+            return true;
+        }
         pendingLoads.removeIf(CompletableFuture::isDone);
         return pendingLoads.isEmpty();
     }
@@ -1116,14 +1308,19 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
     }
 
     /**
-     * Track the snapshot delete of a bucket that is no longer in {@code immutableBuckets}, so that
-     * {@link #clear()} waits for it and retries it if it failed.
+     * Track the snapshot delete of a bucket, so that {@link #clear()} waits for it and retries it
+     * if it failed.
      */
     private CompletableFuture<Void> trackDelete(ImmutableBucket bucket, CompletableFuture<Void> deleteFuture) {
         // Record the failure in the returned stage itself, so that it is visible to whoever waits on it.
         CompletableFuture<Void> tracked = deleteFuture.whenComplete((__, ex) -> {
             synchronized (BucketDelayedDeliveryTracker.this) {
-                if (ex != null) {
+                // A bucket that is still current in the range map is retried by clear() (which
+                // deletes every mapped bucket) or by the drained-bucket retry round; recording it
+                // here would leave a stale entry once a later retry succeeds and make clear()
+                // delete an already-deleted ledger again.
+                if (ex != null && immutableBuckets.asMapOfRanges()
+                        .get(Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId())) != bucket) {
                     uncleanedBuckets.add(bucket);
                 }
             }
@@ -1142,6 +1339,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     @Override
     public synchronized CompletableFuture<Void> clear() {
+        // Dispatch rounds must not start new loads while the reset is in progress: those completions
+        // would publish into the queue that is being emptied and would not be awaited here.
+        clearInProgress++;
         // Wait for in-flight trim/merge and pending load/delete work before resetting state.
         CompletableFuture<Void> before = trimFuture != null && !trimFuture.isDone()
                 ? trimFuture : CompletableFuture.completedFuture(null);
@@ -1174,6 +1374,11 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
                                     return future;
                                 }
                             });
+                })
+                .whenComplete((__, t) -> {
+                    synchronized (BucketDelayedDeliveryTracker.this) {
+                        clearInProgress--;
+                    }
                 });
         return trimFuture;
     }

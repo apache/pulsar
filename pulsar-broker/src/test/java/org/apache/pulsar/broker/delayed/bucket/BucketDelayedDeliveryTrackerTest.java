@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.delayed.bucket;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
@@ -776,6 +777,55 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
+    public void testClearDoesNotStartNewSegmentLoadsWhileWaiting() throws Exception {
+        GatedClearRaceStorage storage = new GatedClearRaceStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 0, storage);
+        try {
+            // Bucket A is due and gets drained; its gated delete keeps clear() waiting in phase 1.
+            for (long i = 1; i <= 6; i++) {
+                ts.tracker.addMessage(i, i, 100L);
+            }
+            ts.clockTime.set(150);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                ts.tracker.getScheduledMessages(10);
+                assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0);
+            });
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(storage.deleteCalls.get() > 0));
+
+            // Bucket B is not due yet; it becomes due while clear() waits for the gated delete.
+            for (long i = 7; i <= 12; i++) {
+                ts.tracker.addMessage(i, i, 1000L);
+            }
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 2));
+            Awaitility.await().untilAsserted(() -> {
+                for (ImmutableBucket bucket : ts.tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                    assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                }
+            });
+
+            storage.segmentLoadCalls.set(0);
+            CompletableFuture<Void> clearFuture = ts.tracker.clear();
+            storage.segmentGate = new CompletableFuture<>();
+            ts.clockTime.set(2000);
+            // A dispatch round running while clear() waits must not start B's segment read: clear()
+            // did not capture that load, so its completion would publish entries after the reset.
+            assertEquals(ts.tracker.getScheduledMessages(10).size(), 0);
+            assertEquals(storage.segmentLoadCalls.get(), 0,
+                    "clear() must not let a dispatch round start a load that the reset cannot await");
+
+            storage.deleteGate.complete(null);
+            clearFuture.get(10, TimeUnit.SECONDS);
+            storage.segmentGate.complete(null);
+            assertEquals(ts.tracker.getSharedBucketPriorityQueue().size(), 0);
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
     public void testSkipRecoveryWhileSnapshotReadIsPending() throws Exception {
         GatedRecoveryLengthStorage storage = new GatedRecoveryLengthStorage();
         ScheduledExecutorService timeoutExecutor = Executors.newSingleThreadScheduledExecutor();
@@ -1053,6 +1103,35 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     /**
+     * Gates every snapshot delete, and every segment read once {@link #segmentGate} is set, so a
+     * test can hold clear() in its wait phase and then make a dispatch round try to start a load.
+     */
+    private static class GatedClearRaceStorage extends MockBucketSnapshotStorage {
+        final CompletableFuture<Void> deleteGate = new CompletableFuture<>();
+        volatile CompletableFuture<Void> segmentGate;
+        final AtomicLong deleteCalls = new AtomicLong();
+        final AtomicLong segmentLoadCalls = new AtomicLong();
+
+        @Override
+        public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+            deleteCalls.incrementAndGet();
+            return deleteGate.thenCompose(__ -> super.deleteBucketSnapshot(bucketId));
+        }
+
+        @Override
+        public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(
+                long bucketId, long firstSegmentEntryId, long lastSegmentEntryId) {
+            segmentLoadCalls.incrementAndGet();
+            CompletableFuture<Void> gate = segmentGate;
+            if (gate != null) {
+                return gate.thenCompose(__ -> super.getBucketSnapshotSegment(
+                        bucketId, firstSegmentEntryId, lastSegmentEntryId));
+            }
+            return super.getBucketSnapshotSegment(bucketId, firstSegmentEntryId, lastSegmentEntryId);
+        }
+    }
+
+    /**
      * Holds the delete of the first merge source bucket until {@link #deleteGate} completes, then fails
      * it (retries included) while {@link #failDeletes} is set.
      */
@@ -1166,7 +1245,25 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
 
     private TrackerWithStorage createTrackerWithMockLedger(long firstLedgerId, int maxNumBuckets,
                                                           MockBucketSnapshotStorage storage,
+                                                          int maxIndexesPerSegment, int minIndexCountPerBucket)
+            throws Exception {
+        return createTrackerWithMockLedger(firstLedgerId, maxNumBuckets, storage,
+                maxIndexesPerSegment, minIndexCountPerBucket, null);
+    }
+
+    private TrackerWithStorage createTrackerWithMockLedger(long firstLedgerId, int maxNumBuckets,
+                                                          MockBucketSnapshotStorage storage,
                                                           int maxIndexesPerSegment,
+                                                          ManagedCursor cursor)
+            throws Exception {
+        return createTrackerWithMockLedger(firstLedgerId, maxNumBuckets, storage,
+                maxIndexesPerSegment, 5, cursor);
+    }
+
+    private TrackerWithStorage createTrackerWithMockLedger(long firstLedgerId, int maxNumBuckets,
+                                                          MockBucketSnapshotStorage storage,
+                                                          int maxIndexesPerSegment,
+                                                          int minIndexCountPerBucket,
                                                           ManagedCursor cursor)
             throws Exception {
         storage.start();
@@ -1201,7 +1298,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         doReturn("persistent://public/default/testDelay" + " / " + mockCursor.getName()).when(disp).getName();
 
         BucketDelayedDeliveryTracker tracker = new BucketDelayedDeliveryTracker(disp, mock(Timer.class),
-                100000, mockClock, true, storage, 5, TimeUnit.MILLISECONDS.toMillis(10),
+                100000, mockClock, true, storage, minIndexCountPerBucket, TimeUnit.MILLISECONDS.toMillis(10),
                 maxIndexesPerSegment, maxNumBuckets);
         return new TrackerWithStorage(tracker, storage, mockClockTime);
     }
@@ -2227,7 +2324,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 ts.tracker.addMessage(31, i, 100L * i);
             }
             // The save fails on cursor publication and the immediate reclaim is made to fail
-            // persistently, so the unpublished ledger is left for the clear() retry. Arm the
+            // persistently, so the unpublished ledger is left for the clear() retry. Inject the
             // failure before sealing, as the save starts asynchronously from addMessage.
             storage.failNextCreatedDelete.set(Integer.MAX_VALUE);
             ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
@@ -2556,7 +2653,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                 ts.tracker.addMessage(31, i, 100L * i);
             }
             // The save fails on cursor publication; the first reclaim attempt fails transiently
-            // and the retry succeeds. Arm the failure before sealing, as the save starts
+            // and the retry succeeds. Inject the failure before sealing, as the save starts
             // asynchronously from addMessage.
             storage.failNextCreatedDelete.set(1);
             ts.tracker.addMessage(32, 1, 600L); // seals [31..31]
@@ -3301,13 +3398,13 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             // without waiting for the timer.
             testClockTime.set(1000);
             // Triggered dispatch rounds can run at once: collect what they deliver. With batch
-            // loading one round may still be arming further due segments, so accumulate.
+            // loading one round may still be starting loads for further due segments, so accumulate.
             List<Position> triggeredDeliveries = Collections.synchronizedList(new ArrayList<>());
             doAnswer(invocation -> {
                 triggeredDeliveries.addAll(tracker.getScheduledMessages(10));
                 return null;
             }).when(testDispatcher).readMoreEntriesAsync();
-            // The snapshot segment read is still gated, so this round arms the load and delivers
+            // The snapshot segment read is still gated, so this round starts the load and delivers
             // nothing below the barrier: the mutable message's timestamp is at or after the gated
             // segment's earliest timestamp, so it waits for the load-triggered round to keep both
             // sources position-ordered.
@@ -3367,6 +3464,202 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
         } finally {
             ts.close();
+        }
+    }
+
+    @Test
+    public void testSealedBucketsDoNotKeepSegmentsResident() throws Exception {
+        // maxNumBuckets=0 disables trim/merge, so bucket count is the only variable and the
+        // shared queue must stay empty no matter how many buckets have been sealed.
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 0);
+        try {
+            final int bucketCount = 40;
+            final int messagesPerBucket = 5;
+            final long deliverAt = 100_000L;
+            // Each group of five ledger-ordered messages seals one bucket; the first message of
+            // the next group performs the seal and stays mutable.
+            for (long i = 1; i <= bucketCount * messagesPerBucket + 1; i++) {
+                ts.tracker.addMessage(i, i, deliverAt);
+            }
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), bucketCount));
+            Awaitility.await().untilAsserted(() -> {
+                for (ImmutableBucket bucket : ts.tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                    assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                }
+            });
+
+            assertEquals(ts.tracker.getSharedBucketPriorityQueue().size(), 0,
+                    "Sealed buckets must not keep any segment resident in the shared queue");
+            for (ImmutableBucket bucket : ts.tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                assertEquals(bucket.getCurrentSegmentEntryId(), 0,
+                        "A lazy bucket starts with no resident segment");
+                assertTrue(bucket.getSnapshotSegments().isEmpty(),
+                        "The resident segment list is dropped once the snapshot create completes");
+            }
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), bucketCount * messagesPerBucket + 1);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testDrainingBacklogBoundsSharedQueueResidency() throws Exception {
+        int buckets = 20;
+        int messagesPerBucket = 25;
+        int positionsPerSegment = 5;
+        int totalMessages = buckets * messagesPerBucket;
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 0, new MockBucketSnapshotStorage(),
+                positionsPerSegment, messagesPerBucket);
+        try {
+            long base = 100_000L;
+            // Five segments per bucket, five positions each, with the same timestamps across
+            // buckets and increasing timestamps between segments.
+            for (long ledgerId = 1; ledgerId <= totalMessages; ledgerId++) {
+                long bucket = (ledgerId - 1) / messagesPerBucket;
+                long local = (ledgerId - 1) % messagesPerBucket;
+                long segment = local / positionsPerSegment;
+                long deliverAt = base + segment * 1000L + local % positionsPerSegment;
+                ts.tracker.addMessage(ledgerId, ledgerId, deliverAt);
+            }
+            // One more message seals the last bucket and stays in the mutable tail.
+            ts.tracker.addMessage(totalMessages + 1, totalMessages + 1, base + 100_000L);
+
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), buckets));
+            Awaitility.await().untilAsserted(() -> {
+                for (ImmutableBucket bucket : ts.tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                    assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                }
+            });
+
+            ts.clockTime.set(base + 200_000L);
+            long residencyBound = (long) buckets * positionsPerSegment + 1; // + the mutable tail
+            int rounds = 0;
+            while (ts.tracker.getNumberOfDelayedMessages() > 0 && rounds++ < 5_000) {
+                ts.tracker.getScheduledMessages(1);
+                assertThat(ts.tracker.getSharedBucketPriorityQueue().size())
+                        .as("shared queue residency after round %d", rounds)
+                        .isLessThanOrEqualTo(residencyBound);
+            }
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0,
+                    "the backlog must drain without stalling on a withheld head");
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testSameDeliverAtBacklogBoundsSharedQueueResidency() throws Exception {
+        int buckets = 20;
+        int messagesPerBucket = 25;
+        int positionsPerSegment = 5;
+        int totalMessages = buckets * messagesPerBucket;
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 0, new MockBucketSnapshotStorage(),
+                positionsPerSegment, messagesPerBucket);
+        try {
+            long deliverAt = 100_000L;
+            for (long ledgerId = 1; ledgerId <= totalMessages; ledgerId++) {
+                ts.tracker.addMessage(ledgerId, ledgerId, deliverAt);
+            }
+            ts.tracker.addMessage(totalMessages + 1, totalMessages + 1, deliverAt);
+
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), buckets));
+            Awaitility.await().untilAsserted(() -> {
+                for (ImmutableBucket bucket : ts.tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                    assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                }
+            });
+
+            ts.clockTime.set(deliverAt + 10_000L);
+            // Positions sharing one deliverAt are delivered bucket by bucket on the position
+            // boundary, so the queue must not hold the whole block: one segment per bucket.
+            long residencyBound = (long) buckets * positionsPerSegment + 1; // + the mutable tail
+            int rounds = 0;
+            while (ts.tracker.getNumberOfDelayedMessages() > 0 && rounds++ < 5_000) {
+                ts.tracker.getScheduledMessages(1);
+                assertThat(ts.tracker.getSharedBucketPriorityQueue().size())
+                        .as("shared queue residency after round %d", rounds)
+                        .isLessThanOrEqualTo(residencyBound);
+            }
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0,
+                    "the same-deliverAt backlog must drain without stalling on the boundary");
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testEmptyReturnRoundStillTriggersDelivery() throws Exception {
+        // An orphan-only round can pop every position it had and return nothing. The dispatcher
+        // then stops, updateTimer() cancels the due timeout without re-arming it, and no load is
+        // in flight to re-trigger the read loop. The round must schedule an immediate timer so the
+        // bucket that now owns the boundary gets loaded instead of stalling until an external event.
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        storage.start();
+        ManagedLedger mockLedger = mock(ManagedLedger.class);
+        NavigableMap<Long, LedgerInfo> ledgerInfo = new TreeMap<>();
+        ledgerInfo.put(50L, mock(LedgerInfo.class));
+        when(mockLedger.getLedgersInfo()).thenReturn(ledgerInfo);
+        when(mockLedger.getName()).thenReturn("test-ledger");
+        ManagedCursor cursor = new MockManagedCursor("stall-test-cursor") {
+            @Override
+            public ManagedLedger getManagedLedger() {
+                return mockLedger;
+            }
+
+            @Override
+            public Position getMarkDeletedPosition() {
+                return PositionFactory.create(50L, -1);
+            }
+        };
+        AbstractPersistentDispatcherMultipleConsumers disp =
+                mock(AbstractPersistentDispatcherMultipleConsumers.class);
+        Clock mockClock = mock(Clock.class);
+        AtomicLong clockTime = new AtomicLong();
+        when(mockClock.millis()).then(x -> clockTime.get());
+        doReturn(cursor).when(disp).getCursor();
+        doReturn("persistent://public/default/testDelay / stall-test-cursor").when(disp).getName();
+        Timer timer = mock(Timer.class);
+        BucketDelayedDeliveryTracker tracker = new BucketDelayedDeliveryTracker(disp, timer,
+                100000, mockClock, true, storage, 5, TimeUnit.MILLISECONDS.toMillis(10), -1, 50);
+        try {
+            // Bucket A [1..1]: five orphaned positions (ledger 1 < mark-deleted 50).
+            for (int i = 1; i <= 5; i++) {
+                tracker.addMessage(1, i, 100L + (i - 1) * 100L);
+            }
+            // Ledger 60 seals A and starts bucket B [60..60]: five deliverable positions.
+            tracker.addMessage(60, 1, 100L);
+            for (int i = 2; i <= 5; i++) {
+                tracker.addMessage(60, i, 100L + (i - 1) * 100L);
+            }
+            // Ledger 61 seals B; stays in the mutable tail far in the future.
+            tracker.addMessage(61, 1, 10_000L);
+
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(tracker.getImmutableBuckets().asMapOfRanges().size(), 2);
+                for (ImmutableBucket bucket : tracker.getImmutableBuckets().asMapOfRanges().values()) {
+                    assertTrue(bucket.getSnapshotCreateFuture().orElseThrow().isDone());
+                }
+            });
+
+            clockTime.set(1000L);
+            assertEquals(tracker.getScheduledMessages(10).size(), 0);
+            Awaitility.await().until(() -> tracker.getSharedBucketPriorityQueue().size() == 1);
+
+            // This round pops A's orphan and returns nothing; B now owns the boundary.
+            assertEquals(tracker.getScheduledMessages(10).size(), 0);
+            verify(timer, atLeastOnce()).newTimeout(any(), eq(0L), eq(TimeUnit.MILLISECONDS));
+
+            // The immediate round arms B and its five positions are delivered.
+            NavigableSet<Position> delivered = new TreeSet<>();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                delivered.addAll(tracker.getScheduledMessages(10));
+                assertEquals(delivered.size(), 5);
+            });
+        } finally {
+            tracker.close();
         }
     }
 
@@ -3485,7 +3778,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
 
     @Test
     public void testSegmentLoadFailureIsRetriedAndDeliveryResumes() throws Exception {
-        // One segment read fails; the next dispatch round arms the same segment again, and once
+        // One segment read fails; the next dispatch round loads the same segment again, and once
         // the read succeeds every message is delivered.
         MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
         TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
@@ -3588,7 +3881,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     public void testAllDueResidentSegmentsAreServedInOneRound() throws Exception {
         // While the snapshot create is in flight, a deliverAt that spans several resident
         // segments must have all of them served in the same round: serving one per round would
-        // deliver nothing (the barrier holds the equal timestamps back) and arm no load, and no
+        // deliver nothing (the barrier holds the equal timestamps back) and start no load, and no
         // later round would be triggered.
         CompletableFuture<Void> gateCreate = new CompletableFuture<>();
         MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
@@ -3760,10 +4053,10 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
-    public void testArmedSegmentLoadsAreLimitedAndRotatedPerRound() throws Exception {
-        // Each dispatch round arms at most maxArmedSegmentLoadsPerRound storage reads, and the
-        // scan start rotates: with three two-segment buckets and a limit of one, the first three
-        // armed reads span the three buckets instead of draining the first bucket's segments.
+    public void testLoadingFollowsPositionBoundary() throws Exception {
+        // Only the bucket that owns the earliest undelivered position starts a storage read. With
+        // three two-segment buckets, the first three started reads walk the three buckets in
+        // ledger order as the boundary advances, rather than draining one bucket's segment chain.
         CompletableFuture<Void> gateReads = new CompletableFuture<>();
         List<Long> readBuckets = Collections.synchronizedList(new ArrayList<>());
         MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage() {
@@ -3777,7 +4070,6 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             }
         };
         TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
-        ts.tracker.setMaxArmedSegmentLoadsPerRoundForTesting(1);
         try {
             // Three sealed buckets of two segments each (timestamps 10 and 20 per bucket).
             int ledger = 1;
@@ -3794,18 +4086,20 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
 
             ts.clockTime.set(1000);
-            ts.tracker.getScheduledMessages(10);
-            assertEquals(readBuckets.size(), 1, "the round limit allows a single armed read");
+            // Progressive loading delivers while later reads are still gated: keep every returned
+            // position from the first round, not only the ones from the final drain.
+            NavigableSet<Position> delivered = new TreeSet<>();
+            delivered.addAll(ts.tracker.getScheduledMessages(10));
+            assertEquals(readBuckets.size(), 1, "only the boundary owner starts a read");
 
             gateReads.complete(null);
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
-                ts.tracker.getScheduledMessages(10);
+                delivered.addAll(ts.tracker.getScheduledMessages(10));
                 assertThat(readBuckets.size()).isGreaterThanOrEqualTo(3);
             });
             assertThat(new HashSet<>(readBuckets.subList(0, 3)).size())
-                    .as("the first three armed reads span the three buckets").isEqualTo(3);
+                    .as("the first three started reads span the three buckets").isEqualTo(3);
 
-            NavigableSet<Position> delivered = new TreeSet<>();
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 delivered.addAll(ts.tracker.getScheduledMessages(10));
                 assertEquals(delivered.size(), 16);
