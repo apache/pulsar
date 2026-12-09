@@ -68,6 +68,8 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.Markers;
 import org.awaitility.Awaitility;
 import org.mockito.stubbing.Answer;
 import org.testng.annotations.DataProvider;
@@ -162,10 +164,12 @@ public class TopicTransactionBufferCloseTest {
             AtomicInteger abortAttempts = new AtomicInteger();
             doAnswer(invocation -> {
                 AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(2);
-                if (abortAttempts.incrementAndGet() == 1) {
+                ByteBuf marker = invocation.getArgument(0);
+                MessageMetadata metadata = Commands.peekMessageMetadata(marker, "low-water-mark-test", -1);
+                if (Markers.isTxnAbortMarker(metadata) && abortAttempts.incrementAndGet() == 1) {
                     callback.addFailed(new ManagedLedgerException("abort write failed"), null);
                 } else {
-                    callback.addComplete(position, invocation.getArgument(0), null);
+                    callback.addComplete(position, marker, null);
                 }
                 return null;
             }).when(context.managedLedger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());

@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -28,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
@@ -37,23 +39,30 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class TopicTransactionBufferAbortDuringFirstSnapshotTest extends SharedPulsarBaseTest {
 
+    @DataProvider
+    public Object[][] snapshotProcessors() {
+        return new Object[][] {{false}, {true}};
+    }
+
     /**
      * Aborting during the first snapshot must unblock later messages while filtering the aborted transaction.
      * Uses a real consumer and simulates the coordinator request through the topic.
      */
-    @Test(timeOut = 60_000)
-    public void testAbortDuringFirstSnapshotMustNotStallTheTopic() throws Exception {
+    @Test(dataProvider = "snapshotProcessors", timeOut = 60_000)
+    public void testAbortDuringFirstSnapshotMustNotStallTheTopic(boolean realSnapshot) throws Exception {
         String topic = newTopicName();
         admin.namespaces().setDeduplicationStatus(getNamespace(), false);
 
@@ -72,10 +81,20 @@ public class TopicTransactionBufferAbortDuringFirstSnapshotTest extends SharedPu
                 .thenAnswer(invocation -> abortedTransactions.contains(invocation.getArgument(0)));
 
         TransactionBufferProvider originalProvider = getPulsar().getTransactionBufferProvider();
-        getPulsar().setTransactionBufferProvider(originTopic -> originTopic.getName().equals(topic)
-                ? new TopicTransactionBuffer((PersistentTopic) originTopic, processor,
-                        AbortedTxnProcessor.SnapshotType.Single)
-                : originalProvider.newTransactionBuffer(originTopic));
+        getPulsar().setTransactionBufferProvider(originTopic -> {
+            if (!originTopic.getName().equals(topic)) {
+                return originalProvider.newTransactionBuffer(originTopic);
+            }
+            AbortedTxnProcessor snapshotProcessor = realSnapshot
+                    ? new SingleSnapshotAbortedTxnProcessorImpl((PersistentTopic) originTopic) {
+                        @Override
+                        public CompletableFuture<Void> takeAbortedTxnsSnapshot(Position maxReadPosition) {
+                            return firstSnapshot.thenCompose(ignored -> super.takeAbortedTxnsSnapshot(maxReadPosition));
+                        }
+                    } : processor;
+            return new TopicTransactionBuffer((PersistentTopic) originTopic, snapshotProcessor,
+                    AbortedTxnProcessor.SnapshotType.Single);
+        });
         try {
             @Cleanup
             PulsarClient client = PulsarClient.builder()
@@ -84,6 +103,11 @@ public class TopicTransactionBufferAbortDuringFirstSnapshotTest extends SharedPu
                     .build();
             @Cleanup
             Producer<String> producer = client.newProducer(Schema.STRING)
+                    .topic(topic)
+                    .enableBatching(false)
+                    .create();
+            @Cleanup
+            Producer<String> lateProducer = client.newProducer(Schema.STRING)
                     .topic(topic)
                     .enableBatching(false)
                     .create();
@@ -113,12 +137,18 @@ public class TopicTransactionBufferAbortDuringFirstSnapshotTest extends SharedPu
             // Simulate the transaction coordinator timing the transaction out and sending
             // END_TXN_ON_PARTITION(ABORT) to the topic while the buffer is still taking its first snapshot.
             CompletableFuture<Void> abort =
-                    persistentTopic.endTxn(txnId, TxnAction.ABORT_VALUE, txnId.getLeastSigBits());
+                    persistentTopic.endTxn(txnId, TxnAction.ABORT_VALUE, txnId.getLeastSigBits() - 1);
+
+            // A send issued before the client observes the timeout can reach the broker after abort admission.
+            // The coordinator's low-water mark still does not cover this transaction.
+            CompletableFuture<MessageId> lateSend = lateProducer.newMessage(txn).value("late-aborted").sendAsync();
 
             // Release the snapshot before awaiting abort: its marker must follow the held transactional data.
             firstSnapshot.complete(null);
             abortedSend.get(10, TimeUnit.SECONDS);
             abort.get(10, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> lateSend.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(PulsarClientException.NotAllowedException.class);
 
             // A plain message published after the aborted transaction must still reach consumers.
             producer.newMessage().value("after").sendAsync().get(10, TimeUnit.SECONDS);
