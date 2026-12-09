@@ -38,6 +38,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.collections4.map.LinkedMap;
@@ -970,7 +971,13 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 fillEntryQueueCallback.stopAndReleasePendingEntries();
                 closeCursor(SUBSCRIPTION_NAME);
             }
-            if (!shouldStopRecovery()) {
+            if (shouldStopRecovery()) {
+                return;
+            }
+            if (fillEntryQueueCallback.terminalReadError instanceof ManagedLedgerFencedException fenced
+                    && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
+                callBack.recoverExceptionally(fenced);
+            } else {
                 callBack.recoverComplete();
             }
         }
@@ -1027,6 +1034,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         private final TopicTransactionBufferRecover recover;
 
         private volatile boolean isReadable = true;
+
+        private volatile ManagedLedgerException terminalReadError;
 
         private boolean stopped;
 
@@ -1089,8 +1098,9 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             }
             if (recover.topic.getManagedLedger().getConfig().isAutoSkipNonRecoverableData()
                     && exception instanceof ManagedLedgerException.NonRecoverableLedgerException
-                    || exception instanceof ManagedLedgerException.ManagedLedgerFencedException
+                    || exception instanceof ManagedLedgerFencedException
                     || exception instanceof ManagedLedgerException.CursorAlreadyClosedException) {
+                terminalReadError = exception;
                 isReadable = false;
             } else {
                 outstandingReadsRequests.decrementAndGet();
