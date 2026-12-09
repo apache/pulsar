@@ -21,7 +21,9 @@ package org.apache.pulsar.client.impl;
 
 import io.github.merlimat.slog.Logger;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +37,7 @@ import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageListener;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderDecryptFailListener;
@@ -43,10 +46,12 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
+import org.apache.pulsar.client.impl.ReaderImpl.BatchAcknowledgment;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class MultiTopicsReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(MultiTopicsReaderImpl.class);
@@ -73,6 +78,7 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
         consumerConfiguration.setSubscriptionType(SubscriptionType.Exclusive);
         consumerConfiguration.setSubscriptionMode(SubscriptionMode.NonDurable);
         consumerConfiguration.setReceiverQueueSize(readerConfiguration.getReceiverQueueSize());
+        consumerConfiguration.setBatchReceivePolicy(readerConfiguration.getBatchReceivePolicy());
         consumerConfiguration.setReadCompacted(readerConfiguration.isReadCompacted());
         consumerConfiguration.setPoolMessages(readerConfiguration.isPoolMessages());
 
@@ -184,6 +190,11 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
     }
 
     @Override
+    public Messages<T> readNextBatch() throws PulsarClientException {
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch).awaitResult();
+    }
+
+    @Override
     public Message<T> readNext(int timeout, TimeUnit unit) throws PulsarClientException {
         Message<T> msg = multiTopicsConsumer.receive(timeout, unit);
         multiTopicsConsumer.tryAcknowledgeMessage(msg);
@@ -194,19 +205,69 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
     public CompletableFuture<Message<T>> readNextAsync() {
         CompletableFuture<Message<T>> originalFuture = multiTopicsConsumer.receiveAsync();
         CompletableFuture<Message<T>> result = originalFuture.thenApply(msg -> {
-            multiTopicsConsumer.acknowledgeCumulativeAsync(msg)
-                    .exceptionally(ex -> {
-                        log.warn().attr("messageId", msg.getMessageId())
-                                .exception(ex)
-                                .log("acknowledge message cumulative fail");
-                        return null;
-                    });
+            if (msg != null) {
+                multiTopicsConsumer.acknowledgeCumulativeAsync(msg)
+                        .exceptionally(ex -> {
+                            log.warn().attr("messageId", msg.getMessageId())
+                                    .exception(ex)
+                                    .log("acknowledge message cumulative fail");
+                            return null;
+                        });
+            }
             return msg;
         });
         CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
         handler.attachToFuture(result);
         handler.setCancelAction(() -> originalFuture.cancel(false));
         return result;
+    }
+
+    @Override
+    public CompletableFuture<Messages<T>> readNextBatchAsync() {
+        return ReaderBatchReceiveFuture.start(multiTopicsConsumer, this::acknowledgeBatch);
+    }
+
+    private void acknowledgeBatch(Messages<T> messages) {
+        if (messages.size() == 0) {
+            return;
+        }
+        Map<String, BatchAcknowledgment<T>> acknowledgments = new HashMap<>();
+        for (Message<T> message : messages) {
+            String owner = message.getMessageId() instanceof TopicMessageId id ? id.getOwnerTopic() : null;
+            if (owner != null) {
+                acknowledgments.computeIfAbsent(owner, ignored -> new BatchAcknowledgment<>())
+                        .add(message);
+            } else {
+                acknowledgeMessage(message);
+            }
+        }
+        acknowledgments.forEach((topic, acknowledgment) -> {
+            Message<T> lastMessage = acknowledgment.lastMessage;
+            if (acknowledgment.chunkedIds == null) {
+                acknowledgeMessage(lastMessage);
+            } else {
+                ConsumerImpl<T> owner = multiTopicsConsumer.getConsumerForBatchAcknowledgment(topic);
+                MessageId lastId = lastMessage.getMessageId();
+                CompletableFuture<Void> ack = owner == null
+                        ? FutureUtil.failedFuture(new PulsarClientException.NotConnectedException())
+                        : owner.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
+                logAcknowledgmentFailure(ack, lastId);
+            }
+        });
+    }
+
+    private void acknowledgeMessage(Message<T> message) {
+        logAcknowledgmentFailure(FutureUtil.supplySafely(() -> multiTopicsConsumer.acknowledgeCumulativeAsync(message)),
+                message.getMessageId());
+    }
+
+    private void logAcknowledgmentFailure(CompletableFuture<Void> ack, MessageId messageId) {
+        ack.exceptionally(ex -> {
+            log.warn().attr("messageId", messageId)
+                    .exception(ex)
+                    .log("acknowledge message cumulative fail");
+            return null;
+        });
     }
 
     @Override

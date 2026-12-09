@@ -508,22 +508,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     @Override
-    protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
-        CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
-        CompletableFuture<Messages<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
-            if (hasEnoughMessagesForBatchReceive()) {
-                notifyPendingBatchReceivedCallBack(result);
-            } else {
-                expectMoreIncomingMessages();
-                OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
-                pendingBatchReceives.add(opBatchReceive);
-                triggerBatchReceiveTimeoutTask();
-                cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
-            }
-            resumeReceivingFromPausedConsumersIfNeeded();
-        });
-        return result;
+    protected void receiveBatchOnPinnedExecutor(CompletableFuture<Messages<T>> future) {
+        super.receiveBatchOnPinnedExecutor(future);
+        resumeReceivingFromPausedConsumersIfNeeded();
     }
 
     @Override
@@ -1535,6 +1522,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // get partitioned topics name
     public List<String> getPartitions() {
         return consumers.keySet().stream().collect(Collectors.toList());
+    }
+
+    ConsumerImpl<T> getConsumerForBatchAcknowledgment(String ownerTopic) {
+        return getState() == State.Ready ? consumers.get(ownerTopic) : null;
     }
 
     // get partitioned consumers

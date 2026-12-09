@@ -655,27 +655,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
-        CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
-        CompletableFuture<Messages<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
-            if (hasEnoughMessagesForBatchReceive()) {
-                notifyPendingBatchReceivedCallBack(result);
-            } else {
-                expectMoreIncomingMessages();
-                OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
-                pendingBatchReceives.add(opBatchReceive);
-                triggerBatchReceiveTimeoutTask();
-                cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
-            }
-        });
-        return result;
-    }
-
-    @Override
     protected CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
                                                     Map<String, Long> properties,
                                                     TransactionImpl txn) {
+        return doAcknowledge(messageId, ackType, properties, txn, List.of());
+    }
+
+    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId, List<MessageIdAdv> chunkedIds) {
+        return FutureUtil.supplySafely(() ->
+                doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null, chunkedIds));
+    }
+
+    private CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
+                                                  Map<String, Long> properties, TransactionImpl txn,
+                                                  List<MessageIdAdv> chunkedIds) {
         consumerAcksCounter.increment();
 
         if (getState() != State.Ready && getState() != State.Connecting) {
@@ -695,6 +688,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageId, ackType, null,
                     properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
             return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+        }
+        if (!chunkedIds.isEmpty()
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
+            return tracker.addCumulativeBatchAcknowledgment(messageId, chunkedIds);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }

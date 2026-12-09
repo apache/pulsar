@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -71,6 +72,7 @@ import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -421,6 +423,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             if (opBatchReceive == null || opBatchReceive.future == null) {
                 break;
             }
+            if (opBatchReceive.future instanceof ReaderBatchReceiveFuture<T> readerRequest) {
+                readerRequest.clearPendingRemoval();
+            }
             if (!opBatchReceive.future.isDone()) {
                 opBatchReceive.future.completeExceptionally(
                         new PulsarClientException.AlreadyClosedException(
@@ -433,7 +438,50 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
 
     protected abstract Messages<T> internalBatchReceive() throws PulsarClientException;
 
-    protected abstract CompletableFuture<Messages<T>> internalBatchReceiveAsync();
+    protected void receiveBatchOnPinnedExecutor(CompletableFuture<Messages<T>> future) {
+        if (hasEnoughMessagesForBatchReceive()) {
+            notifyPendingBatchReceivedCallBack(future);
+        } else {
+            expectMoreIncomingMessages();
+            enqueueBatchReceive(future);
+        }
+    }
+
+    protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
+        CompletableFuture<Messages<T>> future = new CompletableFuture<>();
+        internalPinnedExecutor.execute(() -> receiveBatchOnPinnedExecutor(future));
+        return future;
+    }
+
+    final void receiveReaderBatch(ReaderBatchReceiveFuture<T> future) {
+        try {
+            verifyConsumerState();
+            verifyBatchReceive();
+            internalPinnedExecutor.execute(() -> {
+                try {
+                    // Close drains pending receives on this executor.
+                    verifyConsumerState();
+                    if (!future.isDone()) {
+                        receiveBatchOnPinnedExecutor(future);
+                    }
+                } catch (PulsarClientException e) {
+                    future.completeExceptionally(e);
+                } catch (RuntimeException | Error e) {
+                    future.completeExceptionally(e);
+                    throw e;
+                }
+            });
+        } catch (PulsarClientException e) {
+            future.completeExceptionally(e);
+        } catch (RejectedExecutionException e) {
+            try {
+                verifyConsumerState();
+                future.completeExceptionally(e);
+            } catch (PulsarClientException closed) {
+                future.completeExceptionally(closed);
+            }
+        }
+    }
 
     private static void validateMessageId(Message<?> message) throws PulsarClientException {
         if (message == null) {
@@ -1085,8 +1133,23 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    protected static final class OpBatchReceive<T> {
+    private void enqueueBatchReceive(CompletableFuture<Messages<T>> future) {
+        OpBatchReceive<T> op = new OpBatchReceive<>(future);
+        pendingBatchReceives.add(op);
+        Runnable remove = () -> pendingBatchReceives.remove(op);
+        if (future instanceof ReaderBatchReceiveFuture<T> readerRequest) {
+            readerRequest.setPendingRemoval(remove);
+        } else {
+            CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
+            handler.attachToFuture(future);
+            handler.setCancelAction(remove);
+        }
+        if (hasNextBatchReceive()) {
+            triggerBatchReceiveTimeoutTask();
+        }
+    }
 
+    protected static final class OpBatchReceive<T> {
         final CompletableFuture<Messages<T>> future;
         final long createdAt;
 
@@ -1094,18 +1157,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             this.future = future;
             this.createdAt = System.nanoTime();
         }
-
-        static <T> OpBatchReceive<T> of(CompletableFuture<Messages<T>> future) {
-            return new OpBatchReceive<>(future);
-        }
     }
 
     protected void notifyPendingBatchReceivedCallBack() {
-        OpBatchReceive<T> opBatchReceive = nextBatchReceive();
-        if (opBatchReceive == null) {
-            return;
+        OpBatchReceive<T> op;
+        while ((op = nextBatchReceive()) != null) {
+            if (notifyPendingBatchReceivedCallBack(op.future)) {
+                return;
+            }
         }
-        notifyPendingBatchReceivedCallBack(opBatchReceive.future);
     }
 
     private boolean hasNextBatchReceive() {
@@ -1130,18 +1190,48 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         return opBatchReceive;
     }
 
-    protected final void notifyPendingBatchReceivedCallBack(CompletableFuture<Messages<T>> batchReceiveFuture) {
-        MessagesImpl<T> messages = getNewMessagesImpl();
-        // The head message is checked and dequeued atomically. A message checked with peek() could be dequeued
-        // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
-        // message than the one that was checked.
-        Message<T> msg;
-        while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
-            messageProcessed(msg);
-            Message<T> interceptMsg = beforeConsume(msg);
-            messages.add(interceptMsg);
+    protected final boolean notifyPendingBatchReceivedCallBack(CompletableFuture<Messages<T>> future) {
+        if (future.isDone()) {
+            return false;
         }
-        completePendingBatchReceive(batchReceiveFuture, messages);
+        ReaderBatchReceiveFuture<T> readerRequest = future instanceof ReaderBatchReceiveFuture<T> reader
+                ? reader : null;
+        if (readerRequest != null) {
+            if (!readerRequest.claimDelivery()) {
+                return false;
+            }
+            try {
+                verifyConsumerState();
+            } catch (PulsarClientException e) {
+                readerRequest.failDelivery(e);
+                return true;
+            }
+        }
+        try {
+            MessagesImpl<T> messages = getNewMessagesImpl();
+            // The head message is checked and dequeued atomically. A message checked with peek() could be dequeued
+            // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
+            // message than the one that was checked.
+            Message<T> msg;
+            while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                messageProcessed(msg);
+                Message<T> interceptMsg = beforeConsume(msg);
+                messages.add(interceptMsg);
+            }
+            if (readerRequest == null) {
+                completePendingBatchReceive(future, messages);
+            } else {
+                readerRequest.deliver(messages);
+            }
+        } catch (RuntimeException | Error e) {
+            if (readerRequest == null) {
+                future.completeExceptionally(e);
+            } else {
+                readerRequest.failDelivery(e);
+            }
+            throw e;
+        }
+        return true;
     }
 
     private boolean canAddToBatchReceive(MessagesImpl<T> messages, Message<T> msg) {
@@ -1199,22 +1289,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                         - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - opBatchReceive.createdAt);
 
                 if (diff <= 0) {
-                    completeOpBatchReceive(opBatchReceive);
-
-                    // remove the peeked item from the queue
-                    OpBatchReceive<T> removed = pendingBatchReceives.poll();
-
-                    if (removed != opBatchReceive) {
-                        // regression check, if this were to happen due to incorrect code changes in the future,
-                        // (allowing multi-threaded calls to poll()), then ensure that the polled item is completed
-                        // to avoid blocking user code
-
-                        log.error("Race condition in consumer (should not cause"
-                                        + " data loss), concurrent operations on"
-                                        + " pendingBatchReceives is not safe");
-                        if (removed != null && !removed.future.isDone()) {
-                            completeOpBatchReceive(removed);
-                        }
+                    // Cancellation can remove this operation while the timeout task is handling it.
+                    if (pendingBatchReceives.remove(opBatchReceive)) {
+                        completeOpBatchReceive(opBatchReceive);
                     }
 
                 } else {

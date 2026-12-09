@@ -19,11 +19,13 @@
 package org.apache.pulsar.client.impl;
 
 import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import com.google.common.collect.Sets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -107,6 +109,9 @@ public class CompactionReaderImplTest extends MockedPulsarServiceBaseTest {
         MessageImpl m = null;
 
         Assert.assertEquals(readerConfigurationData, expected);
+        assertThatThrownBy(reader::readNextBatch).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> reader.readNextBatchAsync().get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(UnsupportedOperationException.class);
         for (int i = 0; i < numKeys; i++) {
             m = (MessageImpl) reader.readNextAsync().get();
             id = (MessageIdImpl) m.getMessageId();

@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import io.github.merlimat.slog.Logger;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -27,14 +28,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.DecryptFailListener;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderDecryptFailListener;
@@ -47,15 +49,12 @@ import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class ReaderImpl<T> implements Reader<T> {
     private static final Logger LOG = Logger.get(ReaderImpl.class);
     private final Logger log;
 
-    private static final BatchReceivePolicy DISABLED_BATCH_RECEIVE_POLICY = BatchReceivePolicy.builder()
-            .timeout(0, TimeUnit.MILLISECONDS)
-            .maxNumMessages(1)
-            .build();
     private final ConsumerImpl<T> consumer;
 
     public ReaderImpl(PulsarClientImpl client, ReaderConfigurationData<T> readerConfiguration,
@@ -78,6 +77,7 @@ public class ReaderImpl<T> implements Reader<T> {
         consumerConfiguration.setSubscriptionMode(readerConfiguration.getSubscriptionMode());
         consumerConfiguration.setSubscriptionInitialPosition(readerConfiguration.getSubscriptionInitialPosition());
         consumerConfiguration.setReceiverQueueSize(readerConfiguration.getReceiverQueueSize());
+        consumerConfiguration.setBatchReceivePolicy(readerConfiguration.getBatchReceivePolicy());
         consumerConfiguration.setReadCompacted(readerConfiguration.isReadCompacted());
         consumerConfiguration.setPoolMessages(readerConfiguration.isPoolMessages());
 
@@ -87,10 +87,6 @@ public class ReaderImpl<T> implements Reader<T> {
                 readerConfiguration.isAutoAckOldestChunkedMessageOnQueueFull());
         consumerConfiguration.setExpireTimeOfIncompleteChunkedMessageMillis(
                 readerConfiguration.getExpireTimeOfIncompleteChunkedMessageMillis());
-
-        // Reader doesn't need any batch receiving behaviours
-        // disable the batch receive timer for the ConsumerImpl instance wrapped by the ReaderImpl
-        consumerConfiguration.setBatchReceivePolicy(DISABLED_BATCH_RECEIVE_POLICY);
 
         if (readerConfiguration.getReaderName() != null) {
             consumerConfiguration.setConsumerName(readerConfiguration.getReaderName());
@@ -198,13 +194,20 @@ public class ReaderImpl<T> implements Reader<T> {
 
         // Acknowledge message immediately because the reader is based on non-durable subscription. When it reconnects,
         // it will specify the subscription position anyway
-        consumer.acknowledgeCumulativeAsync(msg).exceptionally(ex -> {
-            log.warn().attr("messageId", msg.getMessageId())
-                    .exception(ex)
-                    .log("acknowledge message cumulative fail");
-            return null;
-        });
+        if (msg != null) {
+            consumer.acknowledgeCumulativeAsync(msg).exceptionally(ex -> {
+                log.warn().attr("messageId", msg.getMessageId())
+                        .exception(ex)
+                        .log("acknowledge message cumulative fail");
+                return null;
+            });
+        }
         return msg;
+    }
+
+    @Override
+    public Messages<T> readNextBatch() throws PulsarClientException {
+        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch).awaitResult();
     }
 
     @Override
@@ -226,19 +229,61 @@ public class ReaderImpl<T> implements Reader<T> {
     public CompletableFuture<Message<T>> readNextAsync() {
         CompletableFuture<Message<T>> originalFuture = consumer.receiveAsync();
         CompletableFuture<Message<T>> result = originalFuture.thenApply(msg -> {
-            consumer.acknowledgeCumulativeAsync(msg)
-                    .exceptionally(ex -> {
-                        log.error().attr("messageId", msg.getMessageId())
-                                .exception(ex)
-                                .log("acknowledge message cumulative fail");
-                        return null;
-                    });
+            if (msg != null) {
+                consumer.acknowledgeCumulativeAsync(msg)
+                        .exceptionally(ex -> {
+                            log.error().attr("messageId", msg.getMessageId())
+                                    .exception(ex)
+                                    .log("acknowledge message cumulative fail");
+                            return null;
+                        });
+            }
             return msg;
         });
         CompletableFutureCancellationHandler handler = new CompletableFutureCancellationHandler();
         handler.attachToFuture(result);
         handler.setCancelAction(() -> originalFuture.cancel(false));
         return result;
+    }
+
+    @Override
+    public CompletableFuture<Messages<T>> readNextBatchAsync() {
+        return ReaderBatchReceiveFuture.start(consumer, this::acknowledgeBatch);
+    }
+
+    private void acknowledgeBatch(Messages<T> messages) {
+        if (messages.size() == 0) {
+            return;
+        }
+        BatchAcknowledgment<T> acknowledgment = new BatchAcknowledgment<>();
+        for (Message<T> message : messages) {
+            acknowledgment.add(message);
+        }
+        MessageId lastId = acknowledgment.lastMessage.getMessageId();
+        CompletableFuture<Void> future = acknowledgment.chunkedIds == null
+                ? FutureUtil.supplySafely(() -> consumer.acknowledgeCumulativeAsync(acknowledgment.lastMessage))
+                : consumer.acknowledgeCumulativeBatchAsync(lastId, acknowledgment.chunkedIds);
+        future.exceptionally(ex -> {
+            log.warn().attr("messageId", lastId)
+                    .exception(ex)
+                    .log("acknowledge message cumulative fail");
+            return null;
+        });
+    }
+
+    static final class BatchAcknowledgment<T> {
+        Message<T> lastMessage;
+        List<MessageIdAdv> chunkedIds;
+
+        void add(Message<T> message) {
+            lastMessage = message;
+            if (message.getMessageId() instanceof MessageIdAdv id && id.getFirstChunkMessageId() != null) {
+                if (chunkedIds == null) {
+                    chunkedIds = new ArrayList<>();
+                }
+                chunkedIds.add(id);
+            }
+        }
     }
 
     @Override

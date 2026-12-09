@@ -49,6 +49,27 @@ public interface Reader<T> extends Closeable {
     Message<T> readNext() throws PulsarClientException;
 
     /**
+     * Read the next messages in the topic in a batch.
+     *
+     * <p>This method waits until a limit or the timeout of the policy configured with
+     * {@link ReaderBuilder#batchReceivePolicy(BatchReceivePolicy)} is reached.
+     * It can return an empty batch if no messages are available when the timeout expires. A batch can contain
+     * messages from multiple topics or partitions.
+     *
+     * <p>If interrupted while the batch is being assembled, this method waits for that batch and preserves
+     * the thread's interrupt status.
+     *
+     * @return the next messages, possibly empty
+     * @throws PulsarClientException.AlreadyClosedException if the reader is closed before or during the read
+     * @throws PulsarClientException if the reader has a listener, has a zero receiver queue size,
+     *                               or the thread is interrupted while the batch request is pending
+     * @throws UnsupportedOperationException if the reader implementation does not support batch reads
+     */
+    default Messages<T> readNextBatch() throws PulsarClientException {
+        throw new UnsupportedOperationException("Batch reads are not supported by this reader");
+    }
+
+    /**
      * Read the next message in the topic waiting for a maximum time.
      *
      * <p>Returns null if no message is received before the timeout.
@@ -74,6 +95,29 @@ public interface Reader<T> extends Closeable {
      *         is already closed.
      */
     CompletableFuture<Message<T>> readNextAsync();
+
+    /**
+     * Read the next messages in the topic asynchronously as a batch.
+     *
+     * <p>The batch is subject to the policy configured with
+     * {@link ReaderBuilder#batchReceivePolicy(BatchReceivePolicy)}. It may be empty if no messages arrive before
+     * the policy timeout and may contain messages from multiple topics or partitions. Batch reads cannot be used
+     * with a reader listener or a zero receiver queue size. If the reader is closed before or during a pending
+     * read, the future fails with {@link PulsarClientException.AlreadyClosedException}.
+     *
+     * <p>Wait for the returned future to complete before calling this method again to avoid a backlog of requests.
+     *
+     * <p>{@link CompletableFuture#cancel(boolean) cancel(false)} and
+     * {@link CompletableFuture#orTimeout(long, TimeUnit)} can end a pending read before delivery claims it.
+     * Once delivery claims the request, cancellation returns {@code false} and the caller timeout has no effect.
+     *
+     * @return a future that yields the messages or fails if the read cannot be performed. Implementations without
+     *         batch support return a future that fails with {@link UnsupportedOperationException}.
+     */
+    default CompletableFuture<Messages<T>> readNextBatchAsync() {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("Batch reads are not supported by this reader"));
+    }
 
     /**
      * Asynchronously close the reader and stop the broker to push more messages.
