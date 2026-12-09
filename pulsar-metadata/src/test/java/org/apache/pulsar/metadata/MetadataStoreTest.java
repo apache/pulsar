@@ -484,46 +484,36 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         ZKMetadataStore store = (ZKMetadataStore) MetadataStoreFactory.create(zks.getConnectionString(), config);
         ZooKeeper zkClient = store.getZkClient();
         assertTrue(zkClient.getClientConfig().isSaslClientEnabled());
-        final Runnable verify = () -> {
-            String currentThreadName = Thread.currentThread().getName();
-            String errorMessage = String.format("Expect to switch to thread %s, but currently it is thread %s",
-                    metadataStoreName, currentThreadName);
-            assertTrue(Thread.currentThread().getName().startsWith(metadataStoreName), errorMessage);
-        };
+        byte[] value = "value".getBytes(StandardCharsets.UTF_8);
+        assertThat(checkCompletionThread(store, metadataStoreName,
+                () -> store.put(prefix + "/a1/b1/c1", value, Optional.of(-1L)))).isNull();
+        assertThat(checkCompletionThread(store, metadataStoreName,
+                () -> store.put(prefix + "/b1", value, Optional.of(-1L)))).isNull();
+        assertThat(checkCompletionThread(store, metadataStoreName, () -> store.get(prefix + "/b1"))).isNull();
+        assertThat(checkCompletionThread(store, metadataStoreName, () -> store.get(prefix + "/non"))).isNull();
+        assertThat(checkCompletionThread(store, metadataStoreName,
+                () -> store.delete(prefix + "/b1", Optional.empty()))).isNull();
+        Throwable error = checkCompletionThread(store, metadataStoreName,
+                () -> store.delete(prefix + "/non", Optional.empty()));
+        assertThat(FutureUtil.unwrapCompletionException(error)).isInstanceOf(NotFoundException.class);
+    }
 
-        // put with node which has parent(but the parent node is not exists).
-        store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L)).thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).join();
-        // put.
-        store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L)).thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).join();
-        // get.
-        store.get(prefix + "/b1").thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).join();
-        // get the node which is not exists.
-        store.get(prefix + "/non").thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).join();
-        // delete.
-        store.delete(prefix + "/b1", Optional.empty()).thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).join();
-        // delete the node which is not exists.
-        store.delete(prefix + "/non", Optional.empty()).thenApply((ignore) -> {
-            verify.run();
-            return null;
-        }).exceptionally(ex -> {
-            verify.run();
-            return null;
-        }).join();
+    private static Throwable checkCompletionThread(ZKMetadataStore store, String metadataStoreName,
+                                                   Supplier<CompletableFuture<?>> operation) {
+        // Hold the event thread until the callback is attached. Attaching to an already completed
+        // future would run the assertion on the test thread instead of observing the completion thread.
+        CompletableFuture<Void> registered = new CompletableFuture<>();
+        store.getEventExecutor().execute(registered::join);
+        CompletableFuture<Throwable> result;
+        try {
+            result = operation.get().handle((value, error) -> {
+                assertThat(Thread.currentThread().getName()).startsWith(metadataStoreName);
+                return error;
+            });
+        } finally {
+            registered.complete(null);
+        }
+        return result.join();
     }
 
     @Test
