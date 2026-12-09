@@ -18,8 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
@@ -31,6 +31,7 @@ final class ReaderBatchMessage<T> {
     final ConsumerImpl<T> owner;
     final MessageId id;
     final ClientCnx connection;
+    final MessageIdImpl[] chunkIds;
     final long generation;
     final int size;
     final int redeliveryCount;
@@ -43,6 +44,7 @@ final class ReaderBatchMessage<T> {
                 : receiver instanceof ConsumerImpl<T> single ? single : null;
         this.id = raw.getMessageId();
         this.connection = message.getCnx();
+        this.chunkIds = message.readerChunkIds;
         this.generation = message.getConsumerSeekCount();
         this.size = raw.size();
         this.redeliveryCount = raw.getRedeliveryCount();
@@ -81,12 +83,12 @@ final class ReaderBatchMessage<T> {
 
     static final class Acknowledgment<T> {
         ReaderBatchMessage<T> last;
-        final List<MessageIdAdv> chunkedIds = new ArrayList<>();
+        final Map<MessageIdAdv, MessageIdImpl[]> chunks = new HashMap<>();
 
         void add(ReaderBatchMessage<T> entry) {
             last = entry;
-            if (entry.id instanceof MessageIdAdv messageId && messageId.getFirstChunkMessageId() != null) {
-                chunkedIds.add(messageId);
+            if (entry.chunkIds != null && entry.id instanceof MessageIdAdv messageId) {
+                chunks.put(messageId, entry.chunkIds);
             }
         }
     }

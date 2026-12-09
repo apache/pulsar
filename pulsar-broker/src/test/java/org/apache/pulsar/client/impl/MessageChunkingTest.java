@@ -26,6 +26,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.lang.reflect.Field;
@@ -1247,6 +1248,65 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
                         .isEqualTo(PositionFactory.create(last.getLedgerId(), last.getEntryId()));
                 assertThat(owner.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(outstanding);
             });
+        }
+    }
+
+    @DataProvider
+    public Object[] chunkReplayBeforeStaleAck() {
+        return new Object[]{false, true};
+    }
+
+    @Test(dataProvider = "chunkReplayBeforeStaleAck", timeOut = 30000)
+    public void testReaderSeekRetiresOnlyOldChunkMapping(boolean replayBeforeCleanup) throws Exception {
+        String topic = newTopicName();
+        CountDownLatch handedOff = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try (Producer<String> producer = client.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(100).create();
+             Reader<String> reader = client.newReader(Schema.STRING).topic(topic).startMessageId(MessageId.earliest)
+                     .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(2).build()).create()) {
+            ConsumerImpl<String> owner = ((ReaderImpl<String>) reader).getConsumer();
+            var mappings = owner.unAckedChunkedMessageIdSequenceMap;
+            CompletableFuture<Messages<String>> batch = reader.readNextBatchAsync();
+            batch.thenAccept(messages -> {
+                handedOff.countDown();
+                Uninterruptibles.awaitUninterruptibly(resume, 15, TimeUnit.SECONDS);
+            });
+            String chunked = "chunked".repeat(30);
+            MessageIdAdv first;
+            MessageId last;
+            MessageIdImpl[] replacement = null;
+            try {
+                first = (MessageIdAdv) producer.send(chunked);
+                last = producer.send("ordinary");
+                assertTrue(handedOff.await(5, TimeUnit.SECONDS));
+                assertThat(batch.get()).extracting(Message::getValue).containsExactly(chunked, "ordinary");
+                MessageIdImpl[] original = mappings.get(first);
+                assertThat(original).isNotNull();
+                if (!replayBeforeCleanup) {
+                    owner.pause();
+                }
+                reader.seekAsync(MessageId.earliest).get(5, TimeUnit.SECONDS);
+                if (replayBeforeCleanup) {
+                    Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                            .until(() -> mappings.get(first) != null && mappings.get(first) != original);
+                    replacement = mappings.get(first);
+                } else {
+                    assertThat(mappings.get(first) == original).isTrue();
+                }
+            } finally {
+                resume.countDown();
+            }
+            owner.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(owner.getAcknowledgmentsGroupingTracker().isDuplicate(last)).isFalse();
+            if (replayBeforeCleanup) {
+                assertThat(mappings.get(first) == replacement).isTrue();
+            } else {
+                assertThat(mappings).doesNotContainKey(first);
+                owner.resume();
+            }
+            Messages<String> replay = reader.readNextBatchAsync().get(5, TimeUnit.SECONDS);
+            assertThat(replay).extracting(Message::getValue).containsExactly(chunked, "ordinary");
         }
     }
 

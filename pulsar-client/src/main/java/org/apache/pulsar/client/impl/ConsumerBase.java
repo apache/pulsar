@@ -1306,6 +1306,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
 
     private void discardReaderBatchMessage(ReaderBatchMessage<?> entry) {
         entry.message.readerBatchMessage = null;
+        if (entry.owner != null && entry.chunkIds != null) {
+            entry.owner.unAckedChunkedMessageIdSequenceMap.remove(entry.id, entry.chunkIds);
+        }
         readerBatchMessageDiscarded(entry.size);
         decreaseIncomingMessageSize(entry.size);
         entry.release();
@@ -1323,7 +1326,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         owners.forEach((owner, acknowledgment) -> {
             ReaderBatchMessage<T> last = acknowledgment.last;
             logReaderBatchAckFailure(last.id,
-                    owner.acknowledgeCumulativeBatchAsync(last.id, acknowledgment.chunkedIds, last.generation));
+                    owner.acknowledgeCumulativeBatchAsync(last.id, acknowledgment.chunks, last.generation));
         });
     }
 
@@ -1665,6 +1668,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (raw != null && raw.readerBatchMessage != null) {
             discardReaderBatchMessage(raw.readerBatchMessage);
         } else {
+            if (raw != null && raw.readerChunkIds != null) {
+                if (message instanceof TopicMessageImpl<?> topicMessage) {
+                    topicMessage.receivedByconsumer.retireReaderChunkMapping(raw);
+                } else if (this instanceof ConsumerImpl<?> consumer) {
+                    consumer.retireReaderChunkMapping(raw);
+                }
+            }
             decreaseIncomingMessageSize(message);
             message.release();
         }

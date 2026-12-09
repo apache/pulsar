@@ -214,7 +214,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
-    CompletableFuture<Void> addCumulativeBatchAcknowledgment(MessageId msgId, List<MessageIdAdv> chunkedIds) {
+    CompletableFuture<Void> addCumulativeBatchAcknowledgment(MessageId msgId,
+                                                             Map<MessageIdAdv, MessageIdImpl[]> chunkedIds) {
         MessageIdAdv messageId = (MessageIdAdv) msgId;
         if (MessageIdAdvUtils.isBatch(messageId)) {
             return addCumulativeAcknowledgment(MessageIdAdvUtils.discardBatch(messageId), messageId,
@@ -268,7 +269,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     private CompletableFuture<Void> addCumulativeAcknowledgment(MessageIdAdv messageId,
                                                                @Nullable MessageIdAdv batchMessageId,
                                                                Map<String, Long> properties,
-                                                               List<MessageIdAdv> chunkedIds) {
+                                                               Map<MessageIdAdv, MessageIdImpl[]> chunkedIds) {
         consumer.onAcknowledgeCumulative(batchMessageId != null ? batchMessageId : messageId, null);
         if (batchMessageId == null || MessageIdAdvUtils.acknowledge(batchMessageId, false)) {
             return doCumulativeAck(messageId, properties, null, chunkedIds);
@@ -353,7 +354,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     }
 
     private CompletableFuture<Void> doCumulativeAck(MessageIdAdv messageId, Map<String, Long> properties,
-                                                    BitSetRecyclable bitSet, List<MessageIdAdv> chunkedIds) {
+                                                   BitSetRecyclable bitSet,
+                                                   Map<MessageIdAdv, MessageIdImpl[]> chunkedIds) {
         consumer.getStats().incrementNumAcksSent(consumer.getUnAckedMessageTracker().removeMessagesTill(messageId));
         if (chunkedIds == null && isImmediateAck(properties)) {
             return doImmediateAck(messageId, AckType.Cumulative, properties, bitSet, List.of());
@@ -419,31 +421,34 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     }
 
     private void groupCumulativeAcknowledgment(MessageIdAdv messageId, BitSetRecyclable bitSet,
-                                                List<MessageIdAdv> chunkedIds) {
-        if (chunkedIds == null) {
+                                                Map<MessageIdAdv, MessageIdImpl[]> chunkedIds) {
+        if (chunkedIds == null && !consumer.isReaderBatchReceiveEnabled()) {
             doCumulativeAckAsync(messageId, bitSet);
             return;
         }
         synchronized (pendingAcksLock) {
             trackCumulativeWrites = true;
-            for (MessageIdAdv chunkedId : chunkedIds) {
-                if (chunkedId.compareTo(messageId) <= 0) {
-                    trackCumulativeChunk(chunkedId);
-                }
+            if (chunkedIds == null) {
+                trackCumulativeChunk(messageId, consumer.unAckedChunkedMessageIdSequenceMap.get(messageId));
+            } else {
+                chunkedIds.forEach((id, chunks) -> {
+                    if (id.compareTo(messageId) <= 0) {
+                        trackCumulativeChunk(id, chunks);
+                    }
+                });
             }
             doCumulativeAckAsync(messageId, bitSet);
         }
     }
 
-    private void trackCumulativeChunk(MessageIdAdv id) {
-        MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);
+    private void trackCumulativeChunk(MessageIdAdv id, MessageIdImpl[] chunks) {
         if (chunks == null) {
             return;
         }
         if (id.compareTo(confirmedCumulativePosition) <= 0) {
             consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
-        } else {
-            pendingCumulativeChunks.putIfAbsent(id, chunks);
+        } else if (consumer.unAckedChunkedMessageIdSequenceMap.get(id) == chunks) {
+            pendingCumulativeChunks.put(id, chunks);
         }
     }
 
@@ -457,7 +462,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     private CompletableFuture<Void> doCumulativeBatchIndexAck(MessageIdAdv batchMessageId,
                                                               Map<String, Long> properties,
-                                                              List<MessageIdAdv> chunkedIds) {
+                                                              Map<MessageIdAdv, MessageIdImpl[]> chunkedIds) {
         if (chunkedIds == null && isImmediateAck(properties)) {
             return doImmediateBatchIndexAck(batchMessageId, batchMessageId.getBatchIndex(),
                     batchMessageId.getBatchSize(), AckType.Cumulative, properties, List.of());
@@ -592,13 +597,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             }
             readerCumulativeAck = lastCumulativeAckToFlush != null
                     && (trackCumulativeWrites || consumer.isReaderBatchReceiveEnabled());
-            if (lastCumulativeAckToFlush != null) {
-                MessageIdAdv position = lastCumulativeAckToFlush.getMessageId();
-                if (readerCumulativeAck) {
-                    trackCumulativeChunk(position);
-                } else {
-                    consumer.unAckedChunkedMessageIdSequenceMap.remove(position);
-                }
+            if (lastCumulativeAckToFlush != null && !readerCumulativeAck) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(lastCumulativeAckToFlush.getMessageId());
             }
 
             entriesToAck = new ArrayList<>(pendingIndividualAcks.size());
@@ -682,8 +682,19 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     @Override
     public void flushAndClean() {
         flush();
+        reset(false);
+    }
+
+    void resetAfterSeek() {
+        reset(true);
+    }
+
+    private void reset(boolean retireChunks) {
         synchronized (pendingAcksLock) {
             ackGeneration++;
+            if (retireChunks) {
+                pendingCumulativeChunks.forEach(consumer.unAckedChunkedMessageIdSequenceMap::remove);
+            }
             acksPending = false;
             lastCumulativeAck.reset();
             pendingCumulativeChunks.clear();

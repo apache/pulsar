@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
@@ -153,7 +154,7 @@ public class ReaderBatchAcknowledgmentTest {
             owners.put(TOPIC_A, (ConsumerImpl<byte[]>) consumer);
         }
         for (ConsumerImpl<byte[]> owner : owners.values()) {
-            when(owner.acknowledgeCumulativeBatchAsync(any(), anyList(), anyLong())).thenAnswer(invocation -> {
+            when(owner.acknowledgeCumulativeBatchAsync(any(), anyMap(), anyLong())).thenAnswer(invocation -> {
                 acknowledgments.add(ack(invocation.getArgument(0), multiTopic));
                 return CompletableFuture.completedFuture(null);
             });

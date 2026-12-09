@@ -326,11 +326,12 @@ public class AcknowledgementsGroupingTrackerTest {
         MessageIdImpl batchLast = new MessageIdImpl(5, 3, 0);
         MessageIdImpl laterAck = new MessageIdImpl(5, 4, 0);
         MessageIdImpl unrelated = new MessageIdImpl(5, 0, 0);
-        batchConsumer.unAckedChunkedMessageIdSequenceMap.put(chunked, new MessageIdImpl[]{firstChunk, lastChunk});
+        MessageIdImpl[] delivery = {firstChunk, lastChunk};
+        batchConsumer.unAckedChunkedMessageIdSequenceMap.put(chunked, delivery);
         batchConsumer.unAckedChunkedMessageIdSequenceMap.put(unrelated, new MessageIdImpl[]{unrelated});
 
         try (var tracker = new PersistentAcknowledgmentsGroupingTracker(batchConsumer, conf, eventLoopGroup)) {
-            tracker.addCumulativeBatchAcknowledgment(batchLast, List.of(chunked));
+            tracker.addCumulativeBatchAcknowledgment(batchLast, Map.of(chunked, delivery));
             tracker.addAcknowledgment(laterAck, AckType.Cumulative, Collections.emptyMap());
             assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
 
@@ -338,7 +339,9 @@ public class AcknowledgementsGroupingTrackerTest {
             if (delayed) {
                 assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(chunked, unrelated);
                 if (reset) {
-                    tracker.flushAndClean();
+                    tracker.resetAfterSeek();
+                    assertThat(batchConsumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(unrelated);
+                    batchConsumer.unAckedChunkedMessageIdSequenceMap.put(chunked, delivery.clone());
                 }
                 completion.get().operationComplete(mock(ChannelFuture.class));
                 ChannelHandlerContext retryContext = ClientTestFixtures.mockChannelHandlerContext();

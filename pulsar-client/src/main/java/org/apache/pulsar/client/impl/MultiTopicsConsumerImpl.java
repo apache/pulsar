@@ -307,6 +307,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 } else {
                     log.debug().attr("messageId", msg.getMessageId())
                             .log("Skip processing message received during seek");
+                    consumer.retireReaderChunkMapping(msgImpl);
                     msg.release();
                 }
             });

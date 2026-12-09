@@ -189,6 +189,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final boolean hasParentConsumer;
     private final boolean parentConsumerHasListener;
 
+    @VisibleForTesting
+    @Getter(AccessLevel.PACKAGE)
     private final AcknowledgmentsGroupingTracker acknowledgmentsGroupingTracker;
     private final NegativeAcksTracker negativeAcksTracker;
 
@@ -210,7 +212,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     final Object readerPositionLock = new Object();
     private final List<ReaderBatchAck> readerAcksDuringSeek = new ArrayList<>();
 
-    private record ReaderBatchAck(MessageId id, List<MessageIdAdv> chunks, CompletableFuture<Void> result) {
+    private record ReaderBatchAck(MessageId id, Map<MessageIdAdv, MessageIdImpl[]> chunks,
+                                  CompletableFuture<Void> result) {
     }
 
 
@@ -667,24 +670,27 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return doAcknowledge(messageId, ackType, properties, txn, null);
     }
 
-    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId, List<MessageIdAdv> chunkedIds,
-                                                              long generation) {
+    CompletableFuture<Void> acknowledgeCumulativeBatchAsync(MessageId messageId,
+                                                            Map<MessageIdAdv, MessageIdImpl[]> chunks,
+                                                            long generation) {
         synchronized (readerPositionLock) {
             if (generation != getSeekCount()) {
+                chunks.forEach(unAckedChunkedMessageIdSequenceMap::remove);
                 return CompletableFuture.completedFuture(null);
             }
             if (seekStatus.get() == SeekStatus.IN_PROGRESS) {
                 CompletableFuture<Void> result = new CompletableFuture<>();
-                readerAcksDuringSeek.add(new ReaderBatchAck(messageId, chunkedIds, result));
+                readerAcksDuringSeek.add(new ReaderBatchAck(messageId, chunks, result));
                 return result;
             }
-            return submitReaderBatchAck(messageId, chunkedIds);
+            return submitReaderBatchAck(messageId, chunks);
         }
     }
 
-    private CompletableFuture<Void> submitReaderBatchAck(MessageId messageId, List<MessageIdAdv> chunkedIds) {
+    private CompletableFuture<Void> submitReaderBatchAck(MessageId messageId,
+                                                         Map<MessageIdAdv, MessageIdImpl[]> chunks) {
         return FutureUtil.supplySafely(() ->
-                doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null, chunkedIds));
+                doAcknowledge(messageId, AckType.Cumulative, Collections.emptyMap(), null, chunks));
     }
 
     boolean isReaderBatchReceiveEnabled() {
@@ -693,7 +699,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private CompletableFuture<Void> doAcknowledge(MessageId messageId, AckType ackType,
                                                   Map<String, Long> properties, TransactionImpl txn,
-                                                  List<MessageIdAdv> chunkedIds) {
+                                                  Map<MessageIdAdv, MessageIdImpl[]> chunks) {
         consumerAcksCounter.increment();
 
         if (getState() != State.Ready && getState() != State.Connecting) {
@@ -714,9 +720,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
             return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
         }
-        if (chunkedIds != null
+        if (chunks != null
                 && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
-            return tracker.addCumulativeBatchAcknowledgment(messageId, chunkedIds);
+            return tracker.addCumulativeBatchAcknowledgment(messageId, chunks);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }
@@ -1602,6 +1608,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return message;
     }
 
+    void retireReaderChunkMapping(MessageImpl<?> message) {
+        if (message.readerChunkIds != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(message.getMessageId(), message.readerChunkIds);
+        }
+    }
+
     private void executeNotifyCallback(final MessageImpl<T> message) {
         messagesPrefetchedGauge.increment();
         bytesPrefetchedGauge.add(message.size());
@@ -1614,6 +1626,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (isReaderBatchReceiveEnabled() && seekCountOnArrival != seekCount.get()) {
                 messagesPrefetchedGauge.decrement();
                 bytesPrefetchedGauge.subtract(message.size());
+                retireReaderChunkMapping(message);
                 message.release();
                 return;
             }
@@ -1853,6 +1866,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             final MessageImpl<T> message =
                     newMessage(msgId, brokerEntryMetadata, msgMetadata, uncompressedPayload,
                             schema, redeliveryCount, consumerEpoch, isMessageUndecryptable);
+            if (isReaderBatchReceiveEnabled()) {
+                message.readerChunkIds = chunkedMessageIds;
+            }
             uncompressedPayload.release();
 
             if (deadLetterPolicy != null && possibleSendToDeadLetterTopicMessages != null) {
@@ -3112,12 +3128,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         .log("Successfully reset subscription to");
                 List<ReaderBatchAck> discarded;
                 synchronized (readerPositionLock) {
-                    acknowledgmentsGroupingTracker.flushAndClean();
-                    seekCount.incrementAndGet();
-                    if (isReaderBatchReceiveEnabled()) {
-                        unAckedChunkedMessageIdSequenceMap.clear();
+                    if (isReaderBatchReceiveEnabled() && acknowledgmentsGroupingTracker
+                            instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
+                        tracker.resetAfterSeek();
+                    } else {
+                        acknowledgmentsGroupingTracker.flushAndClean();
                     }
+                    seekCount.incrementAndGet();
                     discarded = new ArrayList<>(readerAcksDuringSeek);
+                    discarded.forEach(ack -> ack.chunks().forEach(unAckedChunkedMessageIdSequenceMap::remove));
                     readerAcksDuringSeek.clear();
                 }
                 discarded.forEach(ack -> ack.result().complete(null));

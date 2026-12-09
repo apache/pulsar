@@ -89,6 +89,8 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
     // The number of seeks that the consumer which received the message had completed when the message arrived
     private long consumerSeekCount;
     ReaderBatchMessage<T> readerBatchMessage;
+    // The mapping registered for this delivery. A replay can register a different array for the same ID.
+    MessageIdImpl[] readerChunkIds;
 
     /**
      * OpenTelemetry tracing span associated with this message.
@@ -771,6 +773,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         consumerSeekCount = 0;
         readerBatchMessage = null;
+        readerChunkIds = null;
 
         if (recyclerHandle != null) {
             recyclerHandle.recycle(this);
