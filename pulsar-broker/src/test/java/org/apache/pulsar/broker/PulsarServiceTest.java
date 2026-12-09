@@ -201,6 +201,119 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
                 .isSameAs(context.getPulsarService().getPackagesManagement());
     }
 
+    /**
+     * Regression test for issue 27886: when a broker binds dynamic web ports (port 0) or configures listeners
+     * only via {@code bindAddresses}, {@link PulsarService#initializeWorkerConfigFromBrokerConfig} derives
+     * {@code workerPort}/{@code workerPortTls} and {@code workerId} before binding. Once {@code WebService}
+     * binds and writes the actual ports back to {@link ServiceConfiguration}, starting the embedded worker must
+     * refresh those fields to the bound ports while preserving any explicitly customized {@code workerId} and
+     * skipping lazy {@code getWorkerId()} evaluation on an uninitialized {@link WorkerConfig}.
+     */
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testUpdateWorkerConfigPortsAndId() throws Exception {
+        // 1. Mixed plaintext + TLS listeners with dynamic port 0
+        ServiceConfiguration tlsConfig = new ServiceConfiguration();
+        tlsConfig.setClusterName("my-cluster");
+        tlsConfig.setAdvertisedAddress("localhost");
+        tlsConfig.setTlsEnabled(true);
+        tlsConfig.setWebServicePort(Optional.of(0));
+        tlsConfig.setWebServicePortTls(Optional.of(0));
+        WorkerConfig tlsWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(tlsConfig, null);
+        assertThat(tlsWorker.getWorkerId())
+                .as("pre-bind workerId reflects configured dynamic port 0")
+                .isEqualTo("c-my-cluster-fw-localhost-0");
+
+        tlsConfig.setWebServicePort(Optional.of(18080));
+        tlsConfig.setWebServicePortTls(Optional.of(18443));
+        PulsarService.updateWorkerConfigPortsAndId(tlsConfig, tlsWorker, "localhost");
+        assertThat(tlsWorker.getWorkerPort())
+                .as("worker HTTP port updated to bound port")
+                .isEqualTo(18080);
+        assertThat(tlsWorker.getWorkerPortTls())
+                .as("worker HTTPS port updated to bound port")
+                .isEqualTo(18443);
+        assertThat(tlsWorker.getWorkerId())
+                .as("derived TLS workerId updated to bound HTTPS port")
+                .isEqualTo("c-my-cluster-fw-localhost-18443");
+
+        // 2. Plaintext-only listener with dynamic port 0
+        ServiceConfiguration plainConfig = new ServiceConfiguration();
+        plainConfig.setClusterName("my-cluster");
+        plainConfig.setAdvertisedAddress("localhost");
+        plainConfig.setWebServicePort(Optional.of(0));
+        plainConfig.setWebServicePortTls(Optional.empty());
+        WorkerConfig plainWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(plainConfig, null);
+
+        plainConfig.setWebServicePort(Optional.of(28080));
+        PulsarService.updateWorkerConfigPortsAndId(plainConfig, plainWorker, "localhost");
+        assertThat(plainWorker.getWorkerPort())
+                .as("plaintext worker HTTP port updated to bound port")
+                .isEqualTo(28080);
+        assertThat(plainWorker.getWorkerPortTls())
+                .as("unset TLS port remains null")
+                .isNull();
+        assertThat(plainWorker.getWorkerId())
+                .as("derived plaintext workerId updated to bound HTTP port")
+                .isEqualTo("c-my-cluster-fw-localhost-28080");
+
+        // 3. bindAddresses-only TLS config where webServicePortTls starts empty until WebService binds
+        ServiceConfiguration bindAddrConfig = new ServiceConfiguration();
+        bindAddrConfig.setClusterName("my-cluster");
+        bindAddrConfig.setAdvertisedAddress("localhost");
+        bindAddrConfig.setTlsEnabled(true);
+        bindAddrConfig.setWebServicePort(Optional.empty());
+        bindAddrConfig.setWebServicePortTls(Optional.empty());
+        WorkerConfig bindAddrWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(bindAddrConfig, null);
+        assertThat(bindAddrWorker.getWorkerId())
+                .as("pre-bind workerId has null port before bindAddresses resolves")
+                .isEqualTo("c-my-cluster-fw-localhost-null");
+
+        bindAddrConfig.setWebServicePortTls(Optional.of(38443));
+        PulsarService.updateWorkerConfigPortsAndId(bindAddrConfig, bindAddrWorker, "localhost");
+        assertThat(bindAddrWorker.getWorkerPortTls())
+                .as("bindAddresses worker HTTPS port updated to bound port")
+                .isEqualTo(38443);
+        assertThat(bindAddrWorker.getWorkerId())
+                .as("derived workerId updated from null to bound HTTPS port")
+                .isEqualTo("c-my-cluster-fw-localhost-38443");
+
+        // 4. Explicitly customized workerId is preserved while ports are still synced
+        ServiceConfiguration customIdConfig = new ServiceConfiguration();
+        customIdConfig.setClusterName("my-cluster");
+        customIdConfig.setAdvertisedAddress("localhost");
+        customIdConfig.setTlsEnabled(true);
+        customIdConfig.setWebServicePortTls(Optional.of(0));
+        WorkerConfig customIdWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(customIdConfig, null);
+        customIdWorker.setWorkerId("custom-worker-1");
+
+        customIdConfig.setWebServicePortTls(Optional.of(48443));
+        PulsarService.updateWorkerConfigPortsAndId(customIdConfig, customIdWorker, "localhost");
+        assertThat(customIdWorker.getWorkerPortTls())
+                .as("worker HTTPS port still updated when workerId is custom")
+                .isEqualTo(48443);
+        assertThat(customIdWorker.getWorkerId())
+                .as("explicit custom workerId must not be overwritten")
+                .isEqualTo("custom-worker-1");
+
+        // 5. Uninitialized WorkerConfig (no cluster name) syncs ports without invoking lazy getWorkerId()
+        ServiceConfiguration uninitializedConfig = new ServiceConfiguration();
+        uninitializedConfig.setClusterName("my-cluster");
+        uninitializedConfig.setAdvertisedAddress("localhost");
+        uninitializedConfig.setWebServicePort(Optional.of(58080));
+        uninitializedConfig.setWebServicePortTls(Optional.of(58443));
+        WorkerConfig uninitializedWorker = spy(new WorkerConfig());
+
+        PulsarService.updateWorkerConfigPortsAndId(uninitializedConfig, uninitializedWorker, "localhost");
+        assertThat(uninitializedWorker.getWorkerPort())
+                .as("uninitialized worker HTTP port updated to bound port")
+                .isEqualTo(58080);
+        assertThat(uninitializedWorker.getWorkerPortTls())
+                .as("uninitialized worker HTTPS port updated to bound port")
+                .isEqualTo(58443);
+        verify(uninitializedWorker, never()).getWorkerId();
+    }
+
     @DataProvider
     public Object[][] offloadStorageCheckFailures() {
         return new Object[][] {{false}, {true}};
