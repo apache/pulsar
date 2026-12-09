@@ -86,6 +86,7 @@ public class AuditorRollingRestartTest extends BookKeeperClusterTestCase {
     }
 
     private void testAuditingDuringRollingRestart(LedgerManagerFactory mFactory) throws Exception {
+        @Cleanup
         final LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
 
         LedgerHandle lh = bkc.createLedger(3, 3, DigestType.CRC32, "passwd".getBytes());
