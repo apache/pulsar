@@ -399,10 +399,11 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private CompletableFuture<MessageId> sendWhenCreated(ProducerImpl<T> producer, CompletableFuture<?> created,
                                                          Message<?> message, Transaction txn) {
         // The topic is registered while the transaction is open, as for a send to a created producer. The queued
-        // send does not check the transaction again, so a commit that follows it at once still waits for it. This
-        // thread cannot wait for the coordinator to take the request either, so the registration fails if it would.
-        final CompletableFuture<Void> registered =
-                txn == null ? null : ((TransactionImpl) txn).registerProducedTopic(producer.getTopic(), false);
+        // send does not check the transaction again, so a commit that follows it at once still waits for it. A
+        // thread that must not wait cannot wait for the coordinator to take the request either, so the registration
+        // fails if it would.
+        final CompletableFuture<Void> registered = txn == null ? null
+                : ((TransactionImpl) txn).registerProducedTopic(producer.getTopic(), !mustNotWait());
         final ByteBuf payload = ((MessageImpl<?>) message).getDataBuffer();
         if (registered != null && registered.isCompletedExceptionally()) {
             // The send fails with the registration, as for a created producer, before it takes anything from its own
@@ -474,7 +475,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     // Hands the queued sends to their producer, in the order they were made. No thread waits here. A send whose
     // topic is still being registered with its transaction steps aside, as it waits for the registration alone in a
     // created producer: the sends behind it are handed over, and it follows once the registration completes, or
-    // fails once the producer is closed. The transactional sends behind it follow it, so that the sends of a
+    // fails once the producer is closed. The sends of its transaction behind it follow it, so that the sends of a
     // transaction keep their order: the queue stays until no send steps aside anymore, for the sends that must
     // follow one of them, see LazyStartQueue.letsPass().
     private void handOver(ProducerImpl<T> producer, LazyStartQueue queue) {
@@ -503,8 +504,8 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                                 lazyStartQueues.remove(producer, queue);
                             }
                         } else if (sendable && next.registered() != null
-                                && (next.isRegistering() || !queue.registering.isEmpty())) {
-                            // Also behind the sends that stepped aside: one of them may be of its transaction
+                                && (next.isRegistering() || queue.hasSteppedAside(next.txn()))) {
+                            // Also behind a send of its transaction that stepped aside
                             queue.registering.add(next);
                             stepsAside = true;
                         }
@@ -597,18 +598,28 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         }
 
         // Whether a send can go to the created producer directly without overtaking a send made before it: no send
-        // is queued or on its way to the producer, and no send of its transaction is registering. Called while
-        // holding the lock of lazyStartQueues.
+        // is queued or on its way to the producer, and no send that stepped aside is registered by now, which the
+        // hand-over takes next, or is of its transaction. Called while holding the lock of lazyStartQueues.
         private boolean letsPass(Transaction txn) {
             if (!sends.isEmpty() || handingOver) {
                 return false;
             }
             for (QueuedSend send : registering) {
-                if (txn != null && send.txn() == txn) {
+                if (!send.isRegistering() || (txn != null && send.txn() == txn)) {
                     return false;
                 }
             }
             return true;
+        }
+
+        // Whether a send of the transaction has stepped aside. Called while holding the lock of lazyStartQueues.
+        private boolean hasSteppedAside(Transaction txn) {
+            for (QueuedSend send : registering) {
+                if (send.txn() == txn) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 

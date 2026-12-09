@@ -1123,16 +1123,7 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
         client.getInternalExecutorService().submit(() -> { }).get(10, TimeUnit.SECONDS);
         final CountDownLatch release = hold(client.getInternalExecutorService());
         try {
-            final Map<TransactionMetaStoreHandler, Integer> permits = new ConcurrentHashMap<>();
-            coordinator.getHandlers().forEach(
-                    handler -> permits.put(handler, handler.getAvailableRequestPermits()));
-            coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), otherPartition);
-            final TransactionMetaStoreHandler handler = coordinator.getHandlers().stream()
-                    .filter(candidate -> candidate.getAvailableRequestPermits() < permits.get(candidate))
-                    .findFirst().orElseThrow();
-            while (handler.getAvailableRequestPermits() > 0) {
-                coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), otherPartition);
-            }
+            takeEveryRequestPermit(coordinator, txn, otherPartition);
 
             // The IO thread may have to read the answers that give the permits back, so it must not wait for one
             final CompletableFuture<MessageId> send = onIoThread(client, () -> {
@@ -1150,6 +1141,70 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             assertEquals(client.getMemoryLimitController().currentUsage(), 0);
         } finally {
             release.countDown();
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testTransactionalSendOfAnApplicationThreadWaitsForARequestPermit() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) newSingleIoThreadTransactionClient();
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .enableBatching(false)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .create();
+        final Transaction txn = newTransaction(client);
+        // A transaction of the same coordinator, so that its requests need a permit of the same handler
+        Transaction sameCoordinator = newTransaction(client);
+        while (sameCoordinator.getTxnID().getMostSigBits() != txn.getTxnID().getMostSigBits()) {
+            sameCoordinator = newTransaction(client);
+        }
+        final Transaction other = sameCoordinator;
+        final TransactionCoordinatorClientImpl coordinator =
+                (TransactionCoordinatorClientImpl) client.getTransactionCoordinatorClient();
+        final List<String> otherPartition = List.of(TopicName.get(topic).getPartition(0).toString());
+        // The answers that opened the transactions give their permits back on the thread of the internal executor,
+        // after the test was given the transactions. They have done so once the thread has run another task.
+        client.getInternalExecutorService().submit(() -> { }).get(10, TimeUnit.SECONDS);
+        final CountDownLatch release = hold(client.getInternalExecutorService());
+        try {
+            // The queue of the producer stays while this send waits for its registration
+            final CompletableFuture<MessageId> queued = onIoThread(client,
+                    () -> producer.newMessage(txn).key("1").value("queued".getBytes()).sendAsync());
+            producer.flushAsync().get(10, TimeUnit.SECONDS);
+            takeEveryRequestPermit(coordinator, txn, otherPartition);
+
+            final CompletableFuture<MessageId> sent = new CompletableFuture<>();
+            final Thread sender = new Thread(() -> FutureUtil.completeAfter(sent,
+                    producer.newMessage(other).key("1").value("msg".getBytes()).sendAsync()));
+            sender.start();
+            // As for a created producer, a thread of the application waits for a permit
+            Awaitility.await().until(() -> sender.getState() == Thread.State.WAITING);
+            assertFalse(sent.isDone());
+            release.countDown();
+
+            assertNotNull(sent.get(10, TimeUnit.SECONDS));
+            assertNotNull(queued.get(10, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    // Makes requests for the transaction until the handler of its coordinator has no request permit left. It gets a
+    // permit back when a request is answered or times out. Both happen on the only thread of the internal executor,
+    // which the test holds.
+    private static void takeEveryRequestPermit(TransactionCoordinatorClientImpl coordinator, Transaction txn,
+                                               List<String> partitions) {
+        final Map<TransactionMetaStoreHandler, Integer> permits = new ConcurrentHashMap<>();
+        coordinator.getHandlers().forEach(handler -> permits.put(handler, handler.getAvailableRequestPermits()));
+        coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), partitions);
+        final TransactionMetaStoreHandler handler = coordinator.getHandlers().stream()
+                .filter(candidate -> candidate.getAvailableRequestPermits() < permits.get(candidate))
+                .findFirst().orElseThrow();
+        while (handler.getAvailableRequestPermits() > 0) {
+            coordinator.addPublishPartitionToTxnAsync(txn.getTxnID(), partitions);
         }
     }
 
