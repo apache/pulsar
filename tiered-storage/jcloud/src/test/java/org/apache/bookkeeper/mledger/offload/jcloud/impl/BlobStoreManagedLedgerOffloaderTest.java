@@ -54,7 +54,7 @@ import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerOffloaderStatsImpl;
 import org.apache.bookkeeper.mledger.offload.jcloud.OffloadIndexBlock;
@@ -279,7 +279,7 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
         ExecutionException error = Assert.expectThrows(ExecutionException.class,
                 () -> offloader.offload(read, UUID.randomUUID(), Map.of()).get(10, TimeUnit.SECONDS));
         if (destinationFailure) {
-            assertThat(error.getCause()).isInstanceOf(OffloadStorageException.class).hasCause(failure);
+            assertThat(error.getCause()).isInstanceOf(OffloadStorageWriteException.class).hasCause(failure);
         } else {
             assertThat(error.getCause()).isSameAs(failure);
         }

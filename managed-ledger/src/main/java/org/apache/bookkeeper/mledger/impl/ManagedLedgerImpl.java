@@ -126,7 +126,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTermina
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.ManagedLedgerMXBean;
 import org.apache.bookkeeper.mledger.OffloadReadHandle;
@@ -4717,7 +4717,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private void finishAutomaticOffload(Throwable exception) {
         if (exception != null) {
             log.debug().exception(exception).log("Failed to automatically offload ledgers");
-            if (FutureUtil.unwrapCompletionException(exception) instanceof OffloadStorageException) {
+            if (FutureUtil.unwrapCompletionException(exception) instanceof OffloadStorageWriteException) {
                 try {
                     automaticOffloadTriggerController.backOff(scheduledExecutor, this::startAutomaticOffload);
                 } catch (RejectedExecutionException e) {
@@ -5771,7 +5771,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             log.warn().attr("ledgerId", ledgerId)
                                     .attr("timestamp", lastOffloadFailureTimestamp)
                                     .exception(exception).log("Exception occurred during offload");
-                            if (FutureUtil.unwrapCompletionException(exception) instanceof OffloadStorageException e) {
+                            if (FutureUtil.unwrapCompletionException(exception)
+                                    instanceof OffloadStorageWriteException e) {
                                 promise.completeExceptionally(e);
                                 return;
                             }

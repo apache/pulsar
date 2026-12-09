@@ -52,7 +52,7 @@ import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
@@ -1243,7 +1243,7 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
 
     @Test
     public void explicitOffloadReturnsStorageFailureAndReleasesMutex() throws Exception {
-        OffloadStorageException denied = new OffloadStorageException(new IOException("storage unavailable"));
+        OffloadStorageWriteException denied = new OffloadStorageWriteException(new IOException("storage unavailable"));
         AtomicInteger attempts = new AtomicInteger();
         MockLedgerOffloader offloader = new MockLedgerOffloader() {
             @Override
@@ -1265,7 +1265,8 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
             ledger.addEntry(buildEntry(10, "entry-" + i));
         }
         Position end = ledger.getLastConfirmedEntry();
-        Assert.assertSame(Assert.expectThrows(OffloadStorageException.class, () -> ledger.offloadPrefix(end)), denied);
+        Assert.assertSame(Assert.expectThrows(OffloadStorageWriteException.class,
+                () -> ledger.offloadPrefix(end)), denied);
         assertEquals(attempts.get(), 1);
         ledger.offloadPrefix(end);
         assertEquals(offloader.offloadedLedgers().size(), 2);
@@ -1315,7 +1316,7 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
             ledger.maybeOffloadInBackground(ManagedLedgerImpl.AUTOMATIC_OFFLOAD_TRIGGER);
         }
         long failedAt = System.nanoTime();
-        firstUpload.completeExceptionally(new OffloadStorageException(new IOException("storage unavailable")));
+        firstUpload.completeExceptionally(new OffloadStorageWriteException(new IOException("storage unavailable")));
 
         Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> ledger.getLedgersInfoAsList().stream()
                 .filter(info -> info.getOffloadContext().isComplete()).count() == 2);

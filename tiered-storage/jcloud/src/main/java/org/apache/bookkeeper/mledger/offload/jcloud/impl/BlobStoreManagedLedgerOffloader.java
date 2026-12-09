@@ -49,7 +49,7 @@ import org.apache.bookkeeper.mledger.LedgerOffloader.OffloadHandle.OfferEntryRes
 import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadataConsumer;
 import org.apache.bookkeeper.mledger.Position;
@@ -386,12 +386,12 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
     private static Throwable classifyWriteFailure(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof AuthorizationException) {
-                return new OffloadStorageException(error);
+                return new OffloadStorageWriteException(error);
             }
             if (cause instanceof HttpResponseException http && http.getResponse() != null) {
                 int status = http.getResponse().getStatusCode();
                 if (status == 401 || status == 403 || status == 429 || (status >= 500 && status < 600)) {
-                    return new OffloadStorageException(error);
+                    return new OffloadStorageWriteException(error);
                 }
             }
         }
