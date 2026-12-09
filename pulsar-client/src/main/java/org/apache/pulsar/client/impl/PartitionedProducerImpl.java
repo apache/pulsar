@@ -31,7 +31,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -315,7 +314,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                     return sendWhenCreated(producer, created, message, txn);
                 }
                 // Other threads wait, so that the producer applies its admission limits and flushes as usual
-                waitForLazyStart(producer, created).join();
+                waitForLazyStart(producer, created, txn != null).join();
             }
             return sendToCreatedProducer(producer, message, txn);
         }
@@ -385,9 +384,13 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         return handled != null ? handled : producer.producerCreatedFuture();
     }
 
-    private CompletableFuture<?> waitForLazyStart(ProducerImpl<T> producer, CompletableFuture<?> created) {
+    private CompletableFuture<?> waitForLazyStart(ProducerImpl<T> producer, CompletableFuture<?> created,
+                                                  boolean transactional) {
         final LazyStartQueue queue = lazyStartQueues.get(producer);
-        final CompletableFuture<?> ready = queue == null ? created : CompletableFuture.allOf(created, queue.drained);
+        // A transactional send also waits for the sends that stepped aside, see handOver(): one of them may be a
+        // send of its transaction, which it must not overtake
+        final CompletableFuture<?> ready = queue == null ? created
+                : CompletableFuture.allOf(created, transactional ? queue.handedOver : queue.drained);
         // A producer closed while it is created never completes its creation
         return CompletableFuture.anyOf(ready, closeStarted).handle((ignored, ignoredException) -> null);
     }
@@ -441,6 +444,10 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             // A producer closed while it is created never completes its creation
             CompletableFuture.anyOf(created, closeStarted)
                     .whenComplete((ignored, e) -> scheduleHandOver(producer, queue));
+        } else if (created.isDone() || closeStarted.isDone()) {
+            // The queue may only be left for the sends that stepped aside, see handOver(), with no hand-over to come
+            // before one of their registrations completes
+            scheduleHandOver(producer, queue);
         }
         return sent;
     }
@@ -454,15 +461,16 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             queue.eventLoop.execute(() -> handOver(producer, queue));
         } catch (RejectedExecutionException e) {
             // The client has shut its event loops down, so nothing can be sent anymore. No other thread is left to
-            // settle the queued sends and to give back what they hold.
+            // settle the queued sends and to give back what they hold, so this one does, whatever lock it holds.
             handOver(producer, queue);
         }
     }
 
     // Hands the queued sends to their producer, in the order they were made. No thread waits here. A send whose
     // topic is still being registered with its transaction steps aside, as it waits for the registration alone in a
-    // created producer: the sends behind it are handed over, and it follows once the registration completes, before
-    // any send made after it that is still queued, or fails once the producer is closed.
+    // created producer: the sends behind it are handed over, and it follows once the registration completes, or
+    // fails once the producer is closed. The transactional sends behind it follow it, so that the sends of a
+    // transaction keep their order: the queue stays until no send steps aside anymore.
     private void handOver(ProducerImpl<T> producer, LazyStartQueue queue) {
         final Thread thread = Thread.currentThread();
         // An interceptor or a callback that sends on this thread meanwhile queues its send, see mustNotWait()
@@ -471,6 +479,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             while (true) {
                 final QueuedSend send;
                 boolean stepsAside = false;
+                boolean queueRemoved = false;
                 synchronized (lazyStartQueues) {
                     // A producer that failed or was closed sends nothing, so no send waits for a registration then
                     final boolean sendable = failureAfterLazyStart(producer) == null;
@@ -478,9 +487,14 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                     if (next == null) {
                         next = queue.sends.poll();
                         if (next == null) {
-                            // A later send finds no queue and goes to the created producer directly
-                            lazyStartQueues.remove(producer, queue);
-                        } else if (sendable && next.isRegistering()) {
+                            if (queue.registering.isEmpty()) {
+                                // A later send finds no queue and goes to the created producer directly
+                                lazyStartQueues.remove(producer, queue);
+                                queueRemoved = true;
+                            }
+                        } else if (sendable && next.registered() != null
+                                && (next.isRegistering() || !queue.registering.isEmpty())) {
+                            // Also behind the sends that stepped aside: one of them may be of its transaction
                             queue.registering.add(next);
                             stepsAside = true;
                         }
@@ -489,11 +503,16 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 }
                 if (send == null) {
                     queue.drained.complete(null);
+                    if (queueRemoved) {
+                        queue.handedOver.complete(null);
+                    }
                     return;
                 }
                 if (stepsAside) {
-                    CompletableFuture.anyOf(send.registered(), closeStarted)
-                            .whenComplete((ignored, e) -> scheduleHandOver(producer, queue));
+                    CompletableFuture.anyOf(send.registered(), closeStarted).whenComplete((ignored, e) -> {
+                        queue.registrationCompleted = true;
+                        scheduleHandOver(producer, queue);
+                    });
                     continue;
                 }
                 FutureUtil.completeAfter(send.sent(), FutureUtil.supplySafely(() -> sendQueued(producer, send)));
@@ -508,17 +527,38 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         }
     }
 
-    // Takes the first send that stepped aside and whose registration has completed. The sends of a transaction are
-    // registered one after the other, so they keep their order. Takes any of them when nothing can be sent anymore.
+    // Takes the first send that stepped aside and whose registration has completed, or the first one when nothing
+    // can be sent anymore. The topic of a later send of a transaction is registered after that of an earlier one,
+    // but both registrations can complete while the sends are read. So the sends before the one found are read
+    // again, last to first, and the first of them that is registered by now is taken instead: a send is never
+    // taken before an earlier send of its transaction.
     private QueuedSend takeRegistered(LazyStartQueue queue, boolean sendable) {
-        for (Iterator<QueuedSend> sends = queue.registering.iterator(); sends.hasNext();) {
-            final QueuedSend send = sends.next();
+        if (sendable && !queue.registrationCompleted) {
+            return null;
+        }
+        // Reset before the sends are read, so that a registration that completes meanwhile is looked at again
+        queue.registrationCompleted = false;
+        final List<QueuedSend> registering = new ArrayList<>();
+        QueuedSend taken = null;
+        for (QueuedSend send : queue.registering) {
             if (!sendable || !send.isRegistering()) {
-                sends.remove();
-                return send;
+                taken = send;
+                break;
+            }
+            registering.add(send);
+        }
+        if (taken == null) {
+            return null;
+        }
+        for (int i = registering.size() - 1; i >= 0; i--) {
+            if (!registering.get(i).isRegistering()) {
+                taken = registering.get(i);
             }
         }
-        return null;
+        queue.registering.remove(taken);
+        // Another send may be registered as well
+        queue.registrationCompleted = true;
+        return taken;
     }
 
     // The sends that threads which must not wait made to a producer while it is created, in the order they were made
@@ -529,6 +569,11 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         private final ArrayDeque<QueuedSend> registering = new ArrayDeque<>();
         // Completes once the queue is empty. The sends that are still registering are not waited for.
         private final CompletableFuture<Void> drained = new CompletableFuture<>();
+        // Completes once the queue is gone: it is empty and no send is registering anymore
+        private final CompletableFuture<Void> handedOver = new CompletableFuture<>();
+        // Whether a registration has completed, or the producer was closed, since the hand-over last looked at the
+        // sends that are registering. It looks at them only then.
+        private volatile boolean registrationCompleted;
         // The sends are handed over on this event loop, see scheduleHandOver()
         private final EventLoop eventLoop;
         // A flush requested while the queue exists covers its sends: each is flushed once it reaches the producer

@@ -931,6 +931,11 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
             // As with a created producer, only the transactional send waits for the registration
             assertNotNull(sends.get(1).get(10, TimeUnit.SECONDS));
             assertFalse(sends.get(0).isDone());
+            // Nor does a send that the IO thread makes while the transactional one still waits
+            assertNotNull(onIoThread(client,
+                    () -> producer.newMessage().key("1").value("later".getBytes()).sendAsync())
+                    .get(10, TimeUnit.SECONDS));
+            assertFalse(sends.get(0).isDone());
             release.countDown();
             assertNotNull(sends.get(0).get(10, TimeUnit.SECONDS));
             txn.commit().get(10, TimeUnit.SECONDS);
@@ -995,13 +1000,21 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
                 }
                 return started;
             });
-            // The producer takes the queued sends once it is created, and they wait for the registration then
-            Awaitility.await().until(() -> producer.getProducers().get(1).producerCreatedFuture().isDone());
+            // The producer takes the queued sends once it is created. They step aside for the registration, so
+            // that nothing is queued anymore, which the flush waits for.
+            producer.flushAsync().get(10, TimeUnit.SECONDS);
+            // The sends of the transaction that follow must not overtake them, whatever thread makes them
+            sends.add(onIoThread(client,
+                    () -> producer.newMessage(txn).key("1").value("msg-5".getBytes()).sendAsync()));
+            final CompletableFuture<MessageId> fromApplicationThread = CompletableFuture
+                    .supplyAsync(() -> producer.newMessage(txn).key("1").value("msg-6".getBytes()).sendAsync())
+                    .thenCompose(sent -> sent);
             release.countDown();
 
             FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
+            fromApplicationThread.get(10, TimeUnit.SECONDS);
             txn.commit().get(10, TimeUnit.SECONDS);
-            for (int i = 0; i < 5; i++) {
+            for (int i = 0; i < 7; i++) {
                 assertEquals(new String(consumer.receive(10, TimeUnit.SECONDS).getValue()), "msg-" + i);
             }
         } finally {
