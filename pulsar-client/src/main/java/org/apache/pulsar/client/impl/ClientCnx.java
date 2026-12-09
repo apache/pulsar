@@ -76,6 +76,7 @@ import org.apache.pulsar.client.impl.metrics.Unit;
 import org.apache.pulsar.client.impl.schema.SchemaInfoUtil;
 import org.apache.pulsar.client.impl.transaction.TransactionBufferHandler;
 import org.apache.pulsar.client.util.TimedCompletableFuture;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAckResponse;
@@ -597,6 +598,10 @@ public class ClientCnx extends PulsarHandler {
         }
 
         ctx.close();
+        if (cause instanceof OutOfMemoryError oomException) {
+            // Netty throws this error past the allocator, for example when a buffer fails to grow
+            PulsarByteBufAllocator.notifyOutOfMemory(oomException);
+        }
     }
 
     private void failOnTlsAuthenticationError(Throwable cause) {

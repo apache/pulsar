@@ -153,6 +153,8 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
 
         Map<String, BookieInfo> secondaryBookieGroup = new HashMap<>();
 
+        // teardown() only closes whatever `store` points at, so close the real one before replacing it.
+        store.close();
         store = mock(MetadataStoreExtended.class);
         MetadataCacheImpl<BookiesRackConfiguration> cache = mock(MetadataCacheImpl.class);
         doReturn(cache).when(store).getMetadataCache(BookiesRackConfiguration.class);
