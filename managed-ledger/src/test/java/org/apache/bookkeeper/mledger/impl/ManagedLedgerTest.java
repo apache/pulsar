@@ -181,6 +181,7 @@ import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -4628,8 +4629,15 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         final CompletableFuture<Void> concurrentAccessFuture = new CompletableFuture<>();
         final Throwable concurrentAccessTimeout = new TimeoutException();
 
+        final AtomicInteger removeInvocations = new AtomicInteger();
+
         cachedExecutor.execute(() -> {
-            removingFuture.join();
+            try {
+                // Bounded wait so that this thread cannot hang forever if the stubbed remove is never invoked.
+                removingFuture.get(30, TimeUnit.SECONDS);
+            } catch (Exception ex) {
+                return;
+            }
             CompletableFuture<Void> lockingFuture = new CompletableFuture<>();
             cachedExecutor.execute(() -> {
                 try {
@@ -4655,7 +4663,8 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
         Map<String, CompletableFuture<ManagedCursor>> uninitializedCursors = ledger.uninitializedCursors;
         Map<String, CompletableFuture<ManagedCursor>> spyUninitializedCursors = spy(uninitializedCursors);
-        doAnswer(mock -> {
+        Answer<Object> detectConcurrentAccess = mock -> {
+            removeInvocations.incrementAndGet();
             removingFuture.complete(null);
             try {
                 // Access of uninitializedCursors should guarded by synchronized(ledger),
@@ -4668,7 +4677,11 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertSame(ExceptionUtils.getRootCause(ex), concurrentAccessTimeout);
             }
             return mock.callRealMethod();
-        }).when(spyUninitializedCursors).remove(anyString());
+        };
+        // ManagedLedgerImpl removes a newly created cursor with the two-arg remove(key, value) and a lazily
+        // recovered cursor with the one-arg remove(key); intercept both.
+        doAnswer(detectConcurrentAccess).when(spyUninitializedCursors).remove(anyString());
+        doAnswer(detectConcurrentAccess).when(spyUninitializedCursors).remove(anyString(), any());
         setFieldValue(ManagedLedgerImpl.class, ledger, "uninitializedCursors", spyUninitializedCursors);
 
         cachedExecutor.execute(() -> {
@@ -4690,13 +4703,19 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         });
 
         try {
-            ManagedCursor cursor = cursorFuture.get();
+            ManagedCursor cursor = cursorFuture.get(30, TimeUnit.SECONDS);
             assertNotNull(cursor);
         } catch (Exception ex) {
             fail(ExceptionUtils.getRootCauseMessage(ex));
         } finally {
+            // Unblock the helper thread if the stub was never invoked, so that it cannot leak.
+            removingFuture.completeExceptionally(new IllegalStateException("uninitializedCursors.remove not called"));
             ledger.close();
         }
+        // Without this, the test would pass vacuously if the code under test stopped calling the stubbed method.
+        assertThat(removeInvocations.get())
+                .as("uninitializedCursors.remove invocations")
+                .isPositive();
     }
 
     @Test
