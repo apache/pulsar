@@ -18,10 +18,13 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -31,6 +34,8 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.EventLoop;
+import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -38,10 +43,13 @@ import io.netty.util.concurrent.EventExecutor;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -710,6 +718,93 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testQueuedSendIsHandedOverWithoutTheLockOfItsProducer() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClient client = newSingleIoThreadClient();
+        // An interceptor may take a lock of the application, and a thread that holds that lock may call flushAsync(),
+        // which takes the lock of every partition producer
+        final Map<String, Boolean> lockHeldInBeforeSend = new ConcurrentHashMap<>();
+        final ProducerInterceptor recordsLock = new PassThroughInterceptor() {
+            @Override
+            public Message<?> beforeSend(Producer<?> partitionProducer, Message<?> message) {
+                lockHeldInBeforeSend.put(message.getKey(), Thread.holdsLock(partitionProducer));
+                return message;
+            }
+        };
+        final Producer<byte[]> producer = newLazyStartProducer(client, topic)
+                .enableBatching(false)
+                .intercept(recordsLock)
+                .create();
+
+        // The producer of partition 0 is created, the send to partition 1 is queued until its producer is
+        final List<CompletableFuture<MessageId>> sends = onIoThread(client, () -> List.of(
+                producer.newMessage().key("0").value("created".getBytes()).sendAsync(),
+                producer.newMessage().key("1").value("queued".getBytes()).sendAsync()));
+
+        FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
+        assertEquals(lockHeldInBeforeSend, Map.of("0", false, "1", false));
+    }
+
+    @Test(timeOut = 60000)
+    public void testQueuedSendFailsWithoutTheLockOfItsProducer() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClient client = newSingleIoThreadClient();
+        final PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>)
+                newLazyStartProducer(client, topic)
+                        .enableBatching(false)
+                        .create();
+
+        // The producer rejects the oversized message as it takes it from the queue, and the callback of the send
+        // may take a lock of the application as well
+        final byte[] oversized = new byte[getConfig().getMaxMessageSize() + 1];
+        final AtomicReference<Boolean> lockHeldInCallback = new AtomicReference<>();
+        final CompletableFuture<MessageId> rejected = onIoThread(client,
+                () -> producer.newMessage().key("1").value(oversized).sendAsync().whenComplete((id, failure) ->
+                        lockHeldInCallback.set(Thread.holdsLock(producer.getProducers().get(1)))));
+
+        final Throwable failure = rejected.handle((id, e) -> e).get(10, TimeUnit.SECONDS);
+        assertTrue(FutureUtil.unwrapCompletionException(failure)
+                instanceof PulsarClientException.InvalidMessageException, String.valueOf(failure));
+        assertEquals(lockHeldInCallback.get(), Boolean.FALSE);
+    }
+
+    @Test(timeOut = 60000)
+    public void testCloseSettlesAQueuedSendThatNoEventLoopTakes() throws Throwable {
+        final String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarClient realClient = newSingleIoThreadClient();
+        final PulsarClientImpl client = spy((PulsarClientImpl) realClient);
+        // A producer closed while it is created never completes its creation, like this one
+        final ProducerImpl<byte[]> neverCreated = mockProducer(new CompletableFuture<>());
+        doReturn(neverCreated).when(client).newProducerImpl(any(), eq(1), any(), any(), any(), any(), any());
+        final Producer<byte[]> producer = newLazyStartProducer(client).topic(topic).enableBatching(false).create();
+        // An event loop that has shut down takes no task, as when the client is closed
+        final EventLoopGroup ioThreads = client.eventLoopGroup();
+        final EventLoop stopped = mock(EventLoop.class, delegatesTo(ioThreads.next()));
+        doThrow(new RejectedExecutionException("event executor terminated")).when(stopped).execute(any());
+        final EventLoopGroup stoppedIoThreads = mock(EventLoopGroup.class, delegatesTo(ioThreads));
+        doReturn(stopped).when(stoppedIoThreads).next();
+        doReturn(stoppedIoThreads).when(client).eventLoopGroup();
+
+        final CompletableFuture<MessageId> send = onIoThread(realClient,
+                () -> producer.newMessage().key("1").value("msg".getBytes()).sendAsync());
+        producer.close();
+
+        final Throwable failure = send.handle((id, e) -> e).get(10, TimeUnit.SECONDS);
+        assertTrue(FutureUtil.unwrapCompletionException(failure)
+                instanceof PulsarClientException.AlreadyClosedException, String.valueOf(failure));
+        verify(neverCreated).releaseAdmission(anyInt());
+    }
+
+    @Test(timeOut = 60000)
     public void testNoThreadWaitsForTheTransactionOfAQueuedSend() throws Throwable {
         final String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, 2);
@@ -896,8 +991,8 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
                     () -> producer.newMessage().key("1").value("first".getBytes()).sendAsync()
                             .exceptionallyCompose(failure ->
                                     producer.newMessage().key("1").value("retry".getBytes()).sendAsync()));
-            // The thread that fails the creation hands the queued send over and runs its callback. It is not an IO
-            // thread, and the retry must not make it wait for the replacement either.
+            // The queued send fails once the creation has failed, on the thread that hands the queue over. The
+            // retry that its callback makes there must not wait for the replacement either.
             CompletableFuture.runAsync(
                             () -> failedCreation.completeExceptionally(new PulsarClientException("creation failed")))
                     .get(10, TimeUnit.SECONDS);

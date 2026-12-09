@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.EventLoop;
 import io.netty.util.Timeout;
 import io.netty.util.TimerTask;
 import io.netty.util.concurrent.EventExecutor;
@@ -37,6 +38,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -411,7 +413,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 // So the send takes its permit and its memory from the producer now, or fails, even with
                 // blockIfQueueFull, and brings both along when it is handed over.
                 rejected = producer.tryAdmit(message.getSequenceId(), payloadSize);
-                queue = existing != null ? existing : new LazyStartQueue();
+                queue = existing != null ? existing : new LazyStartQueue(client.eventLoopGroup().next());
                 if (rejected == null) {
                     queue.sends.add(new QueuedSend(message, payloadSize, registered, sent));
                     if (newQueue) {
@@ -430,14 +432,29 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         }
         if (newQueue) {
             // A producer closed while it is created never completes its creation
-            CompletableFuture.anyOf(created, closeStarted).whenComplete((ignored, e) -> handOver(producer, queue));
+            CompletableFuture.anyOf(created, closeStarted)
+                    .whenComplete((ignored, e) -> scheduleHandOver(producer, queue));
         }
         return sent;
     }
 
+    // The thread that completes the creation of a producer holds the lock of that producer, and the thread that
+    // closes this producer may hold a lock of the application. The interceptors and the callbacks of the queued
+    // sends must run under neither, as they do for a created producer, so the sends are handed over on an event
+    // loop instead of that thread. One event loop for a queue also keeps the steps of its hand-over in order.
+    private void scheduleHandOver(ProducerImpl<T> producer, LazyStartQueue queue) {
+        try {
+            queue.eventLoop.execute(() -> handOver(producer, queue));
+        } catch (RejectedExecutionException e) {
+            // The client has shut its event loops down, so nothing can be sent anymore. No other thread is left to
+            // settle the queued sends and to give back what they hold.
+            handOver(producer, queue);
+        }
+    }
+
     // Hands the queued sends to their producer, in the order they were made. No thread waits here: a send whose
-    // topic is still being registered with its transaction is handed over by the thread that completes the
-    // registration, or fails on the thread that closes the producer.
+    // topic is still being registered with its transaction is handed over once the registration completes, or
+    // fails once the producer is closed.
     private void handOver(ProducerImpl<T> producer, LazyStartQueue queue) {
         final Thread thread = Thread.currentThread();
         // An interceptor or a callback that sends on this thread meanwhile queues its send, see mustNotWait()
@@ -463,7 +480,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 }
                 if (registering) {
                     CompletableFuture.anyOf(send.registered(), closeStarted)
-                            .whenComplete((ignored, e) -> handOver(producer, queue));
+                            .whenComplete((ignored, e) -> scheduleHandOver(producer, queue));
                     return;
                 }
                 FutureUtil.completeAfter(send.sent(), FutureUtil.supplySafely(() -> sendQueued(producer, send)));
@@ -482,8 +499,14 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private static final class LazyStartQueue {
         private final ArrayDeque<QueuedSend> sends = new ArrayDeque<>();
         private final CompletableFuture<Void> drained = new CompletableFuture<>();
+        // The sends are handed over on this event loop, see scheduleHandOver()
+        private final EventLoop eventLoop;
         // A flush requested while the queue exists covers its sends: each is flushed once it reaches the producer
         private volatile boolean flushRequested;
+
+        private LazyStartQueue(EventLoop eventLoop) {
+            this.eventLoop = eventLoop;
+        }
     }
 
     // A queued send, with the size it reserved when it took its permit and its memory from the producer, and the
