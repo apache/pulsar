@@ -88,6 +88,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                 Optional.empty(), EnumSet.of(CreateOption.Ephemeral)).join();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -142,6 +143,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         long sourceVersion = sourceResult.get().getStat().getVersion();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -167,6 +169,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         String targetUrl = getOxiaServerConnectString();
 
         // Start migration with empty metadata
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -202,6 +205,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         long startTime = System.currentTimeMillis();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -247,6 +251,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
                 "value3".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 
@@ -279,6 +284,7 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         String targetUrl = getOxiaServerConnectString();
 
         // Start migration
+        @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
         coordinator.startMigration();
 

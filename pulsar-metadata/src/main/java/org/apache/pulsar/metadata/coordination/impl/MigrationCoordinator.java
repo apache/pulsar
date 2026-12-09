@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.coordination.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.oxia.client.api.AsyncOxiaClient;
 import io.oxia.client.api.options.defs.OptionOverrideModificationsCount;
 import io.oxia.client.api.options.defs.OptionOverrideVersionId;
@@ -31,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
@@ -46,17 +48,31 @@ import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 
 /**
  * Coordinates metadata store migration process.
+ *
+ * <p>The coordinator owns an Oxia client for the target store; {@link #close()} must be called once the
+ * coordinator is no longer needed.
  */
 @Slf4j
-public class MigrationCoordinator {
+public class MigrationCoordinator implements AutoCloseable {
     private final MetadataStore sourceStore;
     private final String targetUrl;
     private final AsyncOxiaClient oxiaClient;
     private final MetadataCache<MigrationState> migrationStateCache;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final int MAX_PENDING_OPS = 1000;
 
     public MigrationCoordinator(MetadataStore sourceStore, String targetUrl) throws MetadataStoreException {
+        this(sourceStore, targetUrl, null);
+    }
+
+    /**
+     * @param oxiaClient the Oxia client for the target store, or {@code null} to create one from {@code targetUrl}.
+     *                   The coordinator takes ownership of the client and closes it in {@link #close()}.
+     */
+    @VisibleForTesting
+    MigrationCoordinator(MetadataStore sourceStore, String targetUrl, AsyncOxiaClient oxiaClient)
+            throws MetadataStoreException {
         this.sourceStore = sourceStore;
         this.targetUrl = targetUrl;
         this.migrationStateCache = sourceStore.getMetadataCache(MigrationState.class);
@@ -65,7 +81,23 @@ public class MigrationCoordinator {
             throw new MetadataStoreException("Expected target metadata store to be Oxia");
         }
 
-        this.oxiaClient = new OxiaMetadataStoreProvider().getOxiaClient(targetUrl);
+        // Create the client last, so that no client is leaked if a check above fails
+        this.oxiaClient = oxiaClient != null ? oxiaClient : new OxiaMetadataStoreProvider().getOxiaClient(targetUrl);
+    }
+
+    /**
+     * Close the Oxia client of the target store. Calling this method more than once has no effect.
+     */
+    @Override
+    public void close() throws MetadataStoreException {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            oxiaClient.close();
+        } catch (Exception e) {
+            throw new MetadataStoreException(e);
+        }
     }
 
     /**
