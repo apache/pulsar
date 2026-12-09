@@ -74,7 +74,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
             }
             Policies policy = optionalPolicies.get();
             reconcileNamespaceResourceGroup(nsName, policy);
-        });
+        }, pulsarService.getExecutor());
     }
 
     private void loadAllNamespaceResourceGroups() {

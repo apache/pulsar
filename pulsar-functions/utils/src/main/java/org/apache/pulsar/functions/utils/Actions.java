@@ -90,6 +90,9 @@ public class Actions {
             boolean success;
             try {
                 success = runAction(action);
+            } catch (InterruptedException e) {
+                // the caller is stopping this run: neither retry nor run the remaining actions
+                throw e;
             } catch (Exception e) {
                 log.error().attr("action", action.getActionName()).exception(e)
                         .log("Uncaught exception thrown when running action");
