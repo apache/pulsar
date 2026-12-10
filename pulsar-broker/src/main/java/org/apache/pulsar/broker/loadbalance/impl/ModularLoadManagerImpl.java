@@ -330,11 +330,15 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                         reapDeadBrokerPreallocations(brokers);
                     });
 
-            try {
-                executors.execute(ModularLoadManagerImpl.this::updateAll);
-            } catch (RejectedExecutionException e) {
-                // Executor is shutting down
-            }
+            // The list from getAvailableBrokers() omits the local broker if read before registration.
+            // Cleaning up with that stale list can remove the entry after start() adds it.
+            pulsar.runWhenReadyForIncomingRequests(() -> {
+                try {
+                    executors.execute(this::updateAll);
+                } catch (RejectedExecutionException e) {
+                    // Executor is shutting down
+                }
+            });
         }
     }
 
@@ -1201,6 +1205,11 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     @VisibleForTesting
+    ExecutorService getUpdateExecutor() {
+        return executors;
+    }
+
+    @VisibleForTesting
     void setPlacementStrategy(ModularLoadManagerStrategy placementStrategy) {
         this.placementStrategy = placementStrategy;
     }
@@ -1235,16 +1244,17 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
             localData.setNonPersistentTopicsEnabled(pulsar.getConfiguration().isEnableNonPersistentTopics());
             localData.setLoadManagerClassName(conf.getLoadManagerClassName());
 
+            updateLocalBrokerData();
+            updateAll();
             String brokerId = pulsar.getBrokerId();
             brokerZnodePath = LoadManager.LOADBALANCE_BROKERS_ROOT + "/" + brokerId;
-            updateLocalBrokerData();
-
             brokerDataLock = brokersData.acquireLock(brokerZnodePath, localData).join();
+            // The initial refresh ran before registration. Include this broker for the first lookup.
+            loadData.getBrokerData().computeIfAbsent(brokerId, k -> new BrokerData(localData));
             pulsarResources.getLoadBalanceResources()
                     .getBrokerTimeAverageDataResources()
                     .updateTimeAverageBrokerData(brokerId, new TimeAverageBrokerData())
                     .join();
-            updateAll();
         } catch (Exception e) {
             log.error().attr("broker", brokerZnodePath).exception(e).log("Unable to acquire lock for broker");
             throw new PulsarServerException(e);
