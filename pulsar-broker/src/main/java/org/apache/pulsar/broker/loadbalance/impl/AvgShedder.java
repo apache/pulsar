@@ -100,6 +100,10 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
 
         // choosing bundles to unload.
         for (Pair<String, String> pair : pairs) {
+            // Keep the hit counts of the remaining pairs, so that they shed in the next shedding round.
+            if (reachedUnloadBundleLimit(selectedBundlesCache, maxUnloadBundleNum)) {
+                break;
+            }
             String overloadedBroker = pair.getRight();
             String underloadedBroker = pair.getLeft();
 
