@@ -428,6 +428,12 @@ public class ClientBuilderImpl implements ClientBuilder {
     }
 
     @Override
+    public ClientBuilder maxMessageUncompressedSize(long maxMessageUncompressedSize, SizeUnit unit) {
+        conf.setMaxMessageUncompressedSize(unit.toBytes(maxMessageUncompressedSize));
+        return this;
+    }
+
+    @Override
     public ClientBuilder clock(Clock clock) {
         checkArgument(clock != null, "clock must not be null");
         conf.setClock(clock);

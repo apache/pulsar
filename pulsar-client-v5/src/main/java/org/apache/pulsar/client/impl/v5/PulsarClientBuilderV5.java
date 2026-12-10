@@ -573,6 +573,12 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
     }
 
     @Override
+    public PulsarClientBuilder maxMessageUncompressedSize(MemorySize size) {
+        conf.setMaxMessageUncompressedSize(size.bytes());
+        return this;
+    }
+
+    @Override
     public PulsarClientBuilder listenerName(String name) {
         conf.setListenerName(name);
         return this;

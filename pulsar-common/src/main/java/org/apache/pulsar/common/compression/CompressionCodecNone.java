@@ -37,4 +37,10 @@ public class CompressionCodecNone implements CompressionCodec {
         // No decompression is required for this codec
         return encoded.retain();
     }
+
+    @Override
+    public ByteBuf decode(ByteBuf encoded, int uncompressedSize, long maxUncompressedSize) throws IOException {
+        // Nothing is allocated from the uncompressed size, so there is no limit to apply
+        return decode(encoded, uncompressedSize);
+    }
 }
