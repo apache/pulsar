@@ -30,12 +30,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -71,6 +73,7 @@ import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
@@ -305,10 +308,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
         try {
             verifyConsumerState();
+            return internalReceiveAsync();
+        } catch (RejectedExecutionException e) {
+            return FutureUtil.failedFuture(internalPinnedExecutor.isShutdown()
+                    ? closedException(getReceiveCloseCause()) : e);
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
-        return internalReceiveAsync();
     }
 
     protected abstract Message<T> internalReceive() throws PulsarClientException;
@@ -345,6 +351,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             verifyBatchReceive();
             verifyConsumerState();
             return internalBatchReceiveAsync();
+        } catch (RejectedExecutionException e) {
+            return FutureUtil.failedFuture(internalPinnedExecutor.isShutdown()
+                    ? closedException(getReceiveCloseCause()) : e);
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
@@ -378,56 +387,69 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         });
     }
 
+    protected Throwable getReceiveCloseCause() {
+        return null;
+    }
+
+    private PulsarClientException.AlreadyClosedException closedException(Throwable cause) {
+        var error = new PulsarClientException.AlreadyClosedException(
+                "Consumer already closed for topic " + topic + " and subscription " + subscription);
+        if (cause != null) {
+            error.initCause(cause);
+        }
+        return error;
+    }
+
+    protected void addPendingReceive(CompletableFuture<Message<T>> future,
+                                     CompletableFutureCancellationHandler cancellation) {
+        registerPendingReceive(pendingReceives, future, future, cancellation);
+    }
+
+    protected void addPendingBatchReceive(CompletableFuture<Messages<T>> future,
+                                          CompletableFutureCancellationHandler cancellation) {
+        if (registerPendingReceive(pendingBatchReceives, OpBatchReceive.of(future), future, cancellation)) {
+            triggerBatchReceiveTimeoutTask();
+        }
+    }
+
+    private <R> boolean registerPendingReceive(Queue<R> queue, R entry, CompletableFuture<?> future,
+                                               CompletableFutureCancellationHandler cancellation) {
+        queue.add(entry);
+        // Publish before checking: close either drains this entry or has already made closure visible.
+        // This also covers a close draining the queue directly after the executor shuts down.
+        State state = getState();
+        Throwable cause = getReceiveCloseCause();
+        if (state == State.Closing || state == State.Closed || cause != null) {
+            if (queue.remove(entry)) {
+                future.completeExceptionally(closedException(cause));
+            }
+            return false;
+        }
+        cancellation.setCancelAction(() -> queue.remove(entry));
+        return true;
+    }
+
     protected CompletableFuture<Void> failPendingReceive() {
-        if (internalPinnedExecutor.isShutdown()) {
-            // we need to fail any pending receives no matter what,
-            // to avoid blocking user code
-            failPendingReceives();
-            failPendingBatchReceives();
-            return CompletableFuture.completedFuture(null);
-        } else {
-            CompletableFuture<Void> future = new CompletableFuture<>();
-            internalPinnedExecutor.execute(() -> {
-                try {
-                    failPendingReceives();
-                    failPendingBatchReceives();
-                } finally {
-                    future.complete(null);
-                }
-            });
-            return future;
-        }
-    }
-
-    private void failPendingReceives() {
-        while (!pendingReceives.isEmpty()) {
-            CompletableFuture<Message<T>> receiveFuture = pendingReceives.poll();
-            if (receiveFuture == null) {
-                break;
-            }
-            if (!receiveFuture.isDone()) {
-                receiveFuture.completeExceptionally(
-                        new PulsarClientException.AlreadyClosedException(
-                                String.format("The consumer which subscribes the topic %s with subscription name %s "
-                                        + "was already closed when cleaning and closing the consumers",
-                                        topic, subscription)));
+        if (!internalPinnedExecutor.isShutdown()) {
+            try {
+                return CompletableFuture.runAsync(() -> failPendingReceives(getReceiveCloseCause()),
+                        internalPinnedExecutor);
+            } catch (RejectedExecutionException ignored) {
+                // The executor shut down after the check.
             }
         }
+        failPendingReceives(getReceiveCloseCause());
+        return CompletableFuture.completedFuture(null);
     }
 
-    private void failPendingBatchReceives() {
-        while (hasNextBatchReceive()) {
-            OpBatchReceive<T> opBatchReceive = nextBatchReceive();
-            if (opBatchReceive == null || opBatchReceive.future == null) {
-                break;
-            }
-            if (!opBatchReceive.future.isDone()) {
-                opBatchReceive.future.completeExceptionally(
-                        new PulsarClientException.AlreadyClosedException(
-                                String.format("The consumer which subscribes the topic %s with subscription name %s was"
-                                                + " already closed when cleaning and closing the consumers",
-                                        topic, subscription)));
-            }
+    protected void failPendingReceives(Throwable cause) {
+        CompletableFuture<Message<T>> single;
+        while ((single = nextPendingReceive()) != null) {
+            single.completeExceptionally(closedException(cause));
+        }
+        OpBatchReceive<T> batch;
+        while ((batch = nextBatchReceive()) != null) {
+            batch.future.completeExceptionally(closedException(cause));
         }
     }
 
@@ -1063,10 +1085,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                 break; // Ok
             case Closing:
             case Closed:
-                throw  new PulsarClientException.AlreadyClosedException("Consumer already closed");
+                throw closedException(getReceiveCloseCause());
             case Terminated:
                 throw new PulsarClientException.AlreadyClosedException("Topic was terminated");
             case Failed:
+                Throwable cause = getReceiveCloseCause();
+                if (cause != null) {
+                    throw closedException(cause);
+                }
+                throw new PulsarClientException.NotConnectedException();
             case Uninitialized:
                 throw new PulsarClientException.NotConnectedException();
             default:
@@ -1107,11 +1134,6 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
         notifyPendingBatchReceivedCallBack(opBatchReceive.future);
     }
-
-    private boolean hasNextBatchReceive() {
-        return !pendingBatchReceives.isEmpty();
-    }
-
 
     private OpBatchReceive<T> nextBatchReceive() {
         OpBatchReceive<T> opBatchReceive = null;
@@ -1368,7 +1390,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected boolean hasPendingBatchReceive() {
-        return pendingBatchReceives != null && hasNextBatchReceive();
+        return pendingBatchReceives != null && !pendingBatchReceives.isEmpty();
     }
 
     Optional<MemoryLimitController> getMemoryLimitController() {

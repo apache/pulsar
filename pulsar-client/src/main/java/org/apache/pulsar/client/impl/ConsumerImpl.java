@@ -287,6 +287,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile boolean hasSoughtByTimestamp = false;
     // This field will be set after the state becomes Failed, then the following operations will fail immediately
     private volatile Throwable failReason = null;
+    final CompletableFuture<Throwable> unrecoverableError = new CompletableFuture<>();
+
+    @Override
+    protected Throwable getReceiveCloseCause() {
+        return unrecoverableError.getNow(null);
+    }
 
     static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
                                                String topic,
@@ -548,7 +554,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
-            unsubscribeFuture.complete(null);
+            failPendingReceive().whenComplete((ignored, error) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
@@ -606,8 +612,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             Message<T> message = incomingMessages.poll();
             if (message == null) {
                 expectMoreIncomingMessages();
-                pendingReceives.add(result);
-                cancellationHandler.setCancelAction(() -> pendingReceives.remove(result));
+                addPendingReceive(result, cancellationHandler);
             } else {
                 messageProcessed(message);
                 result.complete(beforeConsume(message));
@@ -668,10 +673,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 notifyPendingBatchReceivedCallBack(result);
             } else {
                 expectMoreIncomingMessages();
-                OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
-                pendingBatchReceives.add(opBatchReceive);
-                triggerBatchReceiveTimeoutTask();
-                cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
+                addPendingBatchReceive(result, cancellationHandler);
             }
         });
         return result;
@@ -1224,6 +1226,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // If the unrecoverable error occurs before the initial subscribe completes, fail the subscribe
         // future as well; otherwise callers waiting on it (e.g. RawReader.create() / subscribeAsync())
         // would hang forever. This is a no-op when the subscribe future has already completed.
+        unrecoverableError.complete(t);
         subscribeFuture.completeExceptionally(t);
         closeAsync().whenComplete((__, ex) -> {
             if (ex == null) {
