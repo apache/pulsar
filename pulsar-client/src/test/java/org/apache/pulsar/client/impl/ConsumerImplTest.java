@@ -545,6 +545,42 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testChunkedMessageBufferGrowsGeometrically() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        final int numChunks = 8;
+        final byte[] payload = new byte[9 * 1024 * 1024 / 2]; // above netty's 4 MiB linear growth threshold
+        final String uuid = "uuid-growth";
+        ConsumerImpl.ChunkedMessageCtx ctx = null;
+        try {
+            int capacityChanges = 0;
+            int lastCapacity = -1;
+            // the last chunk is not sent: it would complete the message and decompress the buffer
+            for (int chunkId = 0; chunkId < numChunks - 1; chunkId++) {
+                MessageMetadata md = new MessageMetadata()
+                        .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                        .setUuid(uuid).setChunkId(chunkId).setNumChunksFromMsg(numChunks)
+                        .setTotalChunkMsgSize(numChunks * payload.length);
+                md.setCompression(CompressionType.NONE);
+                consumer.processMessageChunk(Unpooled.wrappedBuffer(payload), md,
+                        new MessageIdImpl(1L, chunkId, -1), new MessageIdData().setLedgerId(1L).setEntryId(chunkId),
+                        ClientTestFixtures.mockClientCnx());
+                ctx = consumer.chunkedMessagesMap.get(uuid);
+                int capacity = ctx.chunkedMsgBuffer.capacity();
+                if (capacity != lastCapacity) {
+                    capacityChanges++;
+                    lastCapacity = capacity;
+                }
+            }
+            // initial allocation plus doublings (1, 2, 4 chunks); a linear policy changes it on nearly every chunk
+            assertThat(capacityChanges).isLessThanOrEqualTo(4);
+        } finally {
+            if (ctx != null) {
+                ctx.chunkedMsgBuffer.release();
+            }
+        }
+    }
+
+    @Test
     public void testChunkedMessageIdsGrowToTheDeclaredChunkCount() {
         ConsumerImpl.ChunkedMessageCtx ctx = ConsumerImpl.ChunkedMessageCtx.get(40, Unpooled.buffer(0));
         for (int i = 0; i < 40; i++) {

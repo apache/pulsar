@@ -2066,7 +2066,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         chunkedMsgCtx.setChunkedMessageId(msgMetadata.getChunkId(), msgId);
         // append the chunked payload and update lastChunkedMessage-id
         try {
-            chunkedMsgCtx.chunkedMsgBuffer.writeBytes(compressedPayload);
+            ByteBuf assembly = chunkedMsgCtx.chunkedMsgBuffer;
+            // Grow geometrically, up to the declared total: netty's default policy only adds ~4 MiB per step for large
+            // buffers, which would copy the whole content on nearly every chunk. A chunk that overflows the declared
+            // total is left to fail in writeBytes.
+            long needed = (long) assembly.writerIndex() + compressedPayload.readableBytes();
+            if (needed > assembly.capacity() && needed <= assembly.maxCapacity()) {
+                assembly.capacity((int) Math.min(assembly.maxCapacity(), Math.max(needed, 2L * assembly.capacity())));
+            }
+            assembly.writeBytes(compressedPayload);
         } catch (RuntimeException e) {
             // A malformed chunk that overflows the advertised total size: the incoming chunk is still owned here.
             compressedPayload.release();
