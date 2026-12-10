@@ -2024,8 +2024,16 @@ public class Commands {
 
     /** Client -> Broker: open the TC-assignment watch. */
     public static ByteBuf newWatchTcAssignments(long watchId) {
+        return newWatchTcAssignments(watchId, null);
+    }
+
+    /** Client -> Broker: open the TC-assignment watch, resolving leader URLs for {@code advertisedListenerName}. */
+    public static ByteBuf newWatchTcAssignments(long watchId, String advertisedListenerName) {
         BaseCommand cmd = localCmd(Type.WATCH_TC_ASSIGNMENTS);
-        cmd.setWatchTcAssignments().setWatchId(watchId);
+        var watch = cmd.setWatchTcAssignments().setWatchId(watchId);
+        if (advertisedListenerName != null && !advertisedListenerName.isBlank()) {
+            watch.setAdvertisedListenerName(advertisedListenerName);
+        }
         return serializeWithSize(cmd);
     }
 

@@ -66,6 +66,7 @@ import jakarta.ws.rs.core.Response;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -226,6 +227,7 @@ import org.apache.pulsar.common.topics.TopicsPattern;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.policies.data.loadbalancer.AdvertisedListener;
 import org.apache.pulsar.transaction.coordinator.TxnMeta;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
@@ -460,6 +462,11 @@ public class ServerCnxTest {
 
     private TransactionCoordinatorV5 connectTcAssignmentsWatch(List<Runnable> listeners,
                                                                List<AutoCloseable> registrations) throws Exception {
+        return connectTcAssignmentsWatch(null, listeners, registrations);
+    }
+
+    private TransactionCoordinatorV5 connectTcAssignmentsWatch(String listenerName, List<Runnable> listeners,
+                                                               List<AutoCloseable> registrations) throws Exception {
         svcConfig.setScalableTopicsEnabled(true);
         svcConfig.setTransactionCoordinatorEnabled(true);
         svcConfig.setTransactionCoordinatorScalableTopicsEnabled(true);
@@ -473,10 +480,49 @@ public class ServerCnxTest {
             registrations.add(registration);
             return registration;
         });
-        resetChannel();
+        resetChannel(listenerName);
         channel.writeInbound(Commands.newConnect("none", "", null));
         assertThat(getResponse()).isInstanceOf(CommandConnected.class);
         return coordinator;
+    }
+
+    @DataProvider(name = "tcWatchListeners")
+    public Object[][] tcWatchListeners() {
+        // {connection listener, listener named in the watch, expected leader URL}
+        return new Object[][] {
+                // the connection's listener is the fallback, like lookup
+                {"external", null, "pulsar://external-leader:6650"},
+                // the listener named in the watch wins over the connection's
+                {null, "external", "pulsar://external-leader:6650"},
+                {"internal", "external", "pulsar://external-leader:6650"},
+                // a listener the leader doesn't advertise, or none at all: the leader's default URL
+                {"unknown", null, "pulsar://internal-leader:6650"},
+                {null, null, "pulsar://internal-leader:6650"},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "tcWatchListeners")
+    public void testTcAssignmentsWatchResolvesLeaderUrlsForListener(String connectionListener,
+                                                                    String watchListener,
+                                                                    String expectedUrl) throws Exception {
+        // A client that connected through an advertised listener (e.g. "external") can only reach
+        // each coordinator leader through that listener's URL, not the internal-listener service URL.
+        TcLeader leader = new TcLeader("leader-broker:8080", "pulsar://internal-leader:6650", null,
+                "http://leader-broker:8080",
+                Map.of("external", AdvertisedListener.builder()
+                        .brokerServiceUrl(URI.create("pulsar://external-leader:6650")).build()));
+        List<Runnable> listeners = new ArrayList<>();
+        List<AutoCloseable> registrations = new ArrayList<>();
+        TransactionCoordinatorV5 coordinator =
+                connectTcAssignmentsWatch(connectionListener, listeners, registrations);
+        when(coordinator.buildAssignmentsSnapshot()).thenReturn(
+                CompletableFuture.completedFuture(new TcAssignmentsSnapshot(1, Map.of(0, leader))));
+
+        channel.writeInbound(Commands.newWatchTcAssignments(41, watchListener));
+        List<CommandWatchTcAssignmentsUpdate> updates = readTcAssignmentsUpdates();
+        assertThat(updates).isNotEmpty();
+        assertThat(updates.get(0).getSnapshot().getAssignmentsCount()).isEqualTo(1);
+        assertThat(updates.get(0).getSnapshot().getAssignmentAt(0).getBrokerServiceUrl()).isEqualTo(expectedUrl);
     }
 
     private static TcAssignmentsSnapshot tcAssignmentsSnapshot(String broker) {
@@ -4095,12 +4141,17 @@ public class ServerCnxTest {
     }
 
     protected void resetChannel() throws Exception {
+        resetChannel(null);
+    }
+
+    protected void resetChannel(String listenerName) throws Exception {
         int maxMessageSize = 5 * 1024 * 1024;
         if (channel != null && channel.isActive()) {
             serverCnx.close();
             channel.close().get();
         }
-        serverCnx = new ServerCnx(pulsar);
+        // The two-arg constructor with a null listener name is exactly what new ServerCnx(pulsar) does.
+        serverCnx = new ServerCnx(pulsar, listenerName);
         serverCnx.setAuthRole("");
         channel = new EmbeddedChannel(new LengthFieldBasedFrameDecoder(
                 maxMessageSize,

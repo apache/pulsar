@@ -58,7 +58,7 @@ public class WatchTcAssignmentsDiscoveryTest {
         // {watch connection is proxied, client uses TLS, client's listener name}
         return new Object[][] {
                 {false, false, null}, {false, true, null}, {true, false, null}, {true, true, null},
-                // The snapshot carries each leader's internal-listener URL, which such a client may not reach.
+                // The broker resolves the leader URLs for the client's listener, so routing is unchanged.
                 {false, false, "external"}, {true, false, "external"}};
     }
 
@@ -71,7 +71,7 @@ public class WatchTcAssignmentsDiscoveryTest {
         try {
             client.getConfiguration().setUseTls(tls);
             client.getConfiguration().setListenerName(listenerName);
-            boolean viaServiceUrl = proxy || listenerName != null;
+            boolean viaServiceUrl = proxy;
             InetSocketAddress service = InetSocketAddress.createUnresolved("service.invalid", tls ? 6651 : 6650);
             InetSocketAddress elected = InetSocketAddress.createUnresolved("elected.invalid", tls ? 6651 : 6650);
             LookupService lookup = mock(LookupService.class);

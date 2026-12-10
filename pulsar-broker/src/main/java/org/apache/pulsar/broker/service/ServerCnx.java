@@ -1022,13 +1022,15 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final class TcAssignmentWatchSession implements AutoCloseable {
         private final long watchId;
         private final TransactionCoordinatorV5 coordinator;
+        private final String listenerName;
         private AutoCloseable listener;
         private TcAssignmentWatchState state = TcAssignmentWatchState.IDLE;
         private ScheduledFuture<?> repush;
 
-        private TcAssignmentWatchSession(long watchId, TransactionCoordinatorV5 coordinator) {
+        private TcAssignmentWatchSession(long watchId, TransactionCoordinatorV5 coordinator, String listenerName) {
             this.watchId = watchId;
             this.coordinator = coordinator;
+            this.listenerName = listenerName;
         }
 
         @Override
@@ -1191,7 +1193,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // Register a listener that re-pushes the full snapshot on any leadership change, then send
         // the initial snapshot. Authz: this is broker-internal coordination, not a per-topic op, so
         // an authenticated connection is sufficient (same trust model as TC_CLIENT_CONNECT).
-        TcAssignmentWatchSession session = new TcAssignmentWatchSession(watchId, tc);
+        // Use the connection-specific listener name by default, like lookup.
+        String watchListenerName =
+                cmd.hasAdvertisedListenerName() && StringUtils.isNotBlank(cmd.getAdvertisedListenerName())
+                        ? cmd.getAdvertisedListenerName() : this.listenerName;
+        TcAssignmentWatchSession session = new TcAssignmentWatchSession(watchId, tc, watchListenerName);
         session.listener = tc.registerAssignmentChangeListener(
                 () -> ctx.executor().execute(() -> sendTcAssignmentsSnapshot(session)));
         TcAssignmentWatchSession prev = tcAssignmentWatchers.put(watchId, session);
@@ -1241,7 +1247,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
         Map<Integer, String[]> leaders = new HashMap<>();
         snapshot.assignments().forEach((partition, leader) -> leaders.put(partition,
-                new String[] {leader.brokerServiceUrl(), leader.brokerServiceUrlTls()}));
+                leader.brokerServiceUrlsFor(session.listenerName)));
         ctx.writeAndFlush(Commands.newWatchTcAssignmentsSnapshot(
                 session.watchId, snapshot.partitionCount(), leaders));
         // If some partition is still mid-election, the snapshot is incomplete. Schedule a single

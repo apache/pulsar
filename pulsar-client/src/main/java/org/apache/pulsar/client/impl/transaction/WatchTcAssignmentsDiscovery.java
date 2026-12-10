@@ -26,7 +26,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.CustomLog;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -41,9 +40,8 @@ import org.apache.pulsar.common.util.Backoff;
  * {@code CommandWatchTcAssignments} watch on a service-URL connection; the broker replies with the
  * full {@code partition -> leader} snapshot and re-pushes it on every leadership change. Each
  * coordinator gets one {@link TransactionMetaStoreHandler} pointed at its elected leader broker —
- * dialled through the service URL when the watch connection is proxied or the client selects an
- * advertised listener, directly otherwise (no per-coordinator lookup); when a snapshot moves a
- * coordinator's leader, the handler is retargeted.
+ * dialled through the service URL when the watch connection is proxied, directly otherwise (no
+ * per-coordinator lookup); when a snapshot moves a coordinator's leader, the handler is retargeted.
  * Used against brokers that advertise {@code supports_tc_metadata_discovery}.
  */
 @CustomLog
@@ -110,13 +108,11 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
         this.cnx = newCnx;
         // Behind a proxy the leader's advertised broker address isn't directly reachable; handlers
         // must dial it through the proxy. The watch connection tells us which mode we're in.
-        // The snapshot carries each leader's internal-listener URL, which a client that selects an
-        // advertised listener may not reach either, so that client's handlers also go through the
-        // service URL, until the snapshot can carry per-listener URLs.
-        this.useProxy = newCnx.isProxied()
-                || StringUtils.isNotBlank(pulsarClient.getConfiguration().getListenerName());
+        this.useProxy = newCnx.isProxied();
         newCnx.registerTcAssignmentsWatcher(watchId, this);
-        newCnx.ctx().writeAndFlush(Commands.newWatchTcAssignments(watchId))
+        // The broker resolves each leader's URL for the client's advertised listener.
+        newCnx.ctx().writeAndFlush(Commands.newWatchTcAssignments(watchId,
+                        pulsarClient.getConfiguration().getListenerName()))
                 .addListener(writeFuture -> {
                     if (!writeFuture.isSuccess()) {
                         newCnx.removeTcAssignmentsWatcher(watchId);
