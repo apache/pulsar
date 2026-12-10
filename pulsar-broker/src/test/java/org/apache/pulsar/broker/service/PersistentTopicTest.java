@@ -816,12 +816,14 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedPublishStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         // For example, a custom bundle assignment strategy throws while the gate resolves the topic's bundle.
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("publish observed fencing");
         List<Runnable> pendingAddFailures = new ArrayList<>();
         doAnswer(invocation -> {
@@ -844,11 +846,13 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedCursorOpenStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("cursor open observed fencing");
         List<Runnable> pendingCursorFailures = new ArrayList<>();
         doAnswer(invocation -> {
