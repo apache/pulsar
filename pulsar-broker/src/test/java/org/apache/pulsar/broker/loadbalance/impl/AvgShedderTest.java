@@ -363,4 +363,52 @@ public class AvgShedderTest {
         assertEquals(bundlesToUnload.size(), 4);
         assertEquals(bundlesToUnload.get("broker1").size(), 4);
     }
+
+    @Test
+    public void testMaxUnloadBundleNumPerSheddingDefersNextBrokerPair() {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setLoadBalancerAvgShedderHighThreshold(40);
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(2);
+        conf.setMaxUnloadBundleNumPerShedding(10);
+
+        LoadData loadData = new LoadData();
+        BrokerData brokerData1 = initBrokerData();
+        BrokerData brokerData2 = initBrokerData();
+        BrokerData brokerData3 = initBrokerData();
+        BrokerData brokerData4 = initBrokerData();
+        loadData.getBrokerData().put("broker1", brokerData1);
+        loadData.getBrokerData().put("broker2", brokerData2);
+        loadData.getBrokerData().put("broker3", brokerData3);
+        loadData.getBrokerData().put("broker4", brokerData4);
+        // AvgShedder pairs broker2 with broker1 first, then broker4 with broker3.
+        brokerData1.getLocalData().setCpu(new ResourceUsage(80, 100));
+        brokerData2.getLocalData().setCpu(new ResourceUsage(30, 100));
+        brokerData3.getLocalData().setCpu(new ResourceUsage(75, 100));
+        brokerData4.getLocalData().setCpu(new ResourceUsage(35, 100));
+        for (BrokerData overloaded : new BrokerData[]{brokerData1, brokerData3}) {
+            overloaded.getLocalData().setMsgRateIn(10000);
+            overloaded.getLocalData().setMsgRateOut(10000);
+        }
+        for (BrokerData underloaded : new BrokerData[]{brokerData2, brokerData4}) {
+            underloaded.getLocalData().setMsgRateIn(1000);
+            underloaded.getLocalData().setMsgRateOut(1000);
+        }
+        // Without a limit, AvgShedder sheds 10 bundles from each overloaded broker.
+        addBundles(loadData, brokerData1, "bundle1-", 11, 900);
+        addBundles(loadData, brokerData3, "bundle3-", 11, 900);
+
+        assertEquals(avgShedder.findBundlesForUnloading(loadData, conf).size(), 0);
+
+        // The first pair reaches the limit, so the second pair waits for the next shedding round.
+        Multimap<String, String> bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+        assertEquals(bundlesToUnload.size(), 10);
+        assertEquals(bundlesToUnload.get("broker1").size(), 10);
+        bundlesToUnload.values().forEach(bundle -> loadData.getRecentlyUnloadedBundles().put(bundle, 0L));
+
+        // The second pair kept its hit counts, so it sheds without waiting for new hits.
+        bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+        assertEquals(bundlesToUnload.size(), 10);
+        assertEquals(bundlesToUnload.get("broker3").size(), 10);
+    }
 }
