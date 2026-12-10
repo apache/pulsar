@@ -3169,9 +3169,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            clearIncomingMessages();
-            // the discarded and unacked messages can't be acknowledged any more, so drop their chunk mappings
-            unAckedChunkedMessageIdSequenceMap.clear();
+            // Messages already delivered to the application can still be acknowledged after the seek and keep their
+            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+            Message<T> queued;
+            while ((queued = incomingMessages.poll()) != null) {
+                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+                discardIncomingMessage(queued);
+            }
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null) {

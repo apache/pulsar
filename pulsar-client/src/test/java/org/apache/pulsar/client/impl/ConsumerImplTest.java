@@ -1246,19 +1246,20 @@ public class ConsumerImplTest {
     }
 
     @Test
-    public void testSeekRemovesChunkMappings() {
+    public void testSeekRemovesChunkMappingsOfQueuedMessages() {
         // A reassembled chunked message registers its chunk message IDs in
         // unAckedChunkedMessageIdSequenceMap when it is received (ConsumerImpl#messageReceived). A successful
-        // seek discards the messages still queued and resets the subscription, but the mapping of the
-        // discarded/unacknowledged chunked messages must not survive the seek: those messages are never
-        // acknowledged again, so the entries would be retained for the life of the consumer.
-        MessageIdImpl chunkedMessageId = new MessageIdImpl(5, -1, -1);
+        // seek discards the messages still queued; they are never acknowledged, so their mappings must go too.
+        // A message already delivered to the application can still be acknowledged after the seek and keeps it.
+        MessageIdImpl queuedId = new MessageIdImpl(5, -1, -1);
+        MessageIdImpl deliveredId = new MessageIdImpl(8, -1, -1);
         MessageIdImpl[] chunkMessageIds = {new MessageIdImpl(3, -1, -1), new MessageIdImpl(4, -1, -1)};
-        consumer.unAckedChunkedMessageIdSequenceMap.put(chunkedMessageId, chunkMessageIds);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(queuedId, chunkMessageIds);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(deliveredId, chunkMessageIds);
 
-        // A chunked message still in the receiver queue, which the seek discards.
         @SuppressWarnings("unchecked")
         MessageImpl<byte[]> queuedMessage = mock(MessageImpl.class);
+        when(queuedMessage.getMessageId()).thenReturn(queuedId);
         consumer.incomingMessages.offer(queuedMessage);
 
         ClientCnx cnx = mock(ClientCnx.class);
@@ -1271,11 +1272,7 @@ public class ConsumerImplTest {
 
         assertThat(consumer.seekAsync(1L)).isCompleted();
 
-        // The seek completed, so the chunk-ID mappings of the discarded and unacknowledged chunked
-        // messages must be gone from the map.
-        assertThat(consumer.unAckedChunkedMessageIdSequenceMap)
-                .as("chunk-ID mappings must not survive a successful seek")
-                .doesNotContainKey(chunkedMessageId);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
     }
 
     @Test(invocationTimeOut = 1000)
