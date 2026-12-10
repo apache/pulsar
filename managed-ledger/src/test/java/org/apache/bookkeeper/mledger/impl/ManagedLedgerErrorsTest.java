@@ -18,16 +18,23 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -48,8 +55,11 @@ import org.apache.bookkeeper.client.AsyncCallback.CreateCallback;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
+import org.apache.bookkeeper.client.api.CreateBuilder;
 import org.apache.bookkeeper.client.api.DigestType;
+import org.apache.bookkeeper.client.api.WriteHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
@@ -60,13 +70,17 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedByAnotherWriterException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -718,6 +732,92 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void rolloverCreationFailureKeepsFencedManagedLedgerFenced() throws Exception {
+        PulsarMockBookKeeper bookKeeper = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl rolloverFactory = new ManagedLedgerFactoryImpl(metadataStore, bookKeeper);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) rolloverFactory.open("rollover-create-failure",
+                defaultConfig().setMaxEntriesPerLedger(2));
+
+        CompletableFuture<WriteHandle> creation = new CompletableFuture<>();
+        CompletableFuture<Void> creationDispatched = new CompletableFuture<>();
+        CreateBuilder builder = mock(CreateBuilder.class, RETURNS_SELF);
+        doAnswer(invocation -> {
+            // Signal after the ledger thread finishes attaching the create callback to the future.
+            ledger.getExecutor().execute(() -> creationDispatched.complete(null));
+            return creation;
+        }).when(builder).execute();
+        doReturn(builder).when(bookKeeper).newCreateLedgerOp();
+
+        BKException createFailure = BKException.create(BKException.Code.UnexpectedConditionException);
+        try {
+            ledger.addEntry(new byte[] {1});
+            ledger.addEntry(new byte[] {2});
+            creationDispatched.get(5, TimeUnit.SECONDS);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.CreatingLedger);
+
+            ledger.setFenced();
+            creation.completeExceptionally(createFailure);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.Fenced);
+            expectThrows(ManagedLedgerFencedException.class, ledger::close);
+        } finally {
+            creation.completeExceptionally(createFailure);
+        }
+    }
+
+    @DataProvider
+    public Object[][] rolloverMetadataFailureStates() {
+        return new Object[][] {{ManagedLedgerImpl.State.Fenced}, {ManagedLedgerImpl.State.Closed}};
+    }
+
+    @Test(dataProvider = "rolloverMetadataFailureStates")
+    public void rolloverMetadataFailureKeepsManagedLedgerUnavailable(ManagedLedgerImpl.State terminalState)
+            throws Exception {
+        FaultInjectionMetadataStore rolloverStore = spy(metadataStore);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl rolloverFactory = new ManagedLedgerFactoryImpl(rolloverStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) rolloverFactory.open("rollover-metadata-failure",
+                defaultConfig().setMaxEntriesPerLedger(2).setRetentionTime(1, TimeUnit.DAYS)
+                        .setRetentionSizeInMB(-1));
+        long initialLedgerId = ledger.getCurrentLedger().getId();
+
+        CompletableFuture<Void> writeStarted = new CompletableFuture<>();
+        CompletableFuture<Stat> write = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            writeStarted.complete(null);
+            return write;
+        }).doCallRealMethod().when(rolloverStore).put(eq("/managed-ledgers/" + ledger.getName()),
+                any(byte[].class), any());
+
+        MetadataStoreException writeFailure = new MetadataStoreException("rollover update failed");
+        try {
+            ledger.addEntry(new byte[] {1});
+            ledger.addEntry(new byte[] {2});
+            writeStarted.get(5, TimeUnit.SECONDS);
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.CreatingLedger);
+            assertEquals(bkc.getLedgers().size(), 2);
+
+            if (terminalState == ManagedLedgerImpl.State.Fenced) {
+                ledger.setFenced();
+            } else {
+                ledger.close();
+            }
+            assertEquals(ledger.getState(), terminalState);
+
+            write.completeExceptionally(writeFailure);
+            // MetaStore queues operationFailed on this ordered executor. Wait for that callback to finish.
+            CompletableFuture<Void> failureHandled = new CompletableFuture<>();
+            rolloverFactory.scheduledExecutor.executeOrdered(ledger.getName(), () -> failureHandled.complete(null));
+            failureHandled.get(5, TimeUnit.SECONDS);
+            assertEquals(ledger.getState(), terminalState);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertEquals(bkc.getLedgers(), Set.of(initialLedgerId)));
+        } finally {
+            write.completeExceptionally(writeFailure);
+        }
+    }
+
+    @Test
     public void pendingRecheckOfAFencedLedgerFencesTheManagedLedgerWhenTheMetadataSessionIsLost() throws Exception {
         // A real factory, not a spy: it learns of the session from the metadata store's events
         @Cleanup("shutdown")
@@ -883,6 +983,142 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
 
         Position p4 = ledger.addEntry("entry-4".getBytes());
         assertEquals(p4.getLedgerId(), currentLedger.getId());
+    }
+
+    @Test(timeOut = 20000)
+    public void testRolloverFailsCleanlyWhenInterceptorThrowsOnUpdateManagedLedgerInfo() throws Exception {
+        String ledgerName = "rollover-interceptor-sync-throw";
+        AtomicBoolean throwInInterceptor = new AtomicBoolean(false);
+        CountDownLatch interceptorThrown = new CountDownLatch(1);
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        doAnswer(invocation -> {
+            if (throwInInterceptor.compareAndSet(true, false)) {
+                interceptorThrown.countDown();
+                throw new RuntimeException("injected interceptor failure");
+            }
+            return null;
+        }).when(interceptor).onUpdateManagedLedgerInfo(anyMap());
+
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1);
+        config.setManagedLedgerInterceptor(interceptor);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        boolean holdingMutex = false;
+        try {
+            // Hold metadataMutex so the rollover pauses before updating metadata and entry-2 deterministically queues.
+            ledger.metadataMutex.lock();
+            holdingMutex = true;
+
+            Position firstPos = ledger.addEntry("entry-1".getBytes(UTF_8));
+            assertNotNull(firstPos);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ledger.getState(), ManagedLedgerImpl.State.CreatingLedger));
+
+            CompletableFuture<Position> pendingWrite = asyncAddEntry(ledger, "entry-2".getBytes(UTF_8));
+            assertFalse(pendingWrite.isDone());
+
+            throwInInterceptor.set(true);
+            holdingMutex = false;
+            ledger.metadataMutex.unlock();
+
+            assertTrue(interceptorThrown.await(5, TimeUnit.SECONDS));
+
+            ExecutionException ex = expectThrows(ExecutionException.class,
+                    () -> pendingWrite.get(3, TimeUnit.SECONDS));
+            assertThat(ex.getCause(), instanceOf(MetaStoreException.class));
+            assertEquals(ex.getCause().getCause().getMessage(), "injected interceptor failure");
+
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+            assertTrue(ledger.metadataMutex.tryLock());
+            ledger.metadataMutex.unlock();
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId())));
+
+            Position thirdPos = ledger.addEntry("entry-3".getBytes(UTF_8));
+            assertTrue(thirdPos.getLedgerId() > firstPos.getLedgerId());
+        } finally {
+            if (holdingMutex) {
+                ledger.metadataMutex.unlock();
+            }
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testRolloverFailsCleanlyWhenAsyncUpdateLedgerIdsThrowsSynchronously() throws Exception {
+        String ledgerName = "rollover-store-sync-throw";
+        String ledgerPath = "/managed-ledgers/" + ledgerName;
+        AtomicBoolean throwOnNextPut = new AtomicBoolean(false);
+        CountDownLatch putThrown = new CountDownLatch(1);
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (throwOnNextPut.compareAndSet(true, false)) {
+                putThrown.countDown();
+                throw new RuntimeException("injected synchronous store failure");
+            }
+            return invocation.callRealMethod();
+        }).when(spyStore).put(eq(ledgerPath), any(byte[].class), any());
+
+        ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = null;
+        boolean holdingMutex = false;
+        try {
+            ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1);
+            ledger = (ManagedLedgerImpl) gatedFactory.open(ledgerName, config);
+
+            // Hold metadataMutex so the rollover pauses before updating metadata and entry-2 deterministically queues.
+            ledger.metadataMutex.lock();
+            holdingMutex = true;
+
+            Position firstPos = ledger.addEntry("entry-1".getBytes(UTF_8));
+            assertNotNull(firstPos);
+            ManagedLedgerImpl targetLedger = ledger;
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(targetLedger.getState(), ManagedLedgerImpl.State.CreatingLedger));
+
+            CompletableFuture<Position> pendingWrite = asyncAddEntry(ledger, "entry-2".getBytes(UTF_8));
+            assertFalse(pendingWrite.isDone());
+
+            throwOnNextPut.set(true);
+            holdingMutex = false;
+            ledger.metadataMutex.unlock();
+
+            assertTrue(putThrown.await(5, TimeUnit.SECONDS));
+
+            ExecutionException ex = expectThrows(ExecutionException.class,
+                    () -> pendingWrite.get(3, TimeUnit.SECONDS));
+            assertThat(ex.getCause(), instanceOf(MetaStoreException.class));
+            assertEquals(ex.getCause().getCause().getMessage(), "injected synchronous store failure");
+
+            assertEquals(ledger.getState(), ManagedLedgerImpl.State.ClosedLedger);
+            assertTrue(ledger.metadataMutex.tryLock());
+            ledger.metadataMutex.unlock();
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(bkc.getLedgers(), Set.of(firstPos.getLedgerId())));
+
+            Position thirdPos = ledger.addEntry("entry-3".getBytes(UTF_8));
+            assertTrue(thirdPos.getLedgerId() > firstPos.getLedgerId());
+        } finally {
+            if (holdingMutex && ledger != null) {
+                ledger.metadataMutex.unlock();
+            }
+            gatedFactory.shutdown();
+        }
+    }
+
+    private static CompletableFuture<Position> asyncAddEntry(ManagedLedgerImpl ledger, byte[] data) {
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        ledger.asyncAddEntry(data, new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                future.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, null);
+        return future;
     }
 
 }

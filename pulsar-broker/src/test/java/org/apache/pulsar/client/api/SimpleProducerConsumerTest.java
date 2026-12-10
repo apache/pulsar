@@ -241,6 +241,10 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
         if (!nothingElseChanged) {
             return false;
         }
+        // The recreations block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceRecreationExecutor = Executors.newCachedThreadPool();
         FutureUtil.waitForAll(namespaceOfTenant.values().stream()
                 .map(namespace -> CompletableFuture.runAsync(() -> {
                     try {
@@ -249,7 +253,7 @@ public class SimpleProducerConsumerTest extends ProducerConsumerBase {
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
-                }))
+                }, namespaceRecreationExecutor))
                 .toList())
                 .get();
         return true;

@@ -28,11 +28,23 @@ import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import jakarta.ws.rs.core.Response;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.CommandGetTopicsOfNamespace.Mode;
+import org.apache.pulsar.common.lookup.GetTopicsResult;
+import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.topics.TopicsPattern;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -220,5 +232,218 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
         Awaitility.await().untilAsserted(() -> {
             assertNull(currentValue.get());
         });
+    }
+
+    @Test
+    public void testSubscriptionPatternDynamicConfigurations() throws Exception {
+        assertThat(admin.brokers().getDynamicConfigurationNames()).contains(
+                "enableBrokerSideSubscriptionPatternEvaluation",
+                "enableBrokerTopicListWatcher",
+                "subscriptionPatternMaxLength",
+                "topicsPatternRegexImplementation");
+
+        boolean defaultEvaluation = pulsar.getConfig().isEnableBrokerSideSubscriptionPatternEvaluation();
+        boolean defaultWatcher = pulsar.getConfig().isEnableBrokerTopicListWatcher();
+        int defaultMaxLength = pulsar.getConfig().getSubscriptionPatternMaxLength();
+        TopicsPattern.RegexImplementation defaultImpl = pulsar.getConfig().getTopicsPatternRegexImplementation();
+
+        try {
+            // Invalid values are rejected
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "enableBrokerSideSubscriptionPatternEvaluation", "invalid"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "enableBrokerTopicListWatcher", "invalid"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "subscriptionPatternMaxLength", "-1"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "subscriptionPatternMaxLength", " -1 "));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "subscriptionPatternMaxLength", "abc"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration(
+                            "topicsPatternRegexImplementation", "INVALID"));
+
+            // Update and verify all 4 dynamic configs
+            admin.brokers().updateDynamicConfiguration(
+                    "enableBrokerSideSubscriptionPatternEvaluation", Boolean.toString(!defaultEvaluation));
+            admin.brokers().updateDynamicConfiguration(
+                    "enableBrokerTopicListWatcher", Boolean.toString(!defaultWatcher));
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", "0");
+            admin.brokers().updateDynamicConfiguration("topicsPatternRegexImplementation", "RE2J");
+
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().isEnableBrokerSideSubscriptionPatternEvaluation())
+                        .isEqualTo(!defaultEvaluation);
+                assertThat(pulsar.getConfig().isEnableBrokerTopicListWatcher())
+                        .isEqualTo(!defaultWatcher);
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(0);
+                assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
+                        .isEqualTo(TopicsPattern.RegexImplementation.RE2J);
+            });
+
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", " 50 ");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(50);
+            });
+
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", "128");
+            admin.brokers().updateDynamicConfiguration("topicsPatternRegexImplementation", "JDK");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(128);
+                assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
+                        .isEqualTo(TopicsPattern.RegexImplementation.JDK);
+            });
+
+            // Delete reverts to default values
+            admin.brokers().deleteDynamicConfiguration("enableBrokerSideSubscriptionPatternEvaluation");
+            admin.brokers().deleteDynamicConfiguration("enableBrokerTopicListWatcher");
+            admin.brokers().deleteDynamicConfiguration("subscriptionPatternMaxLength");
+            admin.brokers().deleteDynamicConfiguration("topicsPatternRegexImplementation");
+
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().isEnableBrokerSideSubscriptionPatternEvaluation())
+                        .isEqualTo(defaultEvaluation);
+                assertThat(pulsar.getConfig().isEnableBrokerTopicListWatcher())
+                        .isEqualTo(defaultWatcher);
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(defaultMaxLength);
+                assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation()).isEqualTo(defaultImpl);
+            });
+        } finally {
+            admin.brokers().deleteDynamicConfiguration("enableBrokerSideSubscriptionPatternEvaluation");
+            admin.brokers().deleteDynamicConfiguration("enableBrokerTopicListWatcher");
+            admin.brokers().deleteDynamicConfiguration("subscriptionPatternMaxLength");
+            admin.brokers().deleteDynamicConfiguration("topicsPatternRegexImplementation");
+        }
+    }
+
+    @Test
+    public void testSubscriptionPatternDynamicConfigurationsEndToEnd() throws Exception {
+        setupDefaultTenantAndNamespace();
+        NamespaceName ns = NamespaceName.get("public/default");
+        String topic1 = "persistent://public/default/topic-1";
+        String topic2 = "persistent://public/default/topic-2";
+        String otherTopic = "persistent://public/default/other";
+        admin.topics().createNonPartitionedTopic(topic1);
+        admin.topics().createNonPartitionedTopic(topic2);
+        admin.topics().createNonPartitionedTopic(otherTopic);
+
+        @Cleanup
+        PulsarClientImpl binaryClient = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl(pulsar.getBrokerServiceUrl())
+                .build();
+        ClientCnx existingCnx = binaryClient.getConnectionToServiceUrl().get(10, TimeUnit.SECONDS);
+        assertThat(existingCnx.isSupportsTopicWatchers()).isTrue();
+
+        String pattern = "public/default/topic-.*";
+        String jdkOnlyPattern = "public/default/topic-(?!2).*";
+
+        try {
+            // Default: broker-side evaluation enabled
+            GetTopicsResult res = binaryClient.getLookup()
+                    .getTopicsUnderNamespace(ns, Mode.PERSISTENT, pattern, null)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(res.isFiltered()).isTrue();
+            assertThat(res.getTopics()).containsExactlyInAnyOrder(topic1, topic2);
+
+            // Disable enableBrokerSideSubscriptionPatternEvaluation dynamically on existing connection
+            admin.brokers().updateDynamicConfiguration("enableBrokerSideSubscriptionPatternEvaluation", "false");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().isEnableBrokerSideSubscriptionPatternEvaluation()).isFalse());
+            res = binaryClient.getLookup()
+                    .getTopicsUnderNamespace(ns, Mode.PERSISTENT, pattern, null)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(res.isFiltered()).isFalse();
+            assertThat(res.getTopics()).containsExactlyInAnyOrder(topic1, topic2, otherTopic);
+
+            // Re-enable evaluation, shrink subscriptionPatternMaxLength below pattern length
+            admin.brokers().updateDynamicConfiguration("enableBrokerSideSubscriptionPatternEvaluation", "true");
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", "10");
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(pulsar.getConfig().isEnableBrokerSideSubscriptionPatternEvaluation()).isTrue();
+                assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(10);
+            });
+            res = binaryClient.getLookup()
+                    .getTopicsUnderNamespace(ns, Mode.PERSISTENT, pattern, null)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(res.isFiltered()).isFalse();
+            assertThat(res.getTopics()).containsExactlyInAnyOrder(topic1, topic2, otherTopic);
+
+            // Increase subscriptionPatternMaxLength above pattern length
+            admin.brokers().updateDynamicConfiguration("subscriptionPatternMaxLength", "100");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().getSubscriptionPatternMaxLength()).isEqualTo(100));
+            res = binaryClient.getLookup()
+                    .getTopicsUnderNamespace(ns, Mode.PERSISTENT, pattern, null)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(res.isFiltered()).isTrue();
+            assertThat(res.getTopics()).containsExactlyInAnyOrder(topic1, topic2);
+
+            // Switch topicsPatternRegexImplementation to RE2J -> negative lookahead fails
+            admin.brokers().updateDynamicConfiguration("topicsPatternRegexImplementation", "RE2J");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
+                            .isEqualTo(TopicsPattern.RegexImplementation.RE2J));
+            ExecutionException getTopicsErr = expectThrows(ExecutionException.class, () ->
+                    existingCnx.newGetTopicsOfNamespace(
+                                    Commands.newGetTopicsOfNamespaceRequest(
+                                            ns.toString(), 99997L, Mode.PERSISTENT, jdkOnlyPattern, null, null),
+                                    99997L)
+                            .get(10, TimeUnit.SECONDS));
+            assertThat(getTopicsErr.getCause()).isInstanceOf(PulsarClientException.class);
+            ExecutionException watchRegexErr = expectThrows(ExecutionException.class, () ->
+                    existingCnx.newWatchTopicList(99998L, 98L, ns.toString(), jdkOnlyPattern, null)
+                            .get(10, TimeUnit.SECONDS));
+            assertThat(watchRegexErr.getCause())
+                    .isInstanceOf(PulsarClientException.class)
+                    .hasMessageContaining("Invalid topics pattern");
+
+            // Switch topicsPatternRegexImplementation to JDK -> negative lookahead succeeds on same connection
+            admin.brokers().updateDynamicConfiguration("topicsPatternRegexImplementation", "JDK");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().getTopicsPatternRegexImplementation())
+                            .isEqualTo(TopicsPattern.RegexImplementation.JDK));
+            res = binaryClient.getLookup()
+                    .getTopicsUnderNamespace(ns, Mode.PERSISTENT, jdkOnlyPattern, null)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(res.isFiltered()).isTrue();
+            assertThat(res.getTopics()).containsExactly(topic1);
+
+            // Disable enableBrokerTopicListWatcher dynamically -> existing connection rejects WatchTopicList
+            // and new connection sees supportsTopicWatchers=false
+            admin.brokers().updateDynamicConfiguration("enableBrokerTopicListWatcher", "false");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().isEnableBrokerTopicListWatcher()).isFalse());
+            ExecutionException watchErr = expectThrows(ExecutionException.class, () ->
+                    existingCnx.newWatchTopicList(99999L, 99L, ns.toString(), pattern, null)
+                            .get(10, TimeUnit.SECONDS));
+            assertThat(watchErr.getCause().getMessage()).contains("Topic list watcher is disabled");
+            try (PulsarClientImpl newClient = (PulsarClientImpl) PulsarClient.builder()
+                    .serviceUrl(pulsar.getBrokerServiceUrl())
+                    .build()) {
+                ClientCnx newCnx = newClient.getConnectionToServiceUrl().get(10, TimeUnit.SECONDS);
+                assertThat(newCnx.isSupportsTopicWatchers()).isFalse();
+            }
+
+            // Re-enable enableBrokerTopicListWatcher -> new connection sees supportsTopicWatchers=true
+            admin.brokers().updateDynamicConfiguration("enableBrokerTopicListWatcher", "true");
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getConfig().isEnableBrokerTopicListWatcher()).isTrue());
+            try (PulsarClientImpl newClient = (PulsarClientImpl) PulsarClient.builder()
+                    .serviceUrl(pulsar.getBrokerServiceUrl())
+                    .build()) {
+                ClientCnx newCnx = newClient.getConnectionToServiceUrl().get(10, TimeUnit.SECONDS);
+                assertThat(newCnx.isSupportsTopicWatchers()).isTrue();
+            }
+        } finally {
+            admin.brokers().deleteDynamicConfiguration("enableBrokerSideSubscriptionPatternEvaluation");
+            admin.brokers().deleteDynamicConfiguration("enableBrokerTopicListWatcher");
+            admin.brokers().deleteDynamicConfiguration("subscriptionPatternMaxLength");
+            admin.brokers().deleteDynamicConfiguration("topicsPatternRegexImplementation");
+        }
     }
 }

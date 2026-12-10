@@ -18,14 +18,21 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.any;
+import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.ok;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -33,9 +40,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.io.SinkConfig;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.testng.annotations.Test;
 
 /**
@@ -78,6 +89,74 @@ public class PulsarAdminImplTest {
         assertThatThrownBy(() -> clusters.get(4, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .hasRootCauseInstanceOf(TimeoutException.class);
+    }
+
+    @Test
+    public void testNamesWithDotSegmentsAreNotSentAsPathSegments() throws Exception {
+        @Cleanup("stop")
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().port(0));
+        server.start();
+        server.stubFor(any(anyUrl()).willReturn(ok()));
+
+        Authentication auth = mock(Authentication.class);
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("http://localhost:" + server.port());
+        conf.setAuthentication(auth);
+
+        @Cleanup
+        PulsarAdminImpl admin = new PulsarAdminImpl(conf.getServiceUrl(), conf, null);
+        clearInvocations(auth);
+        String topic = "topic://public/default/test";
+
+        // requests sent through the Jersey client
+        assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, "a/../b",
+                ScalableSubscriptionType.STREAM));
+        assertRejected(admin.scalableTopics().deleteSubscriptionAsync(topic, ".."));
+        assertRejected(admin.transactions().getPendingAckStatsAsync("persistent://public/default/test",
+                "a/..", false));
+
+        // requests built directly with AsyncHttpClient
+        assertRejected(admin.functions().putFunctionStateAsync("public", "default", "..",
+                FunctionState.builder().key("key").stringValue("value").build()));
+        assertRejected(admin.sinks().updateSinkAsync(SinkConfig.builder()
+                .tenant("public").namespace(".").name("sink").build(), null));
+        Path directory = Files.createTempDirectory("admin-download");
+        try {
+            Path destination = directory.resolve("function.jar");
+            assertRejected(admin.functions().downloadFunctionAsync(destination.toString(), "public", "default",
+                    ".."));
+            assertThat(destination).doesNotExist();
+        } finally {
+            Files.deleteIfExists(directory.resolve("function.jar"));
+            Files.delete(directory);
+        }
+
+        // the asynchronous methods of the Jersey client fail with a PulsarAdminException caused by it
+        assertThatThrownBy(() -> admin.scalableTopics().deleteSubscriptionAsync(topic, "..").get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause()
+                .isExactlyInstanceOf(PulsarAdminException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        BaseResource resource = (BaseResource) admin.scalableTopics();
+        assertThatThrownBy(() -> resource.requestAsync(admin.getRoot().path("a").path("..")).get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+
+        // the synchronous methods throw it as the cause of a PulsarAdminException
+        assertThatThrownBy(() -> admin.scalableTopics().deleteSubscription(topic, ".."))
+                .isExactlyInstanceOf(PulsarAdminException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+
+        assertThat(server.getAllServeEvents()).as("requests received by the server").isEmpty();
+        // the authentication stage does not run for a request that is not sent
+        verifyNoInteractions(auth);
+    }
+
+    private static void assertRejected(CompletableFuture<?> future) {
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasStackTraceContaining("Request path must not contain '.' or '..' segments");
     }
 
     @SneakyThrows

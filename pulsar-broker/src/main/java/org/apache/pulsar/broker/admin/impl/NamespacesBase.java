@@ -653,11 +653,12 @@ public abstract class NamespacesBase extends AdminResource {
                                     validateNamespaceBundleOwnershipAsync(namespaceName, bundleRange,
                                             authoritative, true))
                             .thenCompose(bundle -> {
-                                return pulsar().getNamespaceService().getListOfPersistentTopics(namespaceName)
-                                        .thenCompose(topics -> {
-                                            CompletableFuture<Void> deleteTopicsFuture =
-                                                    CompletableFuture.completedFuture(null);
-                                            if (!force) {
+                                CompletableFuture<Void> validateEmptyBundleFuture =
+                                        CompletableFuture.completedFuture(null);
+                                if (!force) {
+                                    validateEmptyBundleFuture = pulsar().getNamespaceService()
+                                            .getListOfPersistentTopics(namespaceName)
+                                            .thenCompose(topics -> {
                                                 List<CompletableFuture<NamespaceBundle>> futures = new ArrayList<>();
                                                 for (String topic : topics) {
                                                     futures.add(pulsar().getNamespaceService()
@@ -669,16 +670,15 @@ public abstract class NamespacesBase extends AdminResource {
                                                                 }
                                                                 return CompletableFuture.completedFuture(null);
                                                             }));
-
                                                 }
-                                                deleteTopicsFuture = FutureUtil.waitForAll(futures);
-                                            }
-                                            return deleteTopicsFuture.thenCompose(
-                                                            ___ -> pulsar().getNamespaceService()
-                                                                    .removeOwnedServiceUnitAsync(bundle))
-                                                    .thenRun(() -> pulsar().getBrokerService().getBundleStats()
-                                                            .remove(bundle.toString()));
-                                        });
+                                                return FutureUtil.waitForAll(futures);
+                                            });
+                                }
+                                return validateEmptyBundleFuture
+                                        .thenCompose(___ -> pulsar().getNamespaceService()
+                                                .removeOwnedServiceUnitAsync(bundle))
+                                        .thenRun(() -> pulsar().getBrokerService().getBundleStats()
+                                                .remove(bundle.toString()));
                             });
                 });
     }

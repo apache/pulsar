@@ -639,7 +639,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_SERVER,
         dynamic = true,
-        doc = "Flag to skip broker shutdown when broker handles Out of memory error"
+        doc = "Flag to skip broker shutdown when broker handles Out of memory error."
+                + " The flag does not stop the JVM exit of -Dpulsar.allocator.exit_on_oom=true, which bin/pulsar"
+                + " sets. To keep the broker running after such an error, also add"
+                + " -Dpulsar.allocator.exit_on_oom=false to PULSAR_EXTRA_OPTS."
     )
     private boolean skipBrokerShutdownOnOOM = false;
 
@@ -1426,21 +1429,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int resourceUsageTransportPublishIntervalInSecs = 60;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Enables evaluating subscription pattern on broker side. "
                     + "Note: This config no longer controls watching topic list. "
                     + "Please use `enableBrokerTopicListWatcher` to control that behavior."
     )
-    private boolean enableBrokerSideSubscriptionPatternEvaluation = true;
+    private volatile boolean enableBrokerSideSubscriptionPatternEvaluation = true;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Enables watching topic add/remove events on broker side for "
                     + "subscription pattern evaluation."
     )
-    private boolean enableBrokerTopicListWatcher = true;
+    private volatile boolean enableBrokerTopicListWatcher = true;
 
     @FieldContext(
             dynamic = false,
@@ -1652,11 +1655,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private double scalableTopicLoadReportRateChangeThreshold = 0.25;
 
     @FieldContext(
-            dynamic = false,
+            dynamic = true,
             category = CATEGORY_POLICIES,
             doc = "Max length of subscription pattern"
     )
-    private int subscriptionPatternMaxLength = 50;
+    private volatile int subscriptionPatternMaxLength = 50;
 
     // <-- dispatcher read settings -->
     @FieldContext(
@@ -1931,6 +1934,15 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private int maxMessageSize = Commands.DEFAULT_MAX_MESSAGE_SIZE;
 
     @FieldContext(
+        category = CATEGORY_SERVER,
+        doc = "Max uncompressed size of a message payload that the broker decompresses, for example when returning"
+            + " messages through the admin API or when compacting a topic. A compressed message whose uncompressed"
+            + " size is larger is rejected. The limit is never lower than maxMessageSize: a lower value is raised to"
+            + " it, so a message the broker accepts is not rejected because of this setting. Setting this to 0 or a"
+            + " negative value disables the limit.")
+    private int maxMessageUncompressedSize = Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE;
+
+    @FieldContext(
             category = CATEGORY_SERVER,
         doc = "Enable tracking of replicated subscriptions state across clusters.")
     private boolean enableReplicatedSubscriptions = true;
@@ -1976,7 +1988,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
         category = CATEGORY_SERVER,
-        doc = "Check between intervals to see if consumed ledgers need to be trimmed"
+        doc = "Minimum time in seconds between round starts for consumed ledger trimming and cursor ledger "
+                + "rollover checks. The broker submits checks for at most one persistent topic "
+                + "every 20 ms, so a round can take longer than this interval. "
+                + "Set to 0 or a negative value to disable periodic checks."
     )
     private int retentionCheckIntervalInSeconds = 120;
 
@@ -2055,6 +2070,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean strictTopicNameEnabled = false;
 
     @FieldContext(
+            dynamic = true,
             category = CATEGORY_SERVER,
             doc = "The regular expression implementation to use for topic pattern matching. \n"
                     + "RE2J_WITH_JDK_FALLBACK is the default. It uses the RE2J implementation and falls back to "
@@ -2065,7 +2081,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "Bad or malicious regex patterns requiring extensive backtracing could cause high resource usage "
                     + "with RE2J_WITH_JDK_FALLBACK or JDK implementations."
     )
-    private TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
+    private volatile TopicsPattern.RegexImplementation topicsPatternRegexImplementation =
             TopicsPattern.RegexImplementation.RE2J_WITH_JDK_FALLBACK;
 
     @FieldContext(
@@ -2088,9 +2104,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " and apply their own policies when they are loaded, so this broadcast is normally redundant; it"
                     + " is only needed for custom plugins that register TopicPolicyListeners and depend on it for"
                     + " backwards compatibility. Disabled by default. Whatever this setting says, the listeners of a"
-                    + " namespace are re-notified once when the broker replaces a __change_events reader that stopped"
-                    + " delivering (see topicPoliciesCacheInitTimeoutSeconds), because the topics that are already"
-                    + " loaded missed the events that reader withheld.")
+                    + " namespace are re-notified once when the broker, while it serves the namespace, has closed the"
+                    + " namespace's __change_events reader and reads the topic again with a new one, for example"
+                    + " after the reader stopped delivering (see topicPoliciesCacheInitTimeoutSeconds), because the"
+                    + " topics that are already loaded missed the events that no reader delivered.")
     private boolean topicPolicyListenerReplayEnabled = false;
 
     @FieldContext(
@@ -2944,6 +2961,12 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "The threshold to triggering automatic offload to long term storage"
     )
     private long managedLedgerOffloadThresholdInSeconds = -1L;
+    @FieldContext(
+        category = CATEGORY_STORAGE_OFFLOADING,
+        doc = "The number of bytes permitted per second to read from bookies for offloading on this broker."
+                + " A non-positive value disables offload read throttling."
+    )
+    private long managedLedgerOffloadFlowPermitsPerSecond = -1;
     @FieldContext(
         category = CATEGORY_STORAGE_OFFLOADING,
         doc = "Trigger offload on topic load or not. Default is false"
@@ -4871,6 +4894,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     public boolean isDefaultTopicTypePartitioned() {
         return TopicType.PARTITIONED.equals(allowAutoTopicCreationType);
+    }
+
+    /**
+     * Returns the max uncompressed size of a message payload that the broker decompresses: the configured value, but
+     * never lower than {@link #getMaxMessageSize()}. A value less than or equal to 0 means no limit.
+     */
+    public int getMaxMessageUncompressedSize() {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        return Math.max(maxMessageUncompressedSize, maxMessageSize);
     }
 
     public int getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() {
