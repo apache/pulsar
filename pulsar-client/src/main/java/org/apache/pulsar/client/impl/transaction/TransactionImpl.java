@@ -131,15 +131,19 @@ public class TransactionImpl implements Transaction , TimerTask {
     public CompletableFuture<Void> registerProducedTopic(String topic, boolean waitForPermit) {
         CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         if (checkIfOpen(completableFuture)) {
-            // we need to issue the request to TC to register the produced topic
-            return registerPartitionMap.compute(topic, (key, future) -> {
-                if (future != null) {
-                    return future.thenCompose(ignored -> CompletableFuture.completedFuture(null));
-                } else {
-                    return addPublishPartitionToTxn(topic, waitForPermit)
-                            .thenCompose(ignored -> CompletableFuture.completedFuture(null));
-                }
-            });
+            // we need to issue the request to TC to register the produced topic. The request is made after the map
+            // is left: this thread may wait for the coordinator client to take it, and a thread that registers a
+            // topic of this transaction meanwhile, which may be one that must not wait, would wait for the map.
+            final CompletableFuture<Void> request = new CompletableFuture<>();
+            final CompletableFuture<Void> first =
+                    request.thenCompose(ignored -> CompletableFuture.completedFuture(null));
+            final CompletableFuture<Void> registered = registerPartitionMap.compute(topic, (key, future) ->
+                    future != null ? future.thenCompose(ignored -> CompletableFuture.completedFuture(null)) : first);
+            if (registered == first) {
+                FutureUtil.completeAfter(request,
+                        FutureUtil.supplySafely(() -> addPublishPartitionToTxn(topic, waitForPermit)));
+            }
+            return registered;
         }
         return completableFuture;
     }
