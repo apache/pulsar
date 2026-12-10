@@ -1885,11 +1885,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
+     * Whether the chunk count and total size declared by a first chunk are plausible: every chunk carries at least
+     * one byte and fits in a frame, so the total is between the chunk count and chunk count times the broker's
+     * maxMessageSize.
+     */
+    private boolean isValidFirstChunkMetadata(MessageMetadata msgMetadata) {
+        int numChunks = msgMetadata.getNumChunksFromMsg();
+        int totalSize = msgMetadata.getTotalChunkMsgSize();
+        return numChunks >= 1 && totalSize >= 0 && numChunks <= Math.max(1, totalSize)
+                && totalSize <= (long) numChunks * getConnectionHandler().getMaxMessageSize();
+    }
+
+    /**
      * Must be called with {@code chunkedMessageLock} held. Acks are never issued here: the caller collects them in
      * {@code deferredAcks} and issues them once the lock is released, see {@link #acknowledgeChunkedMessageIds}.
      */
     private ByteBuf doProcessMessageChunk(ByteBuf compressedPayload, MessageMetadata msgMetadata, MessageIdImpl msgId,
             MessageIdData messageId, ClientCnx cnx, List<MessageIdImpl> deferredAcks) {
+        // The first chunk's declared metadata sizes the assembly buffer and the message-id array below, so it is
+        // validated before anything is allocated from it.
+        if (msgMetadata.getChunkId() == 0 && !isValidFirstChunkMetadata(msgMetadata)) {
+            log.error().attr("messageId", msgId)
+                    .attr("uuid", msgMetadata.getUuid())
+                    .attr("numChunks", msgMetadata.getNumChunksFromMsg())
+                    .attr("totalChunkMsgSize", msgMetadata.getTotalChunkMsgSize())
+                    .log("Got corrupted chunk metadata in the first chunk");
+            compressedPayload.release();
+            discardCorruptedMessage(msgId, cnx, ValidationError.UncompressedSizeCorruption);
+            return null;
+        }
         if (msgMetadata.getChunkId() != (msgMetadata.getNumChunksFromMsg() - 1)) {
             increaseAvailablePermits(cnx);
         }
