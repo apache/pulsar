@@ -2929,6 +2929,8 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
         admin2.namespaces().setNamespaceReplicationClusters(ns,
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
+        admin1.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
+        admin2.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =
