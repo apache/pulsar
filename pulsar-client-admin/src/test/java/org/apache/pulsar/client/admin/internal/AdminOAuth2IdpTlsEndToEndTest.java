@@ -29,6 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.google.common.io.Resources;
 import java.io.File;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.file.Files;
@@ -38,7 +39,10 @@ import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2;
 import org.apache.pulsar.client.impl.auth.v5.FrameworkHttpClientFactory;
@@ -48,6 +52,7 @@ import org.apache.pulsar.http.HttpResponse;
 import org.apache.pulsar.http.PulsarHttpClient;
 import org.apache.pulsar.http.PulsarHttpClientConfig;
 import org.apache.pulsar.tls.TlsPurpose;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -167,6 +172,64 @@ public class AdminOAuth2IdpTlsEndToEndTest {
                 // asserts the observable outcome: with the folded trust the same flow reaches the IdP (test
                 // above), without it the handshake fails and the build does not complete.
                 .satisfies(t -> assertThat(causeChain(t)).contains("OAuth 2.0 server metadata"));
+    }
+
+    @Test
+    public void aBuildFailingInTheRealOauth2StartReleasesTheAuthHttpClientAndClosesThePlugin() throws Exception {
+        // start() fails after the flow has already built its IdP HTTP client through the admin's framework HTTP
+        // client factory: an AsyncHttpClient with its own event loop and timer threads, since the admin binds no
+        // shared ones. close() is unreachable when the constructor throws, so the constructor has to release
+        // what close() would have: the factory (and every client it still tracks) and the plugin.
+        //
+        // The plugin's close() deliberately does not delegate here, so it cannot release the flow's client
+        // itself: the threads going away then proves the factory was closed, and the flag proves the plugin was.
+        CloseRecordingOAuth2 auth = new CloseRecordingOAuth2();
+        auth.configure("{\"type\":\"client_credentials\",\"issuerUrl\":\"" + idp.baseUrl()
+                + "\",\"privateKey\":\"data:application/json;base64,e30=\"}");
+        Set<Thread> threadsBefore = asyncHttpClientThreads();
+
+        try {
+            assertThatThrownBy(() -> PulsarAdmin.builder()
+                    .serviceHttpUrl("http://localhost:8080")
+                    .authentication(auth)
+                    .build())
+                    .satisfies(t -> assertThat(causeChain(t)).contains("OAuth 2.0 server metadata"));
+
+            // AsyncHttpClient shuts its event loop down gracefully, so its threads exit shortly after close().
+            Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                    assertThat(asyncHttpClientThreads())
+                            .as("a failed build must not leak the AsyncHttpClient its OAuth2 start() created")
+                            .isSubsetOf(threadsBefore));
+            assertThat(auth.closeCalled)
+                    .as("a failed build must close the authentication plugin, as PulsarAdmin.close() would")
+                    .isTrue();
+        } finally {
+            // Release the flow's client if the constructor did not, so a regression leaks no threads into the
+            // rest of the test JVM.
+            auth.closeForReal();
+        }
+    }
+
+    /** An OAuth2 plugin whose close() only records the call, leaving its flow's HTTP client open. */
+    private static final class CloseRecordingOAuth2 extends AuthenticationOAuth2 {
+        private static final long serialVersionUID = 1L;
+        private final AtomicBoolean closeCalled = new AtomicBoolean();
+
+        @Override
+        public void close() {
+            closeCalled.set(true);
+        }
+
+        void closeForReal() throws IOException {
+            super.close();
+        }
+    }
+
+    private static Set<Thread> asyncHttpClientThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(Thread::isAlive)
+                .filter(t -> t.getName().startsWith("AsyncHttpClient-"))
+                .collect(Collectors.toSet());
     }
 
     /** Issue the IdP request through exactly the client the OAuth2 plugin would use for its token fetch. */

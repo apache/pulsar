@@ -127,6 +127,7 @@ import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.schema.SchemaInfoUtil;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
@@ -685,6 +686,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .log("Got exception");
         }
         ctx.close();
+        if (cause instanceof OutOfMemoryError oomException) {
+            // Netty throws this error past the allocator, for example when a buffer fails to grow
+            PulsarByteBufAllocator.notifyOutOfMemory(oomException);
+        }
     }
 
     // ////
