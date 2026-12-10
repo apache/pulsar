@@ -321,4 +321,46 @@ public class AvgShedderTest {
             }
         }
     }
+
+    private void addBundles(LoadData loadData, BrokerData brokerData, String prefix, int count, double msgRate) {
+        for (int i = 0; i < count; i++) {
+            String bundle = prefix + i;
+            brokerData.getLocalData().getBundles().add(bundle);
+            TimeAverageMessageData shortTermData = new TimeAverageMessageData();
+            shortTermData.setMsgRateIn(msgRate / 2);
+            shortTermData.setMsgRateOut(msgRate / 2);
+            BundleData bundleData = new BundleData();
+            bundleData.setShortTermData(shortTermData);
+            loadData.getBundleData().put(bundle, bundleData);
+        }
+    }
+
+    @Test
+    public void testMaxUnloadBundleNumPerSheddingLimitsBrokerPair() {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setMaxUnloadPercentage(0.5);
+        conf.setLoadBalancerAvgShedderHighThreshold(40);
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(2);
+        conf.setMaxUnloadBundleNumPerShedding(4);
+
+        LoadData loadData = new LoadData();
+        BrokerData brokerData1 = initBrokerData();
+        BrokerData brokerData2 = initBrokerData();
+        loadData.getBrokerData().put("broker1", brokerData1);
+        loadData.getBrokerData().put("broker2", brokerData2);
+        brokerData1.getLocalData().setCpu(new ResourceUsage(80, 100));
+        brokerData1.getLocalData().setMsgRateIn(10000);
+        brokerData1.getLocalData().setMsgRateOut(10000);
+        brokerData2.getLocalData().setCpu(new ResourceUsage(30, 100));
+        brokerData2.getLocalData().setMsgRateIn(1000);
+        brokerData2.getLocalData().setMsgRateOut(1000);
+        // Without a limit, AvgShedder sheds (20000 - 2000) * 0.5 / 900 = 10 of these bundles.
+        addBundles(loadData, brokerData1, "bundle1-", 11, 900);
+
+        assertEquals(avgShedder.findBundlesForUnloading(loadData, conf).size(), 0);
+        Multimap<String, String> bundlesToUnload = avgShedder.findBundlesForUnloading(loadData, conf);
+
+        assertEquals(bundlesToUnload.size(), 4);
+        assertEquals(bundlesToUnload.get("broker1").size(), 4);
+    }
 }
