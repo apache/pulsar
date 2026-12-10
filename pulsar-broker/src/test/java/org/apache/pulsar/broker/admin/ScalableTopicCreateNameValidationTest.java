@@ -87,16 +87,39 @@ public class ScalableTopicCreateNameValidationTest extends SharedPulsarBaseTest 
     public void testCreateRejectsNameWithDotPart() throws Exception {
         // The admin client validates the name before sending it, so send the request directly.
         String localName = "a/../b-" + UUID.randomUUID().toString().substring(0, 8);
-        HttpRequest request = HttpRequest.newBuilder(URI.create(getWebServiceUrl() + "/admin/v2/scalable/"
-                        + getNamespace() + "/" + Codec.encode(localName)))
+        HttpResponse<String> response = send(HttpRequest.newBuilder(scalableTopicUri(Codec.encode(localName)))
                 .header("Content-Type", "application/json")
-                .PUT(HttpRequest.BodyPublishers.ofString("{}"))
-                .build();
+                .PUT(HttpRequest.BodyPublishers.ofString("{}")));
 
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    @Test
+    public void testGetMetadataRejectsInvalidName() throws Exception {
+        HttpResponse<String> response = send(HttpRequest.newBuilder(scalableTopicUri("..-partition-0")).GET());
+
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    @Test
+    public void testGetPermissionsRejectsInvalidName() throws Exception {
+        String localName = "a/../b-" + UUID.randomUUID().toString().substring(0, 8);
+        HttpResponse<String> response = send(HttpRequest.newBuilder(
+                URI.create(scalableTopicUri(Codec.encode(localName)) + "/permissions")).GET());
+
+        assertThat(response.statusCode()).isEqualTo(412);
+        assertThat(response.body()).contains("must not be empty, '.' or '..'");
+    }
+
+    private URI scalableTopicUri(String encodedLocalName) {
+        return URI.create(getWebServiceUrl() + "/admin/v2/scalable/" + getNamespace() + "/" + encodedLocalName);
+    }
+
+    private static HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
         try (HttpClient client = HttpClient.newHttpClient()) {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            assertThat(response.statusCode()).isEqualTo(412);
-            assertThat(response.body()).contains("must not be empty, '.' or '..'");
+            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
         }
     }
 }
