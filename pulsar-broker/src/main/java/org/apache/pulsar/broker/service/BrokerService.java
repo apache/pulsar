@@ -1609,8 +1609,11 @@ public class BrokerService implements Closeable {
                             if (!exists && !createIfMissing) {
                                 return CompletableFuture.completedFuture(false);
                             }
+                            // On a non-owner, the topic policy wait would start the policy cache initialization of
+                            // the namespace, which can take as long as topicPoliciesCacheInitTimeoutSeconds. The
+                            // ownership checker of the load checks again, because the bundle can move during the wait.
                             return context.trace(TopicLoadingTracePoints.OWNERSHIP_BEFORE_TOPIC_POLICIES,
-                                    checkTopicBundleOwnedBeforeLoad(topicName)).thenApply(__ -> true);
+                                    checkTopicNsOwnership(topicName.toString())).thenApply(__ -> true);
                         })
                         .thenAccept(load -> {
                     if (!load) {
@@ -3336,21 +3339,6 @@ public class BrokerService implements Closeable {
                         return FutureUtil.failedFuture(new ServiceUnitNotReadyException(msg));
                     }
                 }));
-    }
-
-    /**
-     * On a broker that does not own the bundle, the topic policy wait would start the policy cache initialization of
-     * the namespace, which can take as long as topicPoliciesCacheInitTimeoutSeconds. The ownership checker of the
-     * load checks again once the topic future is published, because the bundle can move during the wait.
-     */
-    private CompletableFuture<Void> checkTopicBundleOwnedBeforeLoad(TopicName topicName) {
-        final NamespaceService namespaceService = pulsar.getNamespaceService();
-        return namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
-                namespaceService.checkBundleOwnership(topicName, bundle).thenCompose(owned -> owned
-                        ? CompletableFuture.completedFuture(null)
-                        : FutureUtil.failedFuture(new ServiceUnitNotReadyException(String.format(
-                                "Namespace bundle (%s) for topic (%s) not served by this instance:%s."
-                                        + " Please redo the lookup.", bundle, topicName, pulsar.getBrokerId())))));
     }
 
     private CompletableFuture<Void> checkTopicNsOwnership(TopicLoadingContext context) {
