@@ -125,9 +125,10 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
 
     private final BucketDelayedMessageIndexStats stats;
 
-    // Segment loads started by loadDueSegments that have not settled yet. Delivery waits for the
-    // whole batch (pruned as futures complete), so a round only returns positions that were all
-    // resident before it started popping. Mutated under the tracker lock.
+    // Segment loads started by loadDueSegments that have not settled yet. A new batch of loads
+    // starts only once this set is empty (done futures are pruned); delivery itself is gated by
+    // the position barrier in getScheduledMessages, not by the batch. Mutated under the tracker
+    // lock.
     private final Set<CompletableFuture<Void>> pendingLoads = new HashSet<>();
 
     // Drained buckets whose snapshot delete is in flight; guards against stacking concurrent
