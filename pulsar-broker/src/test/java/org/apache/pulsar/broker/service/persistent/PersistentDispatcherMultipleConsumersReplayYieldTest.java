@@ -140,6 +140,56 @@ public class PersistentDispatcherMultipleConsumersReplayYieldTest extends Shared
     }
 
     @Test
+    public void testYieldsToNormalReadWhileDelayedMessagesKeepBecomingDue() {
+        // The motivating delayed-delivery workload: a due message arrives on every dispatch pass,
+        // so the replay queue never drains. With strict replay priority the normal read is never
+        // scheduled; the bound must give it a round once the configured duration elapses, while
+        // the due messages stay queued for replay.
+        doReturn(true).when(topic).isDelayedDeliveryEnabled();
+        DelayedDeliveryTracker tracker = mock(DelayedDeliveryTracker.class);
+        doReturn(false).when(tracker).hasMessageAvailable();
+        doReturn(true).when(tracker).addMessage(anyLong(), anyLong(), anyLong());
+        DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+        doReturn(CompletableFuture.completedFuture(tracker)).when(trackerFactory).newTrackerAsync(any());
+        BrokerService brokerService = spy(getPulsar().getBrokerService());
+        doReturn(trackerFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+        doReturn(brokerService).when(topic).getBrokerService();
+
+        PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
+                topic, cursor, subscription));
+        assertThat(dispatcher.trackDelayedDelivery(1, 0,
+                new MessageMetadata().setDeliverAtTime(System.currentTimeMillis() + 300))).isTrue();
+        Awaitility.await("the delayed delivery tracker is installed").atMost(Duration.ofSeconds(10))
+                .untilAsserted(() ->
+                        assertThat(dispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
+
+        // The first due message is drained into the replay queue; the replay round starts the clock.
+        doReturn(true).when(tracker).hasMessageAvailable();
+        doReturn(new java.util.TreeSet<>(Set.of(PositionFactory.create(1, 0))))
+                .when(tracker).getScheduledMessages(anyInt());
+        runPassAt(dispatcher, 0);
+        assertThat(dispatcher.havePendingReplayRead).isTrue();
+        assertThat(dispatcher.havePendingRead).isFalse();
+
+        // The delayed backlog keeps becoming due: each pass drains one more message into the queue.
+        doReturn(new java.util.TreeSet<>(Set.of(PositionFactory.create(1, 1))))
+                .when(tracker).getScheduledMessages(anyInt());
+        runPassAt(dispatcher, 50 * MS);
+        assertThat(dispatcher.havePendingReplayRead).as("replays keep priority before the bound").isTrue();
+        assertThat(dispatcher.havePendingRead).isFalse();
+
+        doReturn(new java.util.TreeSet<>(Set.of(PositionFactory.create(1, 2))))
+                .when(tracker).getScheduledMessages(anyInt());
+        runPassAt(dispatcher, 150 * MS);
+        assertThat(dispatcher.havePendingRead)
+                .as("a delayed backlog that keeps becoming due no longer postpones the normal read past the bound")
+                .isTrue();
+        assertThat(dispatcher.havePendingReplayRead).isFalse();
+        assertThat(dispatcher.redeliveryMessages.size()).as("the due messages stay queued for replay").isEqualTo(3);
+        verify(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(), any());
+    }
+
+    @Test
     public void testKeepsReplaysWhileANormalReadIsPending() {
         PersistentDispatcherMultipleConsumers dispatcher = newDispatcher(new PersistentDispatcherMultipleConsumers(
                 topic, cursor, subscription));
