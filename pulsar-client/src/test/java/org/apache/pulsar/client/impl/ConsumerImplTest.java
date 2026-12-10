@@ -524,6 +524,37 @@ public class ConsumerImplTest {
         assertThat(consumer.pendingChunkedMessageCount).isZero();
     }
 
+    /**
+     * A self-consistent but huge declaration passes the metadata validation, so the consumer must not size the
+     * assembly buffer or the message-id array from it before the chunks have actually arrived.
+     */
+    @Test
+    public void testFirstChunkWithLargeDeclaredSizesDoesNotPreAllocate() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+
+        assertThat(deliverFirstChunk("uuid-large", 13, 64 * 1024 * 1024)).isNull();
+        assertThat(deliverFirstChunk("uuid-max", Integer.MAX_VALUE, Integer.MAX_VALUE)).isNull();
+
+        for (String uuid : new String[] {"uuid-large", "uuid-max"}) {
+            ConsumerImpl.ChunkedMessageCtx ctx = consumer.chunkedMessagesMap.get(uuid);
+            assertThat(ctx).isNotNull();
+            assertThat(ctx.chunkedMsgBuffer.capacity()).isEqualTo(4);
+            assertThat(ctx.chunkedMessageIds.length).isLessThanOrEqualTo(16);
+            ctx.chunkedMsgBuffer.release();
+        }
+    }
+
+    @Test
+    public void testChunkedMessageIdsGrowToTheDeclaredChunkCount() {
+        ConsumerImpl.ChunkedMessageCtx ctx = ConsumerImpl.ChunkedMessageCtx.get(40, Unpooled.buffer(0));
+        for (int i = 0; i < 40; i++) {
+            ctx.setChunkedMessageId(i, new MessageIdImpl(1L, i, -1));
+        }
+        assertThat(ctx.chunkedMessageIds).hasSize(40).doesNotContainNull();
+        assertThatThrownBy(() -> ctx.setChunkedMessageId(40, null))
+                .isInstanceOf(ArrayIndexOutOfBoundsException.class);
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testNotifyPendingReceivedCallback_EmptyQueueNotThrowsException() {
         consumer.notifyPendingReceivedCallback(null, null);
