@@ -181,6 +181,8 @@ public class TransactionMetaStoreHandlerTest {
         when(lookup.isBinaryProtoLookupService()).thenReturn(true);
         when(lookup.resolveHost()).thenReturn(service);
         client.setLookup(lookup);
+        final ConnectionPool pool = mock(ConnectionPool.class);
+        doReturn(pool).when(client).getCnxPool();
         // The direct grab returns the pooled (leader, leader, key) connection: with the default
         // connectionsPerBroker=1 this is the same entry producers and consumers on that broker use.
         final ClientCnx shared = mock(ClientCnx.class);
@@ -211,6 +213,8 @@ public class TransactionMetaStoreHandlerTest {
             // disconnect every producer and consumer on it, as ClientCnx.channelInactive notifies them.
             verify(sharedChannel, never()).close();
             verify(shared).removeTransactionMetaStoreHandler(eq(15L), eq(handler));
+            // connectionClosed releases it, which closes it only when pooling is disabled.
+            verify(pool).releaseConnection(shared);
             // The handler still reconnects to the new leader.
             Awaitility.await().untilAsserted(() ->
                     verify(client).getConnection(eq(newLeader), eq(newLeader), anyInt()));
@@ -255,8 +259,10 @@ public class TransactionMetaStoreHandlerTest {
     @Test
     public void testNotAllowedExceptionDoesNotCloseTheConnectionSharedWithOtherUsers() throws Exception {
         @Cleanup
-        final PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
-                .serviceUrl("pulsar://localhost:6650").build();
+        final PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build());
+        final ConnectionPool pool = mock(ConnectionPool.class);
+        doReturn(pool).when(client).getCnxPool();
         final CompletableFuture<Void> connectFuture = new CompletableFuture<>();
         final TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
                 15L, client, URI.create("pulsar://localhost:6650"), false, connectFuture);
@@ -280,6 +286,8 @@ public class TransactionMetaStoreHandlerTest {
             // The connection came from the pool and is shared with producers and consumers on the
             // broker: a refused connect must not close it.
             verify(channel, never()).close();
+            // A connection that is not pooled belongs to this handler alone and is released.
+            verify(pool).releaseConnection(cnx);
             verify(cnx, times(0)).registerTransactionMetaStoreHandler(anyLong(), any());
         } finally {
             handler.close();
@@ -289,8 +297,10 @@ public class TransactionMetaStoreHandlerTest {
     @Test
     public void testRegisterToConnectionFailureDoesNotCloseTheSharedConnection() throws Exception {
         @Cleanup
-        final PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
-                .serviceUrl("pulsar://localhost:6650").build();
+        final PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build());
+        final ConnectionPool pool = mock(ConnectionPool.class);
+        doReturn(pool).when(client).getCnxPool();
         final CompletableFuture<Void> connectFuture = new CompletableFuture<>();
         final TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
                 0L, client, "topic", connectFuture);
@@ -308,6 +318,8 @@ public class TransactionMetaStoreHandlerTest {
             // The connection came from the pool and is shared with producers and consumers on the
             // broker: a failed registration must not close it.
             verify(channel, never()).close();
+            // A connection that is not pooled belongs to this handler alone and is released.
+            verify(pool).releaseConnection(cnx);
             verify(cnx, times(0)).registerTransactionMetaStoreHandler(anyLong(), any());
         } finally {
             handler.close();

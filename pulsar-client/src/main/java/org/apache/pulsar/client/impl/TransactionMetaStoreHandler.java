@@ -245,7 +245,9 @@ public class TransactionMetaStoreHandler extends HandlerState
                                 .log("Transaction coordinator client connect fail! tcId");
                         if (getState() == State.Closing || getState() == State.Closed
                                 || e.getCause() instanceof PulsarClientException.NotAllowedException) {
-                            // The pooled connection is shared with producers and consumers: don't close it.
+                            // Don't close a pooled connection shared with producers and consumers; this only
+                            // closes it when pooling is disabled and the connection belongs to this handler.
+                            client.getCnxPool().releaseConnection(cnx);
                             setState(State.Closed);
                             connectFuture.completeExceptionally(e.getCause());
                             future.complete(null);
@@ -275,6 +277,7 @@ public class TransactionMetaStoreHandler extends HandlerState
             return true;
         } else {
             State state = getState();
+            client.getCnxPool().releaseConnection(cnx);
             connectFuture.completeExceptionally(
                     new IllegalStateException("Failed to change the state from " + state + " to Ready"));
             return false;
