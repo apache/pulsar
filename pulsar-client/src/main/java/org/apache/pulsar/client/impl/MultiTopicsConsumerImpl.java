@@ -316,6 +316,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 } else if (skipDueToSeek) {
                     log.info().attr("messageId", msg.getMessageId())
                             .log("Skip processing message received during seek");
+                    // The application never gets this message, so it can never be acknowledged: drop its chunk
+                    // mapping, which the sub consumer registered when it received the message.
+                    consumer.unAckedChunkedMessageIdSequenceMap.remove(msg.getMessageId());
                     // The application never gets this message, so release it here if it is pooled. A message of
                     // an older epoch needs no release: isValidConsumerEpoch() released it.
                     msg.release();
@@ -1000,7 +1003,13 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             discarded.add(message);
             return true;
         });
-        discarded.forEach(this::discardIncomingMessage);
+        discarded.forEach(message -> {
+            // Discarded by the seek, never acknowledged: drop the chunk mapping that the sub consumer registered.
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            topicMessage.receivedByconsumer.unAckedChunkedMessageIdSequenceMap
+                    .remove(topicMessage.getMessage().getMessageId());
+            discardIncomingMessage(message);
+        });
         // Dropping the messages may make room for the paused consumers. One that seeks stops again, until the seek
         // completes.
         resumeReceivingFromPausedConsumersIfNeeded();
