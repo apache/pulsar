@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.admin;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -31,7 +33,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
@@ -231,5 +235,28 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
         // Partition-1 should not have subscriptions
         assertEquals(admin.topics().getSubscriptions(partitionedTopicName.getPartition(1).toString()),
                 Collections.emptyList());
+    }
+
+    @Test
+    public void testUpdatePartitionsRejectedWhenTopicMarkedDeleted() throws Exception {
+        final String partitionedTopicName = BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/test-topic");
+
+        admin.topics().createPartitionedTopic(partitionedTopicName, 2);
+        assertEquals(admin.topics().getPartitionedTopicMetadata(partitionedTopicName).partitions, 2);
+
+        TopicName topicName = TopicName.get(partitionedTopicName);
+        PartitionedTopicResources partitionedTopicResources =
+                pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources();
+
+        // A delete that failed part-way leaves the deletion marker in place.
+        partitionedTopicResources.markPartitionedTopicDeletedAsync(topicName).get();
+        assertTrue(partitionedTopicResources.isPartitionedTopicBeingDeletedAsync(topicName).get());
+
+        // Updating the partitions of a topic marked as deleted must be rejected ...
+        assertThrows(PulsarAdminException.class,
+                () -> admin.topics().updatePartitionedTopic(partitionedTopicName, 4));
+
+        // ... and the update must never clear the deletion marker.
+        assertTrue(partitionedTopicResources.isPartitionedTopicBeingDeletedAsync(topicName).get());
     }
 }

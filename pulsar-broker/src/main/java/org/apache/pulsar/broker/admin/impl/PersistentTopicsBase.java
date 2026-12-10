@@ -446,12 +446,17 @@ public class PersistentTopicsBase extends AdminResource {
                                                                                    boolean updateLocal,
                                                                                    boolean force) {
         PulsarService pulsarService = pulsar();
-        return pulsarService.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+        // Refresh from the store: a cached copy may not have the deletion marker yet.
+        return pulsarService.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
             .thenCompose(partitionedTopicMetadata -> {
                 int currentMetadataPartitions = partitionedTopicMetadata.partitions;
                 if (currentMetadataPartitions <= 0) {
                     throw new RestException(Status.CONFLICT /* Unprocessable entity*/,
                             String.format("Topic %s is not the partitioned topic.", topicName));
+                }
+                if (partitionedTopicMetadata.deleted) {
+                    throw new RestException(Status.CONFLICT,
+                            String.format("Topic %s is being deleted.", topicName));
                 }
                 if (expectPartitions < currentMetadataPartitions) {
                     throw new RestException(422 /* Unprocessable entity*/,
@@ -510,8 +515,16 @@ public class PersistentTopicsBase extends AdminResource {
                             ? CompletableFuture.completedFuture(null)
                             // update current cluster topic metadata
                             : namespaceResources().getPartitionedTopicResources()
-                            .updatePartitionedTopicAsync(topicName, m ->
-                                    new PartitionedTopicMetadata(expectPartitions, m.properties));
+                            .updatePartitionedTopicAsync(topicName, m -> {
+                                // Checked again here so that a concurrent delete wins on version conflict.
+                                if (m.deleted) {
+                                    throw new RestException(Status.CONFLICT,
+                                            String.format("Topic %s is being deleted.", topicName));
+                                }
+                                // Mutate in place: a new instance would clear the deletion marker.
+                                m.partitions = expectPartitions;
+                                return m;
+                            });
                 return updateMetadataFuture
                     // create missing partitions
                     .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
