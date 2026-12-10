@@ -166,6 +166,21 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         return trimFuture;
     }
 
+    /**
+     * Returns true while a segment load started by a dispatch round is still in flight. Test-only:
+     * a tight loop of dispatch rounds can starve the completion callback, so tests wait for the
+     * read to settle instead of measuring scheduler speed.
+     */
+    @VisibleForTesting
+    synchronized boolean hasInFlightSegmentLoad() {
+        for (CompletableFuture<Void> load : pendingLoads) {
+            if (!load.isDone()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public BucketDelayedDeliveryTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher,
                                         Timer timer, long tickTimeMillis,
                                         boolean isDelayedDeliveryDeliverAtTimeStrict,

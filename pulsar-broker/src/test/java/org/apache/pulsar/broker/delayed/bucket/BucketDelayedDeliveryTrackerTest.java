@@ -3535,9 +3535,18 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
 
             ts.clockTime.set(base + 200_000L);
             long residencyBound = (long) buckets * positionsPerSegment + 1; // + the mutable tail
+            long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30);
             int rounds = 0;
-            while (ts.tracker.getNumberOfDelayedMessages() > 0 && rounds++ < 5_000) {
-                ts.tracker.getScheduledMessages(1);
+            while (ts.tracker.getNumberOfDelayedMessages() > 0 && System.currentTimeMillis() < deadline) {
+                rounds++;
+                NavigableSet<Position> positions = ts.tracker.getScheduledMessages(1);
+                if (positions.isEmpty()) {
+                    // A round that waits for an asynchronous segment read returns empty at once;
+                    // a tight loop would keep re-acquiring the tracker lock and can starve the
+                    // read's completion callback instead of draining the backlog.
+                    Awaitility.await().atMost(5, TimeUnit.SECONDS).pollInterval(1, TimeUnit.MILLISECONDS)
+                            .until(() -> !ts.tracker.hasInFlightSegmentLoad());
+                }
                 assertThat(ts.tracker.getSharedBucketPriorityQueue().size())
                         .as("shared queue residency after round %d", rounds)
                         .isLessThanOrEqualTo(residencyBound);
@@ -3576,9 +3585,17 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             // Positions sharing one deliverAt are delivered bucket by bucket on the position
             // boundary, so the queue must not hold the whole block: one segment per bucket.
             long residencyBound = (long) buckets * positionsPerSegment + 1; // + the mutable tail
+            long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30);
             int rounds = 0;
-            while (ts.tracker.getNumberOfDelayedMessages() > 0 && rounds++ < 5_000) {
-                ts.tracker.getScheduledMessages(1);
+            while (ts.tracker.getNumberOfDelayedMessages() > 0 && System.currentTimeMillis() < deadline) {
+                rounds++;
+                NavigableSet<Position> positions = ts.tracker.getScheduledMessages(1);
+                if (positions.isEmpty()) {
+                    // See testDrainingBacklogBoundsSharedQueueResidency: wait for the async
+                    // segment read instead of starving its completion callback.
+                    Awaitility.await().atMost(5, TimeUnit.SECONDS).pollInterval(1, TimeUnit.MILLISECONDS)
+                            .until(() -> !ts.tracker.hasInFlightSegmentLoad());
+                }
                 assertThat(ts.tracker.getSharedBucketPriorityQueue().size())
                         .as("shared queue residency after round %d", rounds)
                         .isLessThanOrEqualTo(residencyBound);
