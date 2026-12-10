@@ -1610,44 +1610,62 @@ public class BrokerService implements Closeable {
                         topicFuture.complete(Optional.empty());
                         return;
                     }
-                    // The topic level policies are not needed now, but the meaning of calling
-                    // "getTopicPoliciesBypassSystemTopic" will wait for system topic policies initialization.
-                    final var systemTopicLoadFuture = context.trace(TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES,
-                            getTopicPoliciesBypassSystemTopic(topicName, TopicPoliciesService.GetType.LOCAL_ONLY));
-                    systemTopicLoadFuture.thenRun(() -> {
-                        final var inserted = new MutableBoolean(false);
-                        final var cachedFuture = topics.computeIfAbsent(topicName.toString(), ___ -> {
-                            context.setOwnershipChecker(pulsar.getNamespaceService()
-                                    .newTopicOwnershipChecker(topicName));
-                            inserted.setTrue();
-                            return topicFuture;
-                        });
-                        if (inserted.isFalse()) {
-                            // This case should happen rarely when the same topic is loaded concurrently because we
-                            // checked if the `topics` cache includes this topic before, so the latency is not the
-                            // actual loading latency that should not be recorded in metrics.
-                            log.info()
-                                    .attr("topic", topicName)
-                                    .attr("latency", context.getSnapshot().description())
-                                    .log("Finished loading from other concurrent loading task");
-                            cachedFuture.whenComplete((optTopic, e) -> {
-                                if (e == null) {
-                                    topicFuture.complete(optTopic);
-                                } else {
-                                    topicFuture.completeExceptionally(e);
-                                }
+                    // Check the bundle ownership before waiting for the topic policies: a broker
+                    // that does not own the bundle already knows the load will be rejected, and
+                    // waiting for the policy cache initialization first can stall the rejection
+                    // for tens of seconds. The ownership checks in loadOrCreatePersistentTopic
+                    // stay, because the bundle can still move during the wait.
+                    context.setOwnershipChecker(pulsar.getNamespaceService()
+                            .newTopicOwnershipChecker(topicName));
+                    context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(context))
+                            .thenRun(() -> {
+                                // The topic level policies are not needed now, but the meaning of calling
+                                // "getTopicPoliciesBypassSystemTopic" will wait for system topic policies
+                                // initialization.
+                                final var systemTopicLoadFuture = context.trace(
+                                        TopicLoadingTracePoints.LOCAL_TOPIC_POLICIES,
+                                        getTopicPoliciesBypassSystemTopic(topicName,
+                                                TopicPoliciesService.GetType.LOCAL_ONLY));
+                                systemTopicLoadFuture.thenRun(() -> {
+                                    final var inserted = new MutableBoolean(false);
+                                    final var cachedFuture = topics.computeIfAbsent(topicName.toString(), ___ -> {
+                                        context.setOwnershipChecker(pulsar.getNamespaceService()
+                                                .newTopicOwnershipChecker(topicName));
+                                        inserted.setTrue();
+                                        return topicFuture;
+                                    });
+                                    if (inserted.isFalse()) {
+                                        // This case should happen rarely when the same topic is loaded concurrently
+                                        // because we checked if the `topics` cache includes this topic before, so
+                                        // the latency is not the actual loading latency that should not be recorded
+                                        // in metrics.
+                                        log.info()
+                                                .attr("topic", topicName)
+                                                .attr("latency", context.getSnapshot().description())
+                                                .log("Finished loading from other concurrent loading task");
+                                        cachedFuture.whenComplete((optTopic, e) -> {
+                                            if (e == null) {
+                                                topicFuture.complete(optTopic);
+                                            } else {
+                                                topicFuture.completeExceptionally(e);
+                                            }
+                                        });
+                                    } else {
+                                        onTopicCacheEntryAdded(topicName.toString(), cachedFuture);
+                                        // Validation can enter the namespace lock. Start it after releasing the
+                                        // topics map lock.
+                                        loadOrCreatePersistentTopic(context);
+                                    }
+                                }).exceptionally(e -> {
+                                    log.warn().attr("topic", topicName).log("Topic creation encountered an exception"
+                                            + " by initialize topic policies service");
+                                    failTopicFuture(topicName.toString(), topicFuture, e);
+                                    return null;
+                                });
+                            }).exceptionally(e -> {
+                                failTopicFuture(topicName.toString(), topicFuture, e);
+                                return null;
                             });
-                        } else {
-                            onTopicCacheEntryAdded(topicName.toString(), cachedFuture);
-                            // Validation can enter the namespace lock. Start it after releasing the topics map lock.
-                            loadOrCreatePersistentTopic(context);
-                        }
-                    }).exceptionally(e -> {
-                        log.warn().attr("topic", topicName).log("Topic creation encountered an exception"
-                                + " by initialize topic policies service");
-                        failTopicFuture(topicName.toString(), topicFuture, e);
-                        return null;
-                    });
                 }).exceptionally(e -> {
                     failTopicFuture(topicName.toString(), topicFuture, e);
                     return null;
