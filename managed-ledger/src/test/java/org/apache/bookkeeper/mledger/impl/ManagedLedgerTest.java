@@ -6107,63 +6107,51 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test
-    public void testCacheInvalidationRejectionReleasesTrimMutexes() throws Exception {
-        // The BookKeeper worker rejects the cache invalidation task that doDeleteLedgers submits. Only the first
-        // submission is rejected: once the mutexes are released, a later trim must be able to proceed.
-        RejectedExecutionException rejection = new RejectedExecutionException("Cache invalidation rejected");
-        AtomicBoolean rejectCacheInvalidation = new AtomicBoolean(true);
-        ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
-        doAnswer(invocation -> {
-            if (rejectCacheInvalidation.compareAndSet(true, false)) {
-                throw rejection;
-            }
-            invocation.getArgument(0, Runnable.class).run();
-            return null;
-        }).when(rejectingExecutor).execute(any(Runnable.class));
+    public void testCacheInvalidationRejectionDoesNotAbortTrim() throws Exception {
+        // The BookKeeper worker rejects the cache invalidation task that doDeleteLedgers submits. The ledger is
+        // already removed from memory, so the trim must still update the metadata and delete the ledger.
+        LedgerHandle trimmedLedger = bkc.createLedger(DigestType.MAC, new byte[0]);
+        long trimmedLedgerId = trimmedLedger.getId();
+        trimmedLedger.close();
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cache-invalidation-rejection");
+        // The older ledger is eligible for trimming, the current ledger is kept.
+        ledger.ledgers.put(trimmedLedgerId, new LedgerInfo().setLedgerId(trimmedLedgerId));
 
-        OrderedScheduler scheduler = mock(OrderedScheduler.class);
-        @Cleanup ManagedLedgerImpl ledger = new ManagedLedgerImpl(factory, bkc, factory.getMetaStore(),
-                defaultConfig(), scheduler, "cache-invalidation-rejection");
-        // Ledger 1 is eligible for trimming, ledger 2 is the current ledger.
-        ledger.ledgers.put(1L, new LedgerInfo().setLedgerId(1));
-        ledger.ledgers.put(2L, new LedgerInfo().setLedgerId(2));
-        // Run the trim inline so the rejection lands on the cache invalidation submission of doDeleteLedgers
-        // instead of on the submission of the trim task itself.
+        ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
+        doThrow(new RejectedExecutionException("Cache invalidation rejected"))
+                .when(rejectingExecutor).execute(any(Runnable.class));
+        EntryCache entryCache = mock(EntryCache.class);
         Field executorField = ManagedLedgerImpl.class.getDeclaredField("executor");
         executorField.setAccessible(true);
+        Object originalExecutor = executorField.get(ledger);
         executorField.set(ledger, rejectingExecutor);
+        Field entryCacheField = ManagedLedgerImpl.class.getDeclaredField("entryCache");
+        entryCacheField.setAccessible(true);
+        Object originalEntryCache = entryCacheField.get(ledger);
+        entryCacheField.set(ledger, entryCache);
 
-        AtomicBoolean trimmerMutexReleased = new AtomicBoolean();
-        AtomicBoolean metadataMutexReleased = new AtomicBoolean();
+        // Run the trim inline so the rejection lands on the cache invalidation submission of doDeleteLedgers
+        // instead of on the submission of the trim task itself.
         CompletableFuture<Void> trimPromise = new CompletableFuture<>();
-        CompletableFuture<Throwable> callbackFailure = trimPromise.handle((ignored, error) -> {
-            trimmerMutexReleased.set(ledger.trimmerMutex.tryLock());
-            if (trimmerMutexReleased.get()) {
-                ledger.trimmerMutex.unlock();
-            }
-            metadataMutexReleased.set(ledger.metadataMutex.tryLock());
-            if (metadataMutexReleased.get()) {
-                ledger.metadataMutex.unlock();
-            }
-            return error;
-        });
+        try {
+            ledger.internalTrimLedgers(true, trimPromise);
+            trimPromise.get(5, TimeUnit.SECONDS);
+            // The cache is invalidated inline.
+            verify(entryCache).invalidateAllEntries(trimmedLedgerId);
+        } finally {
+            executorField.set(ledger, originalExecutor);
+            entryCacheField.set(ledger, originalEntryCache);
+        }
 
-        ledger.internalTrimLedgers(true, trimPromise);
-
-        assertThat(callbackFailure.get(5, TimeUnit.SECONDS))
-                .as("cache invalidation rejection received by the trim callback")
-                .isSameAs(rejection);
-        assertThat(trimmerMutexReleased.get())
-                .as("trimmer mutex released before the failure callback")
-                .isTrue();
-        assertThat(metadataMutexReleased.get())
-                .as("metadata mutex released before the failure callback")
-                .isTrue();
-
-        // The mutexes must not leak: a subsequent trim has to be able to proceed.
-        CompletableFuture<Void> secondTrim = new CompletableFuture<>();
-        ledger.internalTrimLedgers(false, secondTrim);
-        secondTrim.get(5, TimeUnit.SECONDS);
+        // The ledger is deleted from BookKeeper after the metadata update and the mutexes are released.
+        assertThat(ledger.ledgers).doesNotContainKey(trimmedLedgerId);
+        Awaitility.await().untilAsserted(() -> assertThatThrownBy(
+                () -> bkc.openLedger(trimmedLedgerId, DigestType.MAC, new byte[0]))
+                .isInstanceOf(BKException.BKNoSuchLedgerExistsException.class));
+        assertThat(ledger.trimmerMutex.tryLock()).isTrue();
+        ledger.trimmerMutex.unlock();
+        assertThat(ledger.metadataMutex.tryLock()).isTrue();
+        ledger.metadataMutex.unlock();
     }
 
     @Test

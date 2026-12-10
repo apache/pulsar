@@ -5110,15 +5110,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 throw e;
             }
 
-            try {
-                doDeleteLedgers(ledgersToDelete);
-            } catch (Throwable t) {
-                // The metadata update that releases the mutexes is never submitted, so release them here
-                log.warn().exception(t).log("Failed to delete ledgers from memory while trimming ledgers");
-                metadataMutex.unlock();
-                trimmerMutex.unlock();
-                throw t;
-            }
+            doDeleteLedgers(ledgersToDelete);
 
             for (LedgerInfo ls : offloadedLedgersToDelete) {
                 LedgerInfo newInfo = new LedgerInfo();
@@ -5221,9 +5213,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -ls.getEntries());
             TOTAL_SIZE_UPDATER.addAndGet(this, -ls.getSize());
 
-            executor.execute(() -> {
+            try {
+                executor.execute(() -> {
+                    entryCache.invalidateAllEntries(ls.getLedgerId());
+                });
+            } catch (RejectedExecutionException e) {
+                // The ledger is already removed from memory: the trim must still submit the metadata update that
+                // releases the mutexes and deletes the ledger, so invalidate the cache on this thread instead.
+                log.warn().attr("ledgerId", ls.getLedgerId()).exceptionMessage(e)
+                        .log("Cache invalidation rejected by the executor, invalidating inline");
                 entryCache.invalidateAllEntries(ls.getLedgerId());
-            });
+            }
         }
     }
 
