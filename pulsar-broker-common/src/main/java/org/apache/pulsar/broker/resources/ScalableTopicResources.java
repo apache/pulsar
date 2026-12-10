@@ -440,10 +440,9 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     public CompletableFuture<Void> updateScalableTopicAsync(TopicName tn,
                                                              Function<ScalableTopicMetadata,
                                                                      ScalableTopicMetadata> updateFunction) {
-        String path = topicPath(tn);
         // Refresh property indexes on every update — the modify function may add or remove
         // properties and the underlying store needs to see the post-modification view.
-        return updateTopicRecordAsync(tn, md -> {
+        return updateExistingTopicRecordAsync(tn, md -> {
             PendingLayoutTransition pending = md.getPendingLayoutTransition();
             String incarnationId = md.getIncarnationId();
             long originalEpoch = md.getEpoch();
@@ -465,9 +464,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
                 updated = updated.toBuilder().pendingLayoutTransition(pending).build();
             }
             return updated;
-        }).exceptionallyCompose(ex -> failUnlessNoRecordAsync(path, ex)
-                .thenCompose(__ -> CompletableFuture.failedFuture(
-                        new MetadataStoreException.NotFoundException(path))));
+        });
     }
 
     /** Upgrade an old record once, before a controller serves or plans physical layout changes. */
@@ -576,6 +573,13 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         }
     }
 
+    private CompletableFuture<Void> updateExistingTopicRecordAsync(TopicName tn,
+                                      Function<ScalableTopicMetadata, ScalableTopicMetadata> updateFunction) {
+        String path = topicPath(tn);
+        return updateTopicRecordAsync(tn, updateFunction).exceptionallyCompose(ex -> failUnlessNoRecordAsync(path, ex)
+                .thenCompose(__ -> CompletableFuture.failedFuture(new MetadataStoreException.NotFoundException(path))));
+    }
+
     private CompletableFuture<Void> updateTopicRecordAsync(TopicName tn,
                                       Function<ScalableTopicMetadata, ScalableTopicMetadata> updateFunction) {
         return getCache().readModifyUpdate(topicPath(tn), updateFunction, PROPERTY_INDEX_EXTRACTOR)
@@ -609,7 +613,12 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * that no creation of the topic writes its record in between. Completes with whether there was such a node.
      */
     public CompletableFuture<Boolean> deleteScalableTopicWithoutRecordAsync(TopicName tn) {
-        return runWithCreationLock(tn, __ -> deleteNodeWithoutRecordAsync(topicPath(tn)));
+        return runWithCreationLock(tn, lock -> deleteScalableTopicWithoutRecordAsync(tn, lock));
+    }
+
+    /** The caller already holds the creation lock for the topic. */
+    public CompletableFuture<Boolean> deleteScalableTopicWithoutRecordAsync(TopicName tn, CreationLock lock) {
+        return lock.checkHeld().thenCompose(__ -> deleteNodeWithoutRecordAsync(topicPath(tn)));
     }
 
     /**
@@ -633,9 +642,14 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
      * {@link ScalableTopicMetadata#isDeleted()}.
      */
     public CompletableFuture<Void> markScalableTopicDeletedAsync(TopicName tn) {
-        return updateScalableTopicAsync(tn, md -> {
-            md.setDeleted(true);
-            return md;
+        return updateExistingTopicRecordAsync(tn, md -> {
+            // Retain all cleanup targets, including pending replacements. Older segment owners check only
+            // the segment state when reconciling a missing ledger or deciding to remove transaction state.
+            Map<Long, SegmentInfo> segments = new LinkedHashMap<>(md.getSegments());
+            long now = System.currentTimeMillis();
+            segments.replaceAll((id, seg) -> seg.isActive()
+                    ? seg.sealed(md.getEpoch(), now, seg.childIds()) : seg);
+            return md.toBuilder().deleted(true).segments(segments).build();
         });
     }
 

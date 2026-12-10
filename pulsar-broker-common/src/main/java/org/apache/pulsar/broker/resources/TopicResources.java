@@ -110,6 +110,12 @@ public class TopicResources {
         return store.exists(path);
     }
 
+    /** Check the ledger record itself when a destructive operation must rule out a second identity. */
+    public CompletableFuture<Boolean> persistentTopicExistsFromStore(TopicName topic) {
+        String path = MANAGED_LEDGER_PATH + "/" + topic.getPersistenceNamingEncoding();
+        return store.sync(path).thenCompose(__ -> store.get(path)).thenApply(Optional::isPresent);
+    }
+
     /**
      * The names of the cursors in the managed-ledger metadata of a persistent topic, or empty if the topic's
      * managed ledger doesn't exist. They are read from the metadata store after syncing with it, not from the local

@@ -122,6 +122,10 @@ public abstract class BaseResource {
         }
     }
 
+    protected String requestMediaType(WebTarget target) {
+        return MediaType.APPLICATION_JSON;
+    }
+
     // do the authentication stage, and once authentication completed return a Builder
     public CompletableFuture<Builder> requestAsync(final WebTarget target) {
         CompletableFuture<Builder> builderFuture = new CompletableFuture<>();
@@ -144,7 +148,7 @@ public abstract class BaseResource {
                 }
 
                 try {
-                    Builder builder = target.request(MediaType.APPLICATION_JSON);
+                    Builder builder = target.request(requestMediaType(target));
                     if (authHeaders != null) {
                         authHeaders.forEach((name, value) -> builder.header(name, value));
                     }
