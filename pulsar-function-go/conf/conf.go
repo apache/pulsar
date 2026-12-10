@@ -103,39 +103,22 @@ var (
 	confFilePath string
 	confContent  string
 
-	parseOnce  sync.Once
-	parsedConf *Conf
+	parseFlagsOnce sync.Once
 )
 
-// GetConf copies the configuration of the instance into c and returns c, or returns nil when the
-// configuration cannot be loaded. The command line and the configuration it points to are parsed
-// once per process, on the first call, so that concurrent calls do not race on the flag state; a
-// failed parse is cached too, and every later call returns nil. The cached values overwrite any
-// values already set on c. SourceInputSpecs is copied, so the caller can modify the returned
-// configuration without affecting other callers.
+// GetConf decodes the configuration of the instance into c and returns c, or returns nil when the
+// configuration cannot be loaded. The command line is parsed once per process, on the first call,
+// so that concurrent calls do not race on the flag state. Each call decodes the configuration file
+// and the configuration content into c, so values already set on c are preserved for fields the
+// configuration omits, and values the configuration sets override them.
 func (c *Conf) GetConf() *Conf {
-	parseOnce.Do(func() {
-		parsedConf = (&Conf{}).parse()
-	})
-	if parsedConf == nil {
-		return nil
-	}
-	*c = *parsedConf
-	if parsedConf.SourceInputSpecs != nil {
-		c.SourceInputSpecs = make(map[string]string, len(parsedConf.SourceInputSpecs))
-		for topic, spec := range parsedConf.SourceInputSpecs {
-			c.SourceInputSpecs[topic] = spec
+	parseFlagsOnce.Do(func() {
+		flag.Parse()
+
+		if help {
+			flag.Usage()
 		}
-	}
-	return c
-}
-
-func (c *Conf) parse() *Conf {
-	flag.Parse()
-
-	if help {
-		flag.Usage()
-	}
+	})
 
 	if confContent == "" && confFilePath == "" {
 		log.Errorf("no yaml file or conf content provided")

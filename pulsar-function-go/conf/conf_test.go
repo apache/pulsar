@@ -26,45 +26,55 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// GetConf parses the command line and the configuration it points to once per process and copies
-// the cached configuration into the receiver, so concurrent callers do not race on the flag
-// state. The default config is conf/conf.yaml, which init makes reachable by changing directory.
-func TestGetConf_parsesOnceAndCopiesTheCache(t *testing.T) {
-	first := (&Conf{}).GetConf()
-	require.NotNil(t, first, "conf/conf.yaml must be loadable from the package directory")
-	assert.Equal(t, "pulsar://localhost:6650", first.PulsarServiceURL)
-	assert.Equal(t, 101, first.InstanceID)
-	assert.Equal(t, "go-function", first.Name)
+// GetConf decodes the configuration into the receiver: values the configuration omits keep what
+// the caller already set, and values it sets override them. The default config is conf/conf.yaml,
+// which init makes reachable by changing directory.
+func TestGetConf_preservesCallerDefaults(t *testing.T) {
+	c := &Conf{
+		PulsarWebServiceURL: "http://localhost:8080",
+		InstanceID:          7,
+		Name:                "caller-name",
+	}
 
-	// The flag targets are package globals; restore them so this test stays order-independent.
+	got := c.GetConf()
+	require.NotNil(t, got, "conf/conf.yaml must be loadable from the package directory")
+
+	// conf/conf.yaml does not set the web service URL, so the caller default survives
+	assert.Equal(t, "http://localhost:8080", got.PulsarWebServiceURL)
+	// the configuration sets these, so they override the caller defaults
+	assert.Equal(t, 101, got.InstanceID)
+	assert.Equal(t, "go-function", got.Name)
+	assert.Equal(t, "pulsar://localhost:6650", got.PulsarServiceURL)
+
+	// the configuration is decoded into the receiver, not into a copy
+	assert.Same(t, c, got)
+}
+
+// An explicit configuration value overrides the default the caller set on the receiver.
+func TestGetConf_explicitConfigOverridesCallerDefault(t *testing.T) {
+	c := &Conf{PulsarServiceURL: "http://caller-default"}
+
+	got := c.GetConf()
+	require.NotNil(t, got)
+	assert.Equal(t, "pulsar://localhost:6650", got.PulsarServiceURL)
+}
+
+// The configuration content is decoded into the receiver too, so a field it omits keeps the caller
+// default.
+func TestGetConf_confContentPreservesOmittedFields(t *testing.T) {
 	originalConfContent, originalConfFilePath := confContent, confFilePath
 	t.Cleanup(func() {
 		confContent, confFilePath = originalConfContent, originalConfFilePath
 	})
+	confContent = `{"instanceID":999}`
+	confFilePath = ""
 
-	// A second parse would pick the changed flags up, so the cached values prove it is not parsed
-	// again.
-	confContent = `{"pulsarServiceURL":"pulsar://changed:6650","instanceID":999,"name":"changed"}`
-	confFilePath = "conf-file-that-does-not-exist.yaml"
+	c := &Conf{Name: "caller-name", PulsarWebServiceURL: "http://caller-web"}
+	got := c.GetConf()
+	require.NotNil(t, got)
 
-	second := (&Conf{}).GetConf()
-	require.NotNil(t, second)
-	// GetConf copies the cache into the receiver rather than handing out the cache itself.
-	assert.NotSame(t, first, second)
-	assert.Equal(t, *first, *second)
-	assert.Equal(t, "pulsar://localhost:6650", second.PulsarServiceURL)
-	assert.Equal(t, 101, second.InstanceID)
-	assert.Equal(t, "go-function", second.Name)
-
-	// SourceInputSpecs is copied, so a caller that puts a sentinel into the map it got does not
-	// change what the cache and later callers see.
-	if first.SourceInputSpecs == nil {
-		first.SourceInputSpecs = make(map[string]string)
-	}
-	first.SourceInputSpecs["sentinel-topic"] = "sentinel-spec"
-
-	third := (&Conf{}).GetConf()
-	require.NotNil(t, third)
-	_, leaked := third.SourceInputSpecs["sentinel-topic"]
-	assert.False(t, leaked, "a change to the returned SourceInputSpecs must not leak into the cache")
+	assert.Equal(t, 999, got.InstanceID)
+	// the content omits these, so the caller defaults survive
+	assert.Equal(t, "caller-name", got.Name)
+	assert.Equal(t, "http://caller-web", got.PulsarWebServiceURL)
 }
