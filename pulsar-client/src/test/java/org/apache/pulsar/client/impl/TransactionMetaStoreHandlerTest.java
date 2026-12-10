@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -168,6 +169,56 @@ public class TransactionMetaStoreHandlerTest {
         }
     }
 
+    @Test
+    public void testRetargetLeaderDoesNotCloseTheConnectionSharedWithOtherUsers() throws Exception {
+        @Cleanup
+        final PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://service.invalid:6650").build());
+        final InetSocketAddress service = InetSocketAddress.createUnresolved("service.invalid", 6650);
+        final InetSocketAddress leader = InetSocketAddress.createUnresolved("leader.invalid", 6650);
+        final InetSocketAddress newLeader = InetSocketAddress.createUnresolved("new-leader.invalid", 6650);
+        final LookupService lookup = mock(LookupService.class);
+        when(lookup.isBinaryProtoLookupService()).thenReturn(true);
+        when(lookup.resolveHost()).thenReturn(service);
+        client.setLookup(lookup);
+        // The direct grab returns the pooled (leader, leader, key) connection: with the default
+        // connectionsPerBroker=1 this is the same entry producers and consumers on that broker use.
+        final ClientCnx shared = mock(ClientCnx.class);
+        when(shared.getRemoteEndpointProtocolVersion()).thenReturn(19);
+        final Channel sharedChannel = mock(Channel.class);
+        when(shared.channel()).thenReturn(sharedChannel);
+        answerConnectRequests(shared);
+        doReturn(CompletableFuture.completedFuture(shared))
+                .when(client).getConnection(eq(leader), eq(leader), anyInt());
+        // The reconnect to the new leader stays pending, which leaves it observable without dialing.
+        doReturn(new CompletableFuture<ClientCnx>())
+                .when(client).getConnection(eq(newLeader), eq(newLeader), anyInt());
+        final URI leaderUri = URI.create("pulsar://leader.invalid:6650");
+        final URI newLeaderUri = URI.create("pulsar://new-leader.invalid:6650");
+        final TransactionMetaStoreHandler handler =
+                new TransactionMetaStoreHandler(15L, client, leaderUri, false, new CompletableFuture<>());
+        try {
+            handler.start();
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(handler.getConnectHandleState()).isEqualTo(HandlerState.State.Ready));
+            verify(shared).registerTransactionMetaStoreHandler(eq(15L), eq(handler));
+
+            // A snapshot moves this coordinator's leadership to another broker while producers and
+            // consumers keep using the old leader's connection.
+            handler.retargetLeader(newLeaderUri, false);
+
+            // The handler must drop only its own registration: closing the pooled connection would
+            // disconnect every producer and consumer on it, as ClientCnx.channelInactive notifies them.
+            verify(sharedChannel, never()).close();
+            verify(shared).removeTransactionMetaStoreHandler(eq(15L), eq(handler));
+            // The handler still reconnects to the new leader.
+            Awaitility.await().untilAsserted(() ->
+                    verify(client).getConnection(eq(newLeader), eq(newLeader), anyInt()));
+        } finally {
+            handler.close();
+        }
+    }
+
     private static void awaitPastInitialLookupDeadline() {
         // The handler was built with a zero-millisecond lookup budget before this timestamp.
         long afterConstruction = System.currentTimeMillis();
@@ -199,6 +250,68 @@ public class TransactionMetaStoreHandlerTest {
         verify(cnx, times(0)).registerTransactionMetaStoreHandler(anyLong(), any());
 
         client.close();
+    }
+
+    @Test
+    public void testNotAllowedExceptionDoesNotCloseTheConnectionSharedWithOtherUsers() throws Exception {
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        final CompletableFuture<Void> connectFuture = new CompletableFuture<>();
+        final TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
+                15L, client, URI.create("pulsar://localhost:6650"), false, connectFuture);
+        final ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(19);
+        final Channel channel = mock(Channel.class);
+        when(cnx.channel()).thenReturn(channel);
+        // The broker refuses the coordinator client connect, e.g. the scalable TC is not enabled there.
+        doAnswer(invocation -> {
+            // Release the TC connect request, as the connection would once it is written.
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            CompletableFuture<ProducerResponse> denied = new CompletableFuture<>();
+            denied.completeExceptionally(new PulsarClientException.NotAllowedException(
+                    "Scalable-topics transaction coordinator is not enabled on this broker"));
+            return denied;
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        try {
+            handler.connectionOpened(cnx);
+            Awaitility.await().atMost(Duration.ofSeconds(3)).until(connectFuture::isDone);
+            assertTrue(connectFuture.isCompletedExceptionally());
+            // The connection came from the pool and is shared with producers and consumers on the
+            // broker: a refused connect must not close it.
+            verify(channel, never()).close();
+            verify(cnx, times(0)).registerTransactionMetaStoreHandler(anyLong(), any());
+        } finally {
+            handler.close();
+        }
+    }
+
+    @Test
+    public void testRegisterToConnectionFailureDoesNotCloseTheSharedConnection() throws Exception {
+        @Cleanup
+        final PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        final CompletableFuture<Void> connectFuture = new CompletableFuture<>();
+        final TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
+                0L, client, "topic", connectFuture);
+        final ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(19);
+        answerConnectRequests(cnx);
+        final Channel channel = mock(Channel.class);
+        when(cnx.channel()).thenReturn(channel);
+        // The handler is terminated, so registering it on the connection fails after it opened.
+        handler.setState(HandlerState.State.Terminated);
+        try {
+            handler.connectionOpened(cnx);
+            Awaitility.await().atMost(Duration.ofSeconds(3)).until(connectFuture::isDone);
+            assertTrue(connectFuture.isCompletedExceptionally());
+            // The connection came from the pool and is shared with producers and consumers on the
+            // broker: a failed registration must not close it.
+            verify(channel, never()).close();
+            verify(cnx, times(0)).registerTransactionMetaStoreHandler(anyLong(), any());
+        } finally {
+            handler.close();
+        }
     }
 
     @Test

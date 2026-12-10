@@ -2020,6 +2020,11 @@ public class ClientCnx extends PulsarHandler {
         transactionMetaStoreHandlers.put(transactionMetaStoreId, handler);
     }
 
+    void removeTransactionMetaStoreHandler(final long transactionMetaStoreId,
+                                           final TransactionMetaStoreHandler handler) {
+        transactionMetaStoreHandlers.remove(transactionMetaStoreId, handler);
+    }
+
     void registerTopicListWatcher(final long watcherId, final TopicListWatcher watcher) {
         topicListWatchers.put(watcherId, watcher);
 

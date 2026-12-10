@@ -362,6 +362,19 @@ public class ClientCnxTest {
     }
 
     @Test
+    public void testRemoveTransactionMetaStoreHandlerOnlyRemovesTheGivenHandler() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        // A different handler registered under the same id keeps the registration.
+        cnx.removeTransactionMetaStoreHandler(1, mock(TransactionMetaStoreHandler.class));
+        assertFalse(cnx.idleCheck());
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+        assertTrue(cnx.idleCheck());
+    }
+
+    @Test
     public void testScalableTopicSupportRequiresExplicitFeatureFlag() {
         // Older brokers either omit feature flags entirely or advertise only older flags.
         for (int mode = 0; mode < 4; mode++) {
