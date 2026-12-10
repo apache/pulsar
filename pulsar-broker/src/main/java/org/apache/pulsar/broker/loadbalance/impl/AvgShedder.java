@@ -76,6 +76,7 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
         final double highThreshold = conf.getLoadBalancerAvgShedderHighThreshold();
         final int hitCountHighThreshold = conf.getLoadBalancerAvgShedderHitCountHighThreshold();
         final int hitCountLowThreshold = conf.getLoadBalancerAvgShedderHitCountLowThreshold();
+        final int maxUnloadBundleNum = conf.getMaxUnloadBundleNumPerShedding();
         log.debug().attr("highThreshold", highThreshold).attr("lowThreshold", lowThreshold)
                 .attr("hitCountHighThreshold", hitCountHighThreshold)
                 .attr("hitCountLowThreshold", hitCountLowThreshold).attr("minMsgThreshold", minMsgThreshold)
@@ -122,14 +123,15 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
 
             // select bundle for unloading.
             selectBundleForUnloading(loadData, overloadedBroker, underloadedBroker, minThroughputThreshold,
-                    minMsgThreshold, maxUnloadPercentage, selectedBundlesCache);
+                    minMsgThreshold, maxUnloadPercentage, maxUnloadBundleNum, selectedBundlesCache);
         }
         return selectedBundlesCache;
     }
 
     private void selectBundleForUnloading(LoadData loadData, String overloadedBroker, String underloadedBroker,
                                           double minThroughputThreshold, double minMsgThreshold,
-                                          double maxUnloadPercentage, Multimap<String, String> selectedBundlesCache) {
+                                          double maxUnloadPercentage, int maxUnloadBundleNum,
+                                          Multimap<String, String> selectedBundlesCache) {
         // calculate how much throughput to unload.
         LocalBrokerData minLocalBrokerData = loadData.getBrokerData().get(underloadedBroker).getLocalData();
         LocalBrokerData maxLocalBrokerData = loadData.getBrokerData().get(overloadedBroker).getLocalData();
@@ -197,6 +199,9 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
         ).forEach(e -> {
             Map.Entry<String, BundleData> bundle = e.getLeft();
             double traffic = e.getRight();
+            if (reachedUnloadBundleLimit(selectedBundlesCache, maxUnloadBundleNum)) {
+                return;
+            }
             if (traffic > 0 && traffic <= trafficMarkedToOffload.doubleValue()) {
                 selectedBundlesCache.put(overloadedBroker, bundle.getKey());
                 pendingBundleToUnload.put(bundle.getKey(), new PendingUnload(overloadedBroker, underloadedBroker));
@@ -206,6 +211,11 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
                         .log("Found bundle to unload");
             }
         });
+    }
+
+    private static boolean reachedUnloadBundleLimit(Multimap<String, String> selectedBundlesCache,
+                                                    int maxUnloadBundleNum) {
+        return maxUnloadBundleNum != -1 && selectedBundlesCache.size() >= maxUnloadBundleNum;
     }
 
     @Override
