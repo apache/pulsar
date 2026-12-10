@@ -1837,14 +1837,16 @@ public class PulsarClientImpl implements PulsarClient {
                         "TC assignment watches require a pulsar:// service URL", null));
             }
             InetSocketAddress endpoint = lookup.resolveHost();
-            int key = cnxPool.genRandomKeyToSelectCon();
+            // Only the watch uses this key, so a connection that fails the open can be closed. A pooled
+            // connection under the ordinary keys would also serve producers and consumers.
+            int key = ConnectionPool.TC_WATCH_CONNECTION_KEY;
             return getConnection(endpoint, endpoint, key).thenCompose(probe -> {
                 if (probe.isSupportsTcMetadataDiscovery()) {
                     return CompletableFuture.completedFuture(probe);
                 }
-                // The watch doesn't use the probe. releaseConnection closes it only when pooling is
-                // disabled; a pooled connection stays open for its other users.
-                cnxPool.releaseConnection(probe);
+                // The watch doesn't use the probe. Closing it drops it from the pool, so that a retry
+                // opens a new connection that can reach another broker.
+                probe.close();
                 if (probe.isSupportsScalableTopics() || probe.isSupportsTopicWatchers()) {
                     // A Pulsar proxy's lookup connection advertises neither feature, so the endpoint
                     // is a broker without TC discovery. Don't pair: behind a load balancer, the pairing
@@ -1857,9 +1859,8 @@ public class PulsarClientImpl implements PulsarClient {
                             if (paired.isSupportsTcMetadataDiscovery()) {
                                 return CompletableFuture.completedFuture(paired);
                             }
-                            // Like the probe, a pooled pairing stays open, so a retry gets the same
-                            // pairing, and the same broker, back.
-                            cnxPool.releaseConnection(paired);
+                            // Like the probe, close it so that a retry gets a new pairing.
+                            paired.close();
                             return FutureUtil.failedFuture(newTcDiscoveryNotSupportedException());
                         });
             });
