@@ -1610,14 +1610,8 @@ public class BrokerService implements Closeable {
                         topicFuture.complete(Optional.empty());
                         return;
                     }
-                    // Check the bundle ownership before waiting for the topic policies: a broker
-                    // that does not own the bundle already knows the load will be rejected, and
-                    // waiting for the policy cache initialization first can stall the rejection
-                    // for tens of seconds. The ownership checks in loadOrCreatePersistentTopic
-                    // stay, because the bundle can still move during the wait.
-                    context.setOwnershipChecker(pulsar.getNamespaceService()
-                            .newTopicOwnershipChecker(topicName));
-                    context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(context))
+                    // Fail fast when this broker does not own the bundle, instead of waiting for topic policies.
+                    context.trace(TopicLoadingTracePoints.OWNERSHIP, checkTopicNsOwnership(topicName.toString()))
                             .thenRun(() -> {
                                 // The topic level policies are not needed now, but the meaning of calling
                                 // "getTopicPoliciesBypassSystemTopic" will wait for system topic policies
