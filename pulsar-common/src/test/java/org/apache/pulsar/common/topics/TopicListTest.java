@@ -124,6 +124,7 @@ public class TopicListTest {
     public Object[][] invalidProjectionTopics() {
         return new Object[][] {{"unknown://tenant/ns/topic"}, {"persistent://tenant/cluster/ns/topic"},
                 {"persistent://tenant/ns/"}, {"persistent://tenant/ns/a://b"},
+                {"topic://tenant/ns/a://b"}, {"segment://tenant/ns/a://b/0000-ffff-1"},
                 {"segment://tenant/ns/topic/invalid-descriptor"}, {""}, {null}};
     }
 
