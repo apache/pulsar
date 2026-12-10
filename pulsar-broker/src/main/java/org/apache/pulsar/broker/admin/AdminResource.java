@@ -1059,7 +1059,8 @@ public abstract class AdminResource extends PulsarWebResource {
     protected static boolean is4xxRestException(Throwable ex) {
         Throwable realCause = FutureUtil.unwrapCompletionException(ex);
         return realCause instanceof WebApplicationException
-                && (((WebApplicationException) realCause).getResponse().getStatus() % 100 == 4);
+                && Status.Family.familyOf(((WebApplicationException) realCause).getResponse().getStatus())
+                == Status.Family.CLIENT_ERROR;
     }
 
     protected static boolean isConflictException(Throwable ex) {
