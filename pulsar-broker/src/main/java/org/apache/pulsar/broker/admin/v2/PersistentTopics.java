@@ -901,7 +901,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(code = 403, message = "Don't have admin permission"),
             @ApiResponse(code = 404, message = "Tenant does not exist"),
-            @ApiResponse(code = 409, message = "Partitioned topic does not exist"),
+            @ApiResponse(code = 409, message = "Partitioned topic is being deleted"),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
             @ApiResponse(code = 500, message = "Internal server error")
     })
@@ -1010,6 +1010,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         @ApiResponse(code = 403, message = "Don't have admin permission"),
         @ApiResponse(code = 404, message = "Namespace or topic or subscription does not exist"),
         @ApiResponse(code = 405, message = "Method Not Allowed"),
+        @ApiResponse(code = 409, message = "Partitioned topic is being deleted or concurrent modification"),
         @ApiResponse(code = 500, message = "Internal server error"),
         @ApiResponse(code = 503, message = "Failed to validate global cluster configuration")
     })
@@ -1028,7 +1029,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalUpdatePropertiesAsync(authoritative, properties)
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And404Exception(ex) && !isConflictException(ex)) {
                     log.error("[{}] Failed to update topic {} properties", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -1045,7 +1046,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(code = 401, message = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(code = 403, message = "Don't have admin permission"),
             @ApiResponse(code = 404, message = "Partitioned topic does not exist"),
-            @ApiResponse(code = 409, message = "Concurrent modification"),
+            @ApiResponse(code = 409, message = "Concurrent modification or partitioned topic is being deleted"),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
             @ApiResponse(code = 500, message = "Internal server error")
     })
@@ -1063,7 +1064,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalRemovePropertiesAsync(authoritative, key)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
                         log.error("[{}] Failed to remove key {} in properties on topic {}",
                                 clientAppId(), key, topicName, ex);
                     }
