@@ -259,6 +259,30 @@ public abstract class AdminResource extends PulsarWebResource {
         }
     }
 
+    /**
+     * Parses a topic name from request parameters, answering {@code 412 Precondition Failed} when the name is not
+     * valid.
+     */
+    protected static TopicName parseTopicName(String domain, NamespaceName namespaceName, String localName) {
+        try {
+            return TopicName.get(domain, namespaceName, localName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
+     * Parses a complete topic name built from request parameters, answering {@code 412 Precondition Failed} when the
+     * name is not valid.
+     */
+    protected static TopicName parseTopicName(String completeTopicName) {
+        try {
+            return TopicName.get(completeTopicName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
     protected void validatePersistentTopicName(String property, String namespace, String encodedTopic) {
         validateTopicName(property, namespace, encodedTopic);
         if (topicName.getDomain() != TopicDomain.persistent) {
