@@ -58,6 +58,7 @@ public class PulsarInitMetadataContainer extends GenericContainer<PulsarInitMeta
         withEnv("PULSAR_MEM", "-Xmx256m");
         withEnv("PULSAR_GC", "-XX:+UseSerialGC");
         withEnv("PULSAR_EXTRA_OPTS", "-XX:TieredStopAtLevel=1");
+        PulsarContainer.applyCpuLimit(this);
     }
 
 

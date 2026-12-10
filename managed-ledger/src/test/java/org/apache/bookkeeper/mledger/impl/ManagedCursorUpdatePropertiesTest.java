@@ -1098,8 +1098,9 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
         return created;
     }
 
-    private static CompletableFuture<Void> flattened(
+    private CompletableFuture<Void> flattened(
             Supplier<CompletableFuture<Void>> operation) {
-        return CompletableFuture.supplyAsync(operation).thenCompose(future -> future);
+        // An operation can block, for example in its properties function, so it doesn't run on the common pool
+        return CompletableFuture.supplyAsync(operation, cachedExecutor).thenCompose(future -> future);
     }
 }
