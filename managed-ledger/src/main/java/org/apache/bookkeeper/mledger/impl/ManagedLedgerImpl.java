@@ -5110,7 +5110,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 throw e;
             }
 
-            doDeleteLedgers(ledgersToDelete);
+            try {
+                doDeleteLedgers(ledgersToDelete);
+            } catch (Throwable t) {
+                // The metadata update that releases the mutexes is never submitted, so release them here
+                log.warn().exception(t).log("Failed to delete ledgers from memory while trimming ledgers");
+                metadataMutex.unlock();
+                trimmerMutex.unlock();
+                throw t;
+            }
 
             for (LedgerInfo ls : offloadedLedgersToDelete) {
                 LedgerInfo newInfo = new LedgerInfo();
