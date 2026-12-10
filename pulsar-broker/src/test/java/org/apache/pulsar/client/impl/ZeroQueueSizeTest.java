@@ -27,6 +27,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -1316,14 +1317,17 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             }
         });
         first.start();
-        // Wait until the first thread actually holds the zero-queue monitor and is parked inside
+        // Wait until the first thread actually holds the zero-queue lock and is parked inside
         // the queue wait — observable as WAITING or TIMED_WAITING state.
         Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
                 first.getState() == Thread.State.WAITING || first.getState() == Thread.State.TIMED_WAITING);
         second.start();
-        // Wait until the second thread is BLOCKED on the receive() monitor the first one holds.
+        // Wait until the second thread is parked on the ReentrantLock the first one holds.
+        // ReentrantLock contention parks the thread (WAITING), not a synchronized monitor (BLOCKED).
         Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
-                second.getState() == Thread.State.BLOCKED);
+                second.getState() == Thread.State.WAITING
+                        && Arrays.stream(second.getStackTrace())
+                                .anyMatch(f -> f.getMethodName().equals("internalReceive")));
         // Interrupt before close so the second thread is already carrying the flag when the queue
         // is terminated.
         second.interrupt();
