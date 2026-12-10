@@ -19,6 +19,8 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.util.Map;
@@ -30,8 +32,11 @@ import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 /**
@@ -89,6 +94,69 @@ public class ManagedLedgerInfoIsOffloadedTest extends MockedBookKeeperTestCase {
     }
 
     /**
+     * A failed offload leaves an offload context with complete=false. The managed ledger info must report the ledger
+     * as not offloaded, the same as the internal stats, and keep the UUID of the attempt.
+     */
+    @Test
+    public void testFailedOffloadIsNotReportedAsOffloaded() throws Exception {
+        RecordingOffloader offloader = new RecordingOffloader();
+        ManagedLedgerImpl ledger = openWithThreeLedgers("failed_offload", config(offloader));
+        long failedLedger = ledger.getLedgersInfoAsList().get(0).getLedgerId();
+        long offloadedLedger = ledger.getLedgersInfoAsList().get(1).getLedgerId();
+        offloader.failing.add(failedLedger);
+
+        try {
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+            fail("The offload of ledger " + failedLedger + " should fail");
+        } catch (ManagedLedgerException expected) {
+            // the offloader fails the first ledger
+        }
+
+        LedgerInfo failed = ledger.getLedgersInfo().get(failedLedger);
+        assertTrue(failed.hasOffloadContext());
+        assertFalse(failed.getOffloadContext().isComplete());
+        String failedUuid = uuid(failed);
+
+        ManagedLedgerInternalStats stats = ledger.getManagedLedgerInternalStats(false).get();
+        assertFalse(statsFor(stats, failedLedger).offloaded, "internal stats: failed ledger");
+        assertTrue(statsFor(stats, offloadedLedger).offloaded, "internal stats: offloaded ledger");
+
+        ManagedLedgerInfo info = factory.getManagedLedgerInfo("failed_offload");
+        assertTrue(infoFor(info, offloadedLedger).isOffloaded, "managed ledger info: offloaded ledger");
+        assertEquals(infoFor(info, failedLedger).offloadedContextUuid, failedUuid,
+                "managed ledger info keeps the UUID of the last attempt");
+        assertFalse(infoFor(info, failedLedger).isOffloaded,
+                "managed ledger info: ledger " + failedLedger + " whose offload failed");
+    }
+
+    /**
+     * A running offload has an offload context with complete=false. The managed ledger info must report the ledger
+     * as offloaded only after the offload completes.
+     */
+    @Test
+    public void testRunningOffloadIsNotReportedAsOffloaded() throws Exception {
+        RecordingOffloader offloader = new RecordingOffloader();
+        ManagedLedgerImpl ledger = openWithThreeLedgers("running_offload", config(offloader));
+        long runningLedger = ledger.getLedgersInfoAsList().get(0).getLedgerId();
+        offloader.held.add(runningLedger);
+
+        OffloadPrefixTest.OffloadCallbackPromise promise = new OffloadPrefixTest.OffloadCallbackPromise();
+        ledger.asyncOffloadPrefix(ledger.getLastConfirmedEntry(), promise, null);
+        Awaitility.await().until(() -> ledger.getLedgersInfo().get(runningLedger).hasOffloadContext());
+
+        ManagedLedgerInfo.LedgerInfo whileRunning =
+                infoFor(factory.getManagedLedgerInfo("running_offload"), runningLedger);
+        assertNotNull(whileRunning.offloadedContextUuid);
+
+        offloader.release.complete(null);
+        promise.get(10, TimeUnit.SECONDS);
+        assertTrue(infoFor(factory.getManagedLedgerInfo("running_offload"), runningLedger).isOffloaded,
+                "managed ledger info: ledger " + runningLedger + " after its offload completed");
+        assertFalse(whileRunning.isOffloaded,
+                "managed ledger info: ledger " + runningLedger + " while its offload runs");
+    }
+
+    /**
      * Deleting a managed ledger that is not open goes through ManagedLedgerFactoryImpl#deleteManagedLedger, which
      * deletes the objects of the last offload attempt of each ledger, also of an attempt that failed.
      */
@@ -120,5 +188,13 @@ public class ManagedLedgerInfoIsOffloadedTest extends MockedBookKeeperTestCase {
 
     private static String uuid(LedgerInfo li) {
         return new UUID(li.getOffloadContext().getUidMsb(), li.getOffloadContext().getUidLsb()).toString();
+    }
+
+    private static ManagedLedgerInternalStats.LedgerInfo statsFor(ManagedLedgerInternalStats stats, long id) {
+        return stats.ledgers.stream().filter(l -> l.ledgerId == id).findFirst().orElseThrow();
+    }
+
+    private static ManagedLedgerInfo.LedgerInfo infoFor(ManagedLedgerInfo info, long id) {
+        return info.ledgers.stream().filter(l -> l.ledgerId == id).findFirst().orElseThrow();
     }
 }
