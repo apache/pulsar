@@ -2811,6 +2811,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             admin1.topics().createNonPartitionedTopic(tp);
         }
         admin1.namespaces().setNamespaceReplicationClusters(ns, new HashSet<>(Arrays.asList(cluster1, cluster2)), true);
+        admin1.lookups().lookupTopic(isPartitioned ? TopicName.get(tp).getPartition(0).toString() : tp);
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =

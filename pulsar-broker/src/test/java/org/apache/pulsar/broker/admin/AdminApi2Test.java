@@ -1581,6 +1581,7 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         assertEquals(future.get(), Map.of("key1", "value1", "key2", "value2", "new-key", "new-value"));
 
         admin.namespaces().unload(namespace);
+        admin.lookups().lookupTopic(topicName);
         persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, true).get()
                 .orElseThrow();
         stats = admin.topics().getInternalStats(topicName);
@@ -4103,6 +4104,7 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         final String partitionedTp = BrokerTestUtil.newUniqueName("persistent://" + defaultNamespace + "/tp");
         admin.topics().createPartitionedTopic(partitionedTp, 1);
         TopicName partition0 = TopicName.get(partitionedTp).getPartition(0);
+        admin.lookups().lookupTopic(partition0.toString());
         boolean topicExists1 = pulsar.getBrokerService().getTopic(partition0.toString(), false).join().isPresent();
         assertTrue(topicExists1);
         // Verify topics-stats works.
