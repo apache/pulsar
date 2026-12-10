@@ -1886,14 +1886,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     /**
      * Whether the chunk count and total size declared by a first chunk are plausible: every chunk carries at least
-     * one byte and fits in a frame, so the total is between the chunk count and chunk count times the broker's
-     * maxMessageSize.
+     * one byte, so the total is not below the chunk count. There is no upper bound on the total derived from the
+     * broker's maxMessageSize: that setting is dynamic and the producer's chunk size is its own, so a legitimate
+     * chunk can exceed it. Nothing is allocated from the declared total up front, see the buffer growth below.
      */
     private boolean isValidFirstChunkMetadata(MessageMetadata msgMetadata) {
         int numChunks = msgMetadata.getNumChunksFromMsg();
         int totalSize = msgMetadata.getTotalChunkMsgSize();
-        return numChunks >= 1 && totalSize >= 0 && numChunks <= Math.max(1, totalSize)
-                && totalSize <= (long) numChunks * getConnectionHandler().getMaxMessageSize();
+        return numChunks >= 1 && totalSize >= 0 && numChunks <= Math.max(1, totalSize);
     }
 
     /**

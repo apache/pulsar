@@ -502,9 +502,7 @@ public class ConsumerImplTest {
         // PulsarByteBufAllocator.DEFAULT.buffer(totalChunkMsgSize, totalChunkMsgSize) from the unvalidated
         // declared value.
         Throwable negativeTotalSize = deliverFirstChunk("uuid-neg-size", 2, -1);
-        // Huge declared values that no producer could have sent: more bytes than the chunks can carry, and more
-        // chunks than bytes.
-        Throwable hugeTotalSize = deliverFirstChunk("uuid-huge-size", 2, Integer.MAX_VALUE);
+        // More chunks than bytes: no producer could have sent that.
         Throwable hugeNumChunks = deliverFirstChunk("uuid-huge-chunks", Integer.MAX_VALUE, CHUNK_TOTAL_MSG_SIZE);
 
         assertThat(negativeNumChunks)
@@ -515,7 +513,6 @@ public class ConsumerImplTest {
                 .as("a first chunk declaring a negative total_chunk_msg_size must be discarded as corrupted,"
                         + " not throw while pre-allocating the assembly buffer")
                 .isNull();
-        assertThat(hugeTotalSize).isNull();
         assertThat(hugeNumChunks).isNull();
         assertThat(consumer.chunkedMessagesMap)
                 .as("corrupted first chunks must not be tracked as in-progress chunked messages")
