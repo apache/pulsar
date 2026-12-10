@@ -1245,6 +1245,39 @@ public class ConsumerImplTest {
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
+    @Test
+    public void testSeekRemovesChunkMappings() {
+        // A reassembled chunked message registers its chunk message IDs in
+        // unAckedChunkedMessageIdSequenceMap when it is received (ConsumerImpl#messageReceived). A successful
+        // seek discards the messages still queued and resets the subscription, but the mapping of the
+        // discarded/unacknowledged chunked messages must not survive the seek: those messages are never
+        // acknowledged again, so the entries would be retained for the life of the consumer.
+        MessageIdImpl chunkedMessageId = new MessageIdImpl(5, -1, -1);
+        MessageIdImpl[] chunkMessageIds = {new MessageIdImpl(3, -1, -1), new MessageIdImpl(4, -1, -1)};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(chunkedMessageId, chunkMessageIds);
+
+        // A chunked message still in the receiver queue, which the seek discards.
+        @SuppressWarnings("unchecked")
+        MessageImpl<byte[]> queuedMessage = mock(MessageImpl.class);
+        consumer.incomingMessages.offer(queuedMessage);
+
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        assertThat(consumer.seekAsync(1L)).isCompleted();
+
+        // The seek completed, so the chunk-ID mappings of the discarded and unacknowledged chunked
+        // messages must be gone from the map.
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap)
+                .as("chunk-ID mappings must not survive a successful seek")
+                .doesNotContainKey(chunkedMessageId);
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testAutoGenerateConsumerName() {
         Pattern consumerNamePattern = Pattern.compile("[a-zA-Z0-9]{5}");

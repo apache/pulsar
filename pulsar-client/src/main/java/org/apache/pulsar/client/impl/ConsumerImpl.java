@@ -3170,6 +3170,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
             seekCount.incrementAndGet();
             clearIncomingMessages();
+            // the discarded and unacked messages can't be acknowledged any more, so drop their chunk mappings
+            unAckedChunkedMessageIdSequenceMap.clear();
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null) {
