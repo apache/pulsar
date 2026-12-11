@@ -25,6 +25,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import lombok.SneakyThrows;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.pulsar.PulsarVersion;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -301,5 +302,22 @@ public class BrokerEndpointsAuthorizationTest extends MockedPulsarStandalone {
         // ---- test nobody
         Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
                 () ->  nobodyAdmin.brokers().healthcheck());
+    }
+
+    @Test
+    public void testGetVersion() throws PulsarAdminException {
+        final String clusterName = getPulsarService().getConfiguration().getClusterName();
+        final String brokerId = getPulsarService().getBrokerId();
+        Assert.assertEquals(superUserAdmin.brokers().getVersion(), PulsarVersion.getVersion());
+        // test allow broker operation
+        verify(spyAuthorizationService)
+                .allowBrokerOperationAsync(eq(clusterName), eq(brokerId),
+                        eq(BrokerOperation.GET_VERSION), any(), any(), any());
+        // fallback to superuser
+        verify(spyAuthorizationService).isSuperUser(any(), any());
+
+        // ---- test nobody
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> nobodyAdmin.brokers().getVersion());
     }
 }

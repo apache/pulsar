@@ -35,5 +35,7 @@ public enum BrokerOperation {
 
     CHECK_BACKLOG_QUOTA,
     HEALTH_CHECK,
-    SHUTDOWN
+    SHUTDOWN,
+
+    GET_VERSION
 }
