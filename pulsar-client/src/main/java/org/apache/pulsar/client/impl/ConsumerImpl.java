@@ -27,6 +27,7 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
@@ -3349,13 +3350,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private int removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
+        if (!topicName.isPersistent() || incomingMessages.isEmpty()) {
+            return 0;
+        }
+        Set<EntryKey> redeliveredEntries = Sets.newHashSetWithExpectedSize(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            redeliveredEntries.add(EntryKey.of(messageId));
+        }
         int messagesFromQueue = 0;
         Message<T> message;
         while (true) {
-            message = incomingMessages.pollIf(msg -> {
-                MessageId idPolled = NegativeAcksTracker.discardBatchAndPartitionIndex(msg.getMessageId());
-                return messageIds.contains(idPolled);
-            });
+            message = incomingMessages.pollIf(msg -> redeliveredEntries.contains(EntryKey.of(msg.getMessageId())));
             if (message == null) {
                 break;
             }
@@ -3363,6 +3368,38 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             messagesFromQueue++;
         }
         return messagesFromQueue;
+    }
+
+    private static final class EntryKey {
+        private final long ledgerId;
+        private final long entryId;
+
+        private EntryKey(long ledgerId, long entryId) {
+            this.ledgerId = ledgerId;
+            this.entryId = entryId;
+        }
+
+        static EntryKey of(MessageId messageId) {
+            MessageIdAdv id = (MessageIdAdv) messageId;
+            return new EntryKey(id.getLedgerId(), id.getEntryId());
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof EntryKey)) {
+                return false;
+            }
+            EntryKey other = (EntryKey) o;
+            return ledgerId == other.ledgerId && entryId == other.entryId;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(ledgerId, entryId);
+        }
     }
 
     @Override
