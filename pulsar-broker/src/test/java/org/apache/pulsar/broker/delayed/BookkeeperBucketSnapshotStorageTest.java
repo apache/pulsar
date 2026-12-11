@@ -32,8 +32,11 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -231,12 +234,16 @@ public class BookkeeperBucketSnapshotStorageTest extends MockedPulsarServiceBase
         Assert.assertNotNull(bucketId);
 
         List<CompletableFuture<Void>> futures = new ArrayList<>();
+        // The gets block, so they run on threads of their own, and not on the common pool, which can have a single
+        // worker and which the broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newCachedThreadPool();
         for (int i = 0; i < 100; i++) {
             CompletableFuture<Void> future0 = CompletableFuture.runAsync(() -> {
                 List<SnapshotSegment> list =
                         bucketSnapshotStorage.getBucketSnapshotSegment(bucketId, 1, 3).join();
                 Assert.assertTrue(list.size() > 0);
-            });
+            }, executor);
             futures.add(future0);
         }
 

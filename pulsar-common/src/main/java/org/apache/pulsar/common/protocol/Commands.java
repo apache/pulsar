@@ -132,6 +132,8 @@ public class Commands {
     public static final int DEFAULT_MAX_MESSAGE_SIZE = 5 * 1024 * 1024;
     public static final int MESSAGE_SIZE_FRAME_PADDING = 10 * 1024;
     public static final int INVALID_MAX_MESSAGE_SIZE = -1;
+    // default limit for the uncompressed size of a message payload
+    public static final int DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE = 256 * 1024 * 1024;
 
     // this present broker version don't have consumerEpoch feature,
     // so client don't need to think about consumerEpoch feature

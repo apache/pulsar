@@ -1691,6 +1691,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
 
         String missingReplica = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
 
         @Cleanup
@@ -1728,6 +1729,7 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
 
         String missingReplica = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
 
         @Cleanup
@@ -1950,7 +1952,9 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         methodSetup(urlSupplier);
         String missingReplica1 = "localhost:3181";
 
+        @Cleanup
         LedgerUnderreplicationManager m1 = lmf.newLedgerUnderreplicationManager();
+        @Cleanup
         LedgerUnderreplicationManager m2 = lmf.newLedgerUnderreplicationManager();
 
         Long ledgerA = 0xfeadeefdacL;
@@ -1984,8 +1988,10 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
             throws Exception {
         methodSetup(urlSupplier);
         String missingReplica1 = "localhost:3181";
+        @Cleanup
         final LedgerUnderreplicationManager m1 = lmf
                 .newLedgerUnderreplicationManager();
+        @Cleanup
         final LedgerUnderreplicationManager m2 = lmf
                 .newLedgerUnderreplicationManager();
         Long ledgerA = 0xfeadeefdacL;

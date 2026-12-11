@@ -25,6 +25,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -51,6 +52,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.auth.Authentication;
 import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
+import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.impl.auth.v5.LegacyV4AuthenticationAdapter;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.tls.PulsarTlsFactory;
@@ -127,6 +129,17 @@ public class PulsarClientBuilderV5Test {
         IllegalArgumentException e = assertThrowsIAE(() -> builder.connectionPolicy(badProxy));
         assertTrue(e.getMessage().contains("proxyServiceUrl"),
                 "error must name the offending field: " + e.getMessage());
+    }
+
+    @Test
+    public void testMaxMessageUncompressedSize() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        assertNull(builder.getConfForTesting().getMaxMessageUncompressedSize(), "not set by default");
+        builder.maxMessageUncompressedSize(MemorySize.ofMegabytes(10));
+        assertEquals(builder.getConfForTesting().getMaxMessageUncompressedSize().longValue(), 10L * 1024 * 1024);
+        builder.maxMessageUncompressedSize(MemorySize.ofBytes(0));
+        assertEquals(builder.getConfForTesting().getMaxMessageUncompressedSize().longValue(), 0L,
+                "0 disables the limit");
     }
 
     /**

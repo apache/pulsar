@@ -36,7 +36,11 @@ import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -582,6 +586,24 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
         } finally {
             stopWebSocketClient(consumeClient1, produceClient, readClient);
         }
+    }
+
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        String baseUrl = "http://localhost:" + proxyServer.getListenPortHTTP().get();
+        @Cleanup
+        HttpClient httpClient = HttpClient.newHttpClient();
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/metrics"), 200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/../metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/./metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/%2e%2e/metrics"), 400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     @Test(timeOut = 10000)

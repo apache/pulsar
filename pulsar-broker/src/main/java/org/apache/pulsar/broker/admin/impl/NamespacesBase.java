@@ -653,11 +653,12 @@ public abstract class NamespacesBase extends AdminResource {
                                     validateNamespaceBundleOwnershipAsync(namespaceName, bundleRange,
                                             authoritative, true))
                             .thenCompose(bundle -> {
-                                return pulsar().getNamespaceService().getListOfPersistentTopics(namespaceName)
-                                        .thenCompose(topics -> {
-                                            CompletableFuture<Void> deleteTopicsFuture =
-                                                    CompletableFuture.completedFuture(null);
-                                            if (!force) {
+                                CompletableFuture<Void> validateEmptyBundleFuture =
+                                        CompletableFuture.completedFuture(null);
+                                if (!force) {
+                                    validateEmptyBundleFuture = pulsar().getNamespaceService()
+                                            .getListOfPersistentTopics(namespaceName)
+                                            .thenCompose(topics -> {
                                                 List<CompletableFuture<NamespaceBundle>> futures = new ArrayList<>();
                                                 for (String topic : topics) {
                                                     futures.add(pulsar().getNamespaceService()
@@ -669,16 +670,15 @@ public abstract class NamespacesBase extends AdminResource {
                                                                 }
                                                                 return CompletableFuture.completedFuture(null);
                                                             }));
-
                                                 }
-                                                deleteTopicsFuture = FutureUtil.waitForAll(futures);
-                                            }
-                                            return deleteTopicsFuture.thenCompose(
-                                                            ___ -> pulsar().getNamespaceService()
-                                                                    .removeOwnedServiceUnitAsync(bundle))
-                                                    .thenRun(() -> pulsar().getBrokerService().getBundleStats()
-                                                            .remove(bundle.toString()));
-                                        });
+                                                return FutureUtil.waitForAll(futures);
+                                            });
+                                }
+                                return validateEmptyBundleFuture
+                                        .thenCompose(___ -> pulsar().getNamespaceService()
+                                                .removeOwnedServiceUnitAsync(bundle))
+                                        .thenRun(() -> pulsar().getBrokerService().getBundleStats()
+                                                .remove(bundle.toString()));
                             });
                 });
     }
@@ -2565,33 +2565,45 @@ public abstract class NamespacesBase extends AdminResource {
         pulsar().getBrokerService().setCurrentClusterAllowedWhenCreating(ns, policies);
 
         // Validate cluster names and permissions
-        return Stream.concat(policies.replication_clusters.stream(), policies.allowed_clusters.stream())
-                    .map(cluster -> validateClusterForTenantAsync(ns.getTenant(), cluster))
-                    .reduce(CompletableFuture.completedFuture(null), (a, b) -> a.thenCompose(ignore -> b))
-            .thenAccept(__ -> {
-                if (policies.message_ttl_in_seconds != null && policies.message_ttl_in_seconds < 0) {
-                    throw new RestException(Status.PRECONDITION_FAILED, "Invalid value for message TTL");
-                }
-
-                if (policies.bundles != null && policies.bundles.getNumBundles() > 0) {
-                    if (policies.bundles.getBoundaries() == null || policies.bundles.getBoundaries().size() == 0) {
-                        policies.bundles = getBundles(policies.bundles.getNumBundles());
-                    } else {
-                        policies.bundles = validateBundlesData(policies.bundles);
+        CompletableFuture<Void> superUserCheck =
+                (policies.enableBrokerSideSubscriptionPatternEvaluation != null
+                        || policies.subscriptionPatternMaxLength != null)
+                        ? validateSuperUserAccessAsync()
+                        : CompletableFuture.completedFuture(null);
+        return superUserCheck
+                .thenCompose(__ -> Stream.concat(policies.replication_clusters.stream(),
+                                policies.allowed_clusters.stream())
+                        .map(cluster -> validateClusterForTenantAsync(ns.getTenant(), cluster))
+                        .reduce(CompletableFuture.completedFuture(null), (a, b) -> a.thenCompose(ignore -> b)))
+                .thenAccept(__ -> {
+                    if (policies.message_ttl_in_seconds != null && policies.message_ttl_in_seconds < 0) {
+                        throw new RestException(Status.PRECONDITION_FAILED, "Invalid value for message TTL");
                     }
-                } else {
-                    int defaultNumberOfBundles = config().getDefaultNumberOfNamespaceBundles();
-                    policies.bundles = getBundles(defaultNumberOfBundles);
-                }
 
-                if (policies.persistence != null) {
-                    validatePersistencePolicies(policies.persistence);
-                }
+                    if (policies.subscriptionPatternMaxLength != null && policies.subscriptionPatternMaxLength < 0) {
+                        throw new RestException(Status.PRECONDITION_FAILED,
+                                "subscriptionPatternMaxLength must be 0 or more");
+                    }
 
-                if (policies.retention_policies != null) {
-                    validateRetentionPolicies(policies.retention_policies);
-                }
-            });
+                    if (policies.bundles != null && policies.bundles.getNumBundles() > 0) {
+                        if (policies.bundles.getBoundaries() == null || policies.bundles.getBoundaries().size() == 0) {
+                            policies.bundles = getBundles(policies.bundles.getNumBundles());
+                        } else {
+                            policies.bundles = validateBundlesData(policies.bundles);
+                        }
+                    } else {
+                        int defaultNumberOfBundles = config().getDefaultNumberOfNamespaceBundles();
+                        policies.bundles = getBundles(defaultNumberOfBundles);
+                    }
+
+                    if (policies.persistence != null) {
+                        validatePersistencePolicies(policies.persistence);
+                    }
+
+                    if (policies.retention_policies != null) {
+                        validateRetentionPolicies(policies.retention_policies);
+                    }
+                });
     }
 
     protected void internalSetDeduplicationSnapshotInterval(Integer interval) {
@@ -3616,6 +3628,68 @@ public abstract class NamespacesBase extends AdminResource {
         return validateNamespacePolicyOperationAsync(namespaceName, PolicyName.ALLOW_CLUSTERS, PolicyOperation.READ)
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenApply(policies -> policies.allowed_clusters);
+    }
+
+    protected CompletableFuture<Boolean> internalGetBrokerSideSubscriptionPatternEvaluationAsync() {
+        return validateNamespacePolicyOperationAsync(namespaceName, PolicyName.SUBSCRIPTION_PATTERN_EVALUATION,
+                PolicyOperation.READ)
+                .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
+                .thenApply(policies -> policies.enableBrokerSideSubscriptionPatternEvaluation);
+    }
+
+    protected CompletableFuture<Void> internalSetBrokerSideSubscriptionPatternEvaluationAsync(Boolean enabled) {
+        return validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> {
+                    if (enabled == null) {
+                        return FutureUtil.failedFuture(new RestException(Status.PRECONDITION_FAILED,
+                                "enableBrokerSideSubscriptionPatternEvaluation must not be null"));
+                    }
+                    return updatePoliciesAsync(namespaceName, policies -> {
+                        policies.enableBrokerSideSubscriptionPatternEvaluation = enabled;
+                        return policies;
+                    });
+                });
+    }
+
+    protected CompletableFuture<Void> internalRemoveBrokerSideSubscriptionPatternEvaluationAsync() {
+        return validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> updatePoliciesAsync(namespaceName, policies -> {
+                    policies.enableBrokerSideSubscriptionPatternEvaluation = null;
+                    return policies;
+                }));
+    }
+
+    protected CompletableFuture<Integer> internalGetSubscriptionPatternMaxLengthAsync() {
+        return validateNamespacePolicyOperationAsync(namespaceName, PolicyName.SUBSCRIPTION_PATTERN_EVALUATION,
+                PolicyOperation.READ)
+                .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
+                .thenApply(policies -> policies.subscriptionPatternMaxLength);
+    }
+
+    protected CompletableFuture<Void> internalSetSubscriptionPatternMaxLengthAsync(Integer maxLength) {
+        return validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> {
+                    if (maxLength == null || maxLength < 0) {
+                        return FutureUtil.failedFuture(new RestException(Status.PRECONDITION_FAILED,
+                                "subscriptionPatternMaxLength must be 0 or more"));
+                    }
+                    return updatePoliciesAsync(namespaceName, policies -> {
+                        policies.subscriptionPatternMaxLength = maxLength;
+                        return policies;
+                    });
+                });
+    }
+
+    protected CompletableFuture<Void> internalRemoveSubscriptionPatternMaxLengthAsync() {
+        return validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
+                .thenCompose(__ -> updatePoliciesAsync(namespaceName, policies -> {
+                    policies.subscriptionPatternMaxLength = null;
+                    return policies;
+                }));
     }
 
     private CompletableFuture<BundlesData> getDefaultBundleDataAsync() {

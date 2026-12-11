@@ -47,6 +47,7 @@ import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -59,6 +60,7 @@ import org.apache.pulsar.client.api.PulsarClientException.BrokerMetadataExceptio
 import org.apache.pulsar.client.impl.BinaryProtoLookupService.LookupDataResult;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
@@ -95,6 +97,30 @@ public class ClientCnxTest {
         }
 
         eventLoop.shutdownGracefully();
+    }
+
+    @Test
+    public void testOutOfMemoryErrorInExceptionCaughtNotifiesOomListeners() throws Exception {
+        List<OutOfMemoryError> notified = new CopyOnWriteArrayList<>();
+        PulsarByteBufAllocator.registerOOMListener(notified::add);
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testOutOfMemoryErrorInExceptionCaught"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+            // A buffer that fails to grow throws from inside Netty, so the error does not pass the allocator
+            OutOfMemoryError oom = new OutOfMemoryError("failed to allocate 4194304 byte(s) of direct memory");
+
+            cnx.exceptionCaught(ctx, oom);
+
+            assertThat(notified).as("errors that the OOM listener received").containsExactly(oom);
+            verify(ctx).close();
+        } finally {
+            eventLoop.shutdownGracefully();
+        }
     }
 
     @Test

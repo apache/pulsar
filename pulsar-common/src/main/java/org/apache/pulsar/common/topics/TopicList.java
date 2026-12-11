@@ -79,10 +79,7 @@ public class TopicList {
                 .filter(topicName -> {
                     String partitionedTopicName = topicName.getPartitionedTopicName();
                     int start = partitionedTopicName.indexOf(SCHEME_SEPARATOR) + SCHEME_SEPARATOR.length();
-                    int end = partitionedTopicName.indexOf(SCHEME_SEPARATOR, start);
-                    // Preserve split(...)[1]: scalable local names may contain another scheme separator.
-                    String removedScheme = end < 0 ? partitionedTopicName.substring(start)
-                            : partitionedTopicName.substring(start, end);
+                    String removedScheme = partitionedTopicName.substring(start);
                     return topicsPattern.matches(removedScheme);
                 })
                 .map(TopicName::toString);
