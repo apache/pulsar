@@ -2218,17 +2218,16 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                 () -> admin.topics().deleteSubscription(topic, subName));
         assertEquals(e.getStatusCode(), Response.Status.NOT_FOUND.getStatusCode());
 
-        // The fan-out adds nothing: every line comes from an endpoint request reporting its own answer, which is the
-        // behavior this test protects. It does not pin their number, since a 404 already produces one per partition
-        // request and that predates this change.
+        // The fan-out adds nothing, and the 404 is the answer to the caller, so the endpoint does not log it at ERROR
+        // either.
         assertEquals(webResourceLog.getEvents().stream()
                 .filter(event -> event.getLevel() == Level.ERROR)
                 .filter(event -> event.getMessage().toString().contains("Failed to delete subscription from partition"))
                 .count(), 0);
-        assertTrue(webResourceLog.getEvents().stream()
-                        .anyMatch(event -> event.getLevel() == Level.ERROR
-                                && event.getMessage().toString().contains("Failed to delete subscription from topic")),
-                "A 404 is still reported by the endpoint, it must not become silent");
+        assertEquals(webResourceLog.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().toString().contains("Failed to delete subscription from topic"))
+                .count(), 0);
     }
 
     @Test
