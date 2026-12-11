@@ -23,17 +23,23 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.testng.AssertJUnit.assertEquals;
 import io.opentelemetry.sdk.metrics.data.HistogramPointData;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -41,6 +47,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -72,6 +79,13 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Override
+    protected void beforePulsarStart(PulsarService broker) throws Exception {
+        super.beforePulsarStart(broker);
+        // Message and ledger timestamps follow wall time. Put the broker past the one-second TTL used in these tests.
+        doReturn(Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2))).when(broker).getClock();
     }
 
     @Override
@@ -137,9 +151,6 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
             return invocationOnMock.callRealMethod();
         }).when(spyCursor).asyncFindNewestMatching(any(), any(), any(), any());
 
-        // Sleep 2s to make "find(1s)" get a position.
-        Thread.sleep(2000);
-
         // Start two expire tasks concurrently.
         PersistentMessageExpiryMonitor
                 monitor = new PersistentMessageExpiryMonitor(persistentTopic, cursorName, spyCursor, null);
@@ -203,7 +214,6 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
             producer.send("" + i);
             Thread.sleep(100);
         }
-        long lastPublishedAt = System.currentTimeMillis();
         System.out.println("maxEntriesPerLedger 2 : " + ml.getConfig().getMaxEntriesPerLedger());
         assertEquals(3, ml.getLedgersInfo().size());
         // Do a injection to count the access of the first ledger.
@@ -218,8 +228,6 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
             return invocationOnMock.callRealMethod();
         }).when(spyReadHandle).readAsync(anyLong(), anyLong());
         ml.ledgerCache.put(firstLedger, CompletableFuture.completedFuture(spyReadHandle));
-        // Let every message expire, so that the position to expire up to is in the current (open) ledger.
-        Awaitility.await().until(() -> System.currentTimeMillis() - lastPublishedAt > TimeUnit.SECONDS.toMillis(1));
         // Verify: the first ledger will be accessed only once after expiry for two subscriptions.
         persistentTopic.checkMessageExpiry();
         Position lastPosition = ml.getLastConfirmedEntry();
@@ -237,6 +245,25 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
     @DataProvider
     public static Object[][] topicOrSubscriptionCheck() {
         return new Object[][] {{true}, {false}};
+    }
+
+    @Test
+    void testOldestMessageExpiryUsesBrokerClock() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        String cursorName = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, cursorName, MessageId.earliest);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            producer.send("message");
+        }
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join()
+                .orElseThrow();
+        var cursor = topic.getSubscription(cursorName).getCursor();
+        assertThat(topic.isOldestMessageExpired(cursor, 1)).isTrue();
+        assertThat(topic.isOldestMessageExpiredAsync(cursor, 1).get()).isTrue();
+        assertThat(topic.isOldestMessageExpired(cursor, 0)).isFalse();
+        assertThat(topic.isOldestMessageExpiredAsync(cursor, 0).get()).isFalse();
+        admin.topics().delete(topicName);
     }
 
     /***
@@ -350,9 +377,7 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
                 producer.send("" + i);
             }
         }
-        long lastPublishedAt = System.currentTimeMillis();
         Awaitility.await().untilAsserted(() -> assertThat(ml.getLedgersInfo()).as("ledgers").hasSize(3));
-        Awaitility.await().until(() -> System.currentTimeMillis() - lastPublishedAt > TimeUnit.SECONDS.toMillis(1));
         return persistentTopic;
     }
 
@@ -412,13 +437,18 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
 
         BlockingPersistentMessageExpiryMonitor monitor =
                 new BlockingPersistentMessageExpiryMonitor(topic, subName, cursor, subscription);
-        CompletableFuture<Boolean> expireFuture = CompletableFuture.supplyAsync(() -> monitor.expireMessages(0));
+        // The expiry and the close block, so they don't run on the common pool, which can have a single worker
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CompletableFuture<Boolean> expireFuture =
+                CompletableFuture.supplyAsync(() -> monitor.expireMessages(0), executor);
         try {
             monitor.awaitBeforeCursorMarkDelete();
             CompletableFuture<Void> closeFuture;
             // Hold off subscription.close() so cursor closure cannot mask an unguarded mark-delete.
             synchronized (subscription) {
-                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false)).thenCompose(future -> future);
+                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false), executor)
+                        .thenCompose(future -> future);
                 Awaitility.await().untilAsserted(() -> Assert.assertTrue(topic.isClosingOrDeleting()));
                 Assert.assertFalse(cursor.isClosed());
                 monitor.allowCursorMarkDelete();

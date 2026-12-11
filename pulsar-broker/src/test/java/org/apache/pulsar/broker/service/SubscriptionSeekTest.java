@@ -46,6 +46,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -575,16 +577,20 @@ public class SubscriptionSeekTest extends BrokerTestBase {
 
         long resetTimestamp = System.currentTimeMillis();
         List<CompletableFuture<Void>> futures = new ArrayList<>();
-        CyclicBarrier barrier = new CyclicBarrier(4);
+        int resets = 4;
+        CyclicBarrier barrier = new CyclicBarrier(resets);
+        // A thread for each reset, since they wait for each other at the barrier
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(resets);
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < resets; i++) {
             CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
                 try {
                     barrier.await();
                     admin.topics().resetCursor(topicName, subscriptionName, resetTimestamp);
                 } catch (Exception e) {
                 }
-            });
+            }, executor);
             futures.add(future);
         }
 

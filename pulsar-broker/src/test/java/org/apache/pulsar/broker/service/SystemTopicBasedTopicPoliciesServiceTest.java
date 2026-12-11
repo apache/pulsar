@@ -49,12 +49,16 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.events.ActionType;
+import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.events.PulsarEvent;
+import org.apache.pulsar.common.events.TopicPoliciesEvent;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
@@ -64,6 +68,7 @@ import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
+import org.jspecify.annotations.Nullable;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -324,6 +329,163 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         assertNull(listMap.get(topicName));
     }
 
+    @Test
+    public void testPolicyUpdateEventIsAppliedOnlyToTopicsOfItsNamespace() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        List<TopicPolicies> updates = setPoliciesAndListenToTopicOfNamespace2();
+        service.updateTopicPoliciesAsync(TOPIC1, false, false, policies -> policies.setMaxConsumerPerTopic(1))
+                .get();
+
+        // Events for a topic of NAMESPACE2 in the __change_events topic of NAMESPACE1, read by its running reader:
+        // one with the key of the topic it names, and one with the key of a topic of NAMESPACE1.
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3.toString(), TOPIC3, ActionType.UPDATE,
+                localPoliciesWithMaxConsumers(30));
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC2.toString(), TOPIC3, ActionType.UPDATE,
+                localPoliciesWithMaxConsumers(31));
+        awaitEventsRead(TOPIC1);
+
+        assertMaxConsumers(TOPIC3, 3);
+        Assertions.assertThat(updates).isEmpty();
+    }
+
+    @Test
+    public void testPolicyDeleteEventIsAppliedOnlyToTopicsOfItsNamespace() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        List<TopicPolicies> updates = setPoliciesAndListenToTopicOfNamespace2();
+        service.updateTopicPoliciesAsync(TOPIC1, false, false, policies -> policies.setMaxConsumerPerTopic(1))
+                .get();
+
+        // A deletion keyed by a topic of NAMESPACE2, and a DELETE event in the format written before deletions were
+        // written as tombstones, in the __change_events topic of NAMESPACE1.
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3, ActionType.DELETE, null);
+        writeEvent(TOPIC1.getNamespaceObject(), TOPIC3, ActionType.DELETE, localPoliciesWithMaxConsumers(3));
+        awaitEventsRead(TOPIC1);
+        // The broker writes the deletions of NAMESPACE2 with the writer that this update uses, so any deletion it
+        // has written for TOPIC3 is read before this update completes.
+        awaitEventsRead(TOPIC4);
+
+        assertMaxConsumers(TOPIC3, 3);
+        Assertions.assertThat(updates).isEmpty();
+        Assertions.assertThat(TopicPolicyTestUtils.getTopicPoliciesBypassCache(service, TOPIC3, false))
+                .hasValueSatisfying(policies -> Assertions.assertThat(policies.getMaxConsumerPerTopic()).isEqualTo(3));
+    }
+
+    @Test
+    public void testPolicyEventIsAppliedOnlyToTopicsOfItsNamespaceWhenCacheIsInitialized() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        NamespaceName namespace = TOPIC5.getNamespaceObject();
+        TopicName otherTopicOfNamespace2 = TopicName.get("persistent", NamespaceName.get(NAMESPACE2), "topic-3");
+        service.prepareInitPoliciesCacheAsync(namespace).get();
+        writeEvent(namespace, TOPIC4, ActionType.UPDATE, localPoliciesWithMaxConsumers(40));
+        writeEvent(namespace, TOPIC3, ActionType.DELETE, null);
+        writeEvent(namespace, otherTopicOfNamespace2, ActionType.DELETE, localPoliciesWithMaxConsumers(6));
+        writeEvent(namespace, TOPIC5, ActionType.UPDATE, localPoliciesWithMaxConsumers(5));
+        awaitEventsRead(TOPIC6);
+        // Set after the running reader of NAMESPACE3 has read the events above, so that the policies are as set
+        // whatever that reader did with the events.
+        service.updateTopicPoliciesAsync(TOPIC3, false, false, policies -> policies.setMaxConsumerPerTopic(3))
+                .get();
+        service.updateTopicPoliciesAsync(TOPIC4, false, false, policies -> policies.setMaxConsumerPerTopic(4))
+                .get();
+        service.updateTopicPoliciesAsync(otherTopicOfNamespace2, false, false,
+                policies -> policies.setMaxConsumerPerTopic(6)).get();
+        assertMaxConsumers(TOPIC3, 3);
+        assertMaxConsumers(TOPIC4, 4);
+        assertMaxConsumers(otherTopicOfNamespace2, 6);
+
+        // The events above are read again from the start of the topic when the policies cache of NAMESPACE3 is
+        // initialized next.
+        CompletableFuture<Void> previousInit = service.getPoliciesCacheInit(namespace);
+        assertNotNull(previousInit);
+        admin.namespaces().unload(namespace.toString());
+        Awaitility.await().until(() -> service.getPoliciesCacheInit(namespace) != previousInit);
+        service.prepareInitPoliciesCacheAsync(namespace).get(30, TimeUnit.SECONDS);
+        CompletableFuture<Void> init = service.getPoliciesCacheInit(namespace);
+        Assertions.assertThat(init).isNotNull().isNotSameAs(previousInit);
+        init.get();
+        awaitEventsRead(TOPIC4);
+
+        assertMaxConsumers(TOPIC5, 5);
+        assertMaxConsumers(TOPIC4, 4);
+        assertMaxConsumers(TOPIC3, 3);
+        assertMaxConsumers(otherTopicOfNamespace2, 6);
+    }
+
+    /**
+     * Sets the local policies of {@code TOPIC3}, a topic of NAMESPACE2, and returns the policies that its listener
+     * gets from then on.
+     */
+    private List<TopicPolicies> setPoliciesAndListenToTopicOfNamespace2() throws Exception {
+        List<TopicPolicies> updates = new CopyOnWriteArrayList<>();
+        systemTopicBasedTopicPoliciesService.registerListenerAsync(TOPIC3, updates::add).get();
+        systemTopicBasedTopicPoliciesService.updateTopicPoliciesAsync(TOPIC3, false, false,
+                policies -> policies.setMaxConsumerPerTopic(3)).get();
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(updates).hasSize(1));
+        updates.clear();
+        return updates;
+    }
+
+    /**
+     * Waits until the reader of the namespace of {@code topicName} has read the events written before, by updating
+     * a policy of {@code topicName} that the tests do not check, which completes once the reader has read the
+     * update, and until the listener notifications of {@code TOPIC3} dispatched until then have run.
+     */
+    private void awaitEventsRead(TopicName topicName) throws Exception {
+        systemTopicBasedTopicPoliciesService.updateTopicPoliciesAsync(topicName, false, false,
+                policies -> policies.setMaxProducerPerTopic(100)).get();
+        CompletableFuture.runAsync(() -> { },
+                pulsar.getBrokerService().getTopicPoliciesNotifyThread(TOPIC3)).get();
+    }
+
+    private void assertMaxConsumers(TopicName topicName, int maxConsumers) throws Exception {
+        Assertions.assertThat(TopicPolicyTestUtils.getTopicPolicies(systemTopicBasedTopicPoliciesService, topicName))
+                .describedAs("local policies of %s", topicName)
+                .isNotNull()
+                .extracting(TopicPolicies::getMaxConsumerPerTopic)
+                .isEqualTo(maxConsumers);
+    }
+
+    private static TopicPolicies localPoliciesWithMaxConsumers(int maxConsumers) {
+        TopicPolicies policies = new TopicPolicies();
+        policies.setIsGlobal(false);
+        policies.setMaxConsumerPerTopic(maxConsumers);
+        return policies;
+    }
+
+    private void writeEvent(NamespaceName namespace, TopicName topicName, ActionType actionType,
+                            @Nullable TopicPolicies policies) throws Exception {
+        writeEvent(namespace, topicName.toString(), topicName, actionType, policies);
+    }
+
+    /**
+     * Writes a local policy event for {@code topicName} with the message key {@code key} to the
+     * {@code __change_events} topic of {@code namespace}. A {@code DELETE} without policies writes the tombstone of a
+     * deletion.
+     */
+    private void writeEvent(NamespaceName namespace, String key, TopicName topicName, ActionType actionType,
+                            @Nullable TopicPolicies policies) throws Exception {
+        PulsarEvent event = PulsarEvent.builder()
+                .replicateTo(new HashSet<>(Set.of(conf.getClusterName())))
+                .actionType(actionType)
+                .eventType(EventType.TOPIC_POLICY)
+                .topicPoliciesEvent(TopicPoliciesEvent.builder()
+                        .domain(topicName.getDomain().toString())
+                        .tenant(topicName.getTenant())
+                        .namespace(topicName.getNamespaceObject().getLocalName())
+                        .topic(topicName.getLocalName())
+                        .policies(policies)
+                        .build())
+                .build();
+        @Cleanup
+        SystemTopicClient.Writer<PulsarEvent> writer = new NamespaceEventsSystemTopicFactory(pulsar.getClient())
+                .createTopicPoliciesSystemTopicClient(namespace).newWriter();
+        if (actionType == ActionType.DELETE && policies == null) {
+            writer.delete(key, event);
+        } else {
+            writer.write(key, event);
+        }
+    }
+
     private void prepareData() throws PulsarAdminException {
         admin.clusters().createCluster("test", ClusterData.builder()
                 .serviceUrl(brokerUrl.toString()).build());
@@ -371,6 +533,10 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
 
         final int unloads = 10;
         final AtomicBoolean unloading = new AtomicBoolean(true);
+        // The unloads block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        final ExecutorService unloadExecutor = Executors.newSingleThreadExecutor();
         final CompletableFuture<Void> unloader = CompletableFuture.runAsync(() -> {
             try {
                 for (int i = 0; i < unloads; i++) {
@@ -381,7 +547,7 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
             } finally {
                 unloading.set(false);
             }
-        });
+        }, unloadExecutor);
         final List<String> wrongAnswers = new ArrayList<>();
         final List<String> errors = new ArrayList<>();
         int answered = 0;

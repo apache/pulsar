@@ -196,7 +196,7 @@ public class ScalableTopics extends AdminResource {
             Map<String, String> properties) {
         validateNamespaceName(tenant, namespace);
         String decodedTopic = Codec.decode(encodedTopic);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodedTopic);
         validateCreateTopic(tn);
         try {
             ScalableTopicService.validateScalableTopicName(tn);
@@ -284,7 +284,7 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Topic migrated successfully"),
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
-            @ApiResponse(responseCode = "403", description = "Don't have produce permission on the topic"),
+            @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Topic doesn't exist"),
             @ApiResponse(responseCode = "409", description = "Already a scalable topic, being created as one, or "
                     + "legacy v4 clients are still connected and force was not set"),
@@ -303,9 +303,9 @@ public class ScalableTopics extends AdminResource {
         String decodedTopic = Codec.decode(encodedTopic);
         // The scalable topic's canonical identity uses the topic:// domain; the migration
         // source is the same name in the persistent:// domain.
-        TopicName scalableName = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        TopicName scalableName = parseTopicName(TopicDomain.topic.value(), namespaceName, decodedTopic);
         TopicName persistentBase =
-                TopicName.get(TopicDomain.persistent.value(), namespaceName, decodedTopic);
+                parseTopicName(TopicDomain.persistent.value(), namespaceName, decodedTopic);
 
         validateTopicOperationAsync(persistentBase, TopicOperation.MIGRATE_TO_SCALABLE)
                 .thenCompose(__ -> doMigrateToScalableAsync(scalableName, persistentBase, force))
@@ -531,7 +531,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -574,7 +574,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicPolicyOperationAsync(tn, PolicyName.SCALABLE_TOPIC_AUTO_SCALE, PolicyOperation.READ)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -617,7 +617,7 @@ public class ScalableTopics extends AdminResource {
             @RequestBody(description = "Auto split/merge policy override", required = true)
             AutoScalePolicyOverride override) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
         internalSetAutoScalePolicy(asyncResponse, tn, override);
     }
 
@@ -640,7 +640,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
         internalSetAutoScalePolicy(asyncResponse, tn, null);
     }
 
@@ -728,7 +728,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> checkTopicExistsForPermissionsAsync(tn))
@@ -770,7 +770,7 @@ public class ScalableTopics extends AdminResource {
                     content = @Content(schema = @Schema(allowableValues = {"produce", "functions", "consume"})))
                     Set<AuthAction> actions) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
@@ -811,7 +811,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Client role to which revoke permissions", required = true)
             @PathParam("role") String role) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
@@ -870,7 +870,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Force deletion even if topic has active subscriptions")
             @QueryParam("force") @DefaultValue("false") boolean force) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         // Served by the controller leader, so the broker holding the elected controller is the
         // one that stops it below.
@@ -971,7 +971,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         // Served by the controller leader: the STREAM consumer sessions (connected state,
         // segment assignment) only exist in the leader's memory.
@@ -1015,7 +1015,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -1084,7 +1084,7 @@ public class ScalableTopics extends AdminResource {
             @QueryParam("type") @DefaultValue("STREAM")
                     org.apache.pulsar.broker.resources.SubscriptionType type) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.SUBSCRIBE, subscription)
                 .thenCompose(__ -> onControllerLeader(tn,
@@ -1125,7 +1125,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Subscription name", required = true)
             @PathParam("subscription") String subscription) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.UNSUBSCRIBE, subscription)
                 .thenCompose(__ -> onControllerLeader(tn,
@@ -1170,7 +1170,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Wall-clock millis since the unix epoch", required = true)
             @QueryParam("timestamp") long timestampMs) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.RESET_CURSOR, subscription)
                 .thenCompose(__ -> onControllerLeader(tn,
@@ -1213,7 +1213,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Subscription name", required = true)
             @PathParam("subscription") String subscription) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateTopicOperationAsync(tn, TopicOperation.SKIP, subscription)
                 .thenCompose(__ -> onControllerLeader(tn,
@@ -1257,7 +1257,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Segment ID to split", required = true)
             @PathParam("segmentId") long segmentId) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateSegmentLayoutOperationAsync(tn)
                 .thenCompose(__ -> onControllerLeader(tn, svc -> svc.splitSegment(tn, segmentId)))
@@ -1302,7 +1302,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Entry-bucket count for the successor segment", required = true)
             @QueryParam("bucketCount") int bucketCount) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateSegmentLayoutOperationAsync(tn)
                 .thenCompose(__ -> onControllerLeader(tn,
@@ -1358,7 +1358,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Second segment ID to merge", required = true)
             @PathParam("segmentId2") long segmentId2) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
         validateSegmentLayoutOperationAsync(tn)
                 .thenCompose(__ -> onControllerLeader(tn,
