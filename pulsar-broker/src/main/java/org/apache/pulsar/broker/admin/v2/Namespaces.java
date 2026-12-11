@@ -3236,4 +3236,155 @@ public class Namespaces extends NamespacesBase {
     }
 
     private static final Logger log = LoggerFactory.getLogger(Namespaces.class);
+
+    @GET
+    @Path("/{tenant}/{namespace}/enableBrokerSideSubscriptionPatternEvaluation")
+    @ApiOperation(value = "Get broker-side subscription pattern evaluation setting for a namespace.",
+            response = Boolean.class)
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "No override is set on this namespace"),
+            @ApiResponse(code = 403, message = "Don't have admin permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist")})
+    public void getBrokerSideSubscriptionPatternEvaluation(@Suspended final AsyncResponse asyncResponse,
+                                                           @PathParam("tenant") String tenant,
+                                                           @PathParam("namespace") String namespace) {
+        validateNamespaceName(tenant, namespace);
+        internalGetBrokerSideSubscriptionPatternEvaluationAsync()
+                .thenAccept(asyncResponse::resume)
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to get enableBrokerSideSubscriptionPatternEvaluation for namespace",
+                            namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    @POST
+    @Path("/{tenant}/{namespace}/enableBrokerSideSubscriptionPatternEvaluation")
+    @ApiOperation(value = "Set broker-side subscription pattern evaluation setting for a namespace.")
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "Operation successful"),
+            @ApiResponse(code = 401, message = "Don't have super-user permission"),
+            @ApiResponse(code = 403, message = "Don't have super-user permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist"),
+            @ApiResponse(code = 412, message = "Invalid parameter value")})
+    public void setBrokerSideSubscriptionPatternEvaluation(
+            @Suspended final AsyncResponse asyncResponse,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @ApiParam(value = "Whether to enable broker-side subscription pattern evaluation", required = true)
+            Boolean enabled) {
+        validateNamespaceName(tenant, namespace);
+        internalSetBrokerSideSubscriptionPatternEvaluationAsync(enabled)
+                .thenRun(() -> {
+                    log.info("[{}] Successfully set enableBrokerSideSubscriptionPatternEvaluation on namespace to {}",
+                            namespaceName, enabled);
+                    asyncResponse.resume(Response.noContent().build());
+                })
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to set enableBrokerSideSubscriptionPatternEvaluation on namespace",
+                            namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    @DELETE
+    @Path("/{tenant}/{namespace}/enableBrokerSideSubscriptionPatternEvaluation")
+    @ApiOperation(value = "Remove broker-side subscription pattern evaluation override for a namespace.")
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "Operation successful"),
+            @ApiResponse(code = 401, message = "Don't have super-user permission"),
+            @ApiResponse(code = 403, message = "Don't have super-user permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist")})
+    public void removeBrokerSideSubscriptionPatternEvaluation(@Suspended final AsyncResponse asyncResponse,
+                                                              @PathParam("tenant") String tenant,
+                                                              @PathParam("namespace") String namespace) {
+        validateNamespaceName(tenant, namespace);
+        internalRemoveBrokerSideSubscriptionPatternEvaluationAsync()
+                .thenRun(() -> {
+                    log.info("[{}] Successfully removed enableBrokerSideSubscriptionPatternEvaluation on namespace",
+                            namespaceName);
+                    asyncResponse.resume(Response.noContent().build());
+                })
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to remove enableBrokerSideSubscriptionPatternEvaluation on namespace",
+                            namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    @GET
+    @Path("/{tenant}/{namespace}/subscriptionPatternMaxLength")
+    @ApiOperation(value = "Get max subscription pattern length for a namespace.", response = Integer.class)
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "No override is set on this namespace"),
+            @ApiResponse(code = 403, message = "Don't have admin permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist")})
+    public void getSubscriptionPatternMaxLength(@Suspended final AsyncResponse asyncResponse,
+                                                @PathParam("tenant") String tenant,
+                                                @PathParam("namespace") String namespace) {
+        validateNamespaceName(tenant, namespace);
+        internalGetSubscriptionPatternMaxLengthAsync()
+                .thenAccept(asyncResponse::resume)
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to get subscriptionPatternMaxLength for namespace", namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    @POST
+    @Path("/{tenant}/{namespace}/subscriptionPatternMaxLength")
+    @ApiOperation(value = "Set max subscription pattern length for a namespace.")
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "Operation successful"),
+            @ApiResponse(code = 401, message = "Don't have super-user permission"),
+            @ApiResponse(code = 403, message = "Don't have super-user permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist"),
+            @ApiResponse(code = 412, message = "subscriptionPatternMaxLength must be 0 or more")})
+    public void setSubscriptionPatternMaxLength(
+            @Suspended final AsyncResponse asyncResponse,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @ApiParam(value = "Max length of subscription pattern", required = true)
+            Integer maxLength) {
+        validateNamespaceName(tenant, namespace);
+        internalSetSubscriptionPatternMaxLengthAsync(maxLength)
+                .thenRun(() -> {
+                    log.info("[{}] Successfully set subscriptionPatternMaxLength on namespace to {}",
+                            namespaceName, maxLength);
+                    asyncResponse.resume(Response.noContent().build());
+                })
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to set subscriptionPatternMaxLength on namespace", namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    @DELETE
+    @Path("/{tenant}/{namespace}/subscriptionPatternMaxLength")
+    @ApiOperation(value = "Remove max subscription pattern length override for a namespace.")
+    @ApiResponses(value = {
+            @ApiResponse(code = 204, message = "Operation successful"),
+            @ApiResponse(code = 401, message = "Don't have super-user permission"),
+            @ApiResponse(code = 403, message = "Don't have super-user permission"),
+            @ApiResponse(code = 404, message = "Tenant or namespace doesn't exist")})
+    public void removeSubscriptionPatternMaxLength(@Suspended final AsyncResponse asyncResponse,
+                                                   @PathParam("tenant") String tenant,
+                                                   @PathParam("namespace") String namespace) {
+        validateNamespaceName(tenant, namespace);
+        internalRemoveSubscriptionPatternMaxLengthAsync()
+                .thenRun(() -> {
+                    log.info("[{}] Successfully removed subscriptionPatternMaxLength on namespace", namespaceName);
+                    asyncResponse.resume(Response.noContent().build());
+                })
+                .exceptionally(ex -> {
+                    log.error("[{}] Failed to remove subscriptionPatternMaxLength on namespace", namespaceName, ex);
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
 }
