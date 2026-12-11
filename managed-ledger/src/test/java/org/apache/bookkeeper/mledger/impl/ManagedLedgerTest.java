@@ -7242,14 +7242,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // do the offload
         ml.offloadLoop(future, ledgersToOffload, firstUnoffloaded, firstError);
 
-        // waiting for the offload complete
-        try {
-            future.join();
-            fail("The offload should fail");
-        } catch (Exception e) {
-            // the offload should fail
-            assertTrue(e.getCause().getMessage().contains("mock completion error"));
-        }
+        // The metadata store failure is retried, so the offload completes in the end
+        future.get(30, TimeUnit.SECONDS);
+        assertTrue(ml.ledgers.get(ledgerInfo.getLedgerId()).getOffloadContext().isComplete());
 
         // the ledger deletion shouldn't happen
         verify(ledgerOffloader, times(0))
