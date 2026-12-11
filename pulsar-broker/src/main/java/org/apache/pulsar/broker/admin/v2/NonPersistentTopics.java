@@ -113,7 +113,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -164,7 +164,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -354,7 +354,7 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -545,7 +545,7 @@ public class NonPersistentTopics extends PersistentTopics {
                                 () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
                         .thenAccept(asyncResponse::resume)
                         .exceptionally(ex -> {
-                            if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error()
                                         .attr("namespace", namespaceName)
                                         .attr("bundleRange", bundleRange)
@@ -557,7 +557,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("namespace", namespaceName)
                         .attr("bundleRange", bundleRange)

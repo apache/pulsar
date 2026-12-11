@@ -735,7 +735,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().getPermissionsAsync(tn))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to get permissions on scalable topic");
                     }
@@ -778,7 +778,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().grantPermissionAsync(tn, actions, role, null))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to grant permissions on scalable topic");
                     }
@@ -819,7 +819,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().revokePermissionAsync(tn, role))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to revoke permissions on scalable topic");
                     }
@@ -1047,7 +1047,7 @@ public class ScalableTopics extends AdminResource {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .attr("segmentId", segmentId)
                                 .exception(ex).log("Failed to get segment stats for scalable topic");
