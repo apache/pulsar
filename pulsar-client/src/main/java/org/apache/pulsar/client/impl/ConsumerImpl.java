@@ -589,7 +589,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.takeUnlessTerminated();
+            message = incomingMessages.takeWithTerminationSignal();
             if (message == null) {
                 // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
                 stats.incrementNumReceiveFailed();
