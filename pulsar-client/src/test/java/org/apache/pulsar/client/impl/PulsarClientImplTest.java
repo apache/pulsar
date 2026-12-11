@@ -65,6 +65,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -277,8 +279,12 @@ public class PulsarClientImplTest {
             }
         });
         taskStarted.await();
+        // The connection attempt blocks until it is resumed, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService connectionAttemptExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> connectionAttempt = CompletableFuture.runAsync(
-                () -> pool.getConnection(new InetSocketAddress(InetAddress.getLoopbackAddress(), 6650)));
+                () -> pool.getConnection(new InetSocketAddress(InetAddress.getLoopbackAddress(), 6650)),
+                connectionAttemptExecutor);
         Channel channel = registeringChannel.get(10, TimeUnit.SECONDS);
 
         pool.close();

@@ -169,7 +169,6 @@ public class PulsarAdminImpl implements PulsarAdmin {
 
         this.blockingAuthExecutor = newBlockingAuthExecutor();
 
-        boolean constructed = false;
         try {
         bindAuthenticationServices(clientConfigData);
         this.auth.start();
@@ -234,18 +233,46 @@ public class PulsarAdminImpl implements PulsarAdmin {
         if (originalCtxLoader != null) {
             Thread.currentThread().setContextClassLoader(originalCtxLoader);
         }
-        constructed = true;
-        } finally {
-            if (!constructed) {
-                // close() is unreachable when the constructor throws, and the provider owns live resources
-                // from the moment its factory is resolved — the TLS factory itself plus a non-daemon
-                // "pulsar-admin-tls-factory" rotation thread. Without this, every failed build() (a bad
-                // trustCertsFilePath being the common case) leaks one of each. The connectors release only
-                // their own borrowed handles, which is exactly why this has to happen here.
-                asyncConnectorProvider.close();
-                // A services-aware plugin's start() may already have run work here before the failure.
-                blockingAuthExecutor.shutdown();
-            }
+        } catch (Throwable t) {
+            releaseAfterFailedConstruction(t);
+            throw t;
+        }
+    }
+
+    /**
+     * Release what the constructor had already created or bound when it fails: {@link #close()} is
+     * unreachable then, so without this every failed {@code build()} leaks them.
+     *
+     * <p>The authentication plugin is closed, as {@link #close()} and {@code PulsarClientImpl}'s own
+     * constructor failure path do: the builder hands the plugin over to the admin, and by now it may hold
+     * live resources — an OAuth2 plugin whose {@code start()} failed has already built its IdP HTTP client.
+     * The framework HTTP client factory is closed after it, as in {@link #close()}, which also closes every
+     * client it still tracks: that is the {@code AsyncHttpClient} (an event loop thread and a timer thread)
+     * even a plugin whose own {@code close()} does not release it. The connector provider owns the TLS
+     * factory and its non-daemon "pulsar-admin-tls-factory" rotation thread from the moment the factory is
+     * resolved — a bad {@code trustCertsFilePath} being the common failure — and is closed last among them
+     * for the reason given in {@link #close()}. The blocking executor goes last, since a services-aware
+     * plugin's {@code start()} or {@code close()} may run work on it.
+     *
+     * <p>A failure while releasing is added to the original exception as a suppressed one, never thrown in
+     * its place.
+     *
+     * @param failure the exception the constructor is failing with
+     */
+    private void releaseAfterFailedConstruction(Throwable failure) {
+        closeAfterFailure(failure, auth::close);
+        if (authHttpClientFactory != null) {
+            closeAfterFailure(failure, authHttpClientFactory::close);
+        }
+        closeAfterFailure(failure, asyncConnectorProvider::close);
+        closeAfterFailure(failure, blockingAuthExecutor::shutdown);
+    }
+
+    private static void closeAfterFailure(Throwable failure, AutoCloseable closeable) {
+        try {
+            closeable.close();
+        } catch (Throwable t) {
+            failure.addSuppressed(t);
         }
     }
 

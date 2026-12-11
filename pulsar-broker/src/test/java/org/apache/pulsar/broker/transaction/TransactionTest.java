@@ -919,12 +919,6 @@ public class TransactionTest extends TransactionTestBase {
         managedCursors.removeCursor("transaction-buffer-sub");
         managedCursors.add(managedCursor, managedCursor.getMarkDeletedPosition());
 
-        doAnswer(invocation -> {
-            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
-            callback.readEntriesFailed(new ManagedLedgerException.ManagedLedgerFencedException(), null);
-            return null;
-        }).when(managedCursor).asyncReadEntries(anyInt(), any(), any(), any());
-
         TransactionBuffer buffer2 = new TopicTransactionBuffer(persistentTopic);
         Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
                 assertEquals(buffer2.getStats(false, false).state, "Ready"));

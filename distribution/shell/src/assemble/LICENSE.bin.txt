@@ -314,18 +314,18 @@ The Apache Software License, Version 2.0
      - picocli-shell-jline3-4.7.7.jar
  * Jackson
      - jackson-annotations-2.21.jar
-     - jackson-core-2.21.8.jar
-     - jackson-databind-2.21.8.jar
-     - jackson-dataformat-yaml-2.21.8.jar
-     - jackson-jakarta-rs-base-2.21.8.jar
-     - jackson-jakarta-rs-json-provider-2.21.8.jar
-     - jackson-module-jakarta-xmlbind-annotations-2.21.8.jar
-     - jackson-module-jsonSchema-2.21.8.jar
-     - jackson-datatype-jdk8-2.21.8.jar
-     - jackson-datatype-jsr310-2.21.8.jar
-     - jackson-module-parameter-names-2.21.8.jar
+     - jackson-core-2.21.9.jar
+     - jackson-databind-2.21.9.jar
+     - jackson-dataformat-yaml-2.21.9.jar
+     - jackson-jakarta-rs-base-2.21.9.jar
+     - jackson-jakarta-rs-json-provider-2.21.9.jar
+     - jackson-module-jakarta-xmlbind-annotations-2.21.9.jar
+     - jackson-module-jsonSchema-2.21.9.jar
+     - jackson-datatype-jdk8-2.21.9.jar
+     - jackson-datatype-jsr310-2.21.9.jar
+     - jackson-module-parameter-names-2.21.9.jar
  * Caffeine -- caffeine-3.3.0.jar
- * Conscrypt -- conscrypt-openjdk-uber-2.8.0.jar
+ * Conscrypt -- conscrypt-openjdk-uber-2.9.0.jar
  * Gson
     - gson-2.15.0.jar
  * Guava
@@ -345,37 +345,37 @@ The Apache Software License, Version 2.0
     - commons-text-1.15.0.jar
     - commons-compress-1.28.0.jar
  * Netty
-    - netty-buffer-4.2.21.Final.jar
-    - netty-codec-base-4.2.21.Final.jar
-    - netty-codec-compression-4.2.21.Final.jar
-    - netty-codec-dns-4.2.21.Final.jar
-    - netty-codec-http-4.2.21.Final.jar
-    - netty-codec-http2-4.2.21.Final.jar
-    - netty-codec-socks-4.2.21.Final.jar
-    - netty-codec-haproxy-4.2.21.Final.jar
-    - netty-common-4.2.21.Final.jar
-    - netty-handler-4.2.21.Final.jar
-    - netty-handler-proxy-4.2.21.Final.jar
-    - netty-resolver-4.2.21.Final.jar
-    - netty-resolver-dns-4.2.21.Final.jar
-    - netty-transport-4.2.21.Final.jar
-    - netty-transport-classes-epoll-4.2.21.Final.jar
-    - netty-transport-native-epoll-4.2.21.Final-linux-aarch_64.jar
-    - netty-transport-native-epoll-4.2.21.Final-linux-x86_64.jar
-    - netty-transport-native-unix-common-4.2.21.Final.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final-linux-aarch_64.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final-linux-x86_64.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final-osx-aarch_64.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final-osx-x86_64.jar
-    - netty-tcnative-boringssl-static-2.0.85.Final-windows-x86_64.jar
-    - netty-tcnative-classes-2.0.85.Final.jar
-    - netty-transport-classes-io_uring-4.2.21.Final.jar
-    - netty-transport-native-io_uring-4.2.21.Final-linux-aarch_64.jar
-    - netty-transport-native-io_uring-4.2.21.Final-linux-x86_64.jar
-    - netty-resolver-dns-classes-macos-4.2.21.Final.jar
-    - netty-resolver-dns-native-macos-4.2.21.Final-osx-aarch_64.jar
-    - netty-resolver-dns-native-macos-4.2.21.Final-osx-x86_64.jar
+    - netty-buffer-4.2.22.Final.jar
+    - netty-codec-base-4.2.22.Final.jar
+    - netty-codec-compression-4.2.22.Final.jar
+    - netty-codec-dns-4.2.22.Final.jar
+    - netty-codec-http-4.2.22.Final.jar
+    - netty-codec-http2-4.2.22.Final.jar
+    - netty-codec-socks-4.2.22.Final.jar
+    - netty-codec-haproxy-4.2.22.Final.jar
+    - netty-common-4.2.22.Final.jar
+    - netty-handler-4.2.22.Final.jar
+    - netty-handler-proxy-4.2.22.Final.jar
+    - netty-resolver-4.2.22.Final.jar
+    - netty-resolver-dns-4.2.22.Final.jar
+    - netty-transport-4.2.22.Final.jar
+    - netty-transport-classes-epoll-4.2.22.Final.jar
+    - netty-transport-native-epoll-4.2.22.Final-linux-aarch_64.jar
+    - netty-transport-native-epoll-4.2.22.Final-linux-x86_64.jar
+    - netty-transport-native-unix-common-4.2.22.Final.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final-linux-aarch_64.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final-linux-x86_64.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final-osx-aarch_64.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final-osx-x86_64.jar
+    - netty-tcnative-boringssl-static-2.0.86.Final-windows-x86_64.jar
+    - netty-tcnative-classes-2.0.86.Final.jar
+    - netty-transport-classes-io_uring-4.2.22.Final.jar
+    - netty-transport-native-io_uring-4.2.22.Final-linux-aarch_64.jar
+    - netty-transport-native-io_uring-4.2.22.Final-linux-x86_64.jar
+    - netty-resolver-dns-classes-macos-4.2.22.Final.jar
+    - netty-resolver-dns-native-macos-4.2.22.Final-osx-aarch_64.jar
+    - netty-resolver-dns-native-macos-4.2.22.Final-osx-x86_64.jar
  * Prometheus client
     - prometheus-metrics-config-1.8.0.jar
     - prometheus-metrics-core-1.8.0.jar
@@ -407,20 +407,20 @@ The Apache Software License, Version 2.0
   * AirCompressor
      - aircompressor-2.0.3.jar
  * AsyncHttpClient
-    - async-http-client-3.0.14.jar
+    - async-http-client-3.0.15.jar
  * Jetty
-    - jetty-alpn-client-12.1.15.jar
-    - jetty-client-12.1.15.jar
-    - jetty-compression-common-12.1.15.jar
-    - jetty-compression-gzip-12.1.15.jar
-    - jetty-http-12.1.15.jar
-    - jetty-io-12.1.15.jar
-    - jetty-util-12.1.15.jar
-    - jetty-websocket-core-client-12.1.15.jar
-    - jetty-websocket-core-common-12.1.15.jar
-    - jetty-websocket-jetty-api-12.1.15.jar
-    - jetty-websocket-jetty-client-12.1.15.jar
-    - jetty-websocket-jetty-common-12.1.15.jar
+    - jetty-alpn-client-12.1.16.jar
+    - jetty-client-12.1.16.jar
+    - jetty-compression-common-12.1.16.jar
+    - jetty-compression-gzip-12.1.16.jar
+    - jetty-http-12.1.16.jar
+    - jetty-io-12.1.16.jar
+    - jetty-util-12.1.16.jar
+    - jetty-websocket-core-client-12.1.16.jar
+    - jetty-websocket-core-common-12.1.16.jar
+    - jetty-websocket-jetty-api-12.1.16.jar
+    - jetty-websocket-jetty-client-12.1.16.jar
+    - jetty-websocket-jetty-common-12.1.16.jar
  * SnakeYaml -- snakeyaml-2.7.jar
  * Google Error Prone Annotations - error_prone_annotations-2.50.0.jar
  * Javassist -- javassist-3.32.0-GA.jar

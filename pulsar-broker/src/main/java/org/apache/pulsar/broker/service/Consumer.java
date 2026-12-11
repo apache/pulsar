@@ -58,6 +58,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.api.proto.KeyLongValue;
@@ -1220,8 +1221,21 @@ public class Consumer {
         avgMessagesPerEntry.set(consumerStats.avgMessagesPerEntry);
     }
 
-    @SuppressWarnings("deprecation")
     public ConsumerStatsImpl getStats() {
+        ConsumerStatsImpl scalarStats = getStatsWithoutDrainingHashes();
+        var updater = drainingHashesConsumerStatsUpdater;
+        if (updater == null) {
+            return scalarStats;
+        }
+        // Only this request should retain the list of draining hashes.
+        ConsumerStatsImpl snapshot = scalarStats.clone();
+        updater.accept(this, snapshot);
+        return snapshot;
+    }
+
+    /** Refresh the scalar stats without reading or modifying draining hash details on the shared stats object. */
+    @SuppressWarnings("deprecation")
+    public ConsumerStatsImpl getStatsWithoutDrainingHashes() {
         stats.msgOutCounter = msgOutCounter.longValue();
         stats.bytesOutCounter = bytesOutCounter.longValue();
         stats.lastAckedTimestamp = lastAckedTimestamp;
@@ -1234,10 +1248,20 @@ public class Consumer {
         stats.blockedConsumerOnUnackedMsgs = blockedConsumerOnUnackedMsgs;
         stats.avgMessagesPerEntry = getAvgMessagesPerEntry();
         stats.consumerName = consumerName;
-        if (drainingHashesConsumerStatsUpdater != null) {
-            drainingHashesConsumerStatsUpdater.accept(this, stats);
-        }
         return stats;
+    }
+
+    void populateStatsResponse(CommandConsumerStatsResponse response) {
+        response.setMsgRateOut(stats.msgRateOut)
+                .setMsgThroughputOut(stats.msgThroughputOut)
+                .setMsgRateRedeliver(stats.msgRateRedeliver)
+                .setConsumerName(consumerName)
+                .setAvailablePermits(getAvailablePermits())
+                .setUnackedMessages(unackedMessages)
+                .setBlockedConsumerOnUnackedMsgs(blockedConsumerOnUnackedMsgs)
+                .setAddress(stats.getAddress())
+                .setConnectedSince(stats.getConnectedSince())
+                .setMessageAckRate(stats.messageAckRate);
     }
 
     public long getMsgOutCounter() {

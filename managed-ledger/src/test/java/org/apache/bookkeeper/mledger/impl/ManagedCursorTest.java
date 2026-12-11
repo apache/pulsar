@@ -3059,7 +3059,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 } else if (choice < 80) {
                     int firstAllowed = model.acknowledgedPrefix();
                     if (firstAllowed == model.size()) {
-                        // After rollover the mark-delete position can be the next ledger's -1 sentinel.
+                        // After rollover the mark-delete position can be nextLedgerId:-1.
                         // Re-ACKing the old ledger's last entry would be an invalid backward mark-delete.
                         history.add("append after all entries acknowledged");
                         appendEntries(ledger, model, 1);
@@ -3123,10 +3123,14 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Position expectedMarkDelete = resetIndex == 0
                 ? PositionFactory.create(model.positions.get(0).getLedgerId(), -1)
                 : model.positions.get(resetIndex - 1);
-        assertThat(cursor.getMarkDeletedPosition()).as("%s: reset mark-delete position", context)
-                .isEqualTo(expectedMarkDelete);
-        assertThat(cursor.getPersistentMarkDeletedPosition()).as("%s: persisted reset position", context)
-                .isEqualTo(expectedMarkDelete);
+        // Read both positions before the accepted list is built. A rollover adds the next ledger before it moves
+        // the cursor, so the list has nextLedgerId:-1 whenever one of these reads sees it.
+        Position markDelete = cursor.getMarkDeletedPosition();
+        Position persistentMarkDelete = cursor.getPersistentMarkDeletedPosition();
+        List<Position> acceptedMarkDelete = acceptedMarkDeletePositions(
+                (ManagedLedgerImpl) cursor.getManagedLedger(), model, resetIndex, expectedMarkDelete);
+        assertThat(markDelete).as("%s: reset mark-delete position", context).isIn(acceptedMarkDelete);
+        assertThat(persistentMarkDelete).as("%s: persisted reset position", context).isIn(acceptedMarkDelete);
         assertThat(cursor.getTotalNonContiguousDeletedMessagesRange()).as("%s: reset clears ACK ranges", context)
                 .isZero();
         if (target.equals(PositionFactory.EARLIEST)) {
@@ -3138,6 +3142,21 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         } else {
             assertThat(cursor.getReadPosition()).as("%s: reset read position", context).isEqualTo(target);
         }
+    }
+
+    /**
+     * When the expected mark-delete position is the last entry of its ledger, {@code nextLedgerId:-1} is an
+     * equivalent mark-delete position (see #25117): a rollover that completes after the reset can move the
+     * cursor there.
+     */
+    private static List<Position> acceptedMarkDeletePositions(ManagedLedgerImpl ledger, EntryModel model,
+                                                              int resetIndex, Position expected) {
+        boolean lastEntryOfLedger = resetIndex > 0 && (resetIndex == model.size()
+                || model.positions.get(resetIndex).getLedgerId() != expected.getLedgerId());
+        Long nextLedgerId = ledger.getNextValidLedger(expected.getLedgerId());
+        return lastEntryOfLedger && nextLedgerId != null
+                ? List.of(expected, PositionFactory.create(nextLedgerId, -1))
+                : List.of(expected);
     }
 
     private static void assertStateAndReadAll(ManagedCursorImpl cursor, EntryModel model, Random random,
@@ -9428,7 +9447,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     @Override
                     public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
                     }
-                }, null));
+                }, null), cachedExecutor);
 
         assertTrue(markDeleteEntered.await(5, TimeUnit.SECONDS));
         // Reset the compaction cursor while the previous mark-delete with properties is still in progress.
