@@ -395,10 +395,12 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 ).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("topic", topicName)
-                            .exceptionMessage(realCause)
-                            .log("Failed to revoke permissions for topic");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exceptionMessage(realCause)
+                                .log("Failed to revoke permissions for topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, realCause);
                     return null;
                 });
