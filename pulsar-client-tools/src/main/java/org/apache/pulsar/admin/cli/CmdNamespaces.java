@@ -2672,6 +2672,91 @@ public class CmdNamespaces extends CmdBase {
         }
     }
 
+    @Command(description = "Get broker-side subscription pattern evaluation setting for a namespace")
+    private class GetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getBrokerSideSubscriptionPatternEvaluation(namespace));
+        }
+    }
+
+    @Command(description = "Enable or disable broker-side subscription pattern evaluation for a namespace")
+    private class SetBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--enable", "-e" }, description = "Enable broker-side subscription pattern evaluation")
+        private boolean enable = false;
+
+        @Option(names = { "--disable", "-d" }, description = "Disable broker-side subscription pattern evaluation")
+        private boolean disable = false;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            if (enable == disable) {
+                throw new ParameterException("Need to specify either --enable or --disable");
+            }
+            getAdmin().namespaces().setBrokerSideSubscriptionPatternEvaluation(namespace, enable);
+        }
+    }
+
+    @Command(description = "Remove broker-side subscription pattern evaluation override for a namespace")
+    private class RemoveBrokerSideSubscriptionPatternEvaluation extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeBrokerSideSubscriptionPatternEvaluation(namespace);
+        }
+    }
+
+    @Command(description = "Get max subscription pattern length for a namespace")
+    private class GetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            print(getAdmin().namespaces().getSubscriptionPatternMaxLength(namespace));
+        }
+    }
+
+    @Command(description = "Set max subscription pattern length for a namespace")
+    private class SetSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Option(names = { "--max-length", "-l" },
+                description = "Max length of subscription pattern", required = true)
+        private int maxLength;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().setSubscriptionPatternMaxLength(namespace, maxLength);
+        }
+    }
+
+    @Command(description = "Remove max subscription pattern length override for a namespace")
+    private class RemoveSubscriptionPatternMaxLength extends CliCommand {
+        @Parameters(description = "tenant/namespace", arity = "1")
+        private String namespaceName;
+
+        @Override
+        void run() throws PulsarAdminException {
+            String namespace = validateNamespace(namespaceName);
+            getAdmin().namespaces().removeSubscriptionPatternMaxLength(namespace);
+        }
+    }
+
     @Command(description = "Set allowed clusters for a namespace")
     private class SetAllowedClusters extends CliCommand {
         @Parameters(description = "tenant/namespace", arity = "1")
@@ -2900,5 +2985,19 @@ public class CmdNamespaces extends CmdBase {
                 new GetDispatcherPauseOnAckStatePersistent());
         addCommand("remove-dispatcher-pause-on-ack-state-persistent",
                 new RemoveDispatcherPauseOnAckStatePersistent());
+
+        addCommand("get-broker-side-subscription-pattern-evaluation",
+                new GetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("set-broker-side-subscription-pattern-evaluation",
+                new SetBrokerSideSubscriptionPatternEvaluation());
+        addCommand("remove-broker-side-subscription-pattern-evaluation",
+                new RemoveBrokerSideSubscriptionPatternEvaluation());
+
+        addCommand("get-subscription-pattern-max-length",
+                new GetSubscriptionPatternMaxLength());
+        addCommand("set-subscription-pattern-max-length",
+                new SetSubscriptionPatternMaxLength());
+        addCommand("remove-subscription-pattern-max-length",
+                new RemoveSubscriptionPatternMaxLength());
     }
 }
