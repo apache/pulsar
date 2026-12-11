@@ -5116,7 +5116,9 @@ public class ServerCnxTest {
                 Commands.newWatchTopicList(1, 3, "use/ns-abc", "use/ns-abc/topic-.*", null)));
         channel.close().sync();
         authorizationResult.complete(true);
-        assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits);
+        // the permit is returned after the namespace policies have been read asynchronously
+        Awaitility.await().untilAsserted(
+                () -> assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits));
         verify(resources, never()).registerPersistentTopicListener(any(TopicListener.class));
     }
 
