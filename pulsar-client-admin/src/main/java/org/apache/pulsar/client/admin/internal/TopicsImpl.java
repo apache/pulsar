@@ -771,8 +771,10 @@ public class TopicsImpl extends BaseResource implements Topics {
                     return;
                 }
                 if (error != null) {
-                    result.completeExceptionally(
-                            new GettingAuthenticationDataException(FutureUtil.unwrapCompletionException(error)));
+                    Throwable cause = FutureUtil.unwrapCompletionException(error);
+                    result.completeExceptionally(cause instanceof IllegalArgumentException invalidPath
+                            ? new PulsarAdminException(invalidPath)
+                            : new GettingAuthenticationDataException(cause));
                     return;
                 }
                 try {
