@@ -39,6 +39,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.collections4.map.LinkedMap;
@@ -907,8 +908,11 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
 
     @Override
     public TransactionBufferStats getStats(boolean lowWaterMarks, boolean segmentStats) {
-        TransactionBufferStats transactionBufferStats = this.snapshotAbortedTxnProcessor
-                .generateSnapshotStats(segmentStats);
+        TransactionBufferStats transactionBufferStats;
+        // Aborts and trims update the processor's collections under this monitor; listing them without it can fail.
+        synchronized (this) {
+            transactionBufferStats = this.snapshotAbortedTxnProcessor.generateSnapshotStats(segmentStats);
+        }
         transactionBufferStats.snapshotType = snapshotType.toString();
         transactionBufferStats.state = this.getState().name();
         transactionBufferStats.maxReadPosition = this.maxReadPosition.toString();
@@ -1057,7 +1061,13 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                 fillEntryQueueCallback.stopAndReleasePendingEntries();
                 closeCursor(SUBSCRIPTION_NAME);
             }
-            if (!shouldStopRecovery()) {
+            if (shouldStopRecovery()) {
+                return;
+            }
+            if (fillEntryQueueCallback.terminalReadError instanceof ManagedLedgerFencedException fenced
+                    && currentLoadPosition.compareTo(lastConfirmedEntry) < 0) {
+                callBack.recoverExceptionally(fenced);
+            } else {
                 callBack.recoverComplete();
             }
         }
@@ -1115,6 +1125,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         private final TopicTransactionBufferRecover recover;
 
         private volatile boolean isReadable = true;
+
+        private volatile ManagedLedgerException terminalReadError;
 
         private boolean stopped;
 
@@ -1177,8 +1189,9 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             }
             if (recover.topic.getManagedLedger().getConfig().isAutoSkipNonRecoverableData()
                     && exception instanceof ManagedLedgerException.NonRecoverableLedgerException
-                    || exception instanceof ManagedLedgerException.ManagedLedgerFencedException
+                    || exception instanceof ManagedLedgerFencedException
                     || exception instanceof ManagedLedgerException.CursorAlreadyClosedException) {
+                terminalReadError = exception;
                 isReadable = false;
             } else {
                 outstandingReadsRequests.decrementAndGet();

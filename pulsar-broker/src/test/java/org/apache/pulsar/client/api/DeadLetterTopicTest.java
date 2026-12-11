@@ -45,6 +45,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -118,6 +119,7 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         final int sendMessages = 100;
 
+        @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
                 .subscriptionName("my-subscription")
@@ -152,7 +154,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalReceived = 0;
         do {
-            Message<byte[]> message = consumer.receive();
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the consumer stopped receiving before "
+                    + sendMessages * (maxRedeliveryCount + 1) + " deliveries");
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("consumer received message");
             totalReceived++;
@@ -160,7 +164,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalInDeadLetter = 0;
         do {
-            Message message = deadLetterConsumer.receive();
+            Message message = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the dead letter consumer stopped receiving before " + sendMessages
+                    + " messages");
             assertEquals(message.getKey(), "test-key");
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("dead letter consumer received message");
@@ -169,7 +175,6 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         } while (totalInDeadLetter < sendMessages);
 
         deadLetterConsumer.close();
-        consumer.close();
     }
 
     @Test
@@ -180,6 +185,7 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         final int sendMessages = 100;
 
+        @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
                 .subscriptionName("my-subscription")
@@ -215,7 +221,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalReceived = 0;
         do {
-            Message<byte[]> message = consumer.receive();
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the consumer stopped receiving before "
+                    + sendMessages * (maxRedeliveryCount + 1) + " deliveries");
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("consumer received message");
             totalReceived++;
@@ -223,7 +231,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalInDeadLetter = 0;
         do {
-            Message message = deadLetterConsumer.receive();
+            Message message = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the dead letter consumer stopped receiving before " + sendMessages
+                    + " messages");
             assertEquals(message.getKeyBytes(), key);
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("dead letter consumer received message");
@@ -232,7 +242,6 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         } while (totalInDeadLetter < sendMessages);
 
         deadLetterConsumer.close();
-        consumer.close();
     }
 
     @Test
@@ -243,6 +252,7 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         final int sendMessages = 100;
 
+        @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
                 .subscriptionName("my-subscription")
@@ -278,7 +288,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalReceived = 0;
         do {
-            Message<byte[]> message = consumer.receive();
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the consumer stopped receiving before "
+                    + sendMessages * (maxRedeliveryCount + 1) + " deliveries");
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("consumer received message");
             totalReceived++;
@@ -286,7 +298,9 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
         int totalInDeadLetter = 0;
         do {
-            Message message = deadLetterConsumer.receive();
+            Message message = deadLetterConsumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "the dead letter consumer stopped receiving before " + sendMessages
+                    + " messages");
             assertEquals(message.getOrderingKey(), key);
             log.info().attr("receivedMessage", message.getMessageId()).attr("value", new String(message.getData()))
                     .log("dead letter consumer received message");
@@ -295,7 +309,6 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         } while (totalInDeadLetter < sendMessages);
 
         deadLetterConsumer.close();
-        consumer.close();
     }
 
     @Test
@@ -1282,7 +1295,8 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
     }
 
     private CompletableFuture<Void> consumerReceiveForDLQ(Consumer<byte[]> consumer, AtomicInteger totalReceived,
-                                                          int sendMessages, int maxRedeliveryCount) {
+                                                          int sendMessages, int maxRedeliveryCount,
+                                                          Executor executor) {
         return CompletableFuture.runAsync(() -> {
             while (true) {
                 Message<byte[]> message;
@@ -1302,7 +1316,7 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
                     break;
                 }
             }
-        });
+        }, executor);
     }
 
     @Test
@@ -1358,8 +1372,13 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         producer.close();
 
         final AtomicInteger totalReceived = new AtomicInteger(0);
-        CompletableFuture.allOf(consumerReceiveForDLQ(consumer, totalReceived, sendMessages, maxRedeliveryCount),
-                        consumerReceiveForDLQ(otherConsumer, totalReceived, sendMessages, maxRedeliveryCount))
+        // The consumers receive concurrently, each on a thread of its own
+        @Cleanup("shutdownNow")
+        ExecutorService receivers = Executors.newFixedThreadPool(2);
+        CompletableFuture.allOf(
+                        consumerReceiveForDLQ(consumer, totalReceived, sendMessages, maxRedeliveryCount, receivers),
+                        consumerReceiveForDLQ(otherConsumer, totalReceived, sendMessages, maxRedeliveryCount,
+                                receivers))
                 .get(10, TimeUnit.SECONDS);
 
         String deadLetterTopic = topic + "-my-subscription-DLQ";

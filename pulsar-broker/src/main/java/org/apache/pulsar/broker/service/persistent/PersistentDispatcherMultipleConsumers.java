@@ -107,6 +107,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     private CompletableFuture<Void> delayedDeliveryTrackerCreateFailureFuture;
     // Guarded by this. A concurrent map only so that stats can read its size without taking the dispatcher lock.
     private final Map<Position, Long> messagesPendingDelayedDeliveryTracker = new ConcurrentHashMap<>();
+    // Guarded by this. True while a backlog clear is running, so positions arriving during the clear
+    // stay pending until the old tracker state has been cleared.
+    private boolean delayedDeliveryTrackerClearPending = false;
     // Whether the last read pass was skipped because the tracker paused all deliveries, i.e. it detected fixed delays
     // and the entries not read yet are delayed too. Volatile so that stats can read it without the dispatcher lock.
     private volatile boolean readPausedByDelayTracker = false;
@@ -759,6 +762,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             this.delayedDeliveryTrackerCreateFuture = null;
             delayedDeliveryTrackerRecoverySkipFuture = null;
             delayedDeliveryTrackerCreateFailureFuture = null;
+            delayedDeliveryTrackerClearPending = false;
             messagesPendingDelayedDeliveryTracker.clear();
         }
 
@@ -771,8 +775,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .orElseGet(() -> CompletableFuture.completedFuture(null));
         dispatchRateLimiter.ifPresent(DispatchRateLimiter::close);
 
-        return closeTrackerFuture.thenCompose(__ -> disconnectConsumers
-                ? disconnectAllConsumers(false, assignedBrokerLookupData) : CompletableFuture.completedFuture(null));
+        return closeTrackerFuture.thenCompose(__ -> {
+            if (!disconnectConsumers) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // A pending tracker close can resume on another thread. Use the same lock order as consumer removal.
+            synchronized (subscription) {
+                return disconnectAllConsumers(false, assignedBrokerLookupData);
+            }
+        });
     }
 
     @Override
@@ -1031,9 +1042,31 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForThisConsumer.size());
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entriesForThisConsumer.size());
 
-            totalEntries += filterEntriesForConsumer(metadataArray, start,
-                    entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
-                    readType == ReadType.Replay, c);
+            int batchEnd = start + entriesForThisConsumer.size();
+            try {
+                totalEntries += filterEntriesForConsumer(metadataArray, start,
+                        entriesForThisConsumer, batchSizes, sendMessageInfo, batchIndexesAcks, cursor,
+                        readType == ReadType.Replay, c);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory.
+                // The batches already handed off to consumers in the previous iterations still count against the
+                // dispatch rate: charge their quota like the normal exit does. The replayed entries are not
+                // counted as delivered. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                replayUndispatchedEntries(entriesForThisConsumer);
+                replayUndispatchedEntries(entries.subList(batchEnd, entries.size()));
+                return true;
+            }
             totalEntriesProcessed += entriesForThisConsumer.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
@@ -1095,6 +1128,19 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         boolean addedToReplay = addMessageToReplay(entry.getLedgerId(), entry.getEntryId(), stickyKeyHash);
         entry.release();
         return addedToReplay;
+    }
+
+    /**
+     * Put the entries that were not dispatched back to the replay list, so that a following replay read delivers
+     * them. Null entries were already settled by the entry filter handling: they were released and their outcome
+     * (acknowledge or redelivery) was recorded, so only their settlement must survive, not a replay.
+     */
+    private void replayUndispatchedEntries(List<? extends Entry> entries) {
+        for (Entry entry : entries) {
+            if (entry != null) {
+                addEntryToReplay(entry);
+            }
+        }
     }
 
     private boolean sendChunkedMessagesToConsumers(ReadType readType,
@@ -1483,6 +1529,18 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         CompletableFuture<Void> createFuture;
         CompletableFuture<Void> skipRecovery;
         synchronized (this) {
+            if (delayedDeliveryTrackerClearPending) {
+                if (isClosed()) {
+                    // A closed dispatcher does not buffer; the message stays unacknowledged.
+                    return true;
+                }
+                if (!msgMetadata.hasDeliverAtTime()) {
+                    return false;
+                }
+                messagesPendingDelayedDeliveryTracker.put(PositionFactory.create(ledgerId, entryId),
+                        msgMetadata.getDeliverAtTime());
+                return true;
+            }
             if (delayedDeliveryTracker.isPresent()) {
                 delayedDeliveryTracker.get().resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
                 long deliverAtTime = msgMetadata.hasDeliverAtTime() ? msgMetadata.getDeliverAtTime() : -1L;
@@ -1565,7 +1623,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             synchronized (this) {
                 pendingDelayedMessages = messagesPendingDelayedDeliveryTracker.size();
                 if (delayedDeliveryTrackerCreateFuture != createFuture) {
-                    // The dispatcher was closed while the tracker was being created
+                    // The dispatcher was closed or a cursor reset invalidated this creation
                     stale = true;
                 } else if (ex != null) {
                     // Keep the messages pending and dispatch paused: delivering them now would ignore their delay
@@ -1625,11 +1683,22 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     private void addPendingMessagesToTracker(DelayedDeliveryTracker tracker) {
         tracker.resetTickTime(topic.getDelayedDeliveryTickTimeMillis());
+        Position markDeletedPosition = cursor.getMarkDeletedPosition();
         try {
             var iterator = messagesPendingDelayedDeliveryTracker.entrySet().iterator();
             while (iterator.hasNext()) {
                 Map.Entry<Position, Long> entry = iterator.next();
                 Position position = entry.getKey();
+                if (markDeletedPosition != null && position.compareTo(markDeletedPosition) <= 0) {
+                    // The cursor moved past this position while the tracker was being created.
+                    iterator.remove();
+                    continue;
+                }
+                if (delayedDeliveryTrackerClearPending) {
+                    // The backlog clear reinstalls these positions after clearing the tracker, so
+                    // do not install or redeliver them here.
+                    continue;
+                }
                 if (!tracker.addMessage(position.getLedgerId(), position.getEntryId(), entry.getValue())) {
                     // The delivery time has already passed
                     redeliveryMessages.add(position.getLedgerId(), position.getEntryId());
@@ -1637,10 +1706,12 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 iterator.remove();
             }
         } finally {
-            // If the tracker failed, deliver the remaining messages rather than leaving them stuck
-            messagesPendingDelayedDeliveryTracker.keySet().forEach(position ->
-                    redeliveryMessages.add(position.getLedgerId(), position.getEntryId()));
-            messagesPendingDelayedDeliveryTracker.clear();
+            if (!delayedDeliveryTrackerClearPending) {
+                // If the tracker failed, deliver the remaining messages rather than leaving them stuck
+                messagesPendingDelayedDeliveryTracker.keySet().forEach(position ->
+                        redeliveryMessages.add(position.getLedgerId(), position.getEntryId()));
+                messagesPendingDelayedDeliveryTracker.clear();
+            }
         }
     }
 
@@ -1740,32 +1811,153 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 + messagesPendingDelayedDeliveryTracker.size();
     }
 
+    /**
+     * Start buffering delayed entries before an ordinary backlog clear invokes the cursor clear.
+     * Entries published after the clear tail is sampled must not be installed before the cursor and
+     * tracker work settles. Only this dispatcher family tracks delayed messages, so the buffering
+     * gate lives here instead of the {@code Dispatcher} interface.
+     */
+    public void startBufferingDelayedMessagesForBacklogClear() {
+        synchronized (this) {
+            // Arm regardless of the current policy: it is read live and can change while the
+            // clear is in flight, and tracking consults the policy again anyway.
+            delayedDeliveryTrackerClearPending = true;
+        }
+    }
+
+    /**
+     * Stop buffering delayed entries and install the buffered positions. Used when the cursor clear
+     * fails or after the delayed-state cleanup settles. Idempotent.
+     */
+    public void releaseBufferedDelayedMessagesAfterBacklogClear() {
+        installPendingAfterBacklogClear();
+    }
+
     @Override
     public CompletableFuture<Void> clearDelayedMessagesAfterBacklogClear() {
-        CompletableFuture<Void> clearFuture;
-        CompletableFuture<Void> skipRecovery;
         synchronized (this) {
-            if (!topic.isDelayedDeliveryEnabled()) {
-                return CompletableFuture.completedFuture(null);
-            }
-            // Register the clear before releasing recovery, so the ready tracker is cleared before reads resume.
-            // A creation failure keeps clears failed until a tracker is installed. Dispatcher retries do not
-            // restart a failed clear: the caller must retry it to delete snapshots retained by skipped recovery.
-            clearFuture = delayedDeliveryTrackerCreateFuture == null ? clearDelayedMessages()
-                    : delayedDeliveryTrackerCreateFuture
-                            .applyToEither(delayedDeliveryTrackerCreateFailureFuture, result -> result)
-                            .thenCompose(__ -> clearDelayedMessages());
-            skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
-            if (skipRecovery != null) {
-                Position markDeletedPosition = cursor.getMarkDeletedPosition();
+            // An ordinary backlog clear only discards the entries up to the mark-delete position
+            // captured when the clear started. Positions published after that capture are still
+            // in the backlog and must remain pending for the retry to install. A cursor reset
+            // clears the whole buffer in clearDelayedMessagesAfterCursorReset() instead.
+            Position markDeletedPosition = cursor.getMarkDeletedPosition();
+            if (markDeletedPosition != null) {
                 messagesPendingDelayedDeliveryTracker.keySet().removeIf(position ->
                         position.compareTo(markDeletedPosition) <= 0);
+            }
+            // Keep positions arriving during the clear pending until the old tracker state is
+            // cleared, then install them once. The release below runs regardless of the current
+            // delayed-delivery policy: the policy is read live and can change while the clear is
+            // in flight, and an armed gate must not outlive the clear.
+            delayedDeliveryTrackerClearPending = true;
+            CompletableFuture<Void> clearFuture;
+            if (!topic.isDelayedDeliveryEnabled()) {
+                clearFuture = CompletableFuture.completedFuture(null);
+            } else {
+                try {
+                    if (delayedDeliveryTrackerCreateFuture == null) {
+                        clearFuture = clearDelayedMessages();
+                    } else {
+                        clearFuture = delayedDeliveryTrackerCreateFuture
+                                .applyToEither(delayedDeliveryTrackerCreateFailureFuture, result -> result)
+                                .thenCompose(__ -> clearDelayedMessages());
+                    }
+                } catch (RuntimeException e) {
+                    // A synchronous tracker failure must still release the buffered entries, so
+                    // normalize it into the failed future the release handler is attached to.
+                    clearFuture = FutureUtil.failedFuture(e);
+                }
+            }
+            CompletableFuture<Void> skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
+            CompletableFuture<Void> tracked =
+                    clearFuture.whenComplete((__, clearEx) -> releaseBufferedDelayedMessagesAfterBacklogClear());
+            if (skipRecovery != null) {
+                skipRecovery.complete(null);
+            }
+            return tracked;
+        }
+    }
+
+    private void installPendingAfterBacklogClear() {
+        boolean installedOrStarted = false;
+        synchronized (this) {
+            delayedDeliveryTrackerClearPending = false;
+            if (isClosed()) {
+                // A closed dispatcher must not start a tracker or keep buffered positions.
+                messagesPendingDelayedDeliveryTracker.clear();
+                return;
+            }
+            if (delayedDeliveryTracker.isPresent()) {
+                addPendingMessagesToTracker(delayedDeliveryTracker.get());
+                installedOrStarted = true;
+            } else if (delayedDeliveryTrackerCreateFuture == null
+                    && !messagesPendingDelayedDeliveryTracker.isEmpty()) {
+                startDelayedDeliveryTrackerCreation();
+                installedOrStarted = true;
+            }
+        }
+        if (installedOrStarted) {
+            // Due entries moved to the replay set need a read to be dispatched; the release is not
+            // running inside a read loop, so request one.
+            readMoreEntriesAsync();
+        }
+    }
+
+    private void startDelayedDeliveryTrackerCreation() {
+        CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> skipRecovery;
+        synchronized (this) {
+            if (isClosed() || delayedDeliveryTrackerCreateFuture != null
+                    || messagesPendingDelayedDeliveryTracker.isEmpty()) {
+                return;
+            }
+            createFuture = new CompletableFuture<>();
+            delayedDeliveryTrackerCreateFuture = createFuture;
+            skipRecovery = new CompletableFuture<>();
+            delayedDeliveryTrackerRecoverySkipFuture = skipRecovery;
+            delayedDeliveryTrackerCreateFailureFuture = new CompletableFuture<>();
+        }
+        createDelayedDeliveryTracker(createFuture, skipRecovery, false);
+    }
+
+    @Override
+    public CompletableFuture<Void> clearDelayedMessagesAfterCursorReset() {
+        CompletableFuture<Void> createFuture;
+        CompletableFuture<Void> createFailureFuture;
+        CompletableFuture<Void> skipRecovery;
+        synchronized (this) {
+            // Invalidate any in-flight tracker creation. The reset is fenced and may delete the
+            // snapshots that a late creation retry recovered, so the retry must close instead of
+            // installing pre-reset state. Post-reset replay starts a fresh creation.
+            createFuture = delayedDeliveryTrackerCreateFuture;
+            delayedDeliveryTrackerCreateFuture = null;
+            skipRecovery = delayedDeliveryTrackerRecoverySkipFuture;
+            delayedDeliveryTrackerRecoverySkipFuture = null;
+            createFailureFuture = delayedDeliveryTrackerCreateFailureFuture;
+            delayedDeliveryTrackerCreateFailureFuture = null;
+            // Drop every pre-reset pending position: a forward reset skips them, and a backward
+            // reset re-derives them from the replay at the new cursor position.
+            messagesPendingDelayedDeliveryTracker.clear();
+        }
+        if (createFuture != null) {
+            // Fail the old creation so any clear waiting on it does not run a second residual
+            // cleanup while the reset is deleting and republishing the same bucket keys.
+            IllegalStateException invalidated =
+                    new IllegalStateException("Tracker creation invalidated by cursor reset");
+            createFuture.completeExceptionally(invalidated);
+            if (createFailureFuture != null) {
+                // Complete the separate failure signal too: it must not outlive the creation it
+                // reports on.
+                createFailureFuture.completeExceptionally(invalidated);
             }
         }
         if (skipRecovery != null) {
             skipRecovery.complete(null);
         }
-        return clearFuture;
+        // A reset must clear regardless of the current delayed-delivery policy: an installed
+        // tracker or the residual bucket cursor properties can predate a policy change, and the
+        // replay re-derives the tracker from the new baseline only if the old state is gone.
+        return clearDelayedMessagesInternal();
     }
 
     @Override
@@ -1773,9 +1965,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         if (!topic.isDelayedDeliveryEnabled()) {
             return CompletableFuture.completedFuture(null);
         }
+        return clearDelayedMessagesInternal();
+    }
 
+    /**
+     * Clears the delayed state without consulting the current delayed-delivery policy. The
+     * cursor-reset path uses it because it has to drop state derived from the pre-reset backlog
+     * even if the policy has been disabled since that state was created.
+     */
+    private synchronized CompletableFuture<Void> clearDelayedMessagesInternal() {
         if (delayedDeliveryTrackerCreateFuture != null) {
-            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessages());
+            return delayedDeliveryTrackerCreateFuture.thenCompose(__ -> clearDelayedMessagesInternal());
         }
         if (delayedDeliveryTracker.isPresent()) {
             return this.delayedDeliveryTracker.get().clear();

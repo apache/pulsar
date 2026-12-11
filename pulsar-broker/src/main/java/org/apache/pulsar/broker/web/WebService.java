@@ -19,7 +19,7 @@
 package org.apache.pulsar.broker.web;
 
 import com.google.common.annotations.VisibleForTesting;
-import io.prometheus.client.CollectorRegistry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
@@ -64,7 +64,6 @@ import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
 import org.eclipse.jetty.ee10.websocket.server.JettyWebSocketServlet;
 import org.eclipse.jetty.ee10.websocket.server.config.JettyWebSocketServletContainerInitializer;
-import org.eclipse.jetty.http.UriCompliance;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
@@ -153,7 +152,7 @@ public class WebService implements AutoCloseable {
                 .anyMatch(a -> "https".equalsIgnoreCase(a.getAddress().getScheme()));
 
         HttpConfiguration httpConfig = new HttpConfiguration();
-        httpConfig.setUriCompliance(UriCompliance.LEGACY);
+        httpConfig.setUriCompliance(PathSegmentValidationHandler.URI_COMPLIANCE);
         if (config.isWebServiceTrustXForwardedFor()) {
             httpConfig.addCustomizer(new ForwardedRequestCustomizer());
         }
@@ -473,10 +472,10 @@ public class WebService implements AutoCloseable {
 
             // Metrics handler
             StatisticsHandler stats = new StatisticsHandler();
-            stats.setHandler(handlerCollection);
+            stats.setHandler(new PathSegmentValidationHandler(handlerCollection));
             try {
                 jettyStatisticsCollector = new JettyStatisticsCollector(stats);
-                jettyStatisticsCollector.register();
+                PrometheusRegistry.defaultRegistry.register(jettyStatisticsCollector);
             } catch (IllegalArgumentException e) {
                 // Already registered. Eg: in unit tests
             }
@@ -542,11 +541,11 @@ public class WebService implements AutoCloseable {
 
     private void doClose() throws Exception {
         server.stop();
-        // unregister statistics from Prometheus client's default CollectorRegistry singleton
+        // unregister statistics from Prometheus client's default PrometheusRegistry singleton
         // to prevent memory leaks in tests
         if (jettyStatisticsCollector != null) {
             try {
-                CollectorRegistry.defaultRegistry.unregister(jettyStatisticsCollector);
+                PrometheusRegistry.defaultRegistry.unregister(jettyStatisticsCollector);
             } catch (Exception e) {
                 // ignore any exception happening in unregister
                 // exception will be thrown for 2. instance of WebService in tests since

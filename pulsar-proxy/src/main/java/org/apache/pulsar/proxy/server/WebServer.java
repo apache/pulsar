@@ -21,6 +21,7 @@ package org.apache.pulsar.proxy.server;
 import static org.apache.pulsar.proxy.server.AdminProxyHandler.INIT_PARAM_REQUEST_BUFFER_SIZE;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import io.opentelemetry.api.OpenTelemetry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
@@ -49,6 +50,7 @@ import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.broker.web.AuthenticationFilter;
 import org.apache.pulsar.broker.web.JettyRequestLogFactory;
 import org.apache.pulsar.broker.web.JsonMapperProvider;
+import org.apache.pulsar.broker.web.PathSegmentValidationHandler;
 import org.apache.pulsar.broker.web.RateLimitingFilter;
 import org.apache.pulsar.broker.web.WebExecutorThreadPool;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -63,7 +65,6 @@ import org.apache.pulsar.tls.TlsPurpose;
 import org.eclipse.jetty.ee10.servlet.FilterHolder;
 import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
-import org.eclipse.jetty.http.UriCompliance;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
@@ -102,6 +103,7 @@ public class WebServer {
 
     private ServerConnector connector;
     private ServerConnector connectorTls;
+    private JettyStatisticsCollector jettyStatisticsCollector;
 
     private ScheduledExecutorService sslRefreshScheduledExecutor;
     // PIP-478 TLS SPI factory (the only server TLS path since the PIP-337 removal).
@@ -133,7 +135,7 @@ public class WebServer {
         List<ServerConnector> connectors = new ArrayList<>();
 
         HttpConfiguration httpConfig = new HttpConfiguration();
-        httpConfig.setUriCompliance(UriCompliance.LEGACY);
+        httpConfig.setUriCompliance(PathSegmentValidationHandler.URI_COMPLIANCE);
         if (config.isWebServiceTrustXForwardedFor()) {
             httpConfig.addCustomizer(new ForwardedRequestCustomizer());
         }
@@ -341,9 +343,10 @@ public class WebServer {
 
         // Metrics handler
         StatisticsHandler stats = new StatisticsHandler();
-        stats.setHandler(handlerCollection);
+        stats.setHandler(new PathSegmentValidationHandler(handlerCollection));
         try {
-            new JettyStatisticsCollector(stats).register();
+            jettyStatisticsCollector = new JettyStatisticsCollector(stats);
+            PrometheusRegistry.defaultRegistry.register(jettyStatisticsCollector);
         } catch (IllegalArgumentException e) {
             // Already registered. Eg: in unit tests
         }
@@ -390,7 +393,15 @@ public class WebServer {
     public void stop() throws Exception {
         // PIP-478: dispose the TLS factory subscription and close the factory, if the new path was used.
         releaseTlsResources();
-        server.stop();
+        try {
+            server.stop();
+        } finally {
+            // Registered, the collector keeps the StatisticsHandler and the server reachable after shutdown.
+            if (jettyStatisticsCollector != null) {
+                PrometheusRegistry.defaultRegistry.unregister(jettyStatisticsCollector);
+                jettyStatisticsCollector = null;
+            }
+        }
         webServiceExecutor.stop();
         log.info("Server stopped successfully");
     }

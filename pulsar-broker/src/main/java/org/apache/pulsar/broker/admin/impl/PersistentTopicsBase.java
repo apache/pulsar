@@ -181,6 +181,21 @@ public class PersistentTopicsBase extends AdminResource {
     private static final String DEPRECATED_CLIENT_VERSION_PREFIX = "Pulsar-CPP-v";
     private static final Version LEAST_SUPPORTED_CLIENT_VERSION_PREFIX = Version.of(1, 21);
 
+    /**
+     * The reason a delete of a subscription is answered with when it is rejected because consumers are still
+     * connected to the subscription, together with {@code 412 Precondition Failed}.
+     *
+     * <p>The rejection is expected and retryable: the caller closes the consumers first, or repeats the delete with
+     * {@code force=true}. It says nothing about the health of the broker, so it is not reported at ERROR level.
+     *
+     * <p>The partitioned delete answers every one of the 412s it forwards with this reason, whether the partition
+     * rejected it because it is busy or for a reason of its own. The reason therefore identifies the response but not
+     * the cause behind it: the busy one is recognized from the reason the partition answered with before it is
+     * rewritten, and carried as the cause of the rebuilt exception for the logging only. The single topic delete
+     * answers the reason of the failure it hit instead, which is this one when it is busy.
+     */
+    public static final String SUBSCRIPTION_BUSY_MESSAGE = "Subscription has active connected consumers";
+
     protected CompletableFuture<List<String>> internalGetListAsync(Optional<String> bundle,
                                                                    @Nullable Map<String, String> properties) {
         return internalGetListAsync(null, bundle, properties);
@@ -377,11 +392,11 @@ public class PersistentTopicsBase extends AdminResource {
                     if (numPartitions > 0) {
                         for (int i = 0; i < numPartitions; i++) {
                             TopicName topicNamePartition = topicName.getPartition(i);
-                            future = future.thenComposeAsync(unused ->
+                            future = future.thenCompose(unused ->
                                     getAuthorizationService().revokePermissionAsync(topicNamePartition, role));
                         }
                     }
-                    return future.thenComposeAsync(unused ->
+                    return future.thenCompose(unused ->
                                     getAuthorizationService().revokePermissionAsync(topicName, role))
                                  .thenAccept(unused -> asyncResponse.resume(Response.noContent().build()));
                 })
@@ -649,31 +664,40 @@ public class PersistentTopicsBase extends AdminResource {
                         + " up on the current cluster, please recheck replication polices.", topicName)));
                 return;
             }
-            getPartitionedTopicMetadataAsync(topicName, false, false).thenAccept(metadata -> {
-                if (metadata != null && metadata.partitions > 0) {
-                    validateNamespaceOperationAsync(topicName.getNamespaceObject(),
-                        NamespaceOperation.CREATE_TOPIC)
-                        .thenCompose(__ -> getMissedPartitionsAsync(metadata.partitions))
-                        .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
-                                .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
-                                        missedPartitions)))
-                        .thenAccept(v -> {
-                            asyncResponse.resume(Response.noContent().build());
-                        }).exceptionally(e -> {
-                            log.error()
-                                    .attr("topic", topicName)
-                                    .log("Failed to create partitions for topic");
-                            resumeAsyncResponseExceptionally(asyncResponse, e);
-                            return null;
-                        });
-                } else {
-                    resumeAsyncResponseExceptionally(asyncResponse,
-                            new RestException(Status.NOT_FOUND, String.format("Topic %s does not exist", topicName)));
-                }
-            }).exceptionally(ex -> {
-                errorHandler.accept(ex);
-                return null;
-            });
+            validateTopicOperationAsync(topicName, TopicOperation.LOOKUP)
+                .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(topicName.getNamespaceObject()))
+                .thenCompose(__ -> pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true))
+                .thenAccept(metadata -> {
+                    if (metadata != null && metadata.partitions > 0) {
+                        validateNamespaceOperationAsync(topicName.getNamespaceObject(),
+                            NamespaceOperation.CREATE_TOPIC)
+                            .thenCompose(__ -> {
+                                validatePartitionedTopicNotBeingDeleted(metadata);
+                                return getMissedPartitionsAsync(metadata.partitions);
+                            })
+                            .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
+                                    .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
+                                            missedPartitions)))
+                            .thenAccept(v -> {
+                                asyncResponse.resume(Response.noContent().build());
+                            }).exceptionally(e -> {
+                                if (!isConflictException(e)) {
+                                    log.error()
+                                            .attr("topic", topicName)
+                                            .log("Failed to create partitions for topic");
+                                }
+                                resumeAsyncResponseExceptionally(asyncResponse, e);
+                                return null;
+                            });
+                    } else {
+                        resumeAsyncResponseExceptionally(asyncResponse,
+                                new RestException(Status.NOT_FOUND,
+                                        String.format("Topic %s does not exist", topicName)));
+                    }
+                }).exceptionally(ex -> {
+                    errorHandler.accept(ex);
+                    return null;
+                });
         }).exceptionally(ex -> {
             errorHandler.accept(ex);
             return null;
@@ -821,18 +845,23 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalUpdateNonPartitionedTopicProperties(properties);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                             .thenCompose(metadata -> {
                                 if (metadata.partitions == 0) {
                                     return internalUpdateNonPartitionedTopicProperties(properties);
                                 }
+                                validatePartitionedTopicNotBeingDeleted(metadata);
                                 return namespaceResources()
                                     .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                         p -> {
+                                            validatePartitionedTopicNotBeingDeleted(p);
                                             validateShadowSourcePropertyUpdate(p.properties, properties);
-                                            return new PartitionedTopicMetadata(p.partitions,
-                                                p.properties == null ? properties
-                                                    : MapUtils.putAll(p.properties, properties.entrySet().toArray()));
+                                            if (p.properties == null) {
+                                                p.properties = new HashMap<>(properties);
+                                            } else {
+                                                p.properties.putAll(properties);
+                                            }
+                                            return p;
                                         });
                             });
                     }
@@ -841,6 +870,13 @@ public class PersistentTopicsBase extends AdminResource {
                             .attr("topic", topicName)
                             .attr("properties", properties)
                             .log("update properties success with properties"));
+    }
+
+    private void validatePartitionedTopicNotBeingDeleted(PartitionedTopicMetadata metadata) {
+        if (metadata.deleted) {
+            throw new RestException(Status.CONFLICT,
+                    String.format("Partitioned topic %s is being deleted", topicName));
+        }
     }
 
     private static void validateShadowSourcePropertyUpdate(Map<String, String> currentProperties,
@@ -903,18 +939,20 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalRemoveNonPartitionedTopicProperties(key);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                                 .thenCompose(metadata -> {
                                     if (metadata.partitions == 0) {
                                         return internalRemoveNonPartitionedTopicProperties(key);
                                     }
+                                    validatePartitionedTopicNotBeingDeleted(metadata);
                                     return namespaceResources()
                                             .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                                     p -> {
+                                                        validatePartitionedTopicNotBeingDeleted(p);
                                                         if (p.properties != null) {
                                                             p.properties.remove(key);
                                                         }
-                                                        return new PartitionedTopicMetadata(p.partitions, p.properties);
+                                                        return p;
                                                     });
                                 });
                     }
@@ -2022,13 +2060,23 @@ public class PersistentTopicsBase extends AdminResource {
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
                                 } else if (t instanceof PreconditionFailedException) {
+                                    // The answer always carries the busy reason, whatever the partition rejected the
+                                    // delete for, as it did before this logging was introduced. The busy one is
+                                    // recognized from the reason the partition answered with, before that reason is
+                                    // replaced, and carried as the cause so that the REST layer can report it at
+                                    // DEBUG while any other 412 is still reported as an error. No log is produced
+                                    // here: the subscription logs the rejection once, where it is raised.
+                                    if (SUBSCRIPTION_BUSY_MESSAGE.equals(t.getMessage())) {
+                                        throw new RestException(Status.PRECONDITION_FAILED,
+                                                new SubscriptionBusyException(t.getMessage()));
+                                    }
                                     throw new RestException(Status.PRECONDITION_FAILED,
-                                            "Subscription has active connected consumers");
+                                            SUBSCRIPTION_BUSY_MESSAGE);
                                 } else {
                                     throw new RestException(t);
                                 }
@@ -2939,7 +2987,7 @@ public class PersistentTopicsBase extends AdminResource {
                                     return null;
                                 } else if (t instanceof PreconditionFailedException) {
                                     asyncResponse.resume(new RestException(Status.PRECONDITION_FAILED,
-                                            "Subscription has active connected consumers"));
+                                            SUBSCRIPTION_BUSY_MESSAGE));
                                     return null;
                                 } else {
                                     log.error()
@@ -3456,7 +3504,7 @@ public class PersistentTopicsBase extends AdminResource {
                 throw new RestException(Status.METHOD_NOT_ALLOWED,
                         "Peek messages on a non-persistent topic is not allowed");
             } else {
-                if (subName.startsWith(((PersistentTopic) topic).getReplicatorPrefix())) {
+                if (AbstractReplicator.isReplicatorCursor(((PersistentTopic) topic).getReplicatorPrefix(), subName)) {
                     PersistentReplicator repl = getReplicatorReference(subName, (PersistentTopic) topic);
                     entry = repl.peekNthMessage(messagePosition);
                 } else {
@@ -3712,7 +3760,8 @@ public class PersistentTopicsBase extends AdminResource {
         // Decode if needed
         CompressionCodec codec = CompressionCodecProvider
                 .getCompressionCodec(isEncrypted ? NONE : metadata.getCompression());
-        ByteBuf uncompressedPayload = codec.decode(metadataAndPayload, metadata.getUncompressedSize());
+        ByteBuf uncompressedPayload = codec.decode(metadataAndPayload, metadata.getUncompressedSize(),
+                persistentTopic.getBrokerService().pulsar().getConfiguration().getMaxMessageUncompressedSize());
 
         // Copy into a heap buffer for output stream compatibility
         ByteBuf data = PulsarByteBufAllocator.DEFAULT.heapBuffer(uncompressedPayload.readableBytes(),

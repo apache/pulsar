@@ -22,12 +22,13 @@ import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
-import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -55,6 +56,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,6 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -73,6 +76,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -93,6 +97,8 @@ import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -576,6 +582,18 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testUnrecoverableErrorKeepsConsumerClosed() throws Exception {
+        consumer.subscribeFuture().complete(consumer);
+        consumer.closeWhenReceivedUnrecoverableError(new PulsarClientException.TopicDoesNotExistException(topic), null);
+
+        // Observe the state after the close completion callback has run on the consumer executor.
+        assertThat(internalExecutor.submit(consumer::getState).get(5, TimeUnit.SECONDS))
+                .isEqualTo(HandlerState.State.Closed);
+        assertThatThrownBy(() -> consumer.receiveAsync().join())
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @Test
     public void testConnectionOpenedAfterConsumerCloseReleasesConnection() {
         ConnectionPool connectionPool = mock(ConnectionPool.class);
         when(consumer.client.getCnxPool()).thenReturn(connectionPool);
@@ -824,6 +842,24 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testCloseRetainsSharedSchema() throws Exception {
+        Schema<byte[]> schema = mock();
+        when(schema.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        createConsumer(new ConsumerConfigurationData<>(), topic, interceptor, schema);
+
+        consumer.closeAsync(false).get(5, TimeUnit.SECONDS);
+
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+        verify(interceptor).close();
+        verify(schema, never()).closeAsync();
+
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        verify(schema).closeAsync();
+        verify(interceptor).close();
+    }
+
+    @Test
     public void testMessageEnqueuedAfterCloseIsDiscarded() {
         consumerConf = new ConsumerConfigurationData<>();
         consumerConf.setAutoScaledReceiverQueueSizeEnabled(true);
@@ -1027,32 +1063,198 @@ public class ConsumerImplTest {
 
     @Test
     public void testSeekAsyncInternal() {
-        // given
         ClientCnx cnx = mock(ClientCnx.class);
         CompletableFuture<ProducerResponse> clientReq = new CompletableFuture<>();
-        when(cnx.sendRequestWithId(any(ByteBuf.class), anyLong())).thenReturn(clientReq);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return clientReq;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
 
         ScheduledExecutorProvider provider = mock(ScheduledExecutorProvider.class);
         ScheduledExecutorService scheduledExecutorService = mock(ScheduledExecutorService.class);
         when(provider.getExecutor()).thenReturn(scheduledExecutorService);
         when(consumer.getClient().getScheduledExecutorProvider()).thenReturn(provider);
 
-        CompletableFuture<Void> result = consumer.seekAsync(1L);
-        verify(scheduledExecutorService, atLeast(1)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            CompletableFuture<Void> firstResult = consumer.seekAsync(1L);
+            ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+            verify(scheduledExecutorService).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
 
-        consumer.setClientCnx(cnx);
+            consumer.setClientCnx(cnx);
+            consumer.setState(HandlerState.State.Ready);
+            retry.getValue().run();
+
+            CompletableFuture<Void> secondResult = consumer.seekAsync(1L);
+            clientReq.complete(null);
+
+            assertThat(firstResult).isCompleted();
+            assertTrue(secondResult.isCompletedExceptionally());
+            verify(cnx, times(1)).sendRequestWithId(any(ByteBuf.class), anyLong());
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), times(1));
+        }
+    }
+
+    @Test
+    public void testSeekRetriesWhenConnectionDetachesBeforeStateChanges() {
+        ConsumerImpl<byte[]> seekingConsumer = spy(consumer);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(seekingConsumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ClientCnx detachedConnection = mock(ClientCnx.class);
+        seekingConsumer.setClientCnx(detachedConnection);
+        AtomicBoolean detachOnReadyRead = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            HandlerState.State state = (HandlerState.State) invocation.callRealMethod();
+            if (state == HandlerState.State.Ready && detachOnReadyRead.getAndSet(false)) {
+                // Disconnect clears the connection before publishing the Connecting state.
+                seekingConsumer.getConnectionHandler().setClientCnx(null);
+            }
+            return state;
+        }).when(seekingConsumer).getState();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotConnectedException());
+        }).when(detachedConnection).sendRequestWithId(any(ByteBuf.class), anyLong());
+
+        CompletableFuture<Void> seek = seekingConsumer.seekAsync(1L);
+
+        verify(detachedConnection, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+
+        ClientCnx reconnected = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+        seekingConsumer.setClientCnx(reconnected);
+        retry.getValue().run();
+
+        assertThat(seek).isCompleted();
+        verify(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+    }
+
+    @Test
+    public void testSeekRetriesWhenConnectionDetachesDuringCommandEncoding() {
+        PulsarClientImpl client = consumer.getClient();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ClientCnx detachedConnection = mock(ClientCnx.class);
+        consumer.setClientCnx(detachedConnection);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotConnectedException());
+        }).when(detachedConnection).sendRequestWithId(any(ByteBuf.class), anyLong());
+
+        AtomicReference<ByteBuf> unsentCommand = new AtomicReference<>();
+        CompletableFuture<Void> seek;
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, invocation -> {
+            Object result = invocation.callRealMethod();
+            if ("newSeek".equals(invocation.getMethod().getName())) {
+                unsentCommand.set((ByteBuf) result);
+                consumer.connectionClosed(detachedConnection, Optional.of(0L), Optional.empty());
+            }
+            return result;
+        })) {
+            seek = consumer.seekAsync(1L);
+        }
+
+        verify(detachedConnection, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        assertThat(unsentCommand.get().refCnt()).isZero();
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+
+        ClientCnx reconnected = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(reconnected);
         consumer.setState(HandlerState.State.Ready);
-        consumer.seekStatus.set(ConsumerImpl.SeekStatus.NOT_STARTED);
+        retry.getValue().run();
 
-        // when
-        CompletableFuture<Void> firstResult = consumer.seekAsync(1L);
-        CompletableFuture<Void> secondResult = consumer.seekAsync(1L);
+        assertThat(seek).isCompleted();
+        verify(reconnected).sendRequestWithId(any(ByteBuf.class), anyLong());
+    }
 
-        clientReq.complete(null);
+    @Test
+    public void testSeekFailsWhenRetrySchedulingIsRejected() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        RejectedExecutionException rejection = new RejectedExecutionException("Executor is shutting down");
+        when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+                .thenThrow(rejection);
 
-        assertTrue(firstResult.isDone());
-        assertTrue(secondResult.isCompletedExceptionally());
-        verify(cnx, times(1)).sendRequestWithId(any(ByteBuf.class), anyLong());
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            assertThatThrownBy(consumer.seekAsync(1L)::join)
+                    .hasCauseInstanceOf(PulsarClientException.class).hasRootCause(rejection);
+            // Another seek can enter the retry path after the rejected attempt.
+            assertThatThrownBy(consumer.seekAsync(2L)::join)
+                    .hasCauseInstanceOf(PulsarClientException.class).hasRootCause(rejection);
+            verify(scheduler, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
+        }
+    }
+
+    @Test
+    public void testSeekAsyncTimesOutWithoutAllocatingCommand() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+        try (MockedStatic<Commands> commands = mockStatic(Commands.class, CALLS_REAL_METHODS)) {
+            CompletableFuture<Void> seek = consumer.seekAsync(1L);
+            assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.TimeoutException.class);
+            commands.verify(() -> Commands.newSeek(anyLong(), anyLong(), anyLong()), never());
+        }
+    }
+
+    @Test
+    public void testSeekPropagatesPositionFunctionFailure() {
+        IllegalArgumentException failure = new IllegalArgumentException("invalid seek position");
+        Function<String, Object> position = topic -> {
+            throw failure;
+        };
+
+        assertThatThrownBy(() -> consumer.seek(position)).isSameAs(failure);
+        CompletableFuture<Void> seek = consumer.seekAsync(position);
+        assertThatThrownBy(seek::join).isInstanceOf(CompletionException.class).hasCause(failure);
+    }
+
+    @Test(timeOut = 10000)
+    public void testSeekFailsWhenConsumerClosesBeforeRetry() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        CompletableFuture<Void> disconnectedSeek = consumer.seekAsync(1L);
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+        assertThat(disconnectedSeek).isNotDone();
+
+        // Hold the broker's close response so the scheduled retry runs while the child is closing.
+        ClientCnx cnx = mock(ClientCnx.class);
+        CompletableFuture<ProducerResponse> closeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return closeResponse;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Void> close = consumer.closeAsync();
+        retry.getValue().run();
+        assertThat(disconnectedSeek).isCompletedExceptionally();
+        assertThatThrownBy(disconnectedSeek::join)
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+
+        closeResponse.complete(null);
+        close.join();
+        CompletableFuture<Void> closedSeek = consumer.seekAsync(MessageId.earliest);
+        assertThat(closedSeek).isCompletedExceptionally();
+        assertThatThrownBy(closedSeek::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
     @Test(invocationTimeOut = 1000)
@@ -1382,16 +1584,16 @@ public class ConsumerImplTest {
         return new Object[][] {
                 // ZLib reports corrupt input as an IOException
                 {"corrupt-input"},
-                // ZLib reports a decoded size that differs from the advertised one as an IllegalArgumentException
+                // ZLib reports a decoded size that differs from the advertised one as an IOException
                 {"size-mismatch"},
         };
     }
 
     /**
      * When the final chunk's decompression fails, the assembled buffer has already been detached from its context, so
-     * nothing but this path can release it or dispose of the earlier chunks' message ids. Whether the codec fails with
-     * a checked or an unchecked exception, the buffer must be released, the earlier chunk ids individually acked, the
-     * final chunk discarded, all bookkeeping left empty, and nothing must escape {@code messageReceived}.
+     * nothing but this path can release it or dispose of the earlier chunks' message ids. The buffer must be released,
+     * the chunks left unacknowledged (neither acknowledged nor negatively acknowledged), all bookkeeping left empty,
+     * and nothing must escape {@code messageReceived}.
      */
     @Test(dataProvider = "decompressionFailures", timeOut = 30000)
     public void testFinalChunkDecompressionFailureThroughMessageReceived(String failure) throws Exception {
@@ -1426,11 +1628,11 @@ public class ConsumerImplTest {
         assertThat(consumer.numMessagesInQueue()).as("no message delivered").isZero();
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("nothing registered with the unack tracker")
                 .isEmpty();
-        // The earlier chunk (entry 0) is acked individually; the final chunk (entry 1) is discarded with a validation
-        // error straight on the connection, so it is not routed through the interceptor. Two chunks are far below the
-        // flow-control threshold, so that discard is the only write on the connection.
-        assertThat(interceptor.acked).containsExactly(new MessageIdImpl(1L, 0L, -1));
-        verify(cnx.ctx(), times(1)).writeAndFlush(any(), any());
+        // Both chunks stay unacknowledged in the subscription: nothing is acked or negatively acked. Two chunks are
+        // far below the flow-control threshold, so nothing is written on the connection.
+        assertThat(interceptor.acked).isEmpty();
+        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isZero();
+        verify(cnx.ctx(), never()).writeAndFlush(any(), any());
     }
 
     /**
@@ -1648,4 +1850,247 @@ public class ConsumerImplTest {
         verify(ctx, times(1)).writeAndFlush(any(ByteBuf.class), any(ChannelPromise.class));
     }
 
+    @Test
+    public void testZeroQueueConsumerWithPayloadProcessorReleasesRejectedBatch() {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        assertThat(consumer)
+                .as("a consumer with receiverQueueSize 0 should be a zero queue consumer")
+                .isInstanceOf(ZeroQueueConsumerImpl.class);
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(2);
+        // The consumer rejects the batch without parsing it, so an empty payload is enough.
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
+                Unpooled.EMPTY_BUFFER);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, ClientTestFixtures.mockClientCnx());
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        assertThat(headersAndPayload.refCnt())
+                .as("the zero queue consumer should release the batch it rejects")
+                .isZero();
+    }
+
+
+    @Test
+    public void testResolveMaxMessageUncompressedSize() {
+        long maxDirectMemory = 4L * 1024 * 1024 * 1024;
+        ClientConfigurationData conf = new ClientConfigurationData();
+        // not set: the default limit or 50% of the max direct memory, whichever is lower, whatever the memory limit
+        for (long memoryLimit : new long[] {64 * 1024 * 1024, 0}) {
+            conf.setMemoryLimitBytes(memoryLimit);
+            assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                    .isEqualTo(256 * 1024 * 1024);
+            assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, 128 * 1024 * 1024))
+                    .isEqualTo(64 * 1024 * 1024);
+        }
+        // set: the configured value, including a value that disables the limit
+        conf.setMemoryLimitBytes(64 * 1024 * 1024);
+        conf.setMaxMessageUncompressedSize(100L * 1024 * 1024);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory))
+                .isEqualTo(100 * 1024 * 1024);
+        conf.setMaxMessageUncompressedSize(0L);
+        assertThat(ConsumerImpl.resolveMaxMessageUncompressedSize(conf, maxDirectMemory)).isZero();
+    }
+
+    @Test
+    public void testEffectiveMaxMessageUncompressedSize() {
+        int maxMessageSize = 5 * 1024 * 1024;
+        // a limit below maxMessageSize is raised to it, for each chunk
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(1000, maxMessageSize, 1))
+                .isEqualTo(maxMessageSize);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(1000, maxMessageSize, 3))
+                .isEqualTo(3L * maxMessageSize);
+        // a limit above maxMessageSize is kept, for each chunk
+        long limit = 256L * 1024 * 1024;
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(limit, maxMessageSize, 1)).isEqualTo(limit);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(limit, maxMessageSize, 3)).isEqualTo(3 * limit);
+        // no limit stays no limit, and the product doesn't overflow
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(0, maxMessageSize, 3)).isZero();
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(-1, maxMessageSize, 3)).isEqualTo(-1);
+        assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(Long.MAX_VALUE / 2, maxMessageSize, 3))
+                .isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> expired = createQueuedMessage(new MessageIdImpl(1, 10, -1));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(1, 11, -1));
+        consumer.incomingMessages.add(expired);
+        consumer.incomingMessages.add(remaining);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(1, 10, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(expired).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesPartitionedAndBatchedAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> batch0 = createQueuedMessage(new BatchMessageIdImpl(2, 20, 3, 0));
+        MessageImpl<byte[]> batch1 = createQueuedMessage(new BatchMessageIdImpl(2, 20, 3, 1));
+        MessageImpl<byte[]> nextEntry = createQueuedMessage(new MessageIdImpl(2, 21, 3));
+        consumer.incomingMessages.add(batch0);
+        consumer.incomingMessages.add(batch1);
+        consumer.incomingMessages.add(nextEntry);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new BatchMessageIdImpl(2, 20, 3, 1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(nextEntry);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+        verify(batch0).release();
+        verify(batch1).release();
+        verify(nextEntry, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesNegativeAckIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> nacked = createQueuedMessage(new MessageIdImpl(3, 30, 0));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(3, 31, 0));
+        consumer.incomingMessages.add(nacked);
+        consumer.incomingMessages.add(remaining);
+
+        // NegativeAcksTracker uses DUMMY_PARTITION_INDEX (-2)
+        MessageId nackedId = new MessageIdImpl(3, 30, -2);
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(nackedId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(nacked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesChunkedMessageIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(
+                new MessageIdImpl(4, 40, 0), new MessageIdImpl(4, 42, 0));
+        MessageImpl<byte[]> chunked = createQueuedMessage(chunkedId);
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(4, 43, 0));
+        consumer.incomingMessages.add(chunked);
+        consumer.incomingMessages.add(remaining);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(chunkedId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(chunked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesExpandedChunkedAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(
+                new MessageIdImpl(4, 40, 0), new MessageIdImpl(4, 42, 0));
+        MessageImpl<byte[]> chunked = createQueuedMessage(chunkedId);
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(4, 43, 0));
+        consumer.incomingMessages.add(chunked);
+        consumer.incomingMessages.add(remaining);
+
+        // UnAckedMessageTracker expands chunked messages into individual chunk MessageIdImpls
+        Set<MessageId> expandedChunkIds = Set.of(
+                new MessageIdImpl(4, 40, 0),
+                new MessageIdImpl(4, 41, 0),
+                new MessageIdImpl(4, 42, 0));
+        consumer.redeliverUnacknowledgedMessages(expandedChunkIds);
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(chunked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesTopicMessageIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> expired = createQueuedMessage(new MessageIdImpl(5, 50, 0));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(5, 51, 0));
+        consumer.incomingMessages.add(expired);
+        consumer.incomingMessages.add(remaining);
+
+        MessageId topicMessageId = new TopicMessageIdImpl(PERSISTENT_TOPIC, new MessageIdImpl(5, 50, 0));
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(topicMessageId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(expired).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueStopsAtNonMatchingHead() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> head = createQueuedMessage(new MessageIdImpl(6, 60, -1));
+        MessageImpl<byte[]> behindHead = createQueuedMessage(new MessageIdImpl(6, 61, -1));
+        consumer.incomingMessages.add(head);
+        consumer.incomingMessages.add(behindHead);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(6, 61, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(2);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(head);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+        verify(head, never()).release();
+        verify(behindHead, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueSkipsNonPersistentTopic() {
+        setupReadySharedConsumer(topic);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> first = createQueuedMessage(new MessageIdImpl(0, 0, -1));
+        MessageImpl<byte[]> second = createQueuedMessage(new MessageIdImpl(0, 0, -1));
+        consumer.incomingMessages.add(first);
+        consumer.incomingMessages.add(second);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(0, 0, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(2);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+        verify(first, never()).release();
+        verify(second, never()).release();
+    }
+
+    private void setupReadySharedConsumer(String topicName) {
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setSubscriptionType(SubscriptionType.Shared);
+        createConsumer(consumerConf, topicName, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MessageImpl<byte[]> createQueuedMessage(MessageId messageId) {
+        MessageImpl<byte[]> message = mock(MessageImpl.class);
+        when(message.getMessageId()).thenReturn(messageId);
+        when(message.size()).thenReturn(0);
+        return message;
+    }
 }

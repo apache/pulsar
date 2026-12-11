@@ -43,9 +43,11 @@ import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.auth.AuthenticationToken;
 import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -63,6 +65,9 @@ public class ScalableTopicMigrationPermissionsTest extends AuthZTest {
             .claim("sub", CLIENT_ROLE).signWith(SECRET_KEY).compact();
     private static final String PARTITION_ROLE = "migrated-partition-client";
     private static final String NAMESPACE_ROLE = "migrated-namespace-client";
+    private static final String PRODUCER_ROLE = "migrating-producer";
+    private static final String PRODUCER_TOKEN = Jwts.builder()
+            .claim("sub", PRODUCER_ROLE).signWith(SECRET_KEY).compact();
     private static final int NUM_MESSAGES = 20;
 
     private volatile Function<InvocationOnMock, CompletableFuture<Void>> copyPermissionsHandler;
@@ -82,6 +87,13 @@ public class ScalableTopicMigrationPermissionsTest extends AuthZTest {
         this.superUserAdmin = PulsarAdmin.builder()
                 .serviceHttpUrl(getPulsarService().getWebServiceAddress())
                 .authentication(new AuthenticationToken(SUPER_USER_TOKEN))
+                .build();
+        TenantInfo tenantInfo = superUserAdmin.tenants().getTenantInfo("public");
+        tenantInfo.getAdminRoles().add(TENANT_ADMIN_SUBJECT);
+        superUserAdmin.tenants().updateTenant("public", tenantInfo);
+        this.tenantManagerAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(TENANT_ADMIN_TOKEN))
                 .build();
     }
 
@@ -251,6 +263,94 @@ public class ScalableTopicMigrationPermissionsTest extends AuthZTest {
         assertThatThrownBy(() -> superUserAdmin.scalableTopics().migrateToScalable(name, false))
                 .isInstanceOf(PulsarAdminException.ConflictException.class);
         assertThat(superUserAdmin.scalableTopics().getPermissions("topic://" + name)).doesNotContainKey(CLIENT_ROLE);
+    }
+
+    @DataProvider
+    public static Object[][] partitionedAndForce() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    private String createRegularTopic(boolean partitioned) throws Exception {
+        String topic = "persistent://" + NAMESPACE + "/" + UUID.randomUUID();
+        createTopic(topic, partitioned);
+        return topic;
+    }
+
+    private PulsarAdmin newProducerAdmin() throws Exception {
+        return PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(PRODUCER_TOKEN))
+                .build();
+    }
+
+    private static String scalableName(String persistentTopic) {
+        return persistentTopic.replace("persistent://", "topic://");
+    }
+
+    /** Assert that the regular topic was left as it was: not terminated, and not migrated. */
+    private void assertNotMigrated(String topic, boolean partitioned) throws Exception {
+        String managedLedgerTopic = partitioned ? topic + "-partition-0" : topic;
+        assertThat(superUserAdmin.topics().getInternalStats(managedLedgerTopic).state).isNotEqualTo("Terminated");
+        assertThatThrownBy(() -> superUserAdmin.scalableTopics().getMetadata(scalableName(topic)))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class);
+    }
+
+    /** Migrating a topic terminates it, so it requires the same permission as terminating it: tenant admin. */
+    @Test(dataProvider = "partitionedAndForce")
+    public void testMigrateToScalableRequiresTenantAdminNotProducePermissionOnTopic(boolean partitioned,
+                                                                                   boolean force)
+            throws Exception {
+        String topic = createRegularTopic(partitioned);
+        superUserAdmin.topics().grantPermission(topic, PRODUCER_ROLE, Set.of(AuthAction.produce));
+        @Cleanup
+        PulsarAdmin producerAdmin = newProducerAdmin();
+
+        assertThatThrownBy(() -> producerAdmin.scalableTopics().migrateToScalable(topic, force))
+                .isInstanceOf(PulsarAdminException.NotAuthorizedException.class);
+        assertThatThrownBy(() -> producerAdmin.topics().terminateTopic(partitioned ? topic + "-partition-0" : topic))
+                .isInstanceOf(PulsarAdminException.NotAuthorizedException.class);
+        assertNotMigrated(topic, partitioned);
+    }
+
+    @Test(dataProvider = "partitionedAndForce")
+    public void testMigrateToScalableRequiresTenantAdminNotProducePermissionOnNamespace(boolean partitioned,
+                                                                                       boolean force)
+            throws Exception {
+        String topic = createRegularTopic(partitioned);
+        @Cleanup
+        PulsarAdmin producerAdmin = newProducerAdmin();
+        superUserAdmin.namespaces().grantPermissionOnNamespace(NAMESPACE, PRODUCER_ROLE, Set.of(AuthAction.produce));
+        try {
+            assertThatThrownBy(() -> producerAdmin.scalableTopics().migrateToScalable(topic, force))
+                    .isInstanceOf(PulsarAdminException.NotAuthorizedException.class);
+        } finally {
+            superUserAdmin.namespaces().revokePermissionsOnNamespace(NAMESPACE, PRODUCER_ROLE);
+        }
+        assertNotMigrated(topic, partitioned);
+    }
+
+    @Test
+    public void testMigrateToScalableRequiresPermission() throws Exception {
+        String topic = createRegularTopic(false);
+        @Cleanup
+        PulsarAdmin producerAdmin = newProducerAdmin();
+
+        assertThatThrownBy(() -> producerAdmin.scalableTopics().migrateToScalable(topic, true))
+                .isInstanceOf(PulsarAdminException.NotAuthorizedException.class);
+        assertNotMigrated(topic, false);
+    }
+
+    @Test(dataProvider = "partitionedAndForce")
+    public void testTenantAdminCanMigrateToScalable(boolean partitioned, boolean force) throws Exception {
+        String topic = createRegularTopic(partitioned);
+
+        tenantManagerAdmin.scalableTopics().migrateToScalable(topic, force);
+
+        String managedLedgerTopic = partitioned ? topic + "-partition-0" : topic;
+        assertThat(superUserAdmin.topics().getInternalStats(managedLedgerTopic).state).isEqualTo("Terminated");
+        assertThat(superUserAdmin.scalableTopics().getMetadata(scalableName(topic))
+                .getSegments().values())
+                .anyMatch(segment -> segment.getLegacyTopicName() != null);
     }
 
     @SuppressWarnings("unchecked")

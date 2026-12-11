@@ -93,6 +93,8 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
     Set<BookieId> writableBookies = new HashSet<>();
     Set<BookieId> readOnlyBookies = new HashSet<>();
     List<String> isolationGroups = new ArrayList<>();
+    // The policies a test created, which teardown() uninitializes
+    private final List<IsolatedBookieEnsemblePlacementPolicy> policies = new ArrayList<>();
 
     HashedWheelTimer timer;
 
@@ -110,6 +112,8 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
 
     @AfterMethod(alwaysRun = true)
     void teardown() throws Exception {
+        policies.forEach(IsolatedBookieEnsemblePlacementPolicy::uninitalize);
+        policies.clear();
         writableBookies.clear();
         isolationGroups.clear();
         store.close();
@@ -153,6 +157,8 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
 
         Map<String, BookieInfo> secondaryBookieGroup = new HashMap<>();
 
+        // teardown() only closes whatever `store` points at, so close the real one before replacing it.
+        store.close();
         store = mock(MetadataStoreExtended.class);
         MetadataCacheImpl<BookiesRackConfiguration> cache = mock(MetadataCacheImpl.class);
         doReturn(cache).when(store).getMetadataCache(BookiesRackConfiguration.class);
@@ -632,7 +638,7 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
         bkClientConf.setProperty(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, "group1");
-        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = new IsolatedBookieEnsemblePlacementPolicy();
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = newIsolationPolicy();
         isolationPolicy.initialize(bkClientConf, Optional.empty(), timer, SettableFeatureProvider.DISABLE_ALL,
                 NullStatsLogger.INSTANCE, resolver);
         isolationPolicy.getInitialRackConfigurationLoadFuture().get(30, TimeUnit.SECONDS);
@@ -1249,7 +1255,7 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
         bkClientConf.setProperty(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, isolationGroups);
 
-        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = new IsolatedBookieEnsemblePlacementPolicy();
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = newIsolationPolicy();
         // A failed load must not break initialization; that is the pre-existing production behaviour.
         isolationPolicy.initialize(bkClientConf, Optional.empty(), timer, SettableFeatureProvider.DISABLE_ALL,
                 NullStatsLogger.INSTANCE, BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
@@ -1258,6 +1264,51 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
                 .get(RACK_CONFIGURATION_LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .cause().isSameAs(loadFailure);
+    }
+
+    @Test
+    public void testUninitializeClosesTheStoreItCreated() throws Exception {
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:local");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = createIsolationPolicy(bkClientConf);
+        MetadataStore ownedStore = isolationPolicy.getOwnedStore();
+        assertThat(ownedStore).isNotNull();
+
+        isolationPolicy.uninitalize();
+
+        BookieRackAffinityMappingTest.assertClosed(ownedStore);
+        assertThat(isolationPolicy.getOwnedStore()).isNull();
+    }
+
+    @Test
+    public void testInitializeFailureClosesTheStoreItCreated() {
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:local");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        // Isolation groups that are not strings fail the configuration after the store was created
+        bkClientConf.setProperty(IsolatedBookieEnsemblePlacementPolicy.ISOLATION_BOOKIE_GROUPS, List.of(1, 2));
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = newIsolationPolicy();
+
+        assertThatThrownBy(() -> isolationPolicy.initialize(bkClientConf, Optional.empty(), timer,
+                SettableFeatureProvider.DISABLE_ALL, NullStatsLogger.INSTANCE,
+                BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER)).isInstanceOf(ClassCastException.class);
+
+        // The store is closed and cleared on failure, so a store left set here would have stayed open
+        assertThat(isolationPolicy.getOwnedStore()).isNull();
+    }
+
+    @Test
+    public void testUninitializeLeavesAProvidedStoreOpen() throws Exception {
+        store.put(BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH, "{}".getBytes(), Optional.empty()).join();
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = createIsolationPolicy(bkClientConf);
+        assertThat(isolationPolicy.getOwnedStore()).isNull();
+
+        isolationPolicy.uninitalize();
+
+        assertThat(store.get(BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH).get(10, TimeUnit.SECONDS)).isPresent();
     }
 
     /**
@@ -1269,9 +1320,15 @@ public class IsolatedBookieEnsemblePlacementPolicyTest {
      * <p>The wait is bounded and propagates a failed load, so that a load which failed or never completed fails
      * the test with its own cause instead of surfacing later as an unexplained placement assertion failure.
      */
+    private IsolatedBookieEnsemblePlacementPolicy newIsolationPolicy() {
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = new IsolatedBookieEnsemblePlacementPolicy();
+        policies.add(isolationPolicy);
+        return isolationPolicy;
+    }
+
     private IsolatedBookieEnsemblePlacementPolicy createIsolationPolicy(ClientConfiguration bkClientConf)
             throws Exception {
-        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = new IsolatedBookieEnsemblePlacementPolicy();
+        IsolatedBookieEnsemblePlacementPolicy isolationPolicy = newIsolationPolicy();
         isolationPolicy.initialize(bkClientConf, Optional.empty(), timer, SettableFeatureProvider.DISABLE_ALL,
                 NullStatsLogger.INSTANCE, BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
         isolationPolicy.getInitialRackConfigurationLoadFuture().get(RACK_CONFIGURATION_LOAD_TIMEOUT_SECONDS,

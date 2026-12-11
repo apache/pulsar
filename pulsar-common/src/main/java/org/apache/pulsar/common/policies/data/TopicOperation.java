@@ -57,7 +57,8 @@ public enum TopicOperation {
     GET_REPLICATED_SUBSCRIPTION_STATUS,
     TRIM_TOPIC,
 
-    // PIP-475: migrate a regular topic to a scalable topic. Maps to PRODUCE in the default
-    // authorization provider; a custom provider may restrict it independently.
+    // PIP-475: migrate a regular topic to a scalable topic. The migration terminates the regular
+    // topic, so the default authorization provider allows it, like TERMINATE, to the tenant admin
+    // and the super user only; a custom provider may authorize it independently.
     MIGRATE_TO_SCALABLE,
 }
