@@ -205,6 +205,7 @@ public final class OffloadUtils {
             if (exception != null) {
                 log.warn().attr("name", name)
                         .attr("ledgerId", ledgerId)
+                        .attr("uuid", uuid.toString())
                         .attr("cleanupReason", cleanupReason)
                         .exception(exception)
                         .log("Error cleaning up offload");
