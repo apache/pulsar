@@ -232,6 +232,7 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 assertThat(cursor.isMessageDeleted(ackPosition)).isFalse();
                 assertThat(subscription.getPositionInPendingAck(ackPosition)).isNotNull();
                 assertThat(pendingAckLedger.getEntriesAddedCounter()).isEqualTo(pendingAckEntries + 1);
+                verifyCommitAfterReload(subscription, transaction, ackPosition);
                 return;
             }
 
@@ -244,6 +245,25 @@ public class PendingAckPersistentTest extends TransactionTestBase {
             assertThat(pendingAckLedger.getEntriesAddedCounter()).isEqualTo(pendingAckEntries + 1);
         } finally {
             releaseReset.complete(null);
+        }
+    }
+
+    private void verifyCommitAfterReload(PersistentSubscription previousSubscription, Transaction transaction,
+            Position ackPosition) throws Exception {
+        admin.topics().unload(PENDING_ACK_REPLAY_TOPIC);
+        try (Consumer<String> reconnected = pulsarClient.newConsumer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC).subscriptionName(previousSubscription.getName())
+                .subscriptionType(SubscriptionType.Shared).receiverQueueSize(0).subscribe()) {
+            PersistentTopic topic = (PersistentTopic) pulsarServiceList.get(0).getBrokerService()
+                    .getTopicReference(TopicName.get(reconnected.getTopic()).toString()).orElseThrow();
+            PersistentSubscription reloaded = topic.getSubscription(previousSubscription.getName());
+            assertThat(reloaded).isNotSameAs(previousSubscription);
+
+            transaction.commit().get(10, TimeUnit.SECONDS);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(reloaded.getCursor().isMessageDeleted(ackPosition)).isTrue();
+                assertThat(reloaded.getPositionInPendingAck(ackPosition)).isNull();
+            });
         }
     }
 
