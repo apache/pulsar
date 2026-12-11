@@ -837,6 +837,11 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Override
     public abstract CompletableFuture<Void> closeAsync();
 
+    @Override
+    protected void setState(State newState) {
+        getAndUpdateState(current -> current == State.Closed ? State.Closed : newState);
+    }
+
     /** Whether the consumer has reached a state it does not leave: closing, closed or failed. */
     protected boolean isTerminalState() {
         State state = getState();
