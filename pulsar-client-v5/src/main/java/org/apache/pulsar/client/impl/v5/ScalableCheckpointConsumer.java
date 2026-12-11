@@ -49,6 +49,7 @@ import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 
@@ -237,6 +238,25 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 .exceptionallyCompose(ex -> consumer.closeAsync().handle((__, ___) -> {
                     throw ex instanceof CompletionException ce ? ce : new CompletionException(ex);
                 }));
+    }
+
+    /**
+     * {@code startPosition} with {@link CheckpointV5#LATEST} resolved against the topic's current layout, as
+     * {@link #createUnmanagedAsync} does, so that a segment created after it has no position and is read from
+     * the earliest. Any other start position is returned as is, without a lookup.
+     */
+    static CompletableFuture<Checkpoint> resolveStartPositionAsync(
+            PulsarClientV5 client, TopicName topic, Checkpoint startPosition) {
+        if (startPosition != CheckpointV5.LATEST) {
+            return CompletableFuture.completedFuture(startPosition);
+        }
+        DagWatchClient dagWatch = new DagWatchClient(client.v4Client(), topic);
+        return dagWatch.start()
+                .thenApply(layout -> (Checkpoint) CheckpointV5.latestOf(allSegmentsOf(layout).stream()
+                        .map(ActiveSegment::segmentId)
+                        .toList()))
+                // Only the layout is needed here: the controller pushes later assignments itself.
+                .whenComplete((__, ___) -> dagWatch.close());
     }
 
     /**
@@ -898,9 +918,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         if (startPosition == CheckpointV5.EARLIEST) {
             return org.apache.pulsar.client.api.MessageId.earliest;
         }
-        // CheckpointV5.LATEST and anything else: latest. Only a managed consumer still has LATEST
-        // here (createUnmanagedAsync resolves it against the initial layout): its assignment can't
-        // tell a segment created after the consumer started from one moved to it by a rebalance.
+        // CheckpointV5.LATEST and anything else: latest. Both create paths resolve LATEST against the
+        // layout at creation, so this is only reached by a direct construction.
         return org.apache.pulsar.client.api.MessageId.latest;
     }
 
