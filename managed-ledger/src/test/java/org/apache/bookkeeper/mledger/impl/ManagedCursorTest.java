@@ -9315,6 +9315,58 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void testBitmapRangeBudgetPersistsAllAckRangesAndRecoversThem() throws Exception {
+        String ledgerName = "bitmap_range_budget_preserves_all_ack_ranges";
+        ManagedLedgerConfig config = defaultConfig()
+                .setMaxEntriesPerLedger(4)
+                .setMaxUnackedRangesToPersist(3)
+                .setMaxUnackedRangesToPersistInMetadataStore(0)
+                .setPersistIndividualAckAsLongArray(true)
+                .setThrottleMarkDelete(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        assertNotEquals(positions.get(1).getLedgerId(), positions.get(4).getLedgerId());
+
+        // Keep entry 1 unacknowledged so that later ACKs remain in individualDeletedMessages.
+        // Entry 2 is one ACK range and entries 4-6 are a second range: two ranges, four set bits.
+        cursor.markDelete(positions.get(0));
+        cursor.delete(List.of(positions.get(2), positions.get(4), positions.get(5), positions.get(6)));
+        assertEquals(cursor.getIndividuallyDeletedMessagesSet().size(), 2);
+        assertTrue(cursor.isMessageDeleted(positions.get(2)));
+        assertTrue(cursor.isMessageDeleted(positions.get(6)));
+        assertFalse(cursor.isMessageDeleted(positions.get(1)));
+        assertTrue(cursor.isCursorDataFullyPersistable());
+
+        long lastCursorEntry = cursor.cursorLedger.getLastAddConfirmed();
+        PositionInfo persisted = new PositionInfo();
+        persisted.parseFrom(cursor.cursorLedger.readEntries(lastCursorEntry, lastCursorEntry).nextElement().getEntry());
+        assertEquals(persisted.getIndividualDeletedMessagesCount(), 0,
+                "ACK ranges that fit the configured limit should use the complete bitmap snapshot");
+        assertEquals(persisted.getIndividualDeletedMessageRangesCount(), 2,
+                "both ledgers should be represented in the persisted bitmap snapshot");
+
+        long expectedBacklog = cursor.getNumberOfEntriesInBacklog(true);
+        assertEquals(expectedBacklog, 3L);
+        ledger.close();
+
+        ManagedLedgerImpl recoveredLedger = (ManagedLedgerImpl) factory.open(ledgerName, config);
+        ManagedCursorImpl recovered = (ManagedCursorImpl) recoveredLedger.openCursor("c1");
+        assertTrue(recovered.isMessageDeleted(positions.get(2)));
+        assertTrue(recovered.isMessageDeleted(positions.get(4)));
+        assertTrue(recovered.isMessageDeleted(positions.get(5)));
+        assertTrue(recovered.isMessageDeleted(positions.get(6)));
+        assertFalse(recovered.isMessageDeleted(positions.get(1)));
+        assertEquals(recovered.getIndividuallyDeletedMessagesSet().size(), 2);
+        assertEquals(recovered.getNumberOfEntriesInBacklog(true), expectedBacklog);
+        recoveredLedger.close();
+    }
+
     @DataProvider(name = "batchIndexesTruncationScenarios")
     public static Object[][] batchIndexesTruncationScenarios() {
         // maxBatchIndexes, totalEntries, shouldTruncate.

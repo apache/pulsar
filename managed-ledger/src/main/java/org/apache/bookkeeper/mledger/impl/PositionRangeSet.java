@@ -308,11 +308,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
     @Override
     public Map<Long, long[]> toRanges(int maxRanges) {
         Map<Long, long[]> internalBitSetMap = new HashMap<>();
+        // Count actual ranges, not acknowledged entries, to match the configured limit.
         MutableInt rangeCount = new MutableInt();
+        forEachRawRange((lowerLedgerId, lowerEntryId, upperLedgerId, upperEntryId) ->
+                rangeCount.addAndGet(1) <= maxRanges);
+        if (rangeCount.intValue() > maxRanges) {
+            // An empty result tells the caller to use the MessageRange representation.
+            // Return no partial bitmap: the caller treats a non-empty map as a complete snapshot.
+            return internalBitSetMap;
+        }
         rangeBitmapMap.forEach((ledgerId, bitmap) -> {
-            if (rangeCount.addAndGet((int) bitmap.cardinality()) > maxRanges) {
-                return;
-            }
             internalBitSetMap.put(ledgerId, bitmap.serializeToLongArray());
         });
         return internalBitSetMap;

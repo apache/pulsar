@@ -615,6 +615,41 @@ public class PositionRangeSetTest {
     }
 
     @Test
+    public void testToRangesUsesRangeCountAsBudget() {
+        PositionRangeSet rangeSet = newSet();
+        rangeSet.addOpenClosed(1, -1, 1, 0);
+        rangeSet.addOpenClosed(2, -1, 2, 2);
+
+        assertEquals(rangeSet.size(), 2);
+        assertEquals(rangeSet.cardinality(1, 0, 2, 2), 4);
+
+        Map<Long, long[]> serialized = rangeSet.toRanges(3);
+
+        assertTrue(serialized.containsKey(1L));
+        assertTrue(serialized.containsKey(2L),
+                "two ranges fit the limit even though their bitmaps contain four acknowledged entries");
+
+        Map<Long, long[]> serializedOverRangeBudget = rangeSet.toRanges(1);
+        assertTrue(serializedOverRangeBudget.isEmpty());
+    }
+
+    @Test
+    public void testToRangesReturnsNoPartialResultWhenRangeBudgetIsExceeded() {
+        PositionRangeSet rangeSet = newSet();
+        rangeSet.addOpenClosed(1, -1, 1, 0);
+        rangeSet.addOpenClosed(2, -1, 2, 0);
+        rangeSet.addOpenClosed(3, -1, 3, 0);
+        rangeSet.addOpenClosed(4, -1, 4, 0);
+
+        assertEquals(rangeSet.size(), 4);
+
+        Map<Long, long[]> serialized = rangeSet.toRanges(3);
+
+        assertTrue(serialized.isEmpty(),
+                "toRanges must reject the whole bitmap instead of returning a non-empty partial result");
+    }
+
+    @Test
     public void testCompatibilityWithLegacyOpenLongPairRangeSet() {
         // Simulate 4.x cursor persistence: serialize individual deleted messages using the legacy
         // OpenLongPairRangeSet (still present in pulsar-common) backed by RoaringBitSet, then
