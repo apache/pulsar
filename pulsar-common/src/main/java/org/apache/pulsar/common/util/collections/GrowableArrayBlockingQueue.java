@@ -216,6 +216,36 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
         }
     }
 
+    /**
+     * Like {@link #take()}, but returns {@code null} on queue termination instead of throwing
+     * a synthetic {@link InterruptedException}. Any {@code InterruptedException} this method
+     * throws is a real thread interrupt whose flag was cleared by the wait, so callers can
+     * restore it unambiguously before translating the exception.
+     */
+    public T takeWithTerminationSignal() throws InterruptedException {
+        headLock.lockInterruptibly();
+
+        try {
+            while (SIZE_UPDATER.get(this) == 0) {
+                if (terminated) {
+                    return null;
+                }
+                isNotEmpty.await();
+            }
+
+            T item = data[headIndex.value];
+            data[headIndex.value] = null;
+            headIndex.value = (headIndex.value + 1) & (data.length - 1);
+            if (SIZE_UPDATER.decrementAndGet(this) > 0) {
+                // There are still entries to consume
+                isNotEmpty.signal();
+            }
+            return item;
+        } finally {
+            headLock.unlock();
+        }
+    }
+
     @Override
     public T poll(long timeout, TimeUnit unit) throws InterruptedException {
         headLock.lockInterruptibly();
