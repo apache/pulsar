@@ -478,4 +478,18 @@ public class GrowableArrayBlockingQueueTest {
         }));
         assertEquals(queue.toList(), List.of(1, 2, 3));
     }
+
+    @Test
+    public void testTakeUnlessTerminated() throws InterruptedException {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.put(1);
+        assertEquals(queue.takeUnlessTerminated(), Integer.valueOf(1));
+
+        queue.terminate(null);
+        // A terminated and empty queue returns null without touching the interrupt flag ...
+        assertNull(queue.takeUnlessTerminated());
+        assertFalse(Thread.currentThread().isInterrupted());
+        // ... while take() keeps throwing.
+        assertThrows(InterruptedException.class, queue::take);
+    }
 }

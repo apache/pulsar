@@ -589,7 +589,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeUnlessTerminated();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {

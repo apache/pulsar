@@ -581,6 +581,47 @@ public class ConsumerImplTest {
         Assert.assertNull(checkException);
     }
 
+    /**
+     * Closing the consumer while another thread is blocked in {@code receive()} must not leave the interrupt flag set
+     * on that thread. The queue termination that wakes the blocked taker is not a real interrupt, so {@code receive()}
+     * must fail with a {@link PulsarClientException} while the thread's interrupt flag stays clear; otherwise the next
+     * interruptible blocking call on that thread (Thread.sleep, BlockingQueue.take, Future.get, ...) fails at once.
+     *
+     * @see <a href="https://github.com/apache/pulsar/issues/27962">pulsar#27962</a>
+     */
+    @Test(timeOut = 30000)
+    public void testCloseDoesNotLeaveInterruptFlagOnThreadBlockedInReceive() throws Exception {
+        final ConsumerImpl<byte[]> target = consumer;
+        final AtomicReference<Throwable> receiveError = new AtomicReference<>();
+        final AtomicBoolean interruptFlagAfterReceive = new AtomicBoolean(false);
+
+        Thread receiver = new Thread(() -> {
+            try {
+                target.receive();
+            } catch (Throwable t) {
+                receiveError.set(t);
+                interruptFlagAfterReceive.set(Thread.currentThread().isInterrupted());
+            }
+        }, "receive-thread");
+        receiver.start();
+        // Wait until the thread is really blocked in the queue's take(), before closing the consumer.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .until(() -> receiver.getState() == Thread.State.WAITING);
+
+        // Close from this thread while the receiver is blocked.
+        consumer.close();
+
+        receiver.join(10_000);
+        assertThat(receiver.isAlive()).isFalse();
+
+        // receive() must fail with a PulsarClientException ...
+        assertThat(receiveError.get()).isInstanceOf(PulsarClientException.class);
+        // ... and the blocked thread must not be left with the interrupt flag set.
+        assertThat(interruptFlagAfterReceive.get())
+                .as("interrupt flag must stay clear after close() woke up a blocked receive()")
+                .isFalse();
+    }
+
     @Test
     public void testUnrecoverableErrorKeepsConsumerClosed() throws Exception {
         consumer.subscribeFuture().complete(consumer);

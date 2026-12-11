@@ -193,12 +193,24 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public T take() throws InterruptedException {
+        T item = takeUnlessTerminated();
+        if (item == null) {
+            throw new InterruptedException("Queue is terminated");
+        }
+        return item;
+    }
+
+    /**
+     * Like {@link #take()}, but returns {@code null} instead of throwing when the queue is terminated and empty, so
+     * that callers can tell a termination from a real interrupt of the waiting thread.
+     */
+    public T takeUnlessTerminated() throws InterruptedException {
         headLock.lockInterruptibly();
 
         try {
             while (SIZE_UPDATER.get(this) == 0) {
                 if (terminated) {
-                    throw new InterruptedException("Queue is terminated");
+                    return null;
                 }
                 isNotEmpty.await();
             }
