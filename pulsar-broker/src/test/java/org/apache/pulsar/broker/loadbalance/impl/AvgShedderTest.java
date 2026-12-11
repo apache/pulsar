@@ -18,24 +18,36 @@
  */
 package org.apache.pulsar.broker.loadbalance.impl;
 
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Multimap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
+import org.apache.pulsar.broker.resources.LoadBalanceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.ResourceUsage;
+import org.apache.pulsar.policies.data.loadbalancer.SystemResourceUsage;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageBrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -320,5 +332,176 @@ public class AvgShedderTest {
                 fail();
             }
         }
+    }
+
+    @DataProvider
+    public Object[][] historyModes() {
+        return new Object[][] {
+                {0, 26.0},
+                {1, 20.0}
+        };
+    }
+
+    @Test(dataProvider = "historyModes")
+    public void testRespectUnloadBudgetAfterHistoryRestore(int topK, double expectedStoredX) throws Exception {
+        final double mib = 1024.0 * 1024;
+        final String range = "/0x00000000_0xffffffff";
+        final String bundleX = "tenant/x" + range;
+        final String bundleY = "tenant/y" + range;
+        final String bundleZ = "tenant/z" + range;
+        final String bundleP = "tenant/p" + range;
+        final String bundleQ = "tenant/q" + range;
+
+        ServiceConfiguration testConf = new ServiceConfiguration();
+        testConf.setLoadBalancerMaxNumberOfBundlesInBundleLoadReport(topK);
+        testConf.setLoadBalancerAvgShedderHitCountHighThreshold(1);
+        testConf.setMaxUnloadPercentage(0.5);
+
+        try (var store = MetadataStoreExtended.create("memory:local", MetadataStoreConfig.builder().build())) {
+            try (var resources = new PulsarResources(store, store)) {
+                var writer = newTestLoadManager(testConf, store, resources);
+                try {
+                    var a = brokerReport(90, Map.of(
+                            bundleX, bundleSample(20, mib),
+                            bundleY, bundleSample(15, mib),
+                            bundleZ, bundleSample(15, mib)));
+                    writer.getLoadData().getBrokerData().put("A", a);
+                    writer.getLoadData().getBrokerData().put("B", brokerReport(10, Map.of()));
+                    for (int i = 0; i < 10; i++) {
+                        writer.writeBundleDataOnZooKeeper();
+                    }
+                    BundleData initial = ObjectMapperFactory.getMapper().reader().readValue(
+                            store.get(LoadBalanceResources.BUNDLE_DATA_BASE_PATH + "/" + bundleX)
+                                    .join().orElseThrow().getValue(),
+                            BundleData.class);
+                    assertEquals(initial.getShortTermData().getNumSamples(), 10);
+                    assertEquals(initial.getShortTermData().getMsgThroughputIn() / mib, 20.0);
+
+                    // Two hotter bundles on B outrank X when persisting Top-K bundles.
+                    writer.getLoadData().getBrokerData().put("A", brokerReport(90, Map.of(
+                            bundleX, bundleSample(80, mib),
+                            bundleY, bundleSample(15, mib),
+                            bundleZ, bundleSample(15, mib))));
+                    writer.getLoadData().getBrokerData().put("B", brokerReport(10, Map.of(
+                            bundleP, bundleSample(120, mib),
+                            bundleQ, bundleSample(100, mib))));
+                    writer.writeBundleDataOnZooKeeper();
+
+                    assertEquals(writer.getLoadData().getBundleData().get(bundleX)
+                            .getShortTermData().getMsgThroughputIn() / mib, 26.0);
+                    BundleData persistedX = ObjectMapperFactory.getMapper().reader().readValue(
+                            store.get(LoadBalanceResources.BUNDLE_DATA_BASE_PATH + "/" + bundleX)
+                                    .join().orElseThrow().getValue(),
+                            BundleData.class);
+                    assertEquals(persistedX.getShortTermData().getMsgThroughputIn() / mib, expectedStoredX);
+                } finally {
+                    writer.stop();
+                }
+            }
+
+            // Use a fresh manager that restores persisted bundle history from metadata store.
+            try (var resources = new PulsarResources(store, store)) {
+                var reader = newTestLoadManager(testConf, store, resources);
+                try {
+                    var load = reader.getLoadData();
+                    assertTrue(load.getBundleData().isEmpty());
+                    var a = brokerReport(90, Map.of(
+                            bundleX, bundleSample(80, mib),
+                            bundleY, bundleSample(15, mib),
+                            bundleZ, bundleSample(15, mib)));
+                    var b = brokerReport(10, Map.of(
+                            bundleP, bundleSample(25, mib),
+                            bundleQ, bundleSample(25, mib)));
+                    load.getBrokerData().put("A", a);
+                    load.getBrokerData().put("B", b);
+                    reader.writeBundleDataOnZooKeeper();
+
+                    var selected = Set.copyOf(new AvgShedder().findBundlesForUnloading(load, testConf).get("A"));
+                    double budget = (a.getLocalData().getMsgThroughputIn() - b.getLocalData().getMsgThroughputIn())
+                            * testConf.getMaxUnloadPercentage() / mib;
+                    double reported = selected.stream().mapToDouble(bundle ->
+                            a.getLocalData().getLastStats().get(bundle).msgThroughputIn / mib).sum();
+                    assertEquals(budget, 30.0);
+                    assertTrue(reported <= budget, "Selected " + selected + " reported=" + reported
+                            + " exceeded budget=" + budget);
+                    assertEquals(selected, Set.of(bundleY, bundleZ));
+                } finally {
+                    reader.stop();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testRespectUnloadBudgetInMsgRateModeWithLaggingHistory() {
+        ServiceConfiguration testConf = new ServiceConfiguration();
+        testConf.setMaxUnloadPercentage(0.5);
+        testConf.setLoadBalancerAvgShedderHitCountHighThreshold(1);
+        testConf.setMinUnloadMessage(100);
+
+        LoadData loadData = new LoadData();
+        // With budget=3000 ((8000 - 2000) * 0.5), bundle-x reports 2500 msg/s (shortTerm=1000) and bundle-y
+        // reports 1500 msg/s. Selecting bundle-x must deduct 2500 from the budget so bundle-y is skipped.
+        NamespaceBundleStats statsX = new NamespaceBundleStats();
+        statsX.msgRateIn = 2500;
+        NamespaceBundleStats statsY = new NamespaceBundleStats();
+        statsY.msgRateIn = 1500;
+        NamespaceBundleStats statsOther = new NamespaceBundleStats();
+        statsOther.msgRateIn = 4000;
+        BrokerData overloaded = brokerReport(90, Map.of("bundle-x", statsX, "bundle-y", statsY,
+                "bundle-other", statsOther));
+
+        NamespaceBundleStats destStats = new NamespaceBundleStats();
+        destStats.msgRateIn = 2000;
+        BrokerData underloaded = brokerReport(10, Map.of("bundle-dest", destStats));
+
+        loadData.getBrokerData().put("overloaded", overloaded);
+        loadData.getBrokerData().put("underloaded", underloaded);
+
+        putBundleData(loadData, "bundle-x", 1000);
+        putBundleData(loadData, "bundle-y", 1500);
+        putBundleData(loadData, "bundle-other", 4000);
+
+        AvgShedder shedder = new AvgShedder();
+        Set<String> selected = Set.copyOf(shedder.findBundlesForUnloading(loadData, testConf).get("overloaded"));
+        double reportedSelectedMsgRate = selected.stream()
+                .mapToDouble(b -> overloaded.getLocalData().getLastStats().get(b).msgRateIn)
+                .sum();
+        assertTrue(reportedSelectedMsgRate <= 3000.0,
+                "Selected " + selected + " msgRate=" + reportedSelectedMsgRate + " exceeded budget=3000.0");
+        assertEquals(selected, Set.of("bundle-x"));
+    }
+
+    private static void putBundleData(LoadData loadData, String bundle, double shortTermMsgRateIn) {
+        BundleData bundleData = new BundleData(10, 1000);
+        bundleData.getShortTermData().setMsgRateIn(shortTermMsgRateIn);
+        loadData.getBundleData().put(bundle, bundleData);
+    }
+
+    private static ModularLoadManagerImpl newTestLoadManager(ServiceConfiguration conf, MetadataStoreExtended store,
+                                                             PulsarResources resources) {
+        var pulsar = mock(PulsarService.class, RETURNS_DEEP_STUBS);
+        when(pulsar.getConfiguration()).thenReturn(conf);
+        when(pulsar.getLocalMetadataStore()).thenReturn(store);
+        when(pulsar.getPulsarResources()).thenReturn(resources);
+        when(pulsar.getLeaderElectionService().isLeader()).thenReturn(true);
+        var manager = new ModularLoadManagerImpl();
+        manager.initialize(pulsar);
+        return manager;
+    }
+
+    private static BrokerData brokerReport(int cpuPercent, Map<String, NamespaceBundleStats> samples) {
+        var usage = new SystemResourceUsage();
+        usage.cpu = new ResourceUsage(cpuPercent, 100);
+        var local = new LocalBrokerData();
+        local.update(usage, samples);
+        return new BrokerData(local);
+    }
+
+    private static NamespaceBundleStats bundleSample(int mibPerSecond, double mib) {
+        var sample = new NamespaceBundleStats();
+        sample.msgThroughputIn = mibPerSecond * mib;
+        sample.msgRateIn = 100;
+        return sample;
     }
 }

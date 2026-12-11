@@ -48,6 +48,7 @@ import org.apache.pulsar.broker.loadbalance.ModularLoadManagerStrategy;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
+import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
 
 @CustomLog
@@ -181,16 +182,14 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
                 maxMsgRate, brokerScoreMap.get(underloadedBroker), minThroughput, minMsgRate,
                 isMsgRateToOffload, trafficMarkedToOffload);
 
+        Map<String, NamespaceBundleStats> ownerLastStats = maxLocalBrokerData.getLastStats();
         loadData.getBundleDataForLoadShedding().entrySet().stream().filter(e ->
                 maxLocalBrokerData.getBundles().contains(e.getKey())
         ).filter(e ->
                 !loadData.getRecentlyUnloadedBundles().containsKey(e.getKey())
         ).map((e) -> {
-            BundleData bundleData = e.getValue();
-            TimeAverageMessageData shortTermData = bundleData.getShortTermData();
-            double traffic = isMsgRateToOffload
-                    ? shortTermData.getMsgRateIn() + shortTermData.getMsgRateOut()
-                    : shortTermData.getMsgThroughputIn() + shortTermData.getMsgThroughputOut();
+            NamespaceBundleStats latestStats = ownerLastStats != null ? ownerLastStats.get(e.getKey()) : null;
+            double traffic = getEffectiveBundleTraffic(e.getValue(), latestStats, isMsgRateToOffload);
             return Pair.of(e, traffic);
         }).sorted((e1, e2) ->
                 Double.compare(e2.getRight(), e1.getRight())
@@ -206,6 +205,26 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
                         .log("Found bundle to unload");
             }
         });
+    }
+
+    private static double getEffectiveBundleTraffic(BundleData bundleData, NamespaceBundleStats latestStats,
+                                                    boolean isMsgRateToOffload) {
+        TimeAverageMessageData shortTermData = bundleData != null ? bundleData.getShortTermData() : null;
+        double shortTermTraffic = 0;
+        if (shortTermData != null) {
+            shortTermTraffic = isMsgRateToOffload
+                    ? shortTermData.getMsgRateIn() + shortTermData.getMsgRateOut()
+                    : shortTermData.getMsgThroughputIn() + shortTermData.getMsgThroughputOut();
+        }
+        double reportedTraffic = 0;
+        if (latestStats != null) {
+            reportedTraffic = isMsgRateToOffload
+                    ? latestStats.msgRateIn + latestStats.msgRateOut
+                    : latestStats.msgThroughputIn + latestStats.msgThroughputOut;
+        }
+        // Floor by the owner's latest reported load so lagging or stale short-term history
+        // cannot cause AvgShedder to exceed its unload budget.
+        return Math.max(shortTermTraffic, reportedTraffic);
     }
 
     @Override
