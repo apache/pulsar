@@ -3395,8 +3395,8 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
             dynamic = true,
             category = CATEGORY_LOAD_BALANCER,
-            doc = "For each uniform balanced unload, the maximum number of bundles that can be unloaded."
-                    + " The default value is -1, which means no limit"
+            doc = "In each shedding round of UniformLoadShedder or AvgShedder, the maximum number of bundles"
+                    + " that can be unloaded. The default value is -1, which means no limit"
     )
     private int maxUnloadBundleNumPerShedding = -1;
 
