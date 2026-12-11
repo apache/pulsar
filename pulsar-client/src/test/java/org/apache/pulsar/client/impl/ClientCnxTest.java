@@ -946,10 +946,12 @@ public class ClientCnxTest {
         ClientCnx cnx = channel.pipeline().get(ClientCnx.class);
         EventExecutor executor = mock(EventExecutor.class);
         ChannelHandlerContext writes = useLookupExecutor(cnx, executor);
+        ByteBuf waiting = Unpooled.copyInt(3);
         try {
             CompletableFuture<LookupDataResult> active = cnx.newLookup(Unpooled.copyInt(1), 1);
             ByteBuf promoted = Unpooled.copyInt(2);
             CompletableFuture<LookupDataResult> next = cnx.newLookup(promoted, 2);
+            CompletableFuture<LookupDataResult> queued = cnx.newLookup(waiting, 3);
             assertOnlyLookupWritten(channel, 1);
 
             completeLookup(cnx, 1);
@@ -959,6 +961,8 @@ public class ClientCnxTest {
             try {
                 channel.close();
                 assertLookupFailure(next, PulsarClientException.ConnectException.class);
+                assertLookupFailure(queued, PulsarClientException.ConnectException.class);
+                assertThat(waiting.refCnt()).as("Disconnect released the buffer still in the waiting queue").isZero();
                 assertThat(promoted.refCnt()).as("Deferred write still owns the unsent buffer").isOne();
                 assertThat(cnx.getPendingLookupRequestSemaphore().availablePermits()).isOne();
             } finally {
@@ -969,6 +973,9 @@ public class ClientCnxTest {
             assertThat(cnx.idleCheck()).isTrue();
         } finally {
             channel.finishAndReleaseAll();
+            if (waiting.refCnt() > 0) {
+                waiting.release();
+            }
         }
     }
 
