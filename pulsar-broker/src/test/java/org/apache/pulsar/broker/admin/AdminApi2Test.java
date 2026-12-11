@@ -1581,6 +1581,8 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         assertEquals(future.get(), Map.of("key1", "value1", "key2", "value2", "new-key", "new-value"));
 
         admin.namespaces().unload(namespace);
+        // The unload released the bundle's ownership. Loading a topic of a namespace this broker does not own fails
+        // with ServiceUnitNotReadyException, so look the topic up first, as a client does, to own the bundle again.
         admin.lookups().lookupTopic(topicName);
         persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, true).get()
                 .orElseThrow();

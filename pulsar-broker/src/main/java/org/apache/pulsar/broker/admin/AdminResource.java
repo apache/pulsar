@@ -253,6 +253,30 @@ public abstract class AdminResource extends PulsarWebResource {
     }
 
     /**
+     * Parses a topic name from request parameters, answering {@code 412 Precondition Failed} when the name is not
+     * valid.
+     */
+    protected static TopicName parseTopicName(String domain, NamespaceName namespaceName, String localName) {
+        try {
+            return TopicName.get(domain, namespaceName, localName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
+     * Parses a complete topic name built from request parameters, answering {@code 412 Precondition Failed} when the
+     * name is not valid.
+     */
+    protected static TopicName parseTopicName(String completeTopicName) {
+        try {
+            return TopicName.get(completeTopicName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
      * Validates that a topic can be created.
      *
      * <p>This is the single source of truth for topic-creation name validation shared by every admin create
@@ -1059,7 +1083,8 @@ public abstract class AdminResource extends PulsarWebResource {
     protected static boolean is4xxRestException(Throwable ex) {
         Throwable realCause = FutureUtil.unwrapCompletionException(ex);
         return realCause instanceof WebApplicationException
-                && (((WebApplicationException) realCause).getResponse().getStatus() % 100 == 4);
+                && Status.Family.familyOf(((WebApplicationException) realCause).getResponse().getStatus())
+                == Status.Family.CLIENT_ERROR;
     }
 
     protected static boolean isConflictException(Throwable ex) {

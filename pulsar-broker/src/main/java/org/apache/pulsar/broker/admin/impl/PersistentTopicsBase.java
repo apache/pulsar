@@ -657,31 +657,40 @@ public class PersistentTopicsBase extends AdminResource {
                         + " up on the current cluster, please recheck replication polices.", topicName)));
                 return;
             }
-            getPartitionedTopicMetadataAsync(topicName, false, false).thenAccept(metadata -> {
-                if (metadata != null && metadata.partitions > 0) {
-                    validateNamespaceOperationAsync(topicName.getNamespaceObject(),
-                        NamespaceOperation.CREATE_TOPIC)
-                        .thenCompose(__ -> getMissedPartitionsAsync(metadata.partitions))
-                        .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
-                                .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
-                                        missedPartitions)))
-                        .thenAccept(v -> {
-                            asyncResponse.resume(Response.noContent().build());
-                        }).exceptionally(e -> {
-                            log.error()
-                                    .attr("topic", topicName)
-                                    .log("Failed to create partitions for topic");
-                            resumeAsyncResponseExceptionally(asyncResponse, e);
-                            return null;
-                        });
-                } else {
-                    resumeAsyncResponseExceptionally(asyncResponse,
-                            new RestException(Status.NOT_FOUND, String.format("Topic %s does not exist", topicName)));
-                }
-            }).exceptionally(ex -> {
-                errorHandler.accept(ex);
-                return null;
-            });
+            validateTopicOperationAsync(topicName, TopicOperation.LOOKUP)
+                .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(topicName.getNamespaceObject()))
+                .thenCompose(__ -> pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true))
+                .thenAccept(metadata -> {
+                    if (metadata != null && metadata.partitions > 0) {
+                        validateNamespaceOperationAsync(topicName.getNamespaceObject(),
+                            NamespaceOperation.CREATE_TOPIC)
+                            .thenCompose(__ -> {
+                                validatePartitionedTopicNotBeingDeleted(metadata);
+                                return getMissedPartitionsAsync(metadata.partitions);
+                            })
+                            .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
+                                    .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
+                                            missedPartitions)))
+                            .thenAccept(v -> {
+                                asyncResponse.resume(Response.noContent().build());
+                            }).exceptionally(e -> {
+                                if (!isConflictException(e)) {
+                                    log.error()
+                                            .attr("topic", topicName)
+                                            .log("Failed to create partitions for topic");
+                                }
+                                resumeAsyncResponseExceptionally(asyncResponse, e);
+                                return null;
+                            });
+                    } else {
+                        resumeAsyncResponseExceptionally(asyncResponse,
+                                new RestException(Status.NOT_FOUND,
+                                        String.format("Topic %s does not exist", topicName)));
+                    }
+                }).exceptionally(ex -> {
+                    errorHandler.accept(ex);
+                    return null;
+                });
         }).exceptionally(ex -> {
             errorHandler.accept(ex);
             return null;
@@ -829,18 +838,23 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalUpdateNonPartitionedTopicProperties(properties);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                             .thenCompose(metadata -> {
                                 if (metadata.partitions == 0) {
                                     return internalUpdateNonPartitionedTopicProperties(properties);
                                 }
+                                validatePartitionedTopicNotBeingDeleted(metadata);
                                 return namespaceResources()
                                     .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                         p -> {
+                                            validatePartitionedTopicNotBeingDeleted(p);
                                             validateShadowSourcePropertyUpdate(p.properties, properties);
-                                            return new PartitionedTopicMetadata(p.partitions,
-                                                p.properties == null ? properties
-                                                    : MapUtils.putAll(p.properties, properties.entrySet().toArray()));
+                                            if (p.properties == null) {
+                                                p.properties = new HashMap<>(properties);
+                                            } else {
+                                                p.properties.putAll(properties);
+                                            }
+                                            return p;
                                         });
                             });
                     }
@@ -849,6 +863,13 @@ public class PersistentTopicsBase extends AdminResource {
                             .attr("topic", topicName)
                             .attr("properties", properties)
                             .log("update properties success with properties"));
+    }
+
+    private void validatePartitionedTopicNotBeingDeleted(PartitionedTopicMetadata metadata) {
+        if (metadata.deleted) {
+            throw new RestException(Status.CONFLICT,
+                    String.format("Partitioned topic %s is being deleted", topicName));
+        }
     }
 
     private static void validateShadowSourcePropertyUpdate(Map<String, String> currentProperties,
@@ -911,18 +932,20 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalRemoveNonPartitionedTopicProperties(key);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                                 .thenCompose(metadata -> {
                                     if (metadata.partitions == 0) {
                                         return internalRemoveNonPartitionedTopicProperties(key);
                                     }
+                                    validatePartitionedTopicNotBeingDeleted(metadata);
                                     return namespaceResources()
                                             .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                                     p -> {
+                                                        validatePartitionedTopicNotBeingDeleted(p);
                                                         if (p.properties != null) {
                                                             p.properties.remove(key);
                                                         }
-                                                        return new PartitionedTopicMetadata(p.partitions, p.properties);
+                                                        return p;
                                                     });
                                 });
                     }
