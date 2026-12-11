@@ -35,19 +35,18 @@ import org.apache.pulsar.broker.service.schema.SchemaRegistry.SchemaAndMetadata;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.policies.data.SchemaMetadata;
+import org.apache.pulsar.common.protocol.schema.PostSchemaPayload;
+import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-/**
- * Covers which failures of the schema admin endpoints the broker logs at ERROR. A redirect to the owner broker and a
- * 4xx answer to the client are not broker errors, so they must not produce an ERROR line with a stack trace.
- */
 @Test(groups = "broker-admin")
 public class SchemasResourceLogTest {
     private static final String GET_SCHEMA_METADATA_LOG = "Failed to get schema metadata for topic";
     private static final String GET_SCHEMA_LOG = "Failed to get schema for topic";
+    private static final String POST_SCHEMA_LOG = "Failed to post schemas for topic";
 
     @DataProvider
     public static Object[][] clientAnswers() {
@@ -74,9 +73,9 @@ public class SchemasResourceLogTest {
         @Cleanup
         TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
         AsyncResponse asyncResponse = mock(AsyncResponse.class);
-        new SchemasResourceUnderTest(failure).getSchemaMetadata("tenant", "ns", "topic", false, asyncResponse);
+        new FailingSchemasResource(failure).getSchemaMetadata("tenant", "ns", "topic", false, asyncResponse);
 
-        assertThat(errorEvents(appender, GET_SCHEMA_METADATA_LOG)).isEmpty();
+        assertThat(errorEvents(appender, GET_SCHEMA_METADATA_LOG)).as("ERROR lines for %s", failure).isEmpty();
         verify(asyncResponse).resume(failure);
     }
 
@@ -84,12 +83,13 @@ public class SchemasResourceLogTest {
     public void testGetSchemaMetadataLogsBrokerErrorWithStack(Throwable failure) throws Exception {
         @Cleanup
         TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
-        new SchemasResourceUnderTest(failure)
+        new FailingSchemasResource(failure)
                 .getSchemaMetadata("tenant", "ns", "topic", false, mock(AsyncResponse.class));
 
         List<LogEvent> events = errorEvents(appender, GET_SCHEMA_METADATA_LOG);
-        assertThat(events).hasSize(1);
-        assertThat(FutureUtil.unwrapCompletionException(events.get(0).getThrown())).isSameAs(failure);
+        assertThat(events).as("ERROR lines for %s", failure).hasSize(1);
+        assertThat(FutureUtil.unwrapCompletionException(events.get(0).getThrown()))
+                .as("exception of the ERROR line for %s", failure).isSameAs(failure);
     }
 
     @Test(dataProvider = "clientAnswers")
@@ -97,9 +97,9 @@ public class SchemasResourceLogTest {
         @Cleanup
         TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
         AsyncResponse asyncResponse = mock(AsyncResponse.class);
-        new SchemasResourceUnderTest(failure).getSchema("tenant", "ns", "topic", false, asyncResponse);
+        new FailingSchemasResource(failure).getSchema("tenant", "ns", "topic", false, asyncResponse);
 
-        assertThat(errorEvents(appender, GET_SCHEMA_LOG)).isEmpty();
+        assertThat(errorEvents(appender, GET_SCHEMA_LOG)).as("ERROR lines for %s", failure).isEmpty();
         verify(asyncResponse).resume(failure);
     }
 
@@ -107,11 +107,24 @@ public class SchemasResourceLogTest {
     public void testGetSchemaLogsBrokerErrorWithStack(Throwable failure) throws Exception {
         @Cleanup
         TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
-        new SchemasResourceUnderTest(failure).getSchema("tenant", "ns", "topic", false, mock(AsyncResponse.class));
+        new FailingSchemasResource(failure).getSchema("tenant", "ns", "topic", false, mock(AsyncResponse.class));
 
         List<LogEvent> events = errorEvents(appender, GET_SCHEMA_LOG);
-        assertThat(events).hasSize(1);
-        assertThat(FutureUtil.unwrapCompletionException(events.get(0).getThrown())).isSameAs(failure);
+        assertThat(events).as("ERROR lines for %s", failure).hasSize(1);
+        assertThat(FutureUtil.unwrapCompletionException(events.get(0).getThrown()))
+                .as("exception of the ERROR line for %s", failure).isSameAs(failure);
+    }
+
+    @Test(dataProvider = "clientAnswers")
+    public void testPostSchemaDoesNotLogClientAnswerAtError(Throwable failure) throws Exception {
+        @Cleanup
+        TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        new FailingSchemasResource(failure)
+                .postSchema("tenant", "ns", "topic", new PostSchemaPayload(), false, asyncResponse);
+
+        assertThat(errorEvents(appender, POST_SCHEMA_LOG)).as("ERROR lines for %s", failure).isEmpty();
+        verify(asyncResponse).resume(failure);
     }
 
     private static List<LogEvent> errorEvents(TestLogAppender appender, String message) {
@@ -121,13 +134,10 @@ public class SchemasResourceLogTest {
                 .toList();
     }
 
-    /**
-     * Runs the real endpoint handlers but fails the lookup behind them, which is the only step this test cares about.
-     */
-    private static class SchemasResourceUnderTest extends SchemasResource {
+    private static class FailingSchemasResource extends SchemasResource {
         private final Throwable failure;
 
-        private SchemasResourceUnderTest(Throwable failure) {
+        private FailingSchemasResource(Throwable failure) {
             this.failure = failure;
         }
 
@@ -148,6 +158,11 @@ public class SchemasResourceLogTest {
 
         @Override
         public CompletableFuture<SchemaAndMetadata> getSchemaAsync(boolean authoritative) {
+            return FutureUtil.failedFuture(failure);
+        }
+
+        @Override
+        public CompletableFuture<SchemaVersion> postSchemaAsync(PostSchemaPayload payload, boolean authoritative) {
             return FutureUtil.failedFuture(failure);
         }
     }
