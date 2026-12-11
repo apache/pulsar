@@ -62,6 +62,27 @@ This change added tests and can be verified as follows:
   - *Added integration tests for end-to-end deployment with large payloads (10MB)*
   - *Extended integration test for recovery after broker failure*
 
+### Personal CI
+
+<!--
+Run the full Pulsar CI in your own fork before asking for a review, as described in
+https://pulsar.apache.org/contribute/personal-ci/
+Contributors who are not Pulsar committers are required to do this for larger changes. It also helps you: you get
+the full CI feedback right away, without waiting for a project maintainer to approve the workflow runs of your
+pull request, and it saves the project's CI resources. Link the pull request in your fork below.
+-->
+
+- [ ] I have run the full Pulsar CI for this change in my own fork with [Personal CI](https://pulsar.apache.org/contribute/personal-ci/). It is required for larger changes from contributors who are not Pulsar committers.
+
+PR in forked repository: <!-- ENTER URL HERE -->
+
+### Human oversight
+
+<!-- DO NOT REMOVE THIS SECTION. See "AI coding agents" in CONTRIBUTING.md. -->
+
+- [ ] I have reviewed and verified this change myself, I will answer the review feedback personally, and I take responsibility for the change.
+- [ ] AI tooling assisted on this change. Tool / model: <!-- e.g. Claude Code, Copilot, Codex -->
+
 ### Does this pull request potentially affect one of the following parts:
 
 <!-- DO NOT REMOVE THIS SECTION. CHECK THE PROPER BOX ONLY. -->
