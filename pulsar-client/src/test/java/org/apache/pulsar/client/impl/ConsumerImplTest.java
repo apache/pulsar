@@ -582,6 +582,18 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testUnrecoverableErrorKeepsConsumerClosed() throws Exception {
+        consumer.subscribeFuture().complete(consumer);
+        consumer.closeWhenReceivedUnrecoverableError(new PulsarClientException.TopicDoesNotExistException(topic), null);
+
+        // Observe the state after the close completion callback has run on the consumer executor.
+        assertThat(internalExecutor.submit(consumer::getState).get(5, TimeUnit.SECONDS))
+                .isEqualTo(HandlerState.State.Closed);
+        assertThatThrownBy(() -> consumer.receiveAsync().join())
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @Test
     public void testConnectionOpenedAfterConsumerCloseReleasesConnection() {
         ConnectionPool connectionPool = mock(ConnectionPool.class);
         when(consumer.client.getCnxPool()).thenReturn(connectionPool);
