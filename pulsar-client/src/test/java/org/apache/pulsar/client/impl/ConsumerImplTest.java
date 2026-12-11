@@ -1905,4 +1905,180 @@ public class ConsumerImplTest {
         assertThat(ConsumerImpl.effectiveMaxMessageUncompressedSize(Long.MAX_VALUE / 2, maxMessageSize, 3))
                 .isEqualTo(Long.MAX_VALUE);
     }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> expired = createQueuedMessage(new MessageIdImpl(1, 10, -1));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(1, 11, -1));
+        consumer.incomingMessages.add(expired);
+        consumer.incomingMessages.add(remaining);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(1, 10, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(expired).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesPartitionedAndBatchedAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> batch0 = createQueuedMessage(new BatchMessageIdImpl(2, 20, 3, 0));
+        MessageImpl<byte[]> batch1 = createQueuedMessage(new BatchMessageIdImpl(2, 20, 3, 1));
+        MessageImpl<byte[]> nextEntry = createQueuedMessage(new MessageIdImpl(2, 21, 3));
+        consumer.incomingMessages.add(batch0);
+        consumer.incomingMessages.add(batch1);
+        consumer.incomingMessages.add(nextEntry);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new BatchMessageIdImpl(2, 20, 3, 1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(nextEntry);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+        verify(batch0).release();
+        verify(batch1).release();
+        verify(nextEntry, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesNegativeAckIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> nacked = createQueuedMessage(new MessageIdImpl(3, 30, 0));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(3, 31, 0));
+        consumer.incomingMessages.add(nacked);
+        consumer.incomingMessages.add(remaining);
+
+        // NegativeAcksTracker uses DUMMY_PARTITION_INDEX (-2)
+        MessageId nackedId = new MessageIdImpl(3, 30, -2);
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(nackedId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(nacked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesChunkedMessageIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(
+                new MessageIdImpl(4, 40, 0), new MessageIdImpl(4, 42, 0));
+        MessageImpl<byte[]> chunked = createQueuedMessage(chunkedId);
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(4, 43, 0));
+        consumer.incomingMessages.add(chunked);
+        consumer.incomingMessages.add(remaining);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(chunkedId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(chunked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesExpandedChunkedAckTimeoutIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(
+                new MessageIdImpl(4, 40, 0), new MessageIdImpl(4, 42, 0));
+        MessageImpl<byte[]> chunked = createQueuedMessage(chunkedId);
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(4, 43, 0));
+        consumer.incomingMessages.add(chunked);
+        consumer.incomingMessages.add(remaining);
+
+        // UnAckedMessageTracker expands chunked messages into individual chunk MessageIdImpls
+        Set<MessageId> expandedChunkIds = Set.of(
+                new MessageIdImpl(4, 40, 0),
+                new MessageIdImpl(4, 41, 0),
+                new MessageIdImpl(4, 42, 0));
+        consumer.redeliverUnacknowledgedMessages(expandedChunkIds);
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(chunked).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueMatchesTopicMessageIds() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> expired = createQueuedMessage(new MessageIdImpl(5, 50, 0));
+        MessageImpl<byte[]> remaining = createQueuedMessage(new MessageIdImpl(5, 51, 0));
+        consumer.incomingMessages.add(expired);
+        consumer.incomingMessages.add(remaining);
+
+        MessageId topicMessageId = new TopicMessageIdImpl(PERSISTENT_TOPIC, new MessageIdImpl(5, 50, 0));
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(topicMessageId));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(1);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(remaining);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+        verify(expired).release();
+        verify(remaining, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueStopsAtNonMatchingHead() {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> head = createQueuedMessage(new MessageIdImpl(6, 60, -1));
+        MessageImpl<byte[]> behindHead = createQueuedMessage(new MessageIdImpl(6, 61, -1));
+        consumer.incomingMessages.add(head);
+        consumer.incomingMessages.add(behindHead);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(6, 61, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(2);
+        assertThat(consumer.incomingMessages.peek()).isSameAs(head);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+        verify(head, never()).release();
+        verify(behindHead, never()).release();
+    }
+
+    @Test
+    public void testRemoveExpiredMessagesFromQueueSkipsNonPersistentTopic() {
+        setupReadySharedConsumer(topic);
+        int initialPermits = consumer.getAvailablePermits();
+        MessageImpl<byte[]> first = createQueuedMessage(new MessageIdImpl(0, 0, -1));
+        MessageImpl<byte[]> second = createQueuedMessage(new MessageIdImpl(0, 0, -1));
+        consumer.incomingMessages.add(first);
+        consumer.incomingMessages.add(second);
+
+        consumer.redeliverUnacknowledgedMessages(Collections.singleton(new MessageIdImpl(0, 0, -1)));
+
+        assertThat(consumer.incomingMessages.size()).isEqualTo(2);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+        verify(first, never()).release();
+        verify(second, never()).release();
+    }
+
+    private void setupReadySharedConsumer(String topicName) {
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setSubscriptionType(SubscriptionType.Shared);
+        createConsumer(consumerConf, topicName, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MessageImpl<byte[]> createQueuedMessage(MessageId messageId) {
+        MessageImpl<byte[]> message = mock(MessageImpl.class);
+        when(message.getMessageId()).thenReturn(messageId);
+        when(message.size()).thenReturn(0);
+        return message;
+    }
 }
