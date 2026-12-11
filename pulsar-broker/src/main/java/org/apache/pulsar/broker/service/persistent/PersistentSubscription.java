@@ -143,8 +143,9 @@ public class PersistentSubscription extends AbstractSubscription {
     private final PendingAckHandle pendingAckHandle;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
-    // Guarded by this. During timestamp lookup consumers are still connected and may acknowledge deliveries.
-    private CompletionStage<Void> consumerAckResetCompletion;
+    // Writes are guarded by this. The Failover dispatcher also reads this without taking the subscription lock.
+    // During timestamp lookup consumers are still connected and may acknowledge deliveries.
+    private volatile CompletionStage<Void> consumerAckResetCompletion;
     private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
     // Dispatchers armed by the in-flight backlog clear. Any dispatcher that starts buffering for
     // it registers here and is released when the clear settles, whenever it attached.
@@ -1196,7 +1197,31 @@ public class PersistentSubscription extends AbstractSubscription {
         return resetCursorInternal(finalPosition, future, false);
     }
 
+    boolean isConsumerAckResetInProgress() {
+        return consumerAckResetCompletion != null;
+    }
+
     private synchronized void releaseCursorResetFence() {
+        if (isConsumerAckResetInProgress() && dispatcher instanceof PersistentDispatcherSingleActiveConsumer failover
+                && failover.getType() == SubType.Failover) {
+            // Keep FLOW and read completions out until the dispatcher can resume from the cursor checkpoint.
+            // Use the same subscription-then-dispatcher lock order as reset admission and consumer attachment.
+            synchronized (failover) {
+                clearCursorResetFence();
+                if (fenceFuture == null) {
+                    try {
+                        failover.resumeAfterCursorReset();
+                    } catch (RejectedExecutionException e) {
+                        log.debug().exception(e).log("Could not resume Failover dispatcher after cursor reset");
+                    }
+                }
+            }
+        } else {
+            clearCursorResetFence();
+        }
+    }
+
+    private void clearCursorResetFence() {
         consumerAckResetCompletion = null;
         inProgressResetCursorFuture = null;
         IS_FENCED_UPDATER.set(this, FALSE);

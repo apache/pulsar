@@ -60,9 +60,11 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.lang3.ArraySorter;
 import org.apache.commons.lang3.ArrayUtils;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -104,6 +106,36 @@ import org.testng.annotations.Test;
 @CustomLog
 @Test(groups = "broker")
 public class SubscriptionSeekTest extends BrokerTestBase {
+
+    @Override
+    protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+        brokerService.setPulsarChannelInitializerFactory((pulsar, options) ->
+                new PulsarChannelInitializer(pulsar, options) {
+                    @Override
+                    protected ServerCnx newServerCnx(PulsarService service, String listenerName) {
+                        return new SeekTestServerCnx(service, listenerName);
+                    }
+                });
+        return brokerService;
+    }
+
+    private static class SeekTestServerCnx extends ServerCnx {
+        private volatile CompletableFuture<Void> executeGate = CompletableFuture.completedFuture(null);
+
+        SeekTestServerCnx(PulsarService pulsar, String listenerName) {
+            super(pulsar, listenerName);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            CompletableFuture<Void> gate = executeGate;
+            if (gate.isDone()) {
+                super.execute(task);
+            } else {
+                gate.thenRun(() -> super.execute(task));
+            }
+        }
+    }
 
     @BeforeClass
     @Override
@@ -1103,6 +1135,68 @@ public class SubscriptionSeekTest extends BrokerTestBase {
                 assertThat(subscription.getCursor().isMessageDeleted(position)).isFalse();
                 assertThat(subscription.getConsumers()).anyMatch(consumer -> consumer == retained);
             }
+        }
+    }
+
+    @Test
+    public void testFailoverSeekPausesDeliveryUntilRetainedConsumersAreRefreshed() throws Exception {
+        String topicName = "persistent://prop/ns-abc/seek-with-retained-consumer-refresh";
+        var builder = pulsarClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Failover).isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS);
+        try (var standby = builder.clone().consumerName("standby").priorityLevel(1).subscribe();
+             var departing = builder.clone().consumerName("departing").priorityLevel(2).subscribe();
+             var slowClient = PulsarClient.builder().serviceUrl(lookupUrl.toString()).build();
+             var slow = slowClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
+                     .subscriptionType(SubscriptionType.Failover).consumerName("slow").priorityLevel(3).subscribe();
+             var primary = builder.clone().consumerName("primary").priorityLevel(0).receiverQueueSize(0).subscribe();
+             var producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(false).create()) {
+            var topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+            var subscription = topic.getSubscription("sub");
+            var cursor = (ManagedCursorImpl) subscription.getCursor();
+            var dispatcher = (AbstractDispatcherSingleActiveConsumer) subscription.getDispatcher();
+            Consumer retained = subscription.getConsumers().stream()
+                    .filter(consumer -> consumer.consumerName().equals(standby.getConsumerName()))
+                    .findFirst().orElseThrow();
+            Consumer slowConsumer = subscription.getConsumers().stream()
+                    .filter(consumer -> consumer.consumerName().equals(slow.getConsumerName()))
+                    .findFirst().orElseThrow();
+            assertThat(slowConsumer.cnx()).isNotSameAs(retained.cnx());
+            assertThat(dispatcher.getActiveConsumer().consumerName()).isEqualTo(primary.getConsumerName());
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> retained.getAvailablePermits() > 0);
+
+            MessageIdAdv id = (MessageIdAdv) producer.send("replay");
+            Position position = PositionFactory.create(id.getLedgerId(), id.getEntryId());
+            cursor.markDelete(position);
+            long generation = subscription.getPendingAckHandle().getOrdinaryAckGeneration();
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            ((SeekTestServerCnx) slowConsumer.cnx()).executeGate = release;
+            CompletableFuture<Void> seek;
+            try {
+                seek = subscription.resetCursor(position);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() ->
+                        subscription.getPendingAckHandle().getOrdinaryAckGeneration() != generation
+                                && release.getNumberOfDependents() > 0);
+                assertThat(seek).isNotDone();
+                assertThat(cursor.isMessageDeleted(position)).isFalse();
+
+                primary.close();
+                // Removing a standby triggers selection after seek disconnects the old primary.
+                departing.close();
+                assertThat(dispatcher.getActiveConsumer()).isSameAs(retained);
+                assertThat(retained.getAvailablePermits()).isPositive();
+                assertThat(cursor.getPendingReadOpsCount()).isZero();
+                assertThat(cursor.getReadPosition()).isEqualTo(position);
+            } finally {
+                release.complete(null);
+            }
+            seek.get(10, TimeUnit.SECONDS);
+
+            Message<String> replay = standby.receive(10, TimeUnit.SECONDS);
+            assertThat(replay).isNotNull();
+            assertThat(replay.getMessageId()).isEqualTo(id);
+            standby.acknowledgeAsync(replay).get(10, TimeUnit.SECONDS);
+            assertThat(cursor.isMessageDeleted(position)).isTrue();
         }
     }
 
