@@ -503,12 +503,14 @@ public class BrokersBase extends AdminResource {
 
     @GET
     @Path("/version")
-    @Operation(summary = "Get version of current broker. This operation requires Pulsar super-user privileges.")
+    @Operation(
+        summary = "Get version of current broker",
+        description = "This operation requires Pulsar super-user privileges or the GET_VERSION broker operation."
+    )
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "The Pulsar version",
                     content = @Content(schema = @Schema(implementation = String.class))),
-            @ApiResponse(responseCode = "401", description = "Authentication required"),
-            @ApiResponse(responseCode = "403", description = "This operation requires super-user access"),
+            @ApiResponse(responseCode = "401", description = "Not authenticated, or not authorized for GET_VERSION"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void version(@Suspended AsyncResponse asyncResponse) {
         validateBothSuperuserAndBrokerOperation(pulsar().getConfig().getClusterName(), pulsar().getBrokerId(),
