@@ -316,6 +316,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // Identifies the ledger creation in progress, so that the late completion of a creation that was given up on is
     // discarded instead of replacing the current ledger
     private long ledgerCreationGeneration = 0;
+    // The result of the close, set before the state becomes Closed
+    private Futures.CloseFuture closeResult;
+    // Completes when the adds that filled their ledger got their callback. Such an add leaves pendingAddEntries and
+    // gets its callback when BookKeeper has closed the ledger, so the close of the managed ledger waits for this future
+    private volatile CompletableFuture<Void> addsClosingTheirLedger = CompletableFuture.completedFuture(null);
 
     // Guarded by this. State.Terminated rejects writes immediately, but termination is only durable when this
     // future succeeds. A null future with State.Terminated means the terminated position was recovered from metadata.
@@ -2271,45 +2276,113 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             callback.closeFailed(new ManagedLedgerFencedException(), ctx);
             return;
         } else if (state == State.Closed) {
-            log.debug("Ignoring request to close a closed managed ledger");
-            callback.closeComplete(ctx);
+            if (closeResult.isDone()) {
+                log.debug("Ignoring request to close a closed managed ledger");
+                callback.closeComplete(ctx);
+            } else {
+                // The close in progress still completes or fails the pending adds: report its result, and not before it
+                log.debug("Joining the close in progress of the managed ledger");
+                notifyCloseResult(closeResult, callback, ctx);
+            }
             return;
         }
 
         log.info("Closing managed ledger");
 
+        Futures.CloseFuture result = new Futures.CloseFuture();
+        closeResult = result;
+        notifyCloseResult(result, callback, ctx);
         factory.close(this);
         STATE_UPDATER.set(this, State.Closed);
-        clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
         cancelScheduledTasks();
 
         LedgerHandle lh = currentLedger;
 
         if (lh == null) {
             // No ledger to close, proceed with next step
-            invalidateAllReadHandles();
-            closeAllCursors(callback, ctx);
+            failPendingAddsThenFinishClose(() -> {
+                invalidateAllReadHandles();
+                closeAllCursors(result, null);
+            });
             return;
         }
 
         log.debug().attr("ledgerId", lh.getId()).log("Closing current writing ledger");
 
         mbean.startDataLedgerCloseOp();
-        lh.asyncClose((rc, lh1, ctx1) -> {
-            log.debug().attr("ledgerId", lh.getId()).attr("rc", rc).log("Close complete for ledger");
-            mbean.endDataLedgerCloseOp();
+        try {
+            lh.asyncClose((rc, lh1, ctx1) -> {
+                log.debug().attr("ledgerId", lh.getId()).attr("rc", rc).log("Close complete for ledger");
+                finishCloseAfterLedgerClose(result,
+                        rc != BKException.Code.OK ? createManagedLedgerException(rc) : null);
+            }, null);
+        } catch (RejectedExecutionException e) {
+            // The BookKeeper client is shut down. It failed the adds in flight on this thread, and the executor
+            // rejected the handling of such a failure before BookKeeper called the callback of the close
+            log.debug().attr("ledgerId", lh.getId()).exception(e).log("BookKeeper rejected the close of the ledger");
+            finishCloseAfterLedgerClose(result, ManagedLedgerException.getManagedLedgerException(e));
+        }
+    }
+
+    private void finishCloseAfterLedgerClose(Futures.CloseFuture result, ManagedLedgerException ledgerCloseFailure) {
+        mbean.endDataLedgerCloseOp();
+        failPendingAddsThenFinishClose(() -> {
             // Release the read handles even if the current ledger failed to close, as nothing would release them later
             invalidateAllReadHandles();
-            if (rc != BKException.Code.OK) {
+            if (ledgerCloseFailure != null) {
                 closeReadOnlyCursorLedgers();
-                callback.closeFailed(createManagedLedgerException(rc), ctx);
+                result.closeFailed(ledgerCloseFailure, null);
                 return;
             }
 
-            closeAllCursors(callback, ctx);
-        }, null);
+            closeAllCursors(result, null);
+        });
+    }
 
+    /**
+     * Fails the adds that are still pending when the managed ledger closes, and then finishes the close. The caller
+     * has closed the current ledger, if there is one, so BookKeeper has answered every add of it. This runs on the
+     * managed ledger executor unless the executor is shut down: the adds that BookKeeper acknowledged complete first,
+     * and nothing takes an add out of the queue while {@link OpAddEntry#run()} completes the one at its head. An add
+     * that filled its ledger before the close is not in the queue. The close then finishes when that add got its
+     * callback, on the thread of that callback.
+     */
+    private void failPendingAddsThenFinishClose(Runnable finishClose) {
+        Runnable failPendingAdds = () -> {
+            clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
+            CompletableFuture<Void> addsClosingTheirLedger = this.addsClosingTheirLedger;
+            if (addsClosingTheirLedger.isDone()) {
+                finishClose.run();
+            } else {
+                addsClosingTheirLedger.thenRun(finishClose);
+            }
+        };
+        try {
+            executor.execute(failPendingAdds);
+        } catch (RejectedExecutionException e) {
+            failPendingAdds.run();
+        }
+    }
 
+    /**
+     * The add that filled its ledger calls this method on the managed ledger executor before it closes that ledger.
+     * The add completes the returned future when it got its callback.
+     */
+    CompletableFuture<Void> trackAddThatClosesItsLedger() {
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        CompletableFuture<Void> previous = addsClosingTheirLedger;
+        addsClosingTheirLedger = previous.isDone() ? completion : CompletableFuture.allOf(previous, completion);
+        return completion;
+    }
+
+    private static void notifyCloseResult(CompletableFuture<Void> result, CloseCallback callback, Object ctx) {
+        result.whenComplete((ignore, e) -> {
+            if (e != null) {
+                callback.closeFailed(ManagedLedgerException.getManagedLedgerException(e), ctx);
+            } else {
+                callback.closeComplete(ctx);
+            }
+        });
     }
 
     private void closeReadOnlyCursorLedgers() {
@@ -2957,7 +3030,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     synchronized void clearPendingAddEntries(ManagedLedgerException e) {
         OpAddEntry op;
         while ((op = pendingAddEntries.poll()) != null) {
-            op.failed(e);
+            try {
+                op.failed(e);
+            } catch (Throwable t) {
+                // The adds behind this one still need their callback
+                log.warn().exception(t).log("The callback of a failed add threw an exception");
+            }
         }
     }
 
@@ -7365,7 +7443,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     boolean shouldCacheAddedEntry() {
-        // Avoid caching entries if no cursor has been created
-        return getActiveCursors().shouldCacheAddedEntry();
+        // Avoid caching entries if no cursor has been created, and once the close removed the entry cache from the
+        // factory: an add that completes after that must not fill it again
+        return STATE_UPDATER.get(this) != State.Closed && getActiveCursors().shouldCacheAddedEntry();
     }
 }

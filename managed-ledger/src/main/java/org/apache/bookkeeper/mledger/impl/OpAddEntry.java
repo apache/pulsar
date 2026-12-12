@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCountUtil;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -291,13 +292,23 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
 
         ml.updateLastPositionAndCounter(lastEntry);
 
-        if (closeWhenDone) {
+        // A closed managed ledger closes the current ledger itself. Its close waits for this completion, and not for
+        // the callback of another close of the ledger
+        if (closeWhenDone && ml.state != ManagedLedgerImpl.State.Closed) {
             log.info().attr("managedLedger", ml.getName())
                     .attr("ledgerId", ledgerId)
                     .log("Closing ledger for being full");
             // `data` will be released in `closeComplete`
             if (ledger != null) {
-                ledger.asyncClose(this, ctx);
+                // This add left the queue of the pending adds, so a close of the managed ledger waits for its callback
+                CompletableFuture<Void> completion = ml.trackAddThatClosesItsLedger();
+                ledger.asyncClose((rc, lh, closeCtx) -> {
+                    try {
+                        closeComplete(rc, lh, closeCtx);
+                    } finally {
+                        completion.complete(null);
+                    }
+                }, ctx);
             }
         } else {
             updateLatency();
