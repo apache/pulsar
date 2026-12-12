@@ -474,6 +474,34 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testCloseWakesUpBlockedReceive() throws Exception {
+        MultiTopicsConsumerImpl<byte[]> consumer = createMultiTopicsConsumer();
+        consumer.setState(HandlerState.State.Ready);
+        CompletableFuture<Throwable> receiveFailure = new CompletableFuture<>();
+        Thread receiver = new Thread(() -> {
+            try {
+                consumer.receive();
+                receiveFailure.complete(null);
+            } catch (Throwable t) {
+                receiveFailure.complete(t);
+            }
+        }, "blocked-receiver");
+        receiver.setDaemon(true);
+        receiver.start();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> receiver.getState() == Thread.State.WAITING);
+
+        consumer.closeAsync().get(10, TimeUnit.SECONDS);
+
+        Throwable failure = receiveFailure.get(5, TimeUnit.SECONDS);
+        assertTrue(failure instanceof PulsarClientException, String.valueOf(failure));
+        assertTrue(failure.getCause() instanceof InterruptedException, String.valueOf(failure));
+        assertEquals(failure.getCause().getMessage(), "Queue is terminated");
+        receiver.join(5000);
+        assertFalse(receiver.isAlive());
+    }
+
+    @Test(timeOut = 10000)
     @SuppressWarnings("unchecked")
     public void testRedeliverGivesBackPermitsOfMessagesQueuedForListener() throws Exception {
         String topic = "persistent://public/default/topic-partition-0";
