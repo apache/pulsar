@@ -878,7 +878,7 @@ public interface ManagedCursor {
     /**
      * Get the first position.
      *
-     * @return the first position
+     * @return the first position, or {@code null} if the managed ledger has no data ledgers
      */
     Position getFirstPosition();
 
