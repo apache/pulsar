@@ -122,6 +122,26 @@ public interface ProducerBuilder<T> {
     ProducerBuilder<T> blockIfQueueFull(boolean blockIfQueueFull);
 
     /**
+     * Which hash routes a keyed message on a regular partitioned topic that has not been migrated to
+     * a scalable topic yet.
+     *
+     * <p>On such a topic the producer picks the partition by {@code hash(key) mod N}, as a v4
+     * producer does. When {@code false} (the default), the hash is {@code Murmur3_32}: the routing
+     * of earlier V5 producers, and of a v4 producer configured with
+     * {@code HashingScheme.Murmur3_32Hash}. When {@code true}, the hash is {@code JavaStringHash}:
+     * the routing of a v4 Java producer with its default hashing scheme.
+     *
+     * <p>All producers of a topic have to use the same hash, or the messages of one key are spread
+     * over several partitions. Changing the setting for a topic that is in use moves keys to other
+     * partitions, while earlier messages of those keys may still be unconsumed in the old ones. The
+     * setting has no effect on a scalable topic.
+     *
+     * @param useJavaStringHash whether to hash the keys with {@code JavaStringHash} on such a topic
+     * @return this builder instance for chaining
+     */
+    ProducerBuilder<T> useJavaStringHashForLegacyTopics(boolean useJavaStringHash);
+
+    /**
      * Configure compression for message payloads.
      *
      * @param policy the compression policy

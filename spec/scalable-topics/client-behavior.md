@@ -20,8 +20,9 @@ API.
 
 ## 2. Producer routing
 
-For each message, a client MUST select the destination segment by this algorithm (so every client —
-including the v4 partitioned-topic compatibility path — routes a key identically):
+For each message, a client MUST select the destination segment by this algorithm (so every client
+routes a key identically; on the v4 partitioned-topic compatibility path of rule 3, every client that
+uses the same hash):
 
 1. **Keyed:** `hash = raw_Murmur3_32(key_utf8) >>> 16` — the **high** 16 bits of the raw (unmasked)
    32-bit Murmur3 hash of the key's UTF-8 bytes; select the single `ACTIVE` segment whose
@@ -31,7 +32,11 @@ including the v4 partitioned-topic compatibility path — routes a key identical
    splits it.
 2. **Keyless:** round-robin across the active segments.
 3. **Migration (all-legacy layout):** when every active segment is legacy, route a keyed message by
-   `signSafeMod(Murmur3_32(key_utf8), N)` over the `N` legacy segments (v4 partitioned-topic routing).
+   `signSafeMod(hash(key), N)` over the `N` legacy segments, as defined in
+   [Wire Protocol](wire-protocol.md) §5: `Murmur3_32(key_utf8)` by default, or `JavaStringHash(key)`,
+   the default hashing scheme of a Java v4 partitioned-topic producer, when the producer is
+   configured for it. A client MUST implement the default and MAY offer the other as a producer
+   option. All producers of a topic MUST use the same hash.
 
 A client MUST maintain at most one underlying producer per active segment, created **lazily** on first
 send to that segment. Under an *exclusive* access mode, a client MUST eagerly attach to every active
