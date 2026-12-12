@@ -4585,7 +4585,7 @@ public class PersistentTopicsBase extends AdminResource {
                                         .attr("messageId", messageId)
                                         .attr("subscription", subName)
                                         .log("");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED, msg));
+                                throw new RestException(Status.METHOD_NOT_ALLOWED, msg);
                             }
                             return CompletableFuture.completedFuture(null);
                         });
@@ -4603,8 +4603,8 @@ public class PersistentTopicsBase extends AdminResource {
             return internalExpireMessagesNonPartitionedTopicByPosition(asyncResponse, subName,
                     messageId, isExcluded, batchIndex);
         }).exceptionally(ex -> {
-            // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            // Redirects and client errors are not broker failures, so they are not logged at ERROR.
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .attr("subscription", subName)
