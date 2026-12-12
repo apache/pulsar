@@ -94,6 +94,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authentication.AuthenticationProvider;
 import org.apache.pulsar.broker.authentication.AuthenticationState;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
+import org.apache.pulsar.broker.intercept.BrokerInterceptors;
 import org.apache.pulsar.broker.limiter.ConnectionController;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -243,6 +244,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final String listenerName;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
+    /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
+    private final ConcurrentLongHashMap<Producer> producersUnderCreation;
     private final ConcurrentLongHashMap<CompletableFuture<Consumer>> consumers;
     // Confined to the channel event loop. A consumer notification can itself trigger a write.
     private boolean notifyingConsumersWritable;
@@ -390,6 +393,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .expectedItems(8)
                 .concurrencyLevel(1)
                 .build();
+        this.producersUnderCreation = ConcurrentLongHashMap.<Producer>newBuilder()
+                .expectedItems(8)
+                .concurrencyLevel(1)
+                .build();
         this.consumers = ConcurrentLongHashMap.<CompletableFuture<Consumer>>newBuilder()
                 .expectedItems(8)
                 .concurrencyLevel(1)
@@ -471,18 +478,25 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
 
         // Connection is gone, close the producers immediately
-        producers.forEach((__, producerFuture) -> {
+        producers.forEach((producerId, producerFuture) -> {
             // prevent race conditions in completing producers
-            if (!producerFuture.isDone()
-                    && producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
-                return;
+            if (!producerFuture.isDone()) {
+                // Read before completing: whenComplete drops producersUnderCreation on the same thread.
+                Producer pending = producersUnderCreation.get(producerId);
+                if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
+                    // Only dequeue a producer still waiting for exclusive access. If admission is already in flight
+                    // (e.g. the topic epoch write), its completion path sees the inactive connection and cleans up;
+                    // closing here would make that cleanup a no-op and leave a stale exclusive owner.
+                    if (pending != null && pending.getTopic() instanceof AbstractTopic abstractTopic) {
+                        abstractTopic.removeWaitingExclusiveProducer(pending,
+                                new IllegalStateException("Producer connection closed while waiting for exclusive "
+                                        + "access"));
+                    }
+                    return;
+                }
             }
             if (producerFuture.isDone() && !producerFuture.isCompletedExceptionally()) {
-                Producer producer = producerFuture.getNow(null);
-                producer.closeNow(true);
-                if (brokerInterceptor != null) {
-                    brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
-                }
+                producerFuture.getNow(null).closeNow(true);
             }
         });
 
@@ -496,9 +510,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 Consumer consumer = consumerFuture.getNow(null);
                 try {
                     consumer.close();
-                    if (brokerInterceptor != null) {
-                        brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-                    }
                 } catch (BrokerServiceException e) {
                     log.warn().attr("consumer", consumer).exceptionMessage(e)
                             .log("Consumer was already closed");
@@ -2436,9 +2447,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 .log("Consumer with the same id is already created, closing it");
                         try {
                             consumer.close();
-                            if (brokerInterceptor != null) {
-                                brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-                            }
                         } catch (BrokerServiceException e) {
                             log.warn()
                                     .attr("consumer", consumer)
@@ -2544,15 +2552,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                         .attr("subscription", subscriptionName)
                                         .log("Created subscription on topic");
                                 commandSender.sendSuccessResponse(requestId);
-                                if (brokerInterceptor != null) {
-                                    try {
-                                        brokerInterceptor.consumerCreated(this, consumer, metadata);
-                                    } catch (Throwable t) {
-                                        log.error()
-                                                .exception(t)
-                                                .log("Exception occur when intercept consumer created.");
-                                    }
-                                }
+                                scheduleConsumerCreatedInterceptor(consumer, metadata);
                             } else {
                                 // The consumer future was completed before by a close command
                                 try {
@@ -3096,6 +3096,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 getPrincipal(), isEncrypted, metadata, schemaVersion, epoch,
                 userProvidedProducerName, producerAccessMode, topicEpoch, supportsPartialProducer,
                 isAutoProduceBytes, requiresSchemaVersion);
+        producersUnderCreation.put(producerId, producer);
+        producerFuture.whenComplete((__, ___) -> producersUnderCreation.remove(producerId, producer));
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
@@ -3107,13 +3109,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     commandSender.sendProducerSuccessResponse(requestId, producerName,
                             producer.getLastSequenceId(), producer.getSchemaVersion(),
                             newTopicEpoch, true /* producer is ready now */);
-                    if (brokerInterceptor != null) {
-                        try {
-                            brokerInterceptor.producerCreated(this, producer, metadata);
-                        } catch (Throwable t) {
-                            log.error().exception(t).log("Exception occur when intercept producer created.");
-                        }
-                    }
+                    scheduleProducerCreatedInterceptor(producer, metadata);
                     return;
                 } else {
                     // The producer's future was completed before by
@@ -3189,10 +3185,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 commandSender.sendProducerSuccessResponse(requestId, producerName,
                         producer.getLastSequenceId(), producer.getSchemaVersion(),
                         Optional.empty(), false/* producer is not ready now */);
-                if (brokerInterceptor != null) {
-                    brokerInterceptor.
-                            producerCreated(this, producer, metadata);
-                }
+                // WaitForExclusive: producerCreated is emitted when the producer becomes ready, not while queued.
             }
         }, ctx.executor());
     }
@@ -3560,9 +3553,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .log("Closed producer on cnx. producerId");
             commandSender.sendSuccessResponse(requestId);
             producers.remove(producerId, producerFuture);
-            if (brokerInterceptor != null) {
-                brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
-            }
         }, ctx.executor());
     }
 
@@ -3614,9 +3604,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             log.info()
                     .attr("consumerId", consumerId)
                     .log("Closed consumer, consumerId");
-            if (brokerInterceptor != null) {
-                brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-            }
         } catch (BrokerServiceException e) {
             log.warn()
                     .attr("consumer", consumer)
@@ -5105,9 +5092,124 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         safelyRemoveConsumer(consumer);
     }
 
+    /**
+     * Fires {@code consumerCreated} on the connection event loop, at most once per {@link Consumer}; skipped if the
+     * consumer already closed. A close that arrives meanwhile is delivered once the callback returns.
+     */
+    private void scheduleConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
+        if (brokerInterceptor == null || !consumer.startBrokerInterceptorCreate()) {
+            return;
+        }
+        runOnEventLoop(() -> runConsumerCreatedInterceptor(consumer, metadata));
+    }
+
+    /**
+     * Runs the task inline when already on the connection event loop, so a created callback is not ordered after
+     * work queued behind it (dispatch, acks); otherwise queues it there.
+     */
+    private void runOnEventLoop(Runnable task) {
+        // Same event loop that execute() queues on
+        if (ctx().channel().eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            executeOrRunInline(task);
+        }
+    }
+
+    private void runConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
+        try {
+            brokerInterceptor.consumerCreated(this, consumer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                consumer.markBrokerInterceptorCreatedNotified(0);
+            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept consumer created.");
+        } finally {
+            if (consumer.finishBrokerInterceptorCreate()) {
+                notifyConsumerClosed(consumer);
+            }
+        }
+    }
+
+    /**
+     * Fires {@code producerCreated} on the connection event loop when the producer is ready to publish (including
+     * WaitForExclusive after promotion), at most once per {@link Producer}; skipped if the producer already closed.
+     * A close that arrives meanwhile is delivered once the callback returns.
+     */
+    private void scheduleProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
+        if (brokerInterceptor == null || !producer.startBrokerInterceptorCreate()) {
+            return;
+        }
+        runOnEventLoop(() -> runProducerCreatedInterceptor(producer, metadata));
+    }
+
+    private void runProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
+        try {
+            brokerInterceptor.producerCreated(this, producer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                producer.markBrokerInterceptorCreatedNotified(0);
+            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept producer created.");
+        } finally {
+            if (producer.finishBrokerInterceptorCreate()) {
+                notifyProducerClosed(producer);
+            }
+        }
+    }
+
+    @Override
+    public void scheduleNotifyConsumerClosed(Consumer consumer) {
+        // Skip the task entirely without interceptors: closes are frequent (e.g. mass disconnects on unload)
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyConsumerClosed(consumer);
+        }
+    }
+
+    @Override
+    public void scheduleNotifyProducerClosed(Producer producer) {
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyProducerClosed(producer);
+        }
+    }
+
+    /**
+     * Delivers {@code consumerClosed} on the connection event loop, once, and only if {@code consumerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
+     */
+    @Override
+    public void notifyConsumerClosed(Consumer consumer) {
+        if (brokerInterceptor == null || !consumer.claimBrokerInterceptorClose()) {
+            return;
+        }
+        try {
+            brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept consumer closed.");
+        }
+    }
+
     @Override
     public void removedProducer(Producer producer) {
         safelyRemoveProducer(producer);
+    }
+
+    /**
+     * Delivers {@code producerClosed} on the connection event loop, once, and only if {@code producerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
+     */
+    @Override
+    public void notifyProducerClosed(Producer producer) {
+        if (brokerInterceptor == null || !producer.claimBrokerInterceptorClose()) {
+            return;
+        }
+        try {
+            brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept producer closed.");
+        }
     }
 
     private void safelyRemoveProducer(Producer producer) {

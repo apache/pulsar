@@ -26,6 +26,8 @@ import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -57,7 +59,15 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     private final AtomicInteger count = new AtomicInteger();
     private final AtomicInteger connectionCreationCount = new AtomicInteger();
     private final AtomicInteger producerCount = new AtomicInteger();
+    @Getter
+    private final AtomicInteger producerCreatedInvocations = new AtomicInteger();
+    @Getter
+    private final AtomicInteger producerClosedInvocations = new AtomicInteger();
     private final AtomicInteger consumerCount = new AtomicInteger();
+    @Getter
+    private final AtomicInteger consumerCreatedInvocations = new AtomicInteger();
+    @Getter
+    private final AtomicInteger consumerClosedInvocations = new AtomicInteger();
     private final AtomicInteger messagePublishCount = new AtomicInteger();
     private final AtomicInteger messageCount = new AtomicInteger();
     private final AtomicInteger messageDispatchCount = new AtomicInteger();
@@ -68,6 +78,9 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
     private final AtomicInteger txnCount = new AtomicInteger();
     private final AtomicInteger committedTxnCount = new AtomicInteger();
     private final AtomicInteger abortedTxnCount = new AtomicInteger();
+    // Keyed by broker object identity: client ids are reused on reconnect, and Consumer overrides equals
+    private final Map<Producer, Integer> producerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
+    private final Map<Consumer, Integer> consumerClosedCounts = Collections.synchronizedMap(new IdentityHashMap<>());
     public static final String NAME = "COUNTER-BROKER-INTERCEPTOR";
 
     public void reset() {
@@ -76,7 +89,11 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         count.set(0);
         connectionCreationCount.set(0);
         producerCount.set(0);
+        producerCreatedInvocations.set(0);
+        producerClosedInvocations.set(0);
         consumerCount.set(0);
+        consumerCreatedInvocations.set(0);
+        consumerClosedInvocations.set(0);
         messagePublishCount.set(0);
         messageCount.set(0);
         messageDispatchCount.set(0);
@@ -86,6 +103,16 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
         committedTxnCount.set(0);
         abortedTxnCount.set(0);
         handleNackCount.set(0);
+        producerClosedCounts.clear();
+        consumerClosedCounts.clear();
+    }
+
+    public int getProducerClosedCount(Producer producer) {
+        return producerClosedCounts.getOrDefault(producer, 0);
+    }
+
+    public int getConsumerClosedCount(Consumer consumer) {
+        return consumerClosedCounts.getOrDefault(consumer, 0);
     }
 
     private final List<ResponseEvent> responseList = new CopyOnWriteArrayList<>();
@@ -108,6 +135,7 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
                                 Map<String, String> metadata) {
         log.debug().attr("name", producer.getProducerName())
                 .attr("id", producer.getProducerId()).log("Producer created");
+        producerCreatedInvocations.incrementAndGet();
         producerCount.incrementAndGet();
     }
 
@@ -116,6 +144,8 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
                                 Map<String, String> metadata) {
         log.debug().attr("name", producer.getProducerName())
                 .attr("id", producer.getProducerId()).log("Producer closed");
+        producerClosedInvocations.incrementAndGet();
+        producerClosedCounts.merge(producer, 1, Integer::sum);
         producerCount.decrementAndGet();
     }
 
@@ -125,6 +155,7 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
                                  Map<String, String> metadata) {
         log.debug().attr("name", consumer.consumerName())
                 .attr("id", consumer.consumerId()).log("Consumer created");
+        consumerCreatedInvocations.incrementAndGet();
         consumerCount.incrementAndGet();
     }
 
@@ -134,6 +165,8 @@ public class CounterBrokerInterceptor implements BrokerInterceptor {
                                 Map<String, String> metadata) {
         log.debug().attr("name", consumer.consumerName())
                 .attr("id", consumer.consumerId()).log("Consumer closed");
+        consumerClosedInvocations.incrementAndGet();
+        consumerClosedCounts.merge(consumer, 1, Integer::sum);
         consumerCount.decrementAndGet();
     }
 

@@ -188,6 +188,19 @@ public class Consumer {
     private static final AtomicReferenceFieldUpdater<Consumer, Attributes> OPEN_TELEMETRY_ATTRIBUTES_FIELD_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(Consumer.class, Attributes.class, "openTelemetryAttributes");
 
+    /** Broker interceptor create/close lifecycle state, see {@link BrokerInterceptorLifecycle}. */
+    private volatile int brokerInterceptorState = BrokerInterceptorLifecycle.NEW;
+    private static final AtomicIntegerFieldUpdater<Consumer> BROKER_INTERCEPTOR_STATE_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "brokerInterceptorState");
+    /**
+     * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code consumerCreated}.
+     * Bits for interceptors 64 and up go in {@link #brokerInterceptorCreatedOverflow}, which stays null unless more
+     * than 64 interceptors are configured. Both are written on the connection event loop before the transition to
+     * CREATED, which publishes them.
+     */
+    private long brokerInterceptorCreatedMask;
+    private long[] brokerInterceptorCreatedOverflow;
+
     @Getter
     @Setter
     private volatile PendingAcksMap.PendingAcksAddHandler pendingAcksAddHandler;
@@ -515,8 +528,52 @@ public class Consumer {
     }
 
     public void close(boolean isResetCursor) throws BrokerServiceException {
-        subscription.removeConsumer(this, isResetCursor);
-        cnx.removedConsumer(this);
+        try {
+            subscription.removeConsumer(this, isResetCursor);
+            cnx.removedConsumer(this);
+        } finally {
+            // removeConsumer throws when the dispatcher no longer has this consumer (e.g. Exclusive/Failover), which
+            // must not suppress the close callback: this is the only place it is sent.
+            // Broker-initiated close can run under dispatcher/subscription locks; notify off the connection thread.
+            // Interceptor close is idempotent via claimBrokerInterceptorClose; repeat closes are required for
+            // STICKY Key_Shared selector cleanup when subscribe and disconnect race.
+            cnx.scheduleNotifyConsumerClosed(this);
+        }
+    }
+
+    /**
+     * Internal broker API, not for plugin use: records that interceptor {@code interceptorIndex} returned normally from
+     * {@code consumerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
+     */
+    public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        if (interceptorIndex < Long.SIZE) {
+            brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        } else {
+            brokerInterceptorCreatedOverflow = BrokerInterceptorLifecycle.setOverflowBit(
+                    brokerInterceptorCreatedOverflow, interceptorIndex);
+        }
+    }
+
+    /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
+    public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        return BrokerInterceptorLifecycle.isCreatedBitSet(brokerInterceptorCreatedMask,
+                brokerInterceptorCreatedOverflow, interceptorIndex);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#startCreate}. */
+    boolean startBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.startCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#finishCreate}. */
+    boolean finishBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.finishCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code consumerCreated} succeeded. */
+    boolean claimBrokerInterceptorClose() {
+        return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
+                && (brokerInterceptorCreatedMask != 0 || brokerInterceptorCreatedOverflow != null);
     }
 
     public void disconnect() {
@@ -540,7 +597,7 @@ public class Consumer {
     public void doUnsubscribe(final long requestId, boolean force) {
         subscription.doUnsubscribe(this, force).thenAccept(v -> {
             log.info("Unsubscribed successfully");
-            cnx.removedConsumer(this);
+            // close() on the doUnsubscribe path already scheduled consumerClosed on the connection thread.
             cnx.getCommandSender().sendSuccessResponse(requestId);
         }).exceptionally(exception -> {
             log.warn().exception(exception).log("Unsubscribe failed");
