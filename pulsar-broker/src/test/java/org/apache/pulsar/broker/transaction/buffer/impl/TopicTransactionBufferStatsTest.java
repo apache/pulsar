@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
@@ -227,6 +228,12 @@ public class TopicTransactionBufferStatsTest {
                     callback.addComplete(markerPositions.remove(), invocation.getArgument(0), null);
                     return null;
                 }).when(managedLedger).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+                doAnswer(invocation -> {
+                    AsyncCallbacks.AddEntryCallback callback = invocation.getArgument(2);
+                    callback.addComplete(markerPositions.remove(), invocation.getArgument(0), null);
+                    return null;
+                }).when(managedLedger).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
 
                 // Skip reading the snapshot topics on recovery; every other call reaches the segmented processor.
                 createdProcessor = mock(AbortedTxnProcessor.class,

@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -37,6 +38,7 @@ import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
+import org.apache.pulsar.common.util.FutureUtil;
 
 @CustomLog
 public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbortedTxnProcessor {
@@ -66,6 +68,14 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
 
     @Override
     public void putAbortedTxnAndPosition(TxnID abortedTxnId, Position abortedMarkerPersistentPosition) {
+        Position previous = aborts.get(abortedTxnId);
+        if (previous != null && previous.compareTo(abortedMarkerPersistentPosition) >= 0) {
+            // Recovery can replay a marker older than the retry already retained by the snapshot.
+            return;
+        }
+        // LinkedMap.put updates in place. Move retries to the tail so prefix trimming still
+        // follows marker positions rather than the first occurrence of each transaction ID.
+        aborts.remove(abortedTxnId);
         aborts.put(abortedTxnId, abortedMarkerPersistentPosition);
     }
 
@@ -143,12 +153,14 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
                             .attr("topic", topic.getName())
                             .attr("messageId", messageId)
                             .log("Transaction buffer take snapshot success");
-                            }).exceptionally(e -> {
+            }).whenComplete((ignored, error) -> {
+                if (error == null) {
+                    return;
+                }
                 log.warn()
                         .attr("topic", topic.getName())
-                        .exception(e.getCause())
+                        .exception(FutureUtil.unwrapCompletionException(error))
                         .log("Transaction buffer take snapshot fail!");
-                return null;
             });
         });
     }
@@ -169,11 +181,16 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
 
     private void handleSnapshot(TransactionBufferSnapshot snapshot) {
         if (snapshot.getAborts() != null) {
-            snapshot.getAborts().forEach(abortTxnMetadata ->
-                    aborts.put(new TxnID(abortTxnMetadata.getTxnIdMostBits(),
-                                    abortTxnMetadata.getTxnIdLeastBits()),
-                            PositionFactory.create(abortTxnMetadata.getLedgerId(),
-                                    abortTxnMetadata.getEntryId())));
+            // Older brokers replaced retry positions without moving IDs, so persisted order may
+            // differ from position order. Restore it before using the prefix-based trimming path.
+            snapshot.getAborts().stream()
+                    .sorted(Comparator.comparingLong(AbortTxnMetadata::getLedgerId)
+                            .thenComparingLong(AbortTxnMetadata::getEntryId))
+                    .forEach(abortTxnMetadata ->
+                            putAbortedTxnAndPosition(new TxnID(abortTxnMetadata.getTxnIdMostBits(),
+                                            abortTxnMetadata.getTxnIdLeastBits()),
+                                    PositionFactory.create(abortTxnMetadata.getLedgerId(),
+                                            abortTxnMetadata.getEntryId())));
         }
     }
 

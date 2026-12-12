@@ -31,6 +31,8 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
@@ -52,6 +54,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
@@ -158,6 +161,70 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
             assertThat(topic.isClosingOrDeleting()).isFalse();
             topic.getTransactionBuffer().checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
         } finally {
+            schemaDeleteFuture.completeExceptionally(new IllegalStateException("test finished"));
+            doCallRealMethod().when(pulsar).getSchemaRegistryService();
+            pulsar.setTransactionBufferProvider(originalProvider);
+        }
+    }
+
+    /**
+     * A failed first snapshot must still trigger topic close after a concurrent delete rolls back.
+     */
+    @Test(timeOut = 30_000)
+    public void testFirstSnapshotFailureClosesTopicAfterDeletionRollsBack() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tb-first-snapshot-delete-failure");
+        TopicName parsedTopicName = TopicName.get(topicName);
+        CompletableFuture<Void> firstSnapshot = new CompletableFuture<>();
+        CompletableFuture<SchemaVersion> schemaDeleteFuture = new CompletableFuture<>();
+        SchemaRegistryService schemaRegistryService = spy(pulsar.getSchemaRegistryService());
+        doReturn(schemaDeleteFuture).when(schemaRegistryService).deleteSchemaStorage(parsedTopicName.getSchemaName());
+        AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
+        when(processor.recoverFromSnapshot()).thenReturn(CompletableFuture.completedFuture(null));
+        when(processor.takeAbortedTxnsSnapshot(any())).thenReturn(firstSnapshot);
+        when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        TransactionBufferProvider originalProvider = pulsar.getTransactionBufferProvider();
+        pulsar.setTransactionBufferProvider(topic -> topic.getName().equals(topicName)
+                ? new TopicTransactionBuffer((PersistentTopic) topic, processor,
+                        AbortedTxnProcessor.SnapshotType.Single)
+                : originalProvider.newTransactionBuffer(topic));
+        doReturn(schemaRegistryService).when(pulsar).getSchemaRegistryService();
+        try {
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, true).get(5, TimeUnit.SECONDS).orElseThrow();
+            TopicTransactionBuffer buffer = (TopicTransactionBuffer) topic.getTransactionBuffer();
+            buffer.checkIfTBRecoverCompletely().get(5, TimeUnit.SECONDS);
+            ExecutorService transactionExecutor = pulsar.getTransactionExecutorProvider().getExecutor(buffer);
+            ByteBuf data = Unpooled.buffer(1).writeByte(1);
+            CompletableFuture<Position> append;
+            try {
+                append = buffer.appendBufferToTxn(new TxnID(1, 1), 0, data);
+            } finally {
+                data.release();
+            }
+            verify(processor).takeAbortedTxnsSnapshot(any());
+            assertThat(append).isNotDone();
+
+            CompletableFuture<Void> delete = topic.delete();
+            verify(schemaRegistryService, timeout(5_000)).deleteSchemaStorage(parsedTopicName.getSchemaName());
+            assertThat(topic.isClosingOrDeleting()).isTrue();
+            firstSnapshot.completeExceptionally(new IllegalStateException("snapshot write failed"));
+            assertThatThrownBy(() -> append.get(5, TimeUnit.SECONDS))
+                    .hasRootCauseMessage("snapshot write failed");
+            assertThat(data.refCnt()).isZero();
+            transactionExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(buffer.checkIfClosed()).isFalse();
+
+            schemaDeleteFuture.completeExceptionally(new IllegalStateException("schema deletion failed"));
+            assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(IllegalStateException.class);
+            Awaitility.waitAtMost(5, TimeUnit.SECONDS).until(buffer::checkIfClosed);
+            topic.getCloseFuture().get(5, TimeUnit.SECONDS);
+            pulsar.setTransactionBufferProvider(originalProvider);
+            PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopic(topicName, true).get(5, TimeUnit.SECONDS).orElseThrow();
+            assertThat(reloaded).isNotSameAs(topic);
+            reloaded.checkIfTransactionBufferRecoverCompletely().get(5, TimeUnit.SECONDS);
+        } finally {
+            firstSnapshot.completeExceptionally(new IllegalStateException("test finished"));
             schemaDeleteFuture.completeExceptionally(new IllegalStateException("test finished"));
             doCallRealMethod().when(pulsar).getSchemaRegistryService();
             pulsar.setTransactionBufferProvider(originalProvider);
