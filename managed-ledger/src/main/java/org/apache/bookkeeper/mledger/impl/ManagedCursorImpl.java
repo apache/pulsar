@@ -3996,6 +3996,15 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
         MarkDeleteEntry entry = lastMarkDeleteEntry;
+        // A mark-delete queued while reads were in flight is never flushed once the state moves to
+        // Closing: readOperationCompleted only flushes while Open, and closing persists just the
+        // last mark-delete entry. Fail the leftovers here so their callers (e.g. asyncClearBacklog)
+        // complete instead of hanging forever. The switch paths already drained or failed the
+        // queue when the switch completed, so anything left here is this residual.
+        List<MarkDeleteEntry> queuedMarkDeletes;
+        synchronized (pendingMarkDeleteOps) {
+            queuedMarkDeletes = drainPendingMarkDeletes();
+        }
         persistPositionWhenClosing(entry.newPosition, entry.properties,
                 new AsyncCallbacks.CloseCallback(){
 
@@ -4016,6 +4025,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                         callback.closeFailed(exception, ctx);
                     }
                 }, ctx);
+        // Fail the queued callbacks only after the close position persist has started, so a
+        // throwing callback cannot stop the close from completing. failMarkDeletes also
+        // isolates each callback, so one failure cannot skip the rest.
+        failMarkDeletes(queuedMarkDeletes,
+                new CursorAlreadyClosedException("Cursor closed before queued mark-deletes were persisted"));
     }
 
     protected void closeWaitingCursor() {
@@ -4223,7 +4237,13 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private void failMarkDeletes(List<MarkDeleteEntry> entries, ManagedLedgerException exception) {
         for (MarkDeleteEntry entry : entries) {
-            entry.callback.markDeleteFailed(exception, entry.ctx);
+            try {
+                entry.callback.markDeleteFailed(exception, entry.ctx);
+            } catch (RuntimeException e) {
+                // Callers run arbitrary code here (e.g. submitting to an executor that may already
+                // be shut down), so a throwing callback must not skip the remaining failures.
+                log.warn().exception(e).log("Failed to notify mark-delete failure");
+            }
         }
     }
 
