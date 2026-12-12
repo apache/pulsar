@@ -1861,6 +1861,57 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
         assertEquals(offloadContext.isComplete(), false);
     }
 
+    @Test
+    public void testOffloadCompletionIsRetriedAfterMetadataStoreFailure() throws Exception {
+        MockLedgerOffloader offloader = new MockLedgerOffloader();
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+
+        int i = 0;
+        for (; i < 25; i++) {
+            String content = "entry-" + i;
+            ledger.addEntry(content.getBytes());
+        }
+        assertEquals(ledger.getLedgersInfoAsList().size(), 3);
+
+        // Fail the first metadata update of the completion phase exactly once. The fault is armed
+        // when offload() is called, which happens after prepareLedgerInfoForOffloaded() has already
+        // written the offload UUID, so the next PUT to the ledger metadata is the completion update
+        // of the first ledger. Later updates succeed.
+        AtomicBoolean injected = new AtomicBoolean(false);
+        offloader.inject = () -> {
+            if (injected.compareAndSet(false, true)) {
+                metadataStore.failConditional(new MetadataStoreException("failed"),
+                        (op, path) -> path.equals("/managed-ledgers/my_test_ledger")
+                                && op == FaultInjectionMetadataStore.OperationType.PUT);
+            }
+        };
+
+        // The first offload attempt fails; a working retry would complete the offload afterwards.
+        try {
+            ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+        } catch (ManagedLedgerException e) {
+            log.warn().exception(e).log("First offload attempt failed");
+        }
+
+        // Expected: the metadata store failure while completing the offload is retried and the
+        // offload eventually succeeds, so every ledger that was offloaded ends up marked complete.
+        Set<Long> offloadedLedgerIds = offloader.offloadedLedgers();
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            Set<Long> completeLedgerIds = ledger.getLedgersInfoAsList().stream()
+                    .filter(e -> e.getOffloadContext().isComplete())
+                    .map(e -> e.getLedgerId())
+                    .collect(Collectors.toSet());
+            assertEquals(completeLedgerIds, offloadedLedgerIds,
+                    "All offloaded ledgers should be marked as offloaded after the completion was retried");
+        });
+    }
+
     static class ErroringMockLedgerOffloader extends MockLedgerOffloader {
         CompletableFuture<Set<Long>> errorLedgers = new CompletableFuture<>();
 

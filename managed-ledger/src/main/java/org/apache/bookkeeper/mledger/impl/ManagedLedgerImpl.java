@@ -5795,7 +5795,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     static final Predicate<Throwable> FAIL_ON_CONFLICT = (throwable) -> {
-        return !(throwable instanceof OffloadConflict) && Retries.NonFatalPredicate.test(throwable);
+        // The future of the offload completion fails with a CompletionException, which Retries.NonFatalPredicate
+        // treats as fatal, so the cause has to be tested. A BadVersionException is final as well: the metadata
+        // version is stale and the managed ledger is fenced, so a retry could not succeed.
+        Throwable cause = FutureUtil.unwrapCompletionException(throwable);
+        return !(cause instanceof OffloadConflict) && !(cause instanceof BadVersionException)
+                && Retries.NonFatalPredicate.test(cause);
     };
 
     static class OffloadConflict extends ManagedLedgerException {

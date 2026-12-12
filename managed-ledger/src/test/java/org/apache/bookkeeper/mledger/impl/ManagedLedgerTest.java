@@ -7219,7 +7219,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // And the second is the complete the offload. This case is testing when completing the offload,
         // the metadata store meets an exception.
         AtomicInteger metadataPutCallCount = new AtomicInteger(0);
-        metadataStore.failConditional(new MetadataStoreException("mock completion error"),
+        metadataStore.failConditional(new MetadataStoreException.BadVersionException("mock completion error"),
             (key, value) -> key.equals(FaultInjectionMetadataStore.OperationType.PUT)
                 && metadataPutCallCount.incrementAndGet() == 2);
 
@@ -7242,14 +7242,16 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // do the offload
         ml.offloadLoop(future, ledgersToOffload, firstUnoffloaded, firstError);
 
-        // waiting for the offload complete
+        // A BadVersionException is not retried: the managed ledger is fenced and the offload fails
         try {
             future.join();
             fail("The offload should fail");
         } catch (Exception e) {
-            // the offload should fail
-            assertTrue(e.getCause().getMessage().contains("mock completion error"));
+            assertTrue(e.getCause() instanceof ManagedLedgerException);
         }
+        assertTrue(ml.getState().isFenced());
+        // the update that completes the offload was not applied
+        assertFalse(ml.ledgers.get(ledgerInfo.getLedgerId()).getOffloadContext().isComplete());
 
         // the ledger deletion shouldn't happen
         verify(ledgerOffloader, times(0))
