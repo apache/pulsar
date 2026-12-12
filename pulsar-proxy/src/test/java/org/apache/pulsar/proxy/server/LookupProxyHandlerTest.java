@@ -203,6 +203,32 @@ public class LookupProxyHandlerTest {
     }
 
     @DataProvider
+    public Object[][] partitionMetadataLogErrors() {
+        return new Object[][] {
+                {new PulsarClientException.TopicDoesNotExistException("Topic not found"), false},
+                {new PulsarClientException.NotFoundException("Not found"), false},
+                {new PulsarClientException.TimeoutException("Lookup timed out"), true}
+        };
+    }
+
+    @Test(dataProvider = "partitionMetadataLogErrors")
+    public void testPartitionMetadataFailureLogsStackTraceOnlyForUnexpectedErrors(Throwable error,
+                                                                                  boolean stackTraceExpected)
+            throws Exception {
+        handler.handlePartitionMetadataResponse(newRequest());
+        connectionFuture.complete(clientCnx);
+        assertForwardedRequest(false);
+        try (TestLogAppender appender = TestLogAppender.create(LookupProxyHandler.class)) {
+            metadataFuture.completeExceptionally(error);
+            await().untilAsserted(() -> assertThat(appender.getEvents())
+                    .filteredOn(event -> event.getMessage().getFormattedMessage()
+                            .contains("Failed to look up partition metadata"))
+                    .as("Failure logs").hasSize(1)
+                    .allSatisfy(event -> assertThat(event.getThrown() != null).isEqualTo(stackTraceExpected)));
+        }
+    }
+
+    @DataProvider
     public Object[][] metadataAutoCreationFlags() {
         return new Object[][] {
                 {false, false}, {false, true}, {true, false}, {true, true}, {null, false}, {null, true}
