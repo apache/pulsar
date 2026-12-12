@@ -181,7 +181,7 @@ public class ScalableTopicRequestMetricsTest {
     }
 
     @Test
-    public void metricsPreserveLookupStartAfterLateAuthorization() {
+    public void lookupAuthorizedAfterDisconnectIsNotStarted() {
         var resources = spyScalableResources();
         doReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(0)))
                 .when(brokerService).fetchPartitionedTopicMetadataAsync(any());
@@ -195,12 +195,30 @@ public class ScalableTopicRequestMetricsTest {
         channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
         channel.close();
         allowed.complete(true);
-        // Authorization still runs its original continuation, even after disconnect.
-        verify(resources).registerPathListener(any());
-        verify(resources, never()).deregisterPathListener(any());
+        // The connection has already closed its sessions: the late session must not register a listener.
+        verify(resources, never()).registerPathListener(any());
         channel.runPendingTasks();
         assertRequestCount("lookup", "failure", 1);
         assertSessions("topic", 0);
+    }
+
+    @Test
+    public void namespaceWatchAuthorizedAfterDisconnectIsNotStarted() {
+        var resources = spyScalableResources();
+        var authorization = ownMock(mock(AuthorizationService.class));
+        when(brokerService.isAuthorizationEnabled()).thenReturn(true);
+        when(brokerService.getAuthorizationService()).thenReturn(authorization);
+        var allowed = new CompletableFuture<Boolean>();
+        when(authorization.allowNamespaceOperationAsync(any(), any(), any(), any())).thenReturn(allowed);
+        connect();
+        channel.writeInbound(Commands.newWatchScalableTopics(1, "public/default", null, null));
+        channel.close();
+        allowed.complete(true);
+        // The connection has already closed its watchers: the late watcher must not register a listener.
+        verify(resources, never()).registerNamespaceListener(any());
+        channel.runPendingTasks();
+        assertRequestCount("watch_topics", "failure", 1);
+        assertSessions("namespace", 0);
     }
 
     @Test
@@ -239,19 +257,46 @@ public class ScalableTopicRequestMetricsTest {
             assertSessions("topic", 1);
         }
         verify(resources, times(2)).registerPathListener(any());
-        verify(resources, never()).deregisterPathListener(any());
+        // The replaced session is closed, which deregisters its listener.
+        verify(resources).deregisterPathListener(dagSessions.get(0));
+        verify(resources, never()).deregisterPathListener(dagSessions.get(1));
         assertRequestCount("lookup", "success", 2);
         assertThat(sample("pulsar_scalable_topic_watch_update_total",
                 new String[]{"cluster", "operation_status"}, new String[]{"test", "success"})).isZero();
         channel.writeInbound(Commands.newScalableTopicClose(1));
         channel.writeInbound(Commands.newScalableTopicClose(1));
         assertSessions("topic", 0);
-        verify(resources, times(1)).deregisterPathListener(any());
+        verify(resources, times(2)).deregisterPathListener(any());
+        verify(resources).deregisterPathListener(dagSessions.get(1));
         channel.writeInbound(Commands.newScalableTopicLookup(2, "persistent://public/default/t"));
         readResponse();
         assertSessions("topic", 1);
         channel.close();
         assertSessions("topic", 0);
+        verify(resources).deregisterPathListener(dagSessions.get(2));
+    }
+
+    @Test
+    public void failedStartOfReplacedLookupKeepsReplacement() {
+        var resources = spyScalableResources();
+        var firstMetadata = new CompletableFuture<PartitionedTopicMetadata>();
+        doReturn(firstMetadata)
+                .doReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(0)))
+                .when(brokerService).fetchPartitionedTopicMetadataAsync(any());
+        connect();
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        channel.writeInbound(Commands.newScalableTopicLookup(1, "persistent://public/default/t"));
+        assertThat(readResponse().getScalableTopicUpdate().hasError()).isFalse();
+        assertSessions("topic", 1);
+        verify(resources).deregisterPathListener(dagSessions.get(0));
+        // The replaced session fails to start: its cleanup must not drop the session that replaced it.
+        firstMetadata.completeExceptionally(new IllegalStateException("metadata read failed"));
+        assertThat(readResponse().getScalableTopicUpdate().hasError()).isTrue();
+        assertSessions("topic", 1);
+        verify(resources, never()).deregisterPathListener(dagSessions.get(1));
+        channel.close();
+        assertSessions("topic", 0);
+        verify(resources).deregisterPathListener(dagSessions.get(1));
     }
 
     @Test
@@ -264,16 +309,20 @@ public class ScalableTopicRequestMetricsTest {
             assertSessions("namespace", 1);
         }
         verify(resources, times(2)).registerNamespaceListener(any());
-        verify(resources, never()).deregisterNamespaceListener(any());
+        // The replaced watcher is closed, which deregisters its listener.
+        verify(resources).deregisterNamespaceListener(namespaceSessions.get(0));
+        verify(resources, never()).deregisterNamespaceListener(namespaceSessions.get(1));
         assertRequestCount("watch_topics", "success", 2);
         channel.writeInbound(Commands.newWatchScalableTopicsClose(1));
         channel.writeInbound(Commands.newWatchScalableTopicsClose(1));
         assertSessions("namespace", 0);
-        verify(resources, times(1)).deregisterNamespaceListener(any());
+        verify(resources, times(2)).deregisterNamespaceListener(any());
+        verify(resources).deregisterNamespaceListener(namespaceSessions.get(1));
         channel.writeInbound(Commands.newWatchScalableTopics(2, "public/default", null, null));
         readResponse();
         channel.close();
         assertSessions("namespace", 0);
+        verify(resources).deregisterNamespaceListener(namespaceSessions.get(2));
     }
 
     @Test
