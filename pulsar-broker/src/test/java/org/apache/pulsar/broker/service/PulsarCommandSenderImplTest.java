@@ -42,6 +42,7 @@ import org.apache.pulsar.broker.intercept.BrokerInterceptorWithClassLoader;
 import org.apache.pulsar.broker.intercept.BrokerInterceptors;
 import org.apache.pulsar.broker.intercept.CounterBrokerInterceptor;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadata;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -273,6 +274,24 @@ public class PulsarCommandSenderImplTest {
             }
             channel.finishAndReleaseAll();
             assertThat(buffers).allSatisfy(buffer -> assertThat(buffer.refCnt()).isZero());
+        } finally {
+            releaseDispatchEntries(entries, buffers);
+        }
+    }
+
+    @Test
+    public void coalescingKeepsNewOutputOutsideTheRequestPool() throws Exception {
+        createDispatchCommandSender();
+        var pool = PulsarByteBufAllocator.createRequestPool();
+        channel.config().setAllocator(pool.allocator());
+        var entries = createDispatchEntries();
+        var buffers = entries.stream().map(EntryImpl::getDataBuffer).toList();
+        try {
+            var promise = dispatch(entries);
+            channel.runPendingTasks();
+            assertThat(promise.isSuccess()).isTrue();
+            assertThat(channel.outboundMessages()).isNotEmpty();
+            assertThat(pool.backend().pinnedDirectMemory()).isZero();
         } finally {
             releaseDispatchEntries(entries, buffers);
         }
