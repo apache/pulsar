@@ -25,18 +25,24 @@ import io.jsonwebtoken.SignatureAlgorithm;
 import jakarta.ws.rs.client.Client;
 import jakarta.ws.rs.client.ClientBuilder;
 import jakarta.ws.rs.client.Entity;
+import jakarta.ws.rs.client.Invocation;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import javax.crypto.SecretKey;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderToken;
 import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
+import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminBuilder;
 import org.apache.pulsar.client.api.Schema;
@@ -46,6 +52,7 @@ import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.apache.pulsar.websocket.data.ProducerMessages;
 import org.glassfish.jersey.client.ClientConfig;
@@ -80,6 +87,9 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
         // enable auth&auth and use JWT at broker
         conf.setAuthenticationEnabled(true);
         conf.setAuthorizationEnabled(true);
+        // getMessageIdByIndex is rejected with 412 before the authorization check without broker entry metadata
+        conf.setBrokerEntryMetadataInterceptors(
+                Set.of("org.apache.pulsar.common.intercept.AppendIndexMetadataInterceptor"));
         conf.getProperties().setProperty("tokenSecretKey", "data:;base64,"
                 + Base64.getEncoder().encodeToString(SECRET_KEY.getEncoded()));
         Set<String> superUserRoles = new HashSet<>();
@@ -141,6 +151,111 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
     @Test(dataProvider = "variations")
     public void testProduceOnNonPersistentPartitionedTopic(String token, int status) throws Exception {
         innerTestProduce(testTopicName, false, true, token, status);
+    }
+
+    @Test
+    public void testDeniedGetOfPartitionedMetadataLogsNoError() throws Exception {
+        // A role without any permission is denied the partitioned-metadata lookup with 401. That is the right answer
+        // to an unauthorized request, not a broker failure: the endpoint must not report it at ERROR with a stack
+        // trace, while still answering the client with the 401.
+        String topicName = "deniedMetadataTopic";
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + topicName;
+        admin.topics().createPartitionedTopic(topic, 3);
+
+        String lowPrivToken = Jwts.builder().setSubject("lowpriv").signWith(SECRET_KEY).compact();
+
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            Response response = target.path("/admin/v2/persistent/" + testTenant + "/" + testNamespace
+                            + "/" + topicName + "/partitions")
+                    .request(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + lowPrivToken)
+                    .get();
+            Assert.assertEquals(response.getStatus(), Response.Status.UNAUTHORIZED.getStatusCode(),
+                    "The role without permission must be denied the lookup of the partitioned topic");
+
+            var denialErrors = webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR)
+                    .filter(event -> event.getMessage().toString()
+                            .contains("Failed to get partitioned metadata topic"))
+                    .toList();
+            Assert.assertEquals(denialErrors.size(), 0,
+                    "A 401 denial of the partitioned-metadata request must not be logged at ERROR, but got: "
+                            + denialErrors);
+        }
+    }
+
+    @Test
+    public void testDeniedTopicAdminRequestsLogNoError() throws Exception {
+        String topicName = "deniedAdminTopic";
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + topicName;
+        admin.topics().createPartitionedTopic(topic, 3);
+
+        String lowPrivToken = Jwts.builder().setSubject("lowpriv").signWith(SECRET_KEY).compact();
+        String base = "/admin/v2/persistent/" + testTenant + "/" + testNamespace + "/" + topicName;
+        List<Map.Entry<String, Function<Invocation.Builder, Response>>> requests = new ArrayList<>();
+        requests.add(Map.entry(base + "/permissions", Invocation.Builder::get));
+        requests.add(Map.entry(base + "/permissions/role1", b -> b.post(Entity.json(List.of("produce")))));
+        requests.add(Map.entry(base + "/permissions/role1", Invocation.Builder::delete));
+        requests.add(Map.entry(base + "/subscription/sub", Invocation.Builder::delete));
+        requests.add(Map.entry(base + "/subscription/sub/resetcursor/1", b -> b.post(Entity.json(""))));
+        requests.add(Map.entry(base + "/truncate", Invocation.Builder::delete));
+        requests.add(Map.entry(base + "/getMessageIdByIndex", Invocation.Builder::get));
+        requests.add(Map.entry(base + "/createMissedPartitions", b -> b.post(Entity.json(""))));
+        requests.add(Map.entry(base + "/partitions", b -> b.put(Entity.json(3))));
+        requests.add(Map.entry("/admin/v2/non-persistent/" + testTenant + "/" + testNamespace + "/" + topicName
+                + "/partitions", b -> b.put(Entity.json(3))));
+
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            requests.forEach(request -> {
+                String path = request.getKey();
+                var call = request.getValue();
+                int status = call.apply(target.path(path).request(MediaType.APPLICATION_JSON)
+                        .header("Authorization", "Bearer " + lowPrivToken)).getStatus();
+                Assert.assertTrue(status == 401 || status == 403, path + " answered " + status);
+            });
+            Assert.assertEquals(webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
+        }
+    }
+
+    @Test
+    public void testDeniedCreateMissedPartitionsAfterLookupLogsNoError() throws Exception {
+        String topicName = "deniedMissedPartitionsTopic";
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + topicName;
+        admin.topics().createPartitionedTopic(topic, 3);
+
+        // The consumer role passes the lookup check, so the request reaches the callback that checks CREATE_TOPIC.
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            int status = target.path("/admin/v2/persistent/" + testTenant + "/" + testNamespace
+                            + "/" + topicName + "/createMissedPartitions")
+                    .request(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + CONSUME_TOKEN)
+                    .post(Entity.json(""))
+                    .getStatus();
+            Assert.assertEquals(status, 403);
+            Assert.assertEquals(webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
+        }
+    }
+
+    @Test
+    public void testInvalidNonPersistentPartitionedTopicNameLogsNoError() throws Exception {
+        // The 412 answer for an invalid partitioned topic name is a client error, not a broker failure.
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            int status = target.path("/admin/v2/non-persistent/" + testTenant + "/" + testNamespace
+                            + "/invalidName-partition-1/partitions")
+                    .request(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + ADMIN_TOKEN)
+                    .put(Entity.json(3))
+                    .getStatus();
+            Assert.assertEquals(status, 412);
+            Assert.assertEquals(webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
+        }
     }
 
     private void innerTestProduce(String createTopicName, boolean isPersistent, boolean isPartition,
