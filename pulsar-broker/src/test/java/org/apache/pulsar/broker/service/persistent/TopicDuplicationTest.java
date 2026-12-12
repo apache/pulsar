@@ -64,7 +64,6 @@ import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.common.api.proto.CommandSendReceipt;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
-import org.awaitility.reflect.WhiteboxImpl;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
@@ -649,8 +648,8 @@ public class TopicDuplicationTest extends ProducerConsumerBase {
             pulsarTestContext.getMockBookKeeper().setDefaultAddEntryDelayMillis(1);
         }
         producer.close();
-        int snapshotCounter1 = WhiteboxImpl.getInternalState(deduplication1, "snapshotCounter");
-        assertEquals(snapshotCounter1, brokerDeduplicationEntriesInterval - 1);
+        assertEquals(deduplication1.getManagedCursor().getNumberOfEntriesInBacklog(true),
+                brokerDeduplicationEntriesInterval - 1);
 
 
         // Unload and load topic, simulate topic load is timeout.
@@ -697,8 +696,7 @@ public class TopicDuplicationTest extends ProducerConsumerBase {
         MessageDeduplication deduplication2 = persistentTopic2.getMessageDeduplication();
 
         Awaitility.await().untilAsserted(() -> {
-            int snapshotCounter3 = WhiteboxImpl.getInternalState(deduplication2, "snapshotCounter");
-            Assert.assertEquals(snapshotCounter3, 0);
+            Assert.assertEquals(deduplication2.getManagedCursor().getNumberOfEntriesInBacklog(true), 0);
             Assert.assertEquals(ml2.getLedgersInfo().size(), 1);
         });
 
