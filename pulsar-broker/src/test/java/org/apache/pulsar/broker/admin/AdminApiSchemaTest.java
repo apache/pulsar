@@ -367,4 +367,36 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
                     SchemaCompatibilityStrategy.FULL);
         }
     }
+
+    @Test
+    public void testMalformedKeyValueSchemaDataReturns400() {
+        String topicName = "persistent://" + getNamespace() + "/test-malformed-key-value-schema";
+        // malformed JSON, a JSON value that is not an object, and an object without "key" and "value"
+        for (String schema : List.of("{not valid json", "\"just a string\"", "{\"foo\":\"bar\"}")) {
+            PostSchemaPayload payload = new PostSchemaPayload("KEY_VALUE", schema, new HashMap<>());
+            try {
+                admin.schemas().createSchema(topicName, payload);
+                fail("createSchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().testCompatibility(topicName, payload);
+                fail("testCompatibility should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().getVersionBySchema(topicName, payload);
+                fail("getVersionBySchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+        }
+    }
+
+    private static void assertInvalidKeyValueSchemaData(PulsarAdminException e) {
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Invalid KEY_VALUE schema data"), e.getMessage());
+    }
 }
