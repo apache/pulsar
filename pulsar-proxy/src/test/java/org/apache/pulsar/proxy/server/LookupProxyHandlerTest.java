@@ -224,7 +224,13 @@ public class LookupProxyHandlerTest {
                     .filteredOn(event -> event.getMessage().getFormattedMessage()
                             .contains("Failed to look up partition metadata"))
                     .as("Failure logs").hasSize(1)
-                    .allSatisfy(event -> assertThat(event.getThrown() != null).isEqualTo(stackTraceExpected)));
+                    .allSatisfy(event -> {
+                        assertThat(event.getThrown() != null).as("Has stack trace").isEqualTo(stackTraceExpected);
+                        if (!stackTraceExpected) {
+                            assertThat(String.valueOf(event.getContextData().<Object>getValue("error")))
+                                    .as("Error type").isEqualTo(error.getClass().getSimpleName());
+                        }
+                    }));
         }
     }
 

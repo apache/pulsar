@@ -298,7 +298,9 @@ public class LookupProxyHandler {
                             // A missing topic is an expected answer, so its stack trace adds nothing.
                             if (cause instanceof PulsarClientException.TopicDoesNotExistException
                                     || cause instanceof PulsarClientException.NotFoundException) {
-                                log.warn().attr("topic", topicName).exceptionMessage(cause)
+                                log.warn().attr("topic", topicName)
+                                        .attr("error", cause.getClass().getSimpleName())
+                                        .exceptionMessage(cause)
                                         .log("Failed to look up partition metadata");
                             } else {
                                 log.warn().attr("topic", topicName).exception(error)
