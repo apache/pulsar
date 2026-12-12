@@ -34,6 +34,7 @@ import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.service.schema.BookkeeperSchemaStorage;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry.SchemaAndMetadata;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
+import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.impl.schema.SchemaUtils;
 import org.apache.pulsar.client.internal.DefaultImplementation;
@@ -168,6 +169,11 @@ public class SchemasResourceBase extends AdminResource {
                                     .user(defaultIfEmpty(clientAppId(), ""))
                                     .props(payload.getProperties())
                                     .build(), strategy)
+                            // An incompatible schema is a normal "no" answer, not a failure.
+                            .exceptionallyCompose(ex -> FutureUtil.unwrapCompletionException(ex)
+                                    instanceof IncompatibleSchemaException
+                                    ? CompletableFuture.completedFuture(false)
+                                    : CompletableFuture.failedFuture(ex))
                             .thenApply(v -> Pair.of(v, strategy));
                 });
     }
