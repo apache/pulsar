@@ -253,6 +253,20 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testCompatibilityReturns422ForInvalidSchemaData() {
+        String namespace = getNamespace();
+        String topicName = "persistent://" + namespace + "/test-compatibility-invalid-schema-data";
+        PostSchemaPayload postSchemaPayload = new PostSchemaPayload("AVRO", "{not valid avro", new HashMap<>());
+        try {
+            admin.schemas().testCompatibility(topicName, postSchemaPayload);
+            fail("Should have failed");
+        } catch (PulsarAdminException e) {
+            Assert.assertEquals(e.getStatusCode(), 422);
+            Assert.assertTrue(e.getMessage().contains("Invalid schema definition data for AVRO schema"));
+        }
+    }
+
+    @Test
     public void testGetSchemaCompatibilityStrategy() throws PulsarAdminException {
         assertEquals(admin.namespaces().getSchemaCompatibilityStrategy(getNamespace()),
                 SchemaCompatibilityStrategy.UNDEFINED);
