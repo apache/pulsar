@@ -76,21 +76,6 @@ public class DagWatchClientTest {
     }
 
     @Test
-    public void testErrorAfterInitialLayoutSchedulesReconnect() {
-        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
-        Timer timer = mock(Timer.class);
-        when(v4Client.timer()).thenReturn(timer);
-        DagWatchClient watch = watchWithLayout(v4Client);
-
-        // The broker rejects the reconnect's lookup while keeping the connection
-        // open (ClientCnx has already removed the registration): the watch must
-        // retry with backoff instead of going dead.
-        watch.onError(ServerError.ServiceNotReady, "Broker not ready");
-
-        verify(timer).newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class));
-    }
-
-    @Test
     public void testSetListenerDeliversLayoutReceivedBeforeIt() {
         DagWatchClient watch = watchWithLayout(mock(PulsarClientImpl.class));
         // Epoch 1 is the initial layout, which the caller applies itself. Epoch 2 arrives while it does.

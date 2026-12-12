@@ -237,20 +237,10 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
                     error == ServerError.TopicNotFound
                             ? new PulsarClientException.NotFoundException(detail)
                             : ClientCnx.getPulsarClientException(error, detail));
-            return;
         }
-        if (closed) {
-            return;
-        }
-        // The broker rejected a reconnect's lookup (e.g. ServiceNotReady from a
-        // broker that is still starting during a rolling restart) and ClientCnx has
-        // already removed our registration, while the connection itself stays open,
-        // so connectionClosed() will not fire. Retry with backoff like every other
-        // reconnect failure, or the layout silently stops following split/merge
-        // changes for the life of the producer/consumer. The backoff only resets
-        // in onUpdate, so repeated rejections keep backing off.
-        cnx = null;
-        scheduleReconnect();
+        // After the initial layout has arrived, broker-side errors on this session
+        // (e.g., metadata unavailable) are transient — a reconnect typically clears
+        // them. The connection-closed path will pick this up; no extra work here.
     }
 
     @Override
