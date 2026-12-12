@@ -47,6 +47,7 @@ import org.apache.pulsar.client.api.v5.async.AsyncStreamConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
@@ -126,12 +127,13 @@ final class ScalableStreamConsumer<T>
 
     /**
      * Per segment, the highest position whose plain (non-transactional) cumulative ack has
-     * completed at the v4 consumer, tagged with the delivery generation it belongs to. Only this
-     * decides whether a later ack is redundant: a transactional ack may still abort and a failed
-     * ack never reached the broker, so neither advances it and retrying the same position
-     * afterwards still goes through. A backwards delivery (the broker redelivering after a
-     * reconnect, seek or nack) bumps the generation, and a completion that captured an older one
-     * is rejected rather than resurrecting a position the broker may never have received.
+     * completed at the v4 consumer, or whose transactional cumulative ack was committed, tagged
+     * with the delivery generation it belongs to. Only this decides whether a later ack is
+     * redundant: a transactional ack that may still abort and a failed ack that never reached the
+     * broker do not advance it, so retrying the same position afterwards still goes through. A
+     * backwards delivery (the broker redelivering after a reconnect, seek or nack) bumps the
+     * generation, and a completion that captured an older one is rejected rather than
+     * resurrecting a position the broker may never have received.
      * {@link #lastCumulativeAcked} keeps recording every attempt, which is what the PIP-486
      * release drain compares against.
      */
@@ -139,6 +141,17 @@ final class ScalableStreamConsumer<T>
 
     private record AckWatermark(long generation, org.apache.pulsar.client.api.MessageId position) {
     }
+
+    /**
+     * Per open transaction, per segment, the highest position this consumer has cumulatively
+     * acked in that transaction. The broker rejects a transactional cumulative ack that does not
+     * advance past the transaction's own earlier one, which fails the whole transaction, so such
+     * repeats are skipped. Entries of transactions that are no longer open are dropped on the
+     * next transactional cumulative ack.
+     */
+    private final ConcurrentHashMap<org.apache.pulsar.client.api.transaction.Transaction,
+            ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId>> txnCumulativeAcked =
+            new ConcurrentHashMap<>();
 
     /** Test seam: runs after a plain ack has been issued and before its completion is observed. */
     @VisibleForTesting
@@ -337,6 +350,8 @@ final class ScalableStreamConsumer<T>
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
         var v4Txn = TransactionV5.unwrap(txn);
+        txnCumulativeAcked.keySet().removeIf(t -> t != v4Txn
+                && t.getState() != org.apache.pulsar.client.api.transaction.Transaction.State.OPEN);
         for (var entry : id.positionVector().entrySet()) {
             ackSegmentUpTo(entry.getKey(), entry.getValue(), v4Txn);
         }
@@ -361,30 +376,43 @@ final class ScalableStreamConsumer<T>
         var unacked = sharedSegmentUnacked.get(segmentId);
         if (unacked == null) {
             long generation = 0;
-            if (v4Txn == null) {
-                // The vector names every segment on every message, so all but the message's own
-                // segment usually repeat a position an earlier ack already covered. Skip those
-                // rather than issuing one v4 cumulative ack per segment per message.
-                var watermark = cumulativeAckWatermark.get(segmentId);
-                if (watermark != null) {
-                    if (watermark.position() != null && watermark.position().compareTo(position) >= 0) {
-                        return;
-                    }
-                    generation = watermark.generation();
+            // The vector names every segment on every message, so all but the message's own
+            // segment usually repeat a position an earlier ack already covered. Skip those
+            // rather than issuing one v4 cumulative ack per segment per message. For a
+            // transaction this is required: the broker fails a transactional cumulative ack at or
+            // below the mark-delete position, and with it the whole transaction.
+            var watermark = cumulativeAckWatermark.get(segmentId);
+            if (watermark != null) {
+                if (watermark.position() != null && watermark.position().compareTo(position) >= 0) {
+                    return;
                 }
+                generation = watermark.generation();
+            }
+            if (v4Txn != null && !advanceTxnCumulativeAck(v4Txn, segmentId, position)) {
+                // This transaction already acked the segment up to here or beyond.
+                return;
             }
             lastCumulativeAcked.merge(segmentId, position,
                     (a, b) -> a.compareTo(b) >= 0 ? a : b);
             CompletableFuture<Void> ack = future.thenCompose(c ->
                     v4Txn == null ? c.acknowledgeCumulativeAsync(position)
                             : c.acknowledgeCumulativeAsync(position, v4Txn));
+            long issuedIn = generation;
             if (v4Txn == null) {
-                long issuedIn = generation;
                 Runnable hook = beforeAckWatermarkUpdateHook;
                 if (hook != null) {
                     hook.run();
                 }
                 ack.thenRun(() -> advanceAckWatermark(segmentId, issuedIn, position));
+            } else if (v4Txn instanceof TransactionImpl txnImpl) {
+                // The position counts as acked only once the transaction commits. Registered
+                // before the commit can complete, so a later transaction sees the advanced
+                // watermark; an ack that did not complete before the commit is not recorded.
+                txnImpl.registerCommitAction(() -> {
+                    if (ack.isDone() && !ack.isCompletedExceptionally()) {
+                        advanceAckWatermark(segmentId, issuedIn, position);
+                    }
+                });
             }
             trackDrainAck(segmentId, ack);
             return;
@@ -413,6 +441,24 @@ final class ScalableStreamConsumer<T>
             }
             return FutureUtil.waitForAll(acks);
         }));
+    }
+
+    /**
+     * Record that {@code txn} cumulatively acks the segment up to {@code position}. Returns false,
+     * recording nothing, when the transaction already acked the segment up to it or beyond.
+     */
+    private boolean advanceTxnCumulativeAck(org.apache.pulsar.client.api.transaction.Transaction txn,
+                                            long segmentId, org.apache.pulsar.client.api.MessageId position) {
+        var acked = txnCumulativeAcked.computeIfAbsent(txn, __ -> new ConcurrentHashMap<>());
+        boolean[] advanced = {false};
+        acked.compute(segmentId, (id, current) -> {
+            if (current != null && current.compareTo(position) >= 0) {
+                return current;
+            }
+            advanced[0] = true;
+            return position;
+        });
+        return advanced[0];
     }
 
     /**
@@ -515,6 +561,7 @@ final class ScalableStreamConsumer<T>
                     sharedSegmentUnacked.clear();
                     lastCumulativeAcked.clear();
                     cumulativeAckWatermark.clear();
+                    txnCumulativeAcked.clear();
                 })
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
