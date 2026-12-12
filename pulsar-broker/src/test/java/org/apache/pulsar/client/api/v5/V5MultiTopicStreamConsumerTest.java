@@ -20,6 +20,7 @@ package org.apache.pulsar.client.api.v5;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.HashSet;
@@ -28,6 +29,7 @@ import java.util.Set;
 import java.util.UUID;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -226,6 +228,71 @@ public class V5MultiTopicStreamConsumerTest extends V5ClientBaseTest {
         Awaitility.await().untilAsserted(() ->
                 assertEquals(subscriptionBacklog(subscription, topicA, topicB), 2L * n,
                         "close must not acknowledge anything; full backlog must remain"));
+    }
+
+    @Test
+    public void transactionalCumulativeAckSkipsAlreadyAckedPositions() throws Exception {
+        // Regression test: a namespace consumer's position vector names every topic seen so
+        // far, so a transactional cumulative ack re-acks idle topics at their current
+        // mark-delete position. The broker rejects such a pending ack and the whole
+        // transaction then aborts at commit. Only positions that actually advance may be
+        // issued: repeats within one transaction, and idle topics in a later transaction,
+        // must be skipped.
+        String topicA = topicName("a");
+        String topicB = topicName("b");
+        admin.scalableTopics().createScalableTopic(topicA, 1);
+        admin.scalableTopics().createScalableTopic(topicB, 1);
+
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        @Cleanup
+        Producer<String> pa = client.newProducer(Schema.string()).topic(topicA).create();
+        @Cleanup
+        Producer<String> pb = client.newProducer(Schema.string()).topic(topicB).create();
+        @Cleanup
+        StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName("multi-stream-txn-cumulative")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+
+        pa.newMessage().value("a-0").send();
+        pb.newMessage().value("b-0").send();
+        Set<String> received = new HashSet<>();
+        MessageId last = null;
+        long deadline = System.currentTimeMillis() + 30_000L;
+        while (received.size() < 2 && System.currentTimeMillis() < deadline) {
+            Message<String> msg = consumer.receive(Duration.ofSeconds(1));
+            if (msg != null) {
+                received.add(msg.value());
+                last = msg.id();
+            }
+        }
+        assertEquals(received, Set.of("a-0", "b-0"));
+        assertNotNull(last);
+
+        // Same transaction, same cumulative ack twice: the second call repeats every
+        // position the first one already acked and must not issue another pending ack.
+        Transaction firstTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(last, firstTxn);
+        consumer.acknowledgeCumulative(last, firstTxn);
+        firstTxn.commit();
+
+        // Second transaction where only topic A has a new message: the vector still names
+        // topic B at its already-acked position, which must be skipped rather than
+        // re-acked inside the transaction.
+        pa.newMessage().value("a-1").send();
+        Message<String> a1 = consumer.receive(Duration.ofSeconds(15));
+        assertNotNull(a1, "expected the new message from topic A");
+        assertEquals(a1.value(), "a-1");
+        Transaction secondTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(a1.id(), secondTxn);
+        secondTxn.commit();
+
+        assertNull(consumer.receive(Duration.ofSeconds(2)),
+                "messages acked in committed transactions must not be redelivered");
     }
 
     /**
