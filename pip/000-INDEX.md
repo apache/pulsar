@@ -323,3 +323,4 @@ The following table lists all current PIPs in this directory, sorted by PIP numb
 | PIP-499 | [Use allocator memory accounting for plaintext broker backpressure](pip-499.md) |
 | PIP-501 | [Scheduled delivery metadata for Java Functions and IO records](pip-501.md) |
 | PIP-502 | [Improve replication observability in the Admin API](pip-502.md) |
+| PIP-504 | [Add an option to use subscription order for Failover on non-partitioned topics](pip-504.md) |
