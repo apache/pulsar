@@ -128,13 +128,7 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(schemaCompatibilityStrategy -> {
                     byte[] data;
                     if (SchemaType.KEY_VALUE.name().equals(payload.getType())) {
-                        try {
-                            data = DefaultImplementation.getDefaultImplementation()
-                                    .convertKeyValueDataStringToSchemaInfoSchema(payload.getSchema()
-                                            .getBytes(StandardCharsets.UTF_8));
-                        } catch (IOException conversionError) {
-                            throw new RestException(conversionError);
-                        }
+                        data = convertKeyValueSchemaData(payload.getSchema().getBytes(StandardCharsets.UTF_8));
                     } else {
                         data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
                     }
@@ -159,7 +153,7 @@ public class SchemasResourceBase extends AdminResource {
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
                     if (schemaType.getValue() == SchemaType.KEY_VALUE.getValue()) {
-                        data = SchemaUtils.convertKeyValueDataStringToSchemaInfoSchema(data);
+                        data = convertKeyValueSchemaData(data);
                     }
                     return pulsar().getSchemaRegistryService().isCompatible(schemaId,
                             SchemaData.builder().data(data)
@@ -179,7 +173,7 @@ public class SchemasResourceBase extends AdminResource {
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
                     if (schemaType.getValue() == SchemaType.KEY_VALUE.getValue()) {
-                        data = SchemaUtils.convertKeyValueDataStringToSchemaInfoSchema(data);
+                        data = convertKeyValueSchemaData(data);
                     }
                     return pulsar().getSchemaRegistryService()
                             .findSchemaVersion(schemaId,
@@ -234,6 +228,19 @@ public class SchemasResourceBase extends AdminResource {
         }
     }
 
+    /**
+     * Converts the KEY_VALUE schema data of a request payload, a JSON object with "key" and "value" fields, to the
+     * stored KEY_VALUE schema data. Malformed data is the client's error and is answered with 400.
+     */
+    private static byte[] convertKeyValueSchemaData(byte[] keyValueSchemaJson) {
+        try {
+            return SchemaUtils.convertKeyValueDataStringToSchemaInfoSchema(keyValueSchemaJson);
+        } catch (RuntimeException e) {
+            throw new RestException(Response.Status.BAD_REQUEST,
+                    "Invalid KEY_VALUE schema data, expected a JSON object with \"key\" and \"value\" fields");
+        }
+    }
+
     private CompletableFuture<Void> validateDestinationAndAdminOperationAsync(boolean authoritative) {
         return validateTopicOwnershipAsync(topicName, authoritative)
                 .thenCompose(__ -> validateAdminAccessForTenantAsync(topicName.getTenant()));
@@ -257,6 +264,6 @@ public class SchemasResourceBase extends AdminResource {
     }
 
     protected boolean shouldPrintErrorLog(Throwable ex) {
-        return isNot307And404Exception(ex);
+        return isNot307And404And400Exception(ex);
     }
 }
