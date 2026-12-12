@@ -169,6 +169,16 @@ public class ManagedLedgerException extends Exception {
         }
     }
 
+    /**
+     * An offloader can report a destination write failure that also prevents offloading other ledgers,
+     * such as rejected storage credentials or a service outage. Preserve the provider error as the cause.
+     */
+    public static class OffloadStorageWriteException extends ManagedLedgerException {
+        public OffloadStorageWriteException(Throwable cause) {
+            super(cause);
+        }
+    }
+
     public static class OffloadInProgressException extends ManagedLedgerException {
         public OffloadInProgressException(String msg) {
             super(msg);

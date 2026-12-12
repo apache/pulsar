@@ -126,6 +126,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTermina
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.ManagedLedgerMXBean;
 import org.apache.bookkeeper.mledger.OffloadReadHandle;
@@ -4716,6 +4717,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private void finishAutomaticOffload(Throwable exception) {
         if (exception != null) {
             log.debug().exception(exception).log("Failed to automatically offload ledgers");
+            if (FutureUtil.unwrapCompletionException(exception) instanceof OffloadStorageWriteException) {
+                try {
+                    automaticOffloadTriggerController.backOff(scheduledExecutor, this::startAutomaticOffload);
+                } catch (RejectedExecutionException e) {
+                    log.debug().exception(e).log("Automatic offload retry was rejected");
+                }
+                return;
+            }
         }
         if (automaticOffloadTriggerController.completeRun()) {
             startAutomaticOffload();
@@ -5762,6 +5771,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             log.warn().attr("ledgerId", ledgerId)
                                     .attr("timestamp", lastOffloadFailureTimestamp)
                                     .exception(exception).log("Exception occurred during offload");
+                            if (FutureUtil.unwrapCompletionException(exception)
+                                    instanceof OffloadStorageWriteException e) {
+                                promise.completeExceptionally(e);
+                                return;
+                            }
                             Position newFirstUnoffloaded = PositionFactory.create(ledgerId, 0);
                             if (newFirstUnoffloaded.compareTo(firstUnoffloaded) > 0) {
                                 newFirstUnoffloaded = firstUnoffloaded;
@@ -5778,6 +5792,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                         newFirstUnoffloaded,
                                         errorToReport);
                         } else {
+                            automaticOffloadTriggerController.resetBackoff();
                             lastOffloadSuccessTimestamp = System.currentTimeMillis();
                             log.info().attr("ledgerId", ledgerId)
                                     .attr("timestamp", lastOffloadSuccessTimestamp)
@@ -6528,6 +6543,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
         log.info().log("Moving to Fenced state");
         State prev = STATE_UPDATER.getAndSet(this, State.Fenced);
+        automaticOffloadTriggerController.close();
         if (prev != State.Fenced) {
             clearPendingAddEntries(pendingAddsException);
         }
@@ -7236,6 +7252,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void cancelScheduledTasks() {
+        automaticOffloadTriggerController.close();
         if (this.timeoutTask != null) {
             this.timeoutTask.cancel(false);
         }
