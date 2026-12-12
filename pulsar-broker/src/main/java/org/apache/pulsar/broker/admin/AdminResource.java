@@ -1109,7 +1109,7 @@ public abstract class AdminResource extends PulsarWebResource {
         return !isRedirectException(ex) && !isNotFoundException(ex) && !isBadRequest(ex);
     }
 
-    protected static boolean isNot307And4xxException(Throwable ex) {
+    public static boolean isNot307And4xxException(Throwable ex) {
         return !isRedirectException(ex) && !is4xxRestException(ex);
     }
 
