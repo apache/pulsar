@@ -322,6 +322,28 @@ public class ConsumerImplTest {
     }
 
     /**
+     * Delivers one first chunk (chunkId 0) through {@code processMessageChunk} with the given declared metadata,
+     * which the test may corrupt on purpose, and returns whatever the call threw, or {@code null}. As in
+     * {@link #sendChunk}, the consumer owns the payload on the normal paths, so the test does not release it.
+     */
+    private Throwable deliverFirstChunk(String uuid, int numChunksFromMsg, int totalChunkMsgSize) {
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                .setUuid(uuid).setChunkId(0).setNumChunksFromMsg(numChunksFromMsg)
+                .setTotalChunkMsgSize(totalChunkMsgSize);
+        md.setCompression(CompressionType.NONE);
+        MessageIdData idData = new MessageIdData().setLedgerId(1L).setEntryId(0L);
+        MessageIdImpl msgId = new MessageIdImpl(1L, 0L, -1);
+        ByteBuf chunk = Unpooled.wrappedBuffer(new byte[] {1, 2, 3, 4});
+        try {
+            consumer.processMessageChunk(chunk, md, msgId, idData, ClientTestFixtures.mockClientCnx());
+            return null;
+        } catch (Throwable t) {
+            return t;
+        }
+    }
+
+    /**
      * When a duplicated first chunk (chunkId == 0, redelivered) arrives for a uuid that already has an
      * in-progress ctx, the old ctx is replaced: removing/recycling it must be paired with decrementing
      * pendingChunkedMessageCount before the unconditional increment for the new ctx, so the counter stays
@@ -455,6 +477,115 @@ public class ConsumerImplTest {
         Assert.assertEquals(consumer.pendingChunkedMessageUuidQueue.size(), mapSize,
                 "discarded uuid must be removed from pendingChunkedMessageUuidQueue (no ghost), queue size was "
                         + consumer.pendingChunkedMessageUuidQueue.size());
+    }
+
+    /**
+     * Issue #27870: {@code doProcessMessageChunk} pre-allocates the chunk assembly buffer and the message-id array
+     * directly from the first chunk's declared metadata ({@code total_chunk_msg_size}, {@code num_chunks_from_msg},
+     * both int32 fields set by the producer) without validating them. A buggy or corrupt producer can declare
+     * negative values, and the allocations throw while the first chunk is being handled
+     * ({@code new MessageIdImpl[numChunksFromMsg]} -> NegativeArraySizeException,
+     * {@code PulsarByteBufAllocator.DEFAULT.buffer(totalChunkMsgSize, totalChunkMsgSize)} -> IllegalArgumentException),
+     * or declare huge values and force the consumer to allocate up to ~2 GiB of direct memory per in-flight
+     * chunked message before any chunk payload arrives. Such a first chunk should be treated as corrupted and
+     * discarded instead of allocating from the declared values.
+     */
+    @Test
+    public void testFirstChunkWithCorruptedMetadataIsDiscarded() {
+        // Disable the lazy expiry self-scheduling so this test doesn't need a scheduled-executor mock.
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+
+        // Negative num_chunks_from_msg with a sane declared total size: ChunkedMessageCtx.get allocates
+        // new MessageIdImpl[numChunksFromMsg] from the unvalidated declared value.
+        Throwable negativeNumChunks = deliverFirstChunk("uuid-neg-chunks", -1, CHUNK_TOTAL_MSG_SIZE);
+        // Negative total_chunk_msg_size with a sane chunk count: the assembly buffer is allocated with
+        // PulsarByteBufAllocator.DEFAULT.buffer(totalChunkMsgSize, totalChunkMsgSize) from the unvalidated
+        // declared value.
+        Throwable negativeTotalSize = deliverFirstChunk("uuid-neg-size", 2, -1);
+        // More chunks than bytes: no producer could have sent that.
+        Throwable hugeNumChunks = deliverFirstChunk("uuid-huge-chunks", Integer.MAX_VALUE, CHUNK_TOTAL_MSG_SIZE);
+
+        assertThat(negativeNumChunks)
+                .as("a first chunk declaring a negative num_chunks_from_msg must be discarded as corrupted,"
+                        + " not throw while pre-allocating the message-id array")
+                .isNull();
+        assertThat(negativeTotalSize)
+                .as("a first chunk declaring a negative total_chunk_msg_size must be discarded as corrupted,"
+                        + " not throw while pre-allocating the assembly buffer")
+                .isNull();
+        assertThat(hugeNumChunks).isNull();
+        assertThat(consumer.chunkedMessagesMap)
+                .as("corrupted first chunks must not be tracked as in-progress chunked messages")
+                .isEmpty();
+        assertThat(consumer.pendingChunkedMessageUuidQueue).isEmpty();
+        assertThat(consumer.pendingChunkedMessageCount).isZero();
+    }
+
+    /**
+     * A self-consistent but huge declaration passes the metadata validation, so the consumer must not size the
+     * assembly buffer or the message-id array from it before the chunks have actually arrived.
+     */
+    @Test
+    public void testFirstChunkWithLargeDeclaredSizesDoesNotPreAllocate() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+
+        assertThat(deliverFirstChunk("uuid-large", 13, 64 * 1024 * 1024)).isNull();
+        assertThat(deliverFirstChunk("uuid-max", Integer.MAX_VALUE, Integer.MAX_VALUE)).isNull();
+
+        for (String uuid : new String[] {"uuid-large", "uuid-max"}) {
+            ConsumerImpl.ChunkedMessageCtx ctx = consumer.chunkedMessagesMap.get(uuid);
+            assertThat(ctx).isNotNull();
+            assertThat(ctx.chunkedMsgBuffer.capacity()).isEqualTo(4);
+            assertThat(ctx.chunkedMessageIds.length).isLessThanOrEqualTo(16);
+            ctx.chunkedMsgBuffer.release();
+        }
+    }
+
+    @Test
+    public void testChunkedMessageBufferGrowsGeometrically() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        final int numChunks = 8;
+        final byte[] payload = new byte[9 * 1024 * 1024 / 2]; // above netty's 4 MiB linear growth threshold
+        final String uuid = "uuid-growth";
+        ConsumerImpl.ChunkedMessageCtx ctx = null;
+        try {
+            int capacityChanges = 0;
+            int lastCapacity = -1;
+            // the last chunk is not sent: it would complete the message and decompress the buffer
+            for (int chunkId = 0; chunkId < numChunks - 1; chunkId++) {
+                MessageMetadata md = new MessageMetadata()
+                        .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis())
+                        .setUuid(uuid).setChunkId(chunkId).setNumChunksFromMsg(numChunks)
+                        .setTotalChunkMsgSize(numChunks * payload.length);
+                md.setCompression(CompressionType.NONE);
+                consumer.processMessageChunk(Unpooled.wrappedBuffer(payload), md,
+                        new MessageIdImpl(1L, chunkId, -1), new MessageIdData().setLedgerId(1L).setEntryId(chunkId),
+                        ClientTestFixtures.mockClientCnx());
+                ctx = consumer.chunkedMessagesMap.get(uuid);
+                int capacity = ctx.chunkedMsgBuffer.capacity();
+                if (capacity != lastCapacity) {
+                    capacityChanges++;
+                    lastCapacity = capacity;
+                }
+            }
+            // initial allocation plus doublings (1, 2, 4 chunks); a linear policy changes it on nearly every chunk
+            assertThat(capacityChanges).isLessThanOrEqualTo(4);
+        } finally {
+            if (ctx != null) {
+                ctx.chunkedMsgBuffer.release();
+            }
+        }
+    }
+
+    @Test
+    public void testChunkedMessageIdsGrowToTheDeclaredChunkCount() {
+        ConsumerImpl.ChunkedMessageCtx ctx = ConsumerImpl.ChunkedMessageCtx.get(40, Unpooled.buffer(0));
+        for (int i = 0; i < 40; i++) {
+            ctx.setChunkedMessageId(i, new MessageIdImpl(1L, i, -1));
+        }
+        assertThat(ctx.chunkedMessageIds).hasSize(40).doesNotContainNull();
+        assertThatThrownBy(() -> ctx.setChunkedMessageId(40, null))
+                .isInstanceOf(ArrayIndexOutOfBoundsException.class);
     }
 
     @Test(invocationTimeOut = 1000)

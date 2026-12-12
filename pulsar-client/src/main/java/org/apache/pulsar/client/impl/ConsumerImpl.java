@@ -1886,11 +1886,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
+     * Whether the chunk count and total size declared by a first chunk are plausible: every chunk carries at least
+     * one byte, so the total is not below the chunk count. There is no upper bound on the total derived from the
+     * broker's maxMessageSize: that setting is dynamic and the producer's chunk size is its own, so a legitimate
+     * chunk can exceed it. Nothing is allocated from the declared total up front, see the buffer growth below.
+     */
+    private boolean isValidFirstChunkMetadata(MessageMetadata msgMetadata) {
+        int numChunks = msgMetadata.getNumChunksFromMsg();
+        int totalSize = msgMetadata.getTotalChunkMsgSize();
+        return numChunks >= 1 && totalSize >= 0 && numChunks <= Math.max(1, totalSize);
+    }
+
+    /**
      * Must be called with {@code chunkedMessageLock} held. Acks are never issued here: the caller collects them in
      * {@code deferredAcks} and issues them once the lock is released, see {@link #acknowledgeChunkedMessageIds}.
      */
     private ByteBuf doProcessMessageChunk(ByteBuf compressedPayload, MessageMetadata msgMetadata, MessageIdImpl msgId,
             MessageIdData messageId, ClientCnx cnx, List<MessageIdImpl> deferredAcks) {
+        // The first chunk's declared metadata sizes the assembly buffer and the message-id array below, so it is
+        // validated before anything is allocated from it.
+        if (msgMetadata.getChunkId() == 0 && !isValidFirstChunkMetadata(msgMetadata)) {
+            log.error().attr("messageId", msgId)
+                    .attr("uuid", msgMetadata.getUuid())
+                    .attr("numChunks", msgMetadata.getNumChunksFromMsg())
+                    .attr("totalChunkMsgSize", msgMetadata.getTotalChunkMsgSize())
+                    .log("Got corrupted chunk metadata in the first chunk");
+            compressedPayload.release();
+            discardCorruptedMessage(msgId, cnx, ValidationError.UncompressedSizeCorruption);
+            return null;
+        }
         if (msgMetadata.getChunkId() != (msgMetadata.getNumChunksFromMsg() - 1)) {
             increaseAvailablePermits(cnx);
         }
@@ -1959,7 +1983,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 removeOldestPendingChunkedMessage(deferredAcks);
             }
             int totalChunks = msgMetadata.getNumChunksFromMsg();
-            ByteBuf chunkedMsgBuffer = PulsarByteBufAllocator.DEFAULT.buffer(msgMetadata.getTotalChunkMsgSize(),
+            // The declared total is only an upper bound: start with the size of the first chunk and let the buffer
+            // grow as chunks arrive, so a first chunk that declares a huge total does not allocate it up front.
+            ByteBuf chunkedMsgBuffer = PulsarByteBufAllocator.DEFAULT.buffer(
+                    Math.min(msgMetadata.getTotalChunkMsgSize(), compressedPayload.readableBytes()),
                     msgMetadata.getTotalChunkMsgSize());
             chunkedMsgCtx = chunkedMessagesMap.computeIfAbsent(msgMetadata.getUuid(),
                     (key) -> ChunkedMessageCtx.get(totalChunks, chunkedMsgBuffer));
@@ -2037,10 +2064,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return null;
         }
 
-        chunkedMsgCtx.chunkedMessageIds[msgMetadata.getChunkId()] = msgId;
+        chunkedMsgCtx.setChunkedMessageId(msgMetadata.getChunkId(), msgId);
         // append the chunked payload and update lastChunkedMessage-id
         try {
-            chunkedMsgCtx.chunkedMsgBuffer.writeBytes(compressedPayload);
+            ByteBuf assembly = chunkedMsgCtx.chunkedMsgBuffer;
+            // Grow geometrically, up to the declared total: netty's default policy only adds ~4 MiB per step for large
+            // buffers, which would copy the whole content on nearly every chunk. A chunk that overflows the declared
+            // total is left to fail in writeBytes.
+            long needed = (long) assembly.writerIndex() + compressedPayload.readableBytes();
+            if (needed > assembly.capacity() && needed <= assembly.maxCapacity()) {
+                assembly.capacity((int) Math.min(assembly.maxCapacity(), Math.max(needed, 2L * assembly.capacity())));
+            }
+            assembly.writeBytes(compressedPayload);
         } catch (RuntimeException e) {
             // A malformed chunk that overflows the advertised total size: the incoming chunk is still owned here.
             compressedPayload.release();
@@ -3650,9 +3685,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ChunkedMessageCtx ctx = RECYCLER.get();
             ctx.totalChunks = numChunksFromMsg;
             ctx.chunkedMsgBuffer = chunkedMsgBuffer;
-            ctx.chunkedMessageIds = new MessageIdImpl[numChunksFromMsg];
+            // Grown as chunks arrive, so the declared chunk count does not size the array up front.
+            ctx.chunkedMessageIds = new MessageIdImpl[Math.min(numChunksFromMsg, INITIAL_CHUNKED_MESSAGE_IDS)];
             ctx.receivedTime = System.currentTimeMillis();
             return ctx;
+        }
+
+        private static final int INITIAL_CHUNKED_MESSAGE_IDS = 16;
+
+        /** Grows the array to at most {@code totalChunks}, so it has exactly that length once the last chunk is set. */
+        void setChunkedMessageId(int chunkId, MessageIdImpl msgId) {
+            if (chunkId >= chunkedMessageIds.length) {
+                // chunks arrive in order, so doubling always covers chunkId unless it is beyond totalChunks, which
+                // fails below as it did with the full-size array
+                chunkedMessageIds = Arrays.copyOf(chunkedMessageIds,
+                        (int) Math.min(totalChunks, 2L * chunkedMessageIds.length));
+            }
+            chunkedMessageIds[chunkId] = msgId;
         }
 
         private final Handle<ChunkedMessageCtx> recyclerHandle;
