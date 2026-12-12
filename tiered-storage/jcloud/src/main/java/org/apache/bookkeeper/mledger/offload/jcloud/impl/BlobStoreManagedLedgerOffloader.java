@@ -74,6 +74,7 @@ import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.BlobStoreContext;
 import org.jclouds.blobstore.domain.Blob;
 import org.jclouds.blobstore.domain.BlobBuilder;
+import org.jclouds.blobstore.domain.BlobMetadata;
 import org.jclouds.blobstore.domain.MultipartPart;
 import org.jclouds.blobstore.domain.MultipartUpload;
 import org.jclouds.blobstore.domain.PageSet;
@@ -320,6 +321,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
 
                 String etag = writeBlobStore.completeMultipartUpload(mpu, parts);
+                verifyUploadedDataObject(writeBlobStore, dataBlockKey, parts, etag);
                 log.info().attr("ledgerId", readHandle.getId()).attr("etag", etag)
                         .log("Upload finished");
                 mpu = null;
@@ -377,6 +379,34 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             }
         });
         return promise;
+    }
+
+    /**
+     * Checks that the blob store holds the data object with the length of the uploaded parts, after it reported
+     * the multipart upload as completed. A blob store can report a failed completion as a success. S3 can answer
+     * CompleteMultipartUpload with 200 OK and an error document in the body, and jclouds does not parse that
+     * body for an error. A data object for which the blob store reports no length passes the check.
+     *
+     * <p>The check is correct only for a blob store with read-after-write consistency. A blob store without it
+     * can report an existing data object as missing, and the offload then fails. The next offload attempt uses
+     * a new key, so the blob store can report the data object of that attempt as missing too.
+     */
+    private void verifyUploadedDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts,
+                                          String etag) throws IOException {
+        BlobMetadata dataObject = blobStore.blobMetadata(config.getBucket(), dataBlockKey);
+        if (dataObject == null) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object does not exist",
+                    dataBlockKey, config.getBucket(), etag));
+        }
+        long partsLength = parts.stream().mapToLong(MultipartPart::partSize).sum();
+        Long dataObjectLength = dataObject.getContentMetadata().getContentLength();
+        if (dataObjectLength != null && dataObjectLength != partsLength) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object has %d bytes and the %d"
+                    + " uploaded parts have %d bytes",
+                    dataBlockKey, config.getBucket(), etag, dataObjectLength, parts.size(), partsLength));
+        }
     }
 
     BlobStore blobStore;
@@ -523,7 +553,8 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
     private void buildIndexAndCompleteResult(long dataObjectLength) {
         try {
-            blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            final String etag = blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            verifyUploadedDataObject(blobStore, streamingDataBlockKey, streamingParts, etag);
             streamingIndexBuilder.withDataObjectLength(dataObjectLength);
             final OffloadIndexBlockV2 index = streamingIndexBuilder.buildV2();
             final IndexInputStream indexStream = index.toStream();
