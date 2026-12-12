@@ -85,6 +85,22 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
         }
 
         if (namespaceSet) {
+            // A namespace consumer watches every scalable topic in the namespace, including
+            // the dead-letter topics it writes to: with no explicit deadLetterTopic the DLQ
+            // defaults to <topic>-DLQ in this same namespace, so the consumer would attach
+            // to its own DLQ and redeliver dead-lettered messages to the application (and
+            // forward them on to <topic>-DLQ-DLQ). Fail fast until the multi-topic consumer
+            // can exclude its own dead-letter topics; an explicit DLQ in another namespace
+            // is fine.
+            if (dlqPolicy != null && isDeadLetterTopicInWatchedNamespace()) {
+                return CompletableFuture.failedFuture(
+                        new PulsarClientException.InvalidConfigurationException(
+                                "deadLetterPolicy on a namespace queue consumer requires an explicit "
+                                        + "deadLetterTopic outside the watched namespace "
+                                        + namespaceName
+                                        + "; otherwise the consumer would consume its own "
+                                        + "dead-letter topics"));
+            }
             return MultiTopicQueueConsumer.createAsync(
                             client, v5Schema, conf, namespaceName, propertyFilters, dlqPolicy)
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
@@ -95,6 +111,21 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                 .thenCompose(initialLayout -> ScalableQueueConsumer.createAsync(
                         client, v5Schema, conf, dagWatch, initialLayout, dlqPolicy))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
+    }
+
+    private boolean isDeadLetterTopicInWatchedNamespace() {
+        String deadLetterTopic = dlqPolicy.deadLetterTopic();
+        if (deadLetterTopic == null || deadLetterTopic.isEmpty()) {
+            // Defaults to <topic>-DLQ in the watched namespace.
+            return true;
+        }
+        try {
+            return TopicName.get(deadLetterTopic).getNamespaceObject().equals(namespaceName);
+        } catch (IllegalArgumentException e) {
+            // An unparseable name cannot be shown to be outside the watched namespace;
+            // let the DLQ producer surface the configuration error instead.
+            return false;
+        }
     }
 
     @Override
