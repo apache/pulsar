@@ -38,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -692,8 +693,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      *
      * <p>The {@link TopicPolicyListener#onUpdate} calls are dispatched to the per-topic ordered executor
      * rather than run inline. The reader callbacks that drive notifications (the {@link #initPolicesCache}
-     * replay loop and {@link #readMorePoliciesAsync}) run on the single, process-wide shared
-     * {@code broker-client-shared-internal-executor} thread. A listener (e.g.
+     * replay loop and {@link #readMorePoliciesAsync}) run on the broker executor, which is shared with other
+     * broker tasks. A listener (e.g.
      * {@code PersistentTopic.onUpdate} -> {@code applyUpdatedTopicPolicies}) can perform non-trivial and
      * even blocking work, so running it inline serializes and can stall topic-policy loading for every
      * namespace (issue #26037). Keying {@code executeOrdered} by {@code topicName} preserves per-topic
@@ -1154,7 +1155,10 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 return;
             }
             if (hasMore) {
-                reader.readNextAsync().thenAccept(msg -> {
+                // Not on the thread that completed the read: that can be the IO thread of the internal client's
+                // connection to this broker, and msg.getValue() can block on a schema fetch over that same
+                // connection, whose reply that thread then can't read. The broker executor owns no channels.
+                acceptOnExecutor(reader.readNextAsync(), msg -> {
                     TopicPolicyMessageHandlerTracker tracker;
                     try {
                         PulsarEvent value = msg.getValue();
@@ -1418,8 +1422,10 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             cleanupFailedPolicyCacheInit(namespaceObject, initFuture);
             return;
         }
-        reader.readNextAsync()
-                .thenAccept(msg -> {
+        // Not on the thread that completed the read, for the reason given in initPolicesCache: msg.getValue() can
+        // block on a schema fetch over the IO thread's own connection.
+        acceptOnExecutor(reader.readNextAsync(),
+                msg -> {
                     try {
                         PulsarEvent value = msg.getValue();
                         boolean ofNamespace = isEventForTopicOfNamespace(namespaceObject, msg.getKey(), value);
@@ -1475,6 +1481,22 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                         }
                     }
                 });
+    }
+
+    /**
+     * Runs {@code action} on the broker executor once the read completes. The action releases the message; when the
+     * executor rejects it (shutdown) the action never runs, so the message is released here and the future fails.
+     */
+    private CompletableFuture<Void> acceptOnExecutor(CompletableFuture<Message<PulsarEvent>> read,
+                                                     Consumer<Message<PulsarEvent>> action) {
+        return read.thenCompose(msg -> {
+            try {
+                return CompletableFuture.runAsync(() -> action.accept(msg), pulsarService.getExecutor());
+            } catch (RejectedExecutionException e) {
+                msg.release();
+                throw e;
+            }
+        });
     }
 
     private boolean isAlreadyClosedException(Throwable ex) {
