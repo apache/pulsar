@@ -41,6 +41,7 @@ import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.InternalServerErrorException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
@@ -120,6 +121,7 @@ import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -2088,6 +2090,61 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                                 && event.getMessage().toString()
                                 .contains("Failed to get replicated subscription status")),
                 "A 307 redirect must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testGetStatsDoesNotLogAuthorizationFailureAsError() throws Exception {
+        // A 401 that validateTopicOperationAsync() raises for a role without GET_STATS permission answers the
+        // client: it is not a broker failure. It must not be logged at ERROR level with a stack trace, and the
+        // client must still receive the 401.
+        // The logger is the one inherited from PulsarWebResource, not PersistentTopicsBase: the inherited
+        // field is derived via LOG.with().build(), and slog keeps the parent's name when deriving.
+        @Cleanup
+        TestLogAppender logAppender = TestLogAppender.create(PulsarWebResource.class);
+
+        String topic = "testGetStatsDoesNotLogAuthorizationFailureAsError";
+        String fullTopicName = "persistent://" + testTenant + "/" + testNamespaceLocal + "/" + topic;
+        // The exception PulsarWebResource.validateTopicOperationAsync() raises when authorization denies the
+        // operation to the caller's role.
+        RestException unauthorized = new RestException(Response.Status.UNAUTHORIZED, String.format(
+                "Unauthorized to validateTopicOperation for operation [%s] on topic [%s]",
+                TopicOperation.GET_STATS, fullTopicName));
+        PersistentTopics unauthorizedTopics = new PersistentTopics() {
+            @Override
+            protected String domain() {
+                return TopicDomain.persistent.value();
+            }
+
+            @Override
+            public String clientAppId() {
+                return "test";
+            }
+
+            @Override
+            public CompletableFuture<Void> validateTopicOperationAsync(TopicName topicName,
+                    TopicOperation operation) {
+                return CompletableFuture.failedFuture(unauthorized);
+            }
+        };
+        unauthorizedTopics.setHttpRequest(mock(HttpServletRequest.class));
+
+        logAppender.clearEvents();
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        unauthorizedTopics.getStats(response, testTenant, testNamespaceLocal, topic, false, false, true, false,
+                false, false);
+
+        // The client still receives the 401 ...
+        ArgumentCaptor<WebApplicationException> captor = ArgumentCaptor.forClass(WebApplicationException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertEquals(captor.getValue().getResponse().getStatus(),
+                Response.Status.UNAUTHORIZED.getStatusCode());
+
+        // ... and the authorization denial is not reported at ERROR level.
+        assertTrue(logAppender.getEvents().stream()
+                        .noneMatch(event -> event.getLevel() == Level.ERROR
+                                && event.getMessage().toString().contains("Failed to get stats")),
+                "A 401 authorization denial must not be logged at ERROR level");
     }
 
     @Test
