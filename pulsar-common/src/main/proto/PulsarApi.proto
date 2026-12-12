@@ -1075,6 +1075,9 @@ message CommandWatchScalableTopicsClose {
 // Client -> Broker: open the assignment watch.
 message CommandWatchTcAssignments {
     required uint64 watch_id = 1;   // client-assigned
+    // Resolve each leader's URLs for this advertised listener. Falls back to the connection's
+    // listener, like a topic lookup does.
+    optional string advertised_listener_name = 2;
 }
 
 // One (partition -> leader) entry. A partition currently mid-election is simply absent from the
