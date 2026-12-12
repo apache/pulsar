@@ -278,6 +278,10 @@ final class ScalableStreamConsumer<T>
      * to fan out a cumulative ack across every per-topic consumer.
      */
     void ackUpToVector(java.util.Map<Long, org.apache.pulsar.client.api.MessageId> vector) {
+        ackUpToVector(vector, null);
+    }
+
+    void ackUpToVector(java.util.Map<Long, org.apache.pulsar.client.api.MessageId> vector, Transaction txn) {
         if (vector == null || vector.isEmpty()) {
             return;
         }
@@ -286,7 +290,11 @@ final class ScalableStreamConsumer<T>
         // earliest is convenient and won't accidentally satisfy a peer's check.
         var synthetic = new MessageIdV5(org.apache.pulsar.client.api.MessageId.earliest,
                 MessageIdV5.NO_SEGMENT, vector);
-        acknowledgeCumulative(synthetic);
+        if (txn == null) {
+            acknowledgeCumulative(synthetic);
+        } else {
+            acknowledgeCumulative(synthetic, txn);
+        }
     }
 
     @Override
