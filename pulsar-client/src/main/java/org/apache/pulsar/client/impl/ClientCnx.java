@@ -2232,6 +2232,9 @@ public class ClientCnx extends PulsarHandler {
         if (!scalableTopicsWatchers.isEmpty()) {
             return false;
         }
+        if (!tcAssignmentsWatchers.isEmpty()) {
+            return false;
+        }
         return true;
     }
 }
