@@ -39,6 +39,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
+import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -80,6 +81,7 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
     private final ConsumerConfigurationData<T> consumerConf;
     private final NamespaceName namespace;
     private final Map<String, String> propertyFilters;
+    private final DeadLetterPolicy dlqPolicy;
     private final String subscriptionName;
 
     private final ScalableTopicsWatcher watcher;
@@ -98,12 +100,14 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                                     ConsumerConfigurationData<T> consumerConf,
                                     NamespaceName namespace,
                                     Map<String, String> propertyFilters,
+                                    DeadLetterPolicy dlqPolicy,
                                     ScalableTopicsWatcher watcher) {
         this.client = client;
         this.v5Schema = v5Schema;
         this.consumerConf = consumerConf;
         this.namespace = namespace;
         this.propertyFilters = propertyFilters;
+        this.dlqPolicy = dlqPolicy;
         this.subscriptionName = consumerConf.getSubscriptionName();
         this.watcher = watcher;
         this.mux = new V5ReceiveQueue<>(
@@ -121,11 +125,12 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                                                                 Schema<T> v5Schema,
                                                                 ConsumerConfigurationData<T> consumerConf,
                                                                 NamespaceName namespace,
-                                                                Map<String, String> propertyFilters) {
+                                                                Map<String, String> propertyFilters,
+                                                                DeadLetterPolicy dlqPolicy) {
         ScalableTopicsWatcher watcher = new ScalableTopicsWatcher(
                 client.v4Client(), namespace, propertyFilters);
         MultiTopicQueueConsumer<T> consumer = new MultiTopicQueueConsumer<>(
-                client, v5Schema, consumerConf, namespace, propertyFilters, watcher);
+                client, v5Schema, consumerConf, namespace, propertyFilters, dlqPolicy, watcher);
         return watcher.start()
                 .thenCompose(initial -> consumer.openInitial(initial))
                 .thenApply(__ -> {
@@ -189,7 +194,7 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         };
         return dagWatch.start()
                 .thenCompose(layout -> ScalableQueueConsumer.createAsyncImpl(
-                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, null))
+                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy))
                 .thenAccept(qc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.

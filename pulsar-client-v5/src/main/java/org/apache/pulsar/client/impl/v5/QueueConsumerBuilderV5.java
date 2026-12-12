@@ -86,7 +86,7 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
         if (namespaceSet) {
             return MultiTopicQueueConsumer.createAsync(
-                            client, v5Schema, conf, namespaceName, propertyFilters)
+                            client, v5Schema, conf, namespaceName, propertyFilters, dlqPolicy)
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
         }
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
