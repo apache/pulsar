@@ -2730,6 +2730,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
+            // The producer was never added to the topic, so its creation ends here without an error response. Settle
+            // the future and drop the map entry: safelyRemoveProducer() waits for that future, and the duplicate-ID
+            // guard in handleProducer() rejects a retry with the same producer ID while the entry is still there.
+            producerFuture.completeExceptionally(ex);
+            producers.remove(producerId, producerFuture);
             closeProducer(producer);
         } else {
             if (clusterURL.isPresent()) {
