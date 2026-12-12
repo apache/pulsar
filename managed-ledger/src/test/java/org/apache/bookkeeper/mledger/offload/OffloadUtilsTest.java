@@ -179,4 +179,29 @@ public class OffloadUtilsTest {
         verify(offloader, times(1)).deleteOffloaded(eq(3L), eq(uuid), anyMap());
     }
 
+    /**
+     * {@code NullLedgerOffloader} returns a failed future with an {@code UnsupportedOperationException} without
+     * a {@code whenComplete} stage, so the retry predicate sees the exception unwrapped. It must not be retried
+     * either.
+     */
+    @Test
+    void testCleanupOffloadedDoesNotRetryUnwrappedUnsupportedOperation() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                FutureUtil.failedFuture(new UnsupportedOperationException()));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        CompletableFuture<Void> future = OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(),
+                "Deletion", "my_test_ledger", scheduler);
+
+        Throwable failure = future.handle((v, t) -> t).get(5, TimeUnit.SECONDS);
+        Assert.assertTrue(FutureUtil.unwrapCompletionException(failure) instanceof UnsupportedOperationException,
+                "unexpected failure " + failure);
+        verify(offloader, times(1)).deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
 }
