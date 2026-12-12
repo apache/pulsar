@@ -54,6 +54,25 @@ public class OffloadPoliciesTest {
     private final Long offloadDeletionLagInMillis = 5 * MIN;
 
     @Test
+    public void testEmptyS3CredentialsInEffectivePolicies() {
+        OffloadPoliciesImpl namespace = OffloadPoliciesImpl.builder().managedLedgerOffloadDriver("aws-s3").build();
+        Properties broker = new Properties();
+        OffloadPoliciesImpl unset = OffloadPoliciesImpl.mergeConfiguration(null, namespace, broker);
+        broker.setProperty("s3ManagedLedgerOffloadRole", "broker-role");
+        broker.setProperty("s3ManagedLedgerOffloadCredentialId", "broker-id");
+        broker.setProperty("s3ManagedLedgerOffloadCredentialSecret", "broker-secret");
+        OffloadPoliciesImpl inherited = OffloadPoliciesImpl.mergeConfiguration(null, namespace, broker);
+        assertEquals(inherited.getS3ManagedLedgerOffloadRole(), "broker-role");
+        assertEquals(inherited.getS3ManagedLedgerOffloadCredentialId(), "broker-id");
+        assertEquals(inherited.getS3ManagedLedgerOffloadCredentialSecret(), "broker-secret");
+
+        namespace.setS3ManagedLedgerOffloadRole("");
+        namespace.setS3ManagedLedgerOffloadCredentialId("");
+        namespace.setS3ManagedLedgerOffloadCredentialSecret("");
+        assertEquals(OffloadPoliciesImpl.mergeConfiguration(null, namespace, broker), unset);
+    }
+
+    @Test
     public void testS3Configuration() {
         final String driver = "aws-s3";
         final String region = "test-region";
