@@ -4293,8 +4293,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                        if (oldInfo.getOffloadContext().hasUidMsb()) {
                                            UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
                                                                    oldInfo.getOffloadContext().getUidLsb());
-                                           log.info("[{}] Found previous offload attempt for ledger {}, uuid {}"
-                                                    + ", cleaning up", name, ledgerId, uuid);
+                                           log.info("[{}] Found previous offload attempt for ledger {}, old uuid {}"
+                                                    + ", uuid {}, cleaning up", name, ledgerId, oldUuid, uuid);
                                            OffloadUtils.cleanupOffloaded(
                                                ledgerId,
                                                oldUuid,
