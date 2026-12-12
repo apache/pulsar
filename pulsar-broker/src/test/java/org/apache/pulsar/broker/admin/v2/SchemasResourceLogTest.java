@@ -127,6 +127,16 @@ public class SchemasResourceLogTest {
         verify(asyncResponse).resume(failure);
     }
 
+    @Test(dataProvider = "brokerErrors")
+    public void testPostSchemaLogsBrokerError(Throwable failure) throws Exception {
+        @Cleanup
+        TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
+        new FailingSchemasResource(failure)
+                .postSchema("tenant", "ns", "topic", new PostSchemaPayload(), false, mock(AsyncResponse.class));
+
+        assertThat(errorEvents(appender, POST_SCHEMA_LOG)).as("ERROR lines for %s", failure).hasSize(1);
+    }
+
     private static List<LogEvent> errorEvents(TestLogAppender appender, String message) {
         return appender.getEvents().stream()
                 .filter(event -> event.getLevel() == Level.ERROR)
