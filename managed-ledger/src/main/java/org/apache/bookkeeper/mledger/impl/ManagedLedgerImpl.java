@@ -979,10 +979,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return new ManagedLedgerFencedException();
         }
         if (currentState == State.Fenced) {
-            if (cursorsRecoveredWhileFenced == null) {
-                cursorsRecoveredWhileFenced = new ArrayList<>();
-            }
-            cursorsRecoveredWhileFenced.add(cursor);
+            stashCursorWhileFenced(cursor);
             return new ManagedLedgerFencedException();
         }
         if (currentState == State.Closed) {
@@ -1002,6 +999,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
         }
         cursors.add(cursor, positionForOrdering);
+    }
+
+    /**
+     * Keeps a cursor that finished initializing while the ledger is fenced, so a later
+     * {@link #setFencedForDeletion()} can hand it to the delete path. Shared by recovered cursors
+     * (via {@link #tryRegisterRecoveredCursor(ManagedCursorImpl)}) and by new cursors whose
+     * initialization callback lands while fenced.
+     */
+    private void stashCursorWhileFenced(ManagedCursorImpl cursor) {
+        if (cursorsRecoveredWhileFenced == null) {
+            cursorsRecoveredWhileFenced = new ArrayList<>();
+        }
+        cursorsRecoveredWhileFenced.add(cursor);
     }
 
     @Override
@@ -1359,21 +1369,63 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         VoidCallback initializationCallback = new VoidCallback() {
             @Override
             public void operationComplete() {
+                ManagedLedgerException openFailure = null;
                 synchronized (ManagedLedgerImpl.this) {
                     if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
                         return;
                     }
                     initializationCallbackEntered.set(true);
-                    log.info().attr("cursor", cursor)
-                            .attr("cost ms", System.currentTimeMillis() - startTimeInit).log("Opened new cursor");
-                    cursor.setActive();
-                    // Update the ack position, ignoring entries written while the cursor was being created.
-                    cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
-                            ? getFirstPositionAndCounter() : getLastPositionAndCounter());
-                    addCursor(cursor);
-                    if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
-                        return;
+                    if (state == State.FencedForDeletion) {
+                        // The ledger is being deleted while the cursor was being persisted: register
+                        // the late cursor so the racing delete sees it and cleans up its persisted
+                        // record, but still fail the open — the ledger is gone either way. Bring the
+                        // position up to date first, or the lagging cursor holds back the truncation
+                        // the delete depends on.
+                        cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                        addCursor(cursor);
+                        if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                            return;
+                        }
+                        openFailure = new ManagedLedgerFencedException();
+                    } else if (state == State.Fenced) {
+                        // The ledger was fenced while the cursor was being persisted: keep the cursor
+                        // for a later setFencedForDeletion(), like tryRegisterRecoveredCursor does for
+                        // recovered cursors, so a later delete sees it and cleans up its persisted
+                        // record. Still fail the open — the next owner recovers the cursor.
+                        cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                        stashCursorWhileFenced(cursor);
+                        if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                            return;
+                        }
+                        openFailure = new ManagedLedgerFencedException();
+                    } else if (state == State.Closed) {
+                        // The ledger was closed while the cursor was being persisted: do not
+                        // activate or register the cursor on the dead instance. The persisted record is
+                        // left behind so a later open can recover the cursor.
+                        if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                            return;
+                        }
+                        openFailure = new ManagedLedgerAlreadyClosedException(
+                                "Managed ledger was closed while opening cursor");
+                    } else {
+                        log.info().attr("cursor", cursor)
+                                .attr("cost ms", System.currentTimeMillis() - startTimeInit).log("Opened new cursor");
+                        cursor.setActive();
+                        // Update the ack position, ignoring entries written while the cursor was being created.
+                        cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                        addCursor(cursor);
+                        if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                            return;
+                        }
                     }
+                }
+                if (openFailure != null) {
+                    cursorFuture.completeExceptionally(openFailure);
+                    callback.openCursorFailed(openFailure, ctx);
+                    return;
                 }
                 cursorFuture.complete(cursor);
                 callback.openCursorComplete(cursor, ctx);
@@ -5316,6 +5368,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         setFencedForDeletion();
         cancelScheduledTasks();
 
+        // A cursor open that is still persisting its record must settle first: its callback registers
+        // the late cursor once the ledger is fenced for deletion, so the delete below sees it instead
+        // of leaving its record (or its offloaded data) behind. New opens are refused once fenced,
+        // so the pending set can only shrink.
+        waitForPendingCursorOpens().whenComplete((ignore, exc) -> truncateAndDeleteInternal(callback, ctx));
+
+    }
+
+    private void truncateAndDeleteInternal(final DeleteLedgerCallback callback, final Object ctx) {
         // Truncate to ensure the offloaded data is not orphaned.
         // Also ensures the BK ledgers are deleted and not just scheduled for deletion
         CompletableFuture<Void> truncateFuture = asyncTruncate(true);
@@ -5328,7 +5389,25 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 asyncDeleteInternal(callback, ctx);
             }
         });
+    }
 
+    /**
+     * Completes once every cursor open or lazy recovery that is still in flight has settled, regardless
+     * of its outcome. Called after {@link #setFencedForDeletion()}, so no new pending open can appear
+     * while waiting.
+     */
+    private CompletableFuture<Void> waitForPendingCursorOpens() {
+        final List<CompletableFuture<ManagedCursor>> pending;
+        synchronized (this) {
+            pending = new ArrayList<>(uninitializedCursors.values());
+        }
+        if (pending.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<?>[] settled = pending.stream()
+                .map(future -> future.exceptionally(ex -> null))
+                .toArray(CompletableFuture[]::new);
+        return CompletableFuture.allOf(settled);
     }
 
     private void asyncDeleteInternal(final DeleteLedgerCallback callback, final Object ctx) {
