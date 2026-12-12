@@ -218,6 +218,27 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testDeniedCreateMissedPartitionsAfterLookupLogsNoError() throws Exception {
+        String topicName = "deniedMissedPartitionsTopic";
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + topicName;
+        admin.topics().createPartitionedTopic(topic, 3);
+
+        // The consumer role passes the lookup check, so the request reaches the callback that checks CREATE_TOPIC.
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            int status = target.path("/admin/v2/persistent/" + testTenant + "/" + testNamespace
+                            + "/" + topicName + "/createMissedPartitions")
+                    .request(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + CONSUME_TOKEN)
+                    .post(Entity.json(""))
+                    .getStatus();
+            Assert.assertEquals(status, 403);
+            Assert.assertEquals(webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
+        }
+    }
+
     private void innerTestProduce(String createTopicName, boolean isPersistent, boolean isPartition,
                                   String token, int status) throws Exception {
         String topicPrefix = null;
