@@ -140,6 +140,8 @@ public class PulsarClientImpl implements PulsarClient {
     @Getter
     private final Timer timer;
     private boolean needStopTimer;
+    // The thread that the timer runs a task on, see recordTimerThread()
+    private volatile Thread timerThread;
     private boolean serviceUrlProviderInitialized;
     private final ExecutorProvider externalExecutorProvider;
     private final ExecutorProvider internalExecutorProvider;
@@ -326,6 +328,7 @@ public class PulsarClientImpl implements PulsarClient {
             } else {
                 this.timer = timer;
             }
+            recordTimerThread();
             // PIP-478: late-bind the client's framework services (scheduler, bounded blocking
             // executor, framework HTTP client factory, client instance id) into the authentication driver and
             // start it — AFTER the shared event loop, timer, DNS resolver and TLS factory exist, so a plugin
@@ -2161,6 +2164,32 @@ public class PulsarClientImpl implements PulsarClient {
 
     public ExecutorService getInternalExecutorService() {
         return internalExecutorProvider.getExecutor();
+    }
+
+    // A timer does not tell which thread runs its tasks, so a task that this client gives it records the thread.
+    // That is the timer thread for a timer that runs every task on one thread: the HashedWheelTimer that this client
+    // creates, and one without a task executor that the client is given, which is what the broker and the shared
+    // client resources give. A Timer promises neither one thread nor an order of its tasks, though. A timer that
+    // runs its tasks on several threads is only known by the thread that ran this task, and a send on another of
+    // its threads waits for its producer as a send of the application does.
+    private void recordTimerThread() {
+        try {
+            timer.newTimeout(timeout -> timerThread = Thread.currentThread(), 0, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            // The timer does not take the task, for example because it was stopped. Its thread stays unknown.
+            log.debug().exception(e).log("Could not record the thread of the timer");
+        }
+    }
+
+    /**
+     * Whether the calling thread is one that this client runs its own tasks on, other than an IO thread: a thread of
+     * its internal, lookup or scheduled executors, or the thread of its timer, also when the executors or the timer
+     * were given to the client. A timer that was given to the client and runs its tasks on several threads is only
+     * recognised on one of them, see {@link #recordTimerThread()}.
+     */
+    boolean isClientThread() {
+        return internalExecutorProvider.isExecutorThread() || lookupExecutorProvider.isExecutorThread()
+                || scheduledExecutorProvider.isExecutorThread() || Thread.currentThread() == timerThread;
     }
 
     public ScheduledExecutorProvider getScheduledExecutorProvider() {

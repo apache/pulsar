@@ -190,6 +190,18 @@ public class TransactionCoordinatorClientImpl implements TransactionCoordinatorC
 
     @Override
     public CompletableFuture<Void> addPublishPartitionToTxnAsync(TxnID txnID, List<String> partitions) {
+        return addPublishPartitionToTxnAsync(txnID, partitions, true);
+    }
+
+    /**
+     * Adds the partitions to the transaction, like {@link #addPublishPartitionToTxnAsync(TxnID, List)}.
+     *
+     * @param waitForPermit whether the calling thread may wait until the handler of the coordinator can take the
+     *                      request. With {@code false} the request fails instead, with a
+     *                      {@link TransactionCoordinatorClientException}.
+     */
+    public CompletableFuture<Void> addPublishPartitionToTxnAsync(TxnID txnID, List<String> partitions,
+                                                                 boolean waitForPermit) {
         if (state != State.READY) {
             return notReadyFailure();
         }
@@ -199,7 +211,7 @@ public class TransactionCoordinatorClientImpl implements TransactionCoordinatorC
                     new TransactionCoordinatorClientException.MetaStoreHandlerNotExistsException(
                             txnID.getMostSigBits()));
         }
-        return handler.addPublishPartitionToTxnAsync(txnID, partitions);
+        return handler.addPublishPartitionToTxnAsync(txnID, partitions, waitForPermit);
     }
 
     @Override

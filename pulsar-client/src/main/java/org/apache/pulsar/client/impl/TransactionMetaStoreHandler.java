@@ -379,9 +379,21 @@ public class TransactionMetaStoreHandler extends HandlerState
     }
 
     public CompletableFuture<Void> addPublishPartitionToTxnAsync(TxnID txnID, List<String> partitions) {
+        return addPublishPartitionToTxnAsync(txnID, partitions, true);
+    }
+
+    /**
+     * Adds the partitions to the transaction, like {@link #addPublishPartitionToTxnAsync(TxnID, List)}.
+     *
+     * @param waitForPermit whether the calling thread may wait when no request permit is left. A thread that this
+     *                      handler may need to answer its requests, and so to get a permit back, must not wait:
+     *                      with {@code false} the request fails instead.
+     */
+    public CompletableFuture<Void> addPublishPartitionToTxnAsync(TxnID txnID, List<String> partitions,
+                                                                 boolean waitForPermit) {
             log.debug().attr("partition", partitions).attr("txn", txnID).log("Add publish partition to txn");
         CompletableFuture<Void> callback = new CompletableFuture<>();
-        if (!canSendRequest(callback)) {
+        if (!canSendRequest(callback, waitForPermit)) {
             return callback;
         }
         long requestId = client.newRequestId();
@@ -754,8 +766,12 @@ public class TransactionMetaStoreHandler extends HandlerState
     }
 
     private boolean canSendRequest(CompletableFuture<?> callback) {
+        return canSendRequest(callback, true);
+    }
+
+    private boolean canSendRequest(CompletableFuture<?> callback, boolean waitForPermit) {
         try {
-            if (blockIfReachMaxPendingOps) {
+            if (blockIfReachMaxPendingOps && waitForPermit) {
                 semaphore.acquire();
             } else {
                 if (!semaphore.tryAcquire()) {
