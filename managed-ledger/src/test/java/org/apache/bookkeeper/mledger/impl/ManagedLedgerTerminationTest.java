@@ -30,9 +30,11 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -567,6 +569,76 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertTerminatedAt(factory, ledger, p1);
     }
 
+    @DataProvider
+    public Object[][] rolloverReceiptCases() {
+        List<Object[]> cases = new ArrayList<>();
+        Random random = new Random(0x5eed);
+        for (boolean closeSucceeds : List.of(true, false)) {
+            cases.add(new Object[]{closeSucceeds, 2, 1, 0});
+            for (int i = 0; i < 3; i++) {
+                cases.add(new Object[]{closeSucceeds, random.nextInt(2, 10),
+                        random.nextInt(1, 8), random.nextInt(1, 8)});
+            }
+        }
+        return cases.toArray(Object[][]::new);
+    }
+
+    @Test(dataProvider = "rolloverReceiptCases", timeOut = 20000)
+    public void terminateDuringRolloverConfirmsStoredAddBeforeRejectingNextAdd(
+            boolean closeSucceeds, int ledgerSize, int beforeCloseReply, int afterCloseReply) throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(ledgerSize);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("terminate-at-rollover", config);
+        Position first = ledger.addEntry(new byte[]{0});
+        for (int i = 1; i < ledgerSize - 1; i++) {
+            ledger.addEntry(new byte[]{(byte) i});
+        }
+        PulsarMockLedgerHandle handle = bkc.getLedgerMap().get(first.getLedgerId());
+        // Let the last add reach BookKeeper and hold the close that it triggers.
+        CompletableFuture<Void> closeGate = bkc.promiseAfter(1);
+        try {
+            List<String> order = new CopyOnWriteArrayList<>();
+            CompletableFuture<Position> stored = addEntryAsync(ledger, "stored", order);
+            Awaitility.await().untilAsserted(() -> assertThat(handle.getAsyncCloseCount()).hasValue(1));
+            Position last = PositionFactory.create(first.getLedgerId(), ledgerSize - 1);
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(last);
+            CompletableFuture<Position> terminated = terminateAsync(ledger);
+            List<CompletableFuture<Position>> rejected = new ArrayList<>();
+            List<String> lateNames = new ArrayList<>();
+            for (int i = 0; i < beforeCloseReply; i++) {
+                String name = "late-" + i;
+                lateNames.add(name);
+                rejected.add(addEntryAsync(ledger, name, order));
+            }
+            CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(5, TimeUnit.SECONDS);
+            assertThat(terminated.get(5, TimeUnit.SECONDS)).isEqualTo(last);
+            if (closeSucceeds) {
+                closeGate.complete(null);
+            } else {
+                closeGate.completeExceptionally(new BKException.BKWriteException());
+            }
+            for (int i = beforeCloseReply; i < beforeCloseReply + afterCloseReply; i++) {
+                String name = "late-" + i;
+                lateNames.add(name);
+                rejected.add(addEntryAsync(ledger, name, order));
+            }
+
+            assertThat(stored.get()).isEqualTo(last);
+            for (CompletableFuture<Position> add : rejected) {
+                assertFailedWithTerminated(add);
+            }
+            assertThat(order.getFirst()).isEqualTo("stored");
+            assertThat(order.subList(1, order.size())).containsExactlyInAnyOrderElementsOf(lateNames);
+            if (!closeSucceeds) {
+                // The mock write handle remembers the failed rollover close on subsequent closes.
+                assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerException.class);
+            }
+        } finally {
+            closeGate.complete(null);
+        }
+    }
+
     @Test(timeOut = 20000)
     public void terminateWhileCreatingLedger() throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
@@ -836,15 +908,25 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
     }
 
     private static CompletableFuture<Position> addEntryAsync(ManagedLedger ledger, String data) {
+        return addEntryAsync(ledger, data, null);
+    }
+
+    private static CompletableFuture<Position> addEntryAsync(ManagedLedger ledger, String data, List<String> order) {
         CompletableFuture<Position> future = new CompletableFuture<>();
         ledger.asyncAddEntry(data.getBytes(), new AddEntryCallback() {
             @Override
             public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                if (order != null) {
+                    order.add(data);
+                }
                 future.complete(position);
             }
 
             @Override
             public void addFailed(ManagedLedgerException exception, Object ctx) {
+                if (order != null) {
+                    order.add(data);
+                }
                 future.completeExceptionally(exception);
             }
         }, null);

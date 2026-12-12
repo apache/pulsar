@@ -256,7 +256,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             payloadProcessorHandle.release();
         }
         // Remove this entry from the head of the pending queue
-        OpAddEntry firstInQueue = ml.pendingAddEntries.poll();
+        OpAddEntry firstInQueue = closeWhenDone ? ml.removeAddAwaitingRolloverClose(this) : ml.pendingAddEntries.poll();
         if (firstInQueue == null) {
             return;
         }
@@ -310,20 +310,28 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
 
     @Override
     public void closeComplete(int rc, LedgerHandle lh, Object ctx) {
-        checkArgument(ledger.getId() == lh.getId(), "ledgerId %s doesn't match with acked ledgerId %s", ledger.getId(),
-                lh.getId());
+        // A failed close can supply no handle. The add was already confirmed on its original ledger.
+        LedgerHandle closedLedger = lh == null ? ledger : lh;
+        checkArgument(ledger.getId() == closedLedger.getId(), "ledgerId %s doesn't match with acked ledgerId %s",
+                ledger.getId(), closedLedger.getId());
 
         if (rc == BKException.Code.OK) {
-            log.debug().attr("ledgerId", lh.getId()).log("Successfully closed ledger");
+            log.debug().attr("ledgerId", closedLedger.getId()).log("Successfully closed ledger");
         } else {
-            log.warn().attr("ledgerId", lh.getId())
+            log.warn().attr("ledgerId", closedLedger.getId())
                     .attr("status", BKException.getMessage(rc))
                     .log("Error when closing ledger");
         }
 
-        ml.ledgerClosed(lh);
-        updateLatency();
-        completeAdd(PositionFactory.create(lh.getId(), entryId), ctx);
+        ManagedLedgerImpl managedLedger = ml;
+        try {
+            managedLedger.ledgerClosed(closedLedger);
+            updateLatency();
+            completeAdd(PositionFactory.create(closedLedger.getId(), entryId), ctx);
+        } finally {
+            // completeAdd recycles this operation. Later adds can now be rejected in receipt order.
+            managedLedger.rolloverAddReceiptDelivered();
+        }
     }
 
     private void completeAdd(Position pos, Object ctx) {
