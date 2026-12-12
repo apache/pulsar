@@ -257,6 +257,6 @@ public class SchemasResourceBase extends AdminResource {
     }
 
     protected boolean shouldPrintErrorLog(Throwable ex) {
-        return isNot307And404Exception(ex);
+        return isNot307And4xxException(ex);
     }
 }
