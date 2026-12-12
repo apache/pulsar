@@ -205,15 +205,22 @@ public class LookupProxyHandlerTest {
     @DataProvider
     public Object[][] partitionMetadataLogErrors() {
         return new Object[][] {
-                {new PulsarClientException.TopicDoesNotExistException("Topic not found"), false},
-                {new PulsarClientException.NotFoundException("Not found"), false},
-                {new PulsarClientException.TimeoutException("Lookup timed out"), true}
+                {new PulsarClientException.TopicDoesNotExistException("Topic not found"), false,
+                        "TopicDoesNotExistException"},
+                {new PulsarClientException.NotFoundException("Not found"), false, "NotFoundException"},
+                {new CompletionException(new PulsarClientException.TopicDoesNotExistException("Topic not found")),
+                        false, "TopicDoesNotExistException"},
+                {new ExecutionException(new PulsarClientException.NotFoundException("Not found")), false,
+                        "NotFoundException"},
+                {new PulsarClientException.TimeoutException("Lookup timed out"), true, null},
+                {new CompletionException(new PulsarClientException.TimeoutException("Lookup timed out")), true, null}
         };
     }
 
     @Test(dataProvider = "partitionMetadataLogErrors")
     public void testPartitionMetadataFailureLogsStackTraceOnlyForUnexpectedErrors(Throwable error,
-                                                                                  boolean stackTraceExpected)
+                                                                                  boolean stackTraceExpected,
+                                                                                  String expectedErrorType)
             throws Exception {
         handler.handlePartitionMetadataResponse(newRequest());
         connectionFuture.complete(clientCnx);
@@ -228,7 +235,7 @@ public class LookupProxyHandlerTest {
                         assertThat(event.getThrown() != null).as("Has stack trace").isEqualTo(stackTraceExpected);
                         if (!stackTraceExpected) {
                             assertThat(String.valueOf(event.getContextData().<Object>getValue("error")))
-                                    .as("Error type").isEqualTo(error.getClass().getSimpleName());
+                                    .as("Error type").isEqualTo(expectedErrorType);
                         }
                     }));
         }
