@@ -72,19 +72,25 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
             String name = consumerName != null && !consumerName.isEmpty()
                     ? consumerName
                     : "v5-checkpoint-" + V5RandomIds.randomAlphanumeric(8);
-            ScalableConsumerClient session = new ScalableConsumerClient(
-                    client.v4Client(), topic, consumerGroup, name,
-                    ScalableConsumerType.CHECKPOINT);
-            return session.start()
-                    .thenCompose(initialAssignment -> ScalableCheckpointConsumer.createManagedAsync(
-                            client, v5Schema, topic.toString(), session, initialAssignment,
-                            startPosition, name))
-                    .whenComplete((consumer, ex) -> {
-                        if (ex != null) {
-                            // See StreamConsumerBuilderV5: a failed subscribe must still send
-                            // its clean unsubscribe once the in-flight attempt settles.
-                            session.close();
-                        }
+            // Fetch the layout before registering: a segment that a split or merge creates after this
+            // point holds only messages published after the consumer started, so it is read from its
+            // first message however late the member attaches it.
+            return ScalableCheckpointConsumer.resolveStartPositionAsync(client, topic, startPosition)
+                    .thenCompose(resolvedStart -> {
+                        ScalableConsumerClient session = new ScalableConsumerClient(
+                                client.v4Client(), topic, consumerGroup, name,
+                                ScalableConsumerType.CHECKPOINT);
+                        return session.start()
+                                .thenCompose(initialAssignment -> ScalableCheckpointConsumer.createManagedAsync(
+                                        client, v5Schema, topic.toString(), session, initialAssignment,
+                                        resolvedStart, name))
+                                .whenComplete((consumer, ex) -> {
+                                    if (ex != null) {
+                                        // See StreamConsumerBuilderV5: a failed subscribe must still send
+                                        // its clean unsubscribe once the in-flight attempt settles.
+                                        session.close();
+                                    }
+                                });
                     })
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
         }

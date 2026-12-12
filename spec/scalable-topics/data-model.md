@@ -88,6 +88,10 @@ A **checkpoint** is a position value used by the *checkpoint consumer*.
   forward-compatibility guarantee as a message identifier (see [Stability](stability.md)), because
   applications persist checkpoints in external state and restore them after upgrades.
 - Two sentinel checkpoints MUST be provided: **earliest** and **latest**.
+  **Latest** is the end of each segment that exists when the consumer is created. A segment created after
+  that by a split or merge is read from its first message, exactly as a segment absent from a restored
+  checkpoint is. This holds for a grouped consumer too; a segment that existed at creation and is moved to a
+  member by a rebalance starts from its latest message when the member attaches it.
 - A checkpoint is the **only** position type accepted by the checkpoint consumer; a message identifier
   MUST NOT be used there.
 
