@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -580,6 +581,7 @@ public class GetPartitionMetadataTest extends TestRetrySupport {
                 Throwable unwrapEx = FutureUtil.unwrapCompletionException(e);
                 assertTrue(unwrapEx instanceof PulsarClientException.TopicDoesNotExistException
                         || unwrapEx instanceof PulsarClientException.NotFoundException);
+                assertThat(unwrapEx).as("TopicNotFound error names the topic").hasMessageContaining(topicNameStr);
             }
             // Verify: the behavior of topic creation.
             List<String> partitionedTopics = admin1.topics().getPartitionedTopicList("public/default");
