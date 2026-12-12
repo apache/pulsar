@@ -48,6 +48,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -774,7 +775,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private void cleanupMultiConsumer() {
-        clearIncomingMessages();
+        clearIncomingMessagesAndListenerRetry();
         if (unAckedMessageTracker != null) {
             unAckedMessageTracker.close();
         }
@@ -984,26 +985,35 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             ConsumerImpl<T> current = consumers.get(topic);
             return current == null || current == target.consumer();
         });
-        List<Message<T>> discarded = new ArrayList<>();
-        incomingMessages.removeIf(message -> {
-            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
-            String topic = ((TopicMessageId) topicMessage.getMessageId()).getOwnerTopic();
+        BiPredicate<String, ConsumerImpl<?>> discardFrom = (topic, owner) -> {
             SeekTarget<T> target = topic == null ? null : targets.get(topic);
             if (target == null) {
                 return false;
             }
-            // Keep messages only from the current replacement. Earlier subscriptions may also have left messages.
             ConsumerImpl<T> current = consumers.get(topic);
-            if (current != null && current != target.consumer() && current == topicMessage.receivedByconsumer) {
+            return current == null || current == target.consumer() || current != owner;
+        };
+        List<Message<T>> discarded = new ArrayList<>();
+        incomingMessages.removeIf(message -> {
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            String topic = ((TopicMessageId) topicMessage.getMessageId()).getOwnerTopic();
+            if (!discardFrom.test(topic, topicMessage.receivedByconsumer)) {
                 return false;
             }
             discarded.add(message);
             return true;
         });
         discarded.forEach(this::discardIncomingMessage);
+        clearListenerRetryFrom(discardFrom);
         // Dropping the messages may make room for the paused consumers. One that seeks stops again, until the seek
         // completes.
         resumeReceivingFromPausedConsumersIfNeeded();
+    }
+
+    boolean shouldDiscardListenerRetry(TopicMessageImpl<?> message) {
+        ConsumerImpl<?> owner = message.receivedByconsumer;
+        return owner.getState() == State.Closed || seekingConsumers.contains(owner)
+                || ((MessageImpl<?>) message.getMessage()).getConsumerSeekCount() != owner.getSeekCount();
     }
 
     private void afterSeek(Map<String, SeekTarget<T>> targets) {

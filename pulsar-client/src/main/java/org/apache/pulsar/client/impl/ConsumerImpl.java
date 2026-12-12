@@ -223,7 +223,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final Map<String, String> metadata;
 
     private final boolean readCompacted;
-    private final boolean resetIncludeHead;
+    // An explicit start/seek uses the configured policy. A reconnect resumes after the dequeued position.
+    private volatile boolean includeStartMessage;
 
     private final SubscriptionInitialPosition subscriptionInitialPosition;
     private final ConnectionHandler connectionHandler;
@@ -383,7 +384,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.readCompacted = conf.isReadCompacted();
         this.subscriptionInitialPosition = conf.getSubscriptionInitialPosition();
         this.negativeAcksTracker = new NegativeAcksTracker(this, conf);
-        this.resetIncludeHead = conf.isResetIncludeHead();
+        this.includeStartMessage = conf.isResetIncludeHead();
         this.createTopicIfDoesNotExist = createTopicIfDoesNotExist;
         this.maxPendingChunkedMessage = conf.getMaxPendingChunkedMessage();
         this.pendingChunkedMessageUuidQueue = new GrowableArrayBlockingQueue<>();
@@ -624,6 +625,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         try {
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
+            }
+            if (listener != null && subscriptionMode == SubscriptionMode.NonDurable && timeout == 0) {
+                // Reconnect snapshots the queue and lastDequeuedMessageId under this same lock.
+                synchronized (this) {
+                    message = incomingMessages.poll();
+                    if (message != null) {
+                        messageProcessed(message);
+                    }
+                    return message;
+                }
             }
             message = incomingMessages.poll(timeout, unit);
             if (message == null) {
@@ -1281,7 +1292,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         MessageIdAdv seekMessageId = this.seekMessageId;
 
         if (seekStatus.get() != SeekStatus.NOT_STARTED) {
+            clearListenerRetry();
             if (updateStartMessageId) {
+                includeStartMessage = conf.isResetIncludeHead();
                 startMessageId = seekMessageId;
             }
             if (seekStatus.compareAndSet(SeekStatus.COMPLETED, SeekStatus.NOT_STARTED)) {
@@ -1289,9 +1302,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             return;
         } else if (subscriptionMode == SubscriptionMode.Durable) {
+            // The broker will redeliver the unacknowledged message after reconnect.
+            clearListenerRetry();
             return;
         }
 
+        // A non-durable listener still owns its dequeued message across a reconnect.
         if (nextMessageInQueue != null) {
             MessageIdAdv previousMessage;
             if (MessageIdAdvUtils.isBatch(nextMessageInQueue)) {
@@ -1304,11 +1320,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 previousMessage = MessageIdAdvUtils.prevMessageId(nextMessageInQueue);
             }
             if (updateStartMessageId) {
+                includeStartMessage = false;
                 startMessageId = previousMessage;
             }
         } else if (updateStartMessageId && !lastDequeuedMessageId.equals(MessageId.earliest)) {
             // If the queue was empty we need to restart from the message just after the last one that has been dequeued
             // in the past
+            includeStartMessage = false;
             startMessageId = new BatchMessageIdImpl((MessageIdImpl) lastDequeuedMessageId);
         } // else: No message was received or dequeued by this consumer. Next message would still be the startMessageId
     }
@@ -1456,6 +1474,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void closeConsumerTasks() {
+        clearListenerRetry();
         unAckedMessageTracker.close();
         synchronized (this) {
             if (possibleSendToDeadLetterTopicMessages != null) {
@@ -1620,10 +1639,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final AtomicInteger skippedMessages = new AtomicInteger(0);
         try {
             conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
-                if (message != null) {
-                    executeNotifyCallback((MessageImpl<T>) message);
-                } else {
+                if (message == null) {
                     skippedMessages.incrementAndGet();
+                } else if (((MessageIdAdv) message.getMessageId()).getBatchIndex() < 0
+                        && shouldSkipStartEntry(messageId)) {
+                    message.release();
+                    skippedMessages.incrementAndGet();
+                } else {
+                    executeNotifyCallback((MessageImpl<T>) message);
                 }
             });
         } catch (Throwable throwable) {
@@ -1792,7 +1815,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(msgId) && isPriorEntryIndex(messageId.getEntryId())) {
+            if (shouldSkipStartEntry(msgId)) {
                 // We need to discard entries that were prior to startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
@@ -2229,12 +2252,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    private boolean isPriorEntryIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
+    private boolean shouldSkipStartEntry(MessageIdImpl messageId) {
+        return topicName.isPersistent() && !includeStartMessage && isSameEntry(messageId);
     }
 
     private boolean isPriorBatchIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getBatchIndex() : idx <= startMessageId.getBatchIndex();
+        return includeStartMessage ? idx < startMessageId.getBatchIndex() : idx <= startMessageId.getBatchIndex();
     }
 
     private boolean isSameEntry(MessageIdImpl messageId) {
@@ -3170,7 +3193,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            clearIncomingMessages();
+            clearIncomingMessagesAndListenerRetry();
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null) {
@@ -3178,6 +3201,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     seekStatus.set(SeekStatus.COMPLETED);
                 } else {
                     future = seekFuture;
+                    includeStartMessage = conf.isResetIncludeHead();
                     startMessageId = seekMessageId;
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
@@ -3281,7 +3305,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (MessageId.latest.equals(startMessageId) || hasSoughtByTimestamp) {
                 CompletableFuture<GetLastMessageIdResponse> future = internalGetLastMessageIdAsync();
                 // if the consumer is configured to read inclusive then we need to seek to the last message
-                if (resetIncludeHead && !hasSoughtByTimestamp) {
+                if (includeStartMessage && !hasSoughtByTimestamp) {
                     future = future.thenCompose((lastMessageIdResponse) ->
                             seekAsync(lastMessageIdResponse.lastMessageId)
                                     .thenApply((ignore) -> lastMessageIdResponse));
@@ -3290,7 +3314,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 future.thenAccept(response -> {
                     completehasMessageAvailableWithValue(booleanFuture,
                             hasMoreMessagesThanMarkDeletePosition(response,
-                                    !hasSoughtByTimestamp && resetIncludeHead, resetIncludeHead));
+                                    !hasSoughtByTimestamp && includeStartMessage, includeStartMessage));
                 }).exceptionally(ex -> {
                     log.error().exception(ex)
                             .log("Failed getLastMessageId command");
@@ -3301,7 +3325,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return booleanFuture;
             }
 
-            if (hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead)) {
+            if (hasMoreMessages(lastMessageIdInBroker, startMessageId, includeStartMessage)) {
                 completehasMessageAvailableWithValue(booleanFuture, true);
                 return booleanFuture;
             }
@@ -3309,7 +3333,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             getLastMessageIdAsync().thenAccept(messageId -> {
                 lastMessageIdInBroker = messageId;
                 completehasMessageAvailableWithValue(booleanFuture,
-                        hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead));
+                        hasMoreMessages(lastMessageIdInBroker, startMessageId, includeStartMessage));
             }).exceptionally(e -> {
                 log.error().exception(e)
                         .log("Failed getLastMessageId command");
