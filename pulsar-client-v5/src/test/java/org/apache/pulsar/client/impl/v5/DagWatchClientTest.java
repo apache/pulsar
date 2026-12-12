@@ -175,6 +175,35 @@ public class DagWatchClientTest {
     }
 
     @Test
+    public void testLookupRejectedBeforeLayoutDoesNotScheduleReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        when(v4Client.getConnection(TOPIC)).thenReturn(new CompletableFuture<>());
+        DagWatchClient watch = new DagWatchClient(v4Client, TopicName.get(TOPIC));
+        CompletableFuture<ClientSegmentLayout> start = watch.start();
+
+        watch.onError(ServerError.TopicNotFound, "rejected");
+
+        // start() reports the failure to its caller; nothing keeps retrying behind it.
+        assertThat(catchThrowable(start::join)).hasCauseInstanceOf(PulsarClientException.NotFoundException.class);
+        verify(timer, never()).newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class));
+    }
+
+    @Test
+    public void testLookupRejectedAfterCloseDoesNotScheduleReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        DagWatchClient watch = watchWithLayout(v4Client);
+        watch.close();
+
+        watch.onError(ServerError.TopicNotFound, "rejected");
+
+        verify(timer, never()).newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class));
+    }
+
+    @Test
     public void testRejectedLookupFailsStartWithItsErrorCategory() {
         assertThat(startFailure(ServerError.TopicNotFound))
                 .hasCauseInstanceOf(PulsarClientException.NotFoundException.class);
