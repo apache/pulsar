@@ -84,6 +84,23 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                     new PulsarClientException.InvalidConfigurationException("Subscription name is required"));
         }
 
+        // An explicit dead-letter topic that cannot be produced to (unparseable name or
+        // non-persistent domain) must fail here: otherwise the DLQ producer creation throws
+        // inside the per-message receive loop, the message is never acked, and the same
+        // message fails again forever with only a warning log.
+        TopicName deadLetterTopic = null;
+        if (dlqPolicy != null && dlqPolicy.deadLetterTopic() != null
+                && !dlqPolicy.deadLetterTopic().isEmpty()) {
+            try {
+                deadLetterTopic = V5Utils.parseScalableTopicInput(dlqPolicy.deadLetterTopic());
+            } catch (IllegalArgumentException | UnsupportedOperationException e) {
+                return CompletableFuture.failedFuture(
+                        new PulsarClientException.InvalidConfigurationException(
+                                "deadLetterPolicy deadLetterTopic is not a usable topic name: "
+                                        + dlqPolicy.deadLetterTopic() + " (" + e.getMessage() + ")"));
+            }
+        }
+
         if (namespaceSet) {
             // A namespace consumer watches every scalable topic in the namespace, including
             // the dead-letter topics it writes to: with no explicit deadLetterTopic the DLQ
@@ -92,7 +109,7 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
             // forward them on to <topic>-DLQ-DLQ). Fail fast until the multi-topic consumer
             // can exclude its own dead-letter topics; an explicit DLQ in another namespace
             // is fine.
-            if (dlqPolicy != null && isDeadLetterTopicInWatchedNamespace()) {
+            if (dlqPolicy != null && isDeadLetterTopicInWatchedNamespace(deadLetterTopic)) {
                 return CompletableFuture.failedFuture(
                         new PulsarClientException.InvalidConfigurationException(
                                 "deadLetterPolicy on a namespace queue consumer requires an explicit "
@@ -113,19 +130,13 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
-    private boolean isDeadLetterTopicInWatchedNamespace() {
-        String deadLetterTopic = dlqPolicy.deadLetterTopic();
-        if (deadLetterTopic == null || deadLetterTopic.isEmpty()) {
-            // Defaults to <topic>-DLQ in the watched namespace.
+    private boolean isDeadLetterTopicInWatchedNamespace(TopicName deadLetterTopic) {
+        if (deadLetterTopic == null) {
+            // Unset/empty defaults to <topic>-DLQ in the watched namespace. An explicit
+            // name has already been parsed and validated in subscribeAsync().
             return true;
         }
-        try {
-            return TopicName.get(deadLetterTopic).getNamespaceObject().equals(namespaceName);
-        } catch (IllegalArgumentException e) {
-            // An unparseable name cannot be shown to be outside the watched namespace;
-            // let the DLQ producer surface the configuration error instead.
-            return false;
-        }
+        return deadLetterTopic.getNamespaceObject().equals(namespaceName);
     }
 
     @Override
