@@ -204,7 +204,7 @@ public class CmdSchemas extends CmdBase {
         void run() throws Exception {
             String topic = validateTopicName(topicName);
             PostSchemaPayload input = MAPPER.readValue(new File(schemaFileName), PostSchemaPayload.class);
-            getAdmin().schemas().testCompatibility(topic, input);
+            print(getAdmin().schemas().testCompatibility(topic, input));
         }
     }
 

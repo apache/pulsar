@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.admin;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -325,13 +326,9 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
         assertTrue(isCompatibilityResponse.isCompatibility());
         assertEquals(isCompatibilityResponse.getSchemaCompatibilityStrategy(), SchemaCompatibilityStrategy.FULL.name());
         postSchemaPayload = new PostSchemaPayload("INT8", "", properties);
-        try {
-            admin.schemas().testCompatibility(topicName, postSchemaPayload);
-            fail();
-        } catch (Exception e) {
-            assertTrue(e instanceof PulsarAdminException.ServerSideErrorException);
-            assertTrue(e.getMessage().contains("Incompatible schema: exists schema type STRING, new schema type INT8"));
-        }
+        isCompatibilityResponse = admin.schemas().testCompatibility(topicName, postSchemaPayload);
+        assertFalse(isCompatibilityResponse.isCompatibility());
+        assertEquals(isCompatibilityResponse.getSchemaCompatibilityStrategy(), SchemaCompatibilityStrategy.FULL.name());
     }
 
     @Test
