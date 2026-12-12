@@ -95,8 +95,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             // Hold the same lock as consumerIsReconnectedToBroker() so exactly one permit is sent:
             // either reconnect counts this future, or this task sends it after reconnection.
             synchronized (ZeroQueueConsumerImpl.this) {
-                pendingReceives.add(result);
-                cancellationHandler.setCancelAction(() -> pendingReceives.remove(result));
+                addPendingReceive(result, cancellationHandler);
                 // Cancellation or timeout may have completed the future before registration.
                 if (!result.isDone() && isConnected()) {
                     increaseAvailablePermits(cnx());

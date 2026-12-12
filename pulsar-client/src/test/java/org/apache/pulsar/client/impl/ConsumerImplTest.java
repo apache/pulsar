@@ -567,6 +567,33 @@ public class ConsumerImplTest {
         Assert.assertFalse(consumer.hasPendingBatchReceive());
     }
 
+    @DataProvider
+    public Object[][] asyncReceiveModes() {
+        return new Object[][]{{10, false}, {10, true}, {0, false}};
+    }
+
+    @Test(dataProvider = "asyncReceiveModes")
+    public void testCloseBetweenStateCheckAndReceiveRegistration(int queueSize, boolean batch) throws Exception {
+        consumerConf.setReceiverQueueSize(queueSize);
+        createConsumer(consumerConf);
+        ConsumerImpl<byte[]> receiver = spy(consumer);
+        // Public receive has checked Ready. Finish close and its queue drain before scheduling registration.
+        var afterClose = doAnswer(invocation -> {
+            receiver.closeAsync().get(5, TimeUnit.SECONDS);
+            return invocation.callRealMethod();
+        }).when(receiver);
+        if (batch) {
+            afterClose.internalBatchReceiveAsync();
+        } else {
+            afterClose.internalReceiveAsync();
+        }
+        CompletableFuture<?> read = batch ? receiver.batchReceiveAsync() : receiver.receiveAsync();
+        assertThatThrownBy(() -> read.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertThat(receiver.hasNextPendingReceive()).isFalse();
+        assertThat(receiver.hasPendingBatchReceive()).isFalse();
+    }
+
     @Test
     public void testClose() {
         Exception checkException = null;
