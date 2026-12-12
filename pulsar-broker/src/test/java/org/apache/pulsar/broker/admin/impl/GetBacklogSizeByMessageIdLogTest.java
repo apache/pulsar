@@ -41,18 +41,19 @@ import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
  * Covers how {@code internalGetBacklogSizeByMessageId} decides which failures to report at ERROR level. A 307
- * redirect (this broker does not own the topic) and a 404 (topic not found) are the caller's routing and lookup
- * outcomes, not broker failures, and must stay out of the ERROR log. Every other failure, e.g. a 500 from the
- * broker itself, is a real error and must be reported at ERROR level with its stack trace.
+ * redirect (this broker does not own the topic) and the 4xx answers (e.g. 401 not authorized, 404 topic not found)
+ * are the caller's routing, lookup and request outcomes, not broker failures, and must stay out of the ERROR log.
+ * Every other failure, e.g. a 500 from the broker itself, is a real error and must be reported at ERROR level with
+ * its stack trace.
  */
 @Test(groups = "broker-admin")
 public class GetBacklogSizeByMessageIdLogTest {
-    private static final String LOG_MESSAGE =
-            "Failed to validate global namespace ownership to get backlog size for topic";
+    private static final String LOG_MESSAGE = "Failed to get backlog size for topic";
 
     @Test
     public void testRedirectAnswerIsNotLoggedAsError() throws Exception {
@@ -76,6 +77,33 @@ public class GetBacklogSizeByMessageIdLogTest {
         verify(asyncResponse).resume(captor.capture());
         assertEquals(((WebApplicationException) captor.getValue()).getResponse().getStatus(),
                 Response.Status.TEMPORARY_REDIRECT.getStatusCode());
+    }
+
+    @DataProvider(name = "clientErrorStatuses")
+    public Object[][] clientErrorStatuses() {
+        return new Object[][]{
+                {Response.Status.UNAUTHORIZED},
+                {Response.Status.NOT_FOUND},
+                {Response.Status.PRECONDITION_FAILED},
+        };
+    }
+
+    @Test(dataProvider = "clientErrorStatuses")
+    public void testClientErrorAnswerIsNotLoggedAsError(Response.Status status) throws Exception {
+        // A 4xx answer (not authorized, topic not found, precondition failed) is the outcome of the caller's request,
+        // not a broker failure, so it must not write an ERROR with a stack trace on every such request.
+        RestException clientError = new RestException(status, "simulated client error");
+
+        @Cleanup
+        TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        new BacklogSizeUnderTest(clientError).run(asyncResponse);
+
+        assertEquals(errorEvents(appender).size(), 0, status + " must not be logged at ERROR level");
+
+        ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
+        verify(asyncResponse).resume(captor.capture());
+        assertEquals(((RestException) captor.getValue()).getResponse().getStatus(), status.getStatusCode());
     }
 
     @Test
