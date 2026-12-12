@@ -1096,9 +1096,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to create subscription");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to create subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1137,9 +1139,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to delete subscription");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to delete subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1183,9 +1187,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to seek subscription");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to seek subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1225,9 +1231,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to clear subscription backlog");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to clear subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1268,9 +1276,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to split segment");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to split segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1326,9 +1336,11 @@ public class ScalableTopics extends AdminResource {
                                 Response.Status.PRECONDITION_FAILED, cause.getMessage()));
                         return null;
                     }
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to rebucket segment");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to rebucket segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1370,10 +1382,12 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
-                            .attr("topic", tn).exception(ex)
-                            .log("Failed to merge segments");
+                    if (!isRedirectException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
+                                .attr("topic", tn).exception(ex)
+                                .log("Failed to merge segments");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });

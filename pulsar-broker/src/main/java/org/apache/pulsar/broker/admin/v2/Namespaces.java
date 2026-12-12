@@ -1753,10 +1753,12 @@ public class Namespaces extends NamespacesBase {
         internalSetBookieAffinityGroupAsync(bookieAffinityGroup)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set bookie affinity group for namespace");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1779,10 +1781,12 @@ public class Namespaces extends NamespacesBase {
         internalGetBookieAffinityGroupAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get bookie affinity group for namespace");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1803,10 +1807,12 @@ public class Namespaces extends NamespacesBase {
         internalDeleteBookieAffinityGroupAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete bookie affinity group for namespace");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1880,11 +1886,13 @@ public class Namespaces extends NamespacesBase {
         internalClearNamespaceBundleBacklogAsync(bundleRange, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to clear backlog on namespace bundle");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to clear backlog on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1935,12 +1943,14 @@ public class Namespaces extends NamespacesBase {
                 subscriptionOnly)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to clear backlog for subscription on namespace bundle");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to clear backlog for subscription on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2001,12 +2011,14 @@ public class Namespaces extends NamespacesBase {
         internalUnsubscribeNamespaceBundleAsync(subscription, bundleRange, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to unsubscribe on namespace bundle");
+                    if (!isRedirectException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to unsubscribe on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
