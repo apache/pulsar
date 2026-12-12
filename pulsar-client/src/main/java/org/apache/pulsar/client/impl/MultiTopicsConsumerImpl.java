@@ -774,6 +774,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     }
 
     private void cleanupMultiConsumer() {
+        // Terminate the queue (as ConsumerImpl does on close) so a thread blocked in
+        // receive() wakes up with "Queue is terminated" instead of waiting forever, and
+        // messages arriving after close are discarded rather than queued.
+        incomingMessages.terminate(this::discardIncomingMessage);
         clearIncomingMessages();
         if (unAckedMessageTracker != null) {
             unAckedMessageTracker.close();
