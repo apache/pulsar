@@ -285,7 +285,7 @@ public class ScalableCheckpointConsumerTest {
             ScalableConsumerClient session = mock(ScalableConsumerClient.class);
             doAnswer(invocation -> listener = invocation.getArgument(0)).when(session).setListener(any());
             consumer = ScalableCheckpointConsumer.createManagedAsync(client, Schema.string(), TOPIC, session,
-                    List.of(), startPosition, "member").join();
+                    List.of(), startPosition, "member", null).join();
         }
 
         void assign(ActiveSegment... segments) {

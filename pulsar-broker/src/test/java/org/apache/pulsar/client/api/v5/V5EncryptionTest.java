@@ -34,6 +34,7 @@ import org.apache.pulsar.client.api.v5.config.ConsumerEncryptionPolicy;
 import org.apache.pulsar.client.api.v5.config.ProducerEncryptionPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -190,6 +191,40 @@ public class V5EncryptionTest extends V5ClientBaseTest {
         assertTrue(!body.contains("plaintext-marker"),
                 "payload should still be encrypted, got: " + body);
         consumer.acknowledge(msg.id());
+    }
+
+    @DataProvider
+    public static Object[][] checkpointConsumerGroups() {
+        return new Object[][] {{null}, {"crypto-group"}};
+    }
+
+    /**
+     * Checkpoint consumer round trip, both unmanaged and in a consumer group: the builder's
+     * encryption policy reaches the per-segment readers, which decrypt the message.
+     */
+    @Test(dataProvider = "checkpointConsumerGroups")
+    public void testCheckpointConsumerRoundTrip(String consumerGroup) throws Exception {
+        String topic = newScalableTopic(1);
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .encryptionPolicy(producerPolicy())
+                .create();
+
+        producer.newMessage().value("hello-encrypted").send();
+
+        @Cleanup
+        CheckpointConsumer<String> consumer = v5Client.newCheckpointConsumer(Schema.string())
+                .topic(topic)
+                .consumerGroup(consumerGroup)
+                .startPosition(Checkpoint.earliest())
+                .encryptionPolicy(consumerPolicy())
+                .create();
+
+        Message<String> msg = consumer.receive(Duration.ofSeconds(5));
+        assertNotNull(msg, "checkpoint consumer must receive the encrypted-then-decrypted message");
+        assertEquals(msg.value(), "hello-encrypted");
     }
 
     /**
