@@ -19,12 +19,15 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.HashedWheelTimer;
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -38,9 +41,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -200,6 +205,71 @@ public class V5ReceiveQueueTest {
     @Test
     public void blockingPollTimesOutToNull() throws Exception {
         assertNull(queue.poll(Duration.ofMillis(150)));
+    }
+
+    @Test
+    public void takePreservesRealInterruptThatOverlapsWithClose() throws Exception {
+        // A real interrupt of a thread blocked in take() must survive even when another thread
+        // closes the queue before the woken receiver reaches take()'s catch block: the condition
+        // wait that carried the interrupt clears the flag, and take() must restore it instead of
+        // swallowing it behind the AlreadyClosedException.
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        AtomicBoolean flagAfter = new AtomicBoolean();
+        CountDownLatch finished = new CountDownLatch(1);
+        Thread taker = new Thread(() -> {
+            try {
+                queue.take();
+            } catch (Throwable t) {
+                thrown.set(t);
+            } finally {
+                flagAfter.set(Thread.currentThread().isInterrupted());
+                finished.countDown();
+            }
+        }, "v5-take-taker");
+        taker.start();
+        // Wait until the taker is parked in the buffer's condition wait inside take(). The wait
+        // releases the head lock before parking, so this thread can hold it from here on.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (taker.getState() != Thread.State.WAITING) {
+            if (System.nanoTime() > deadline) {
+                fail("taker never reached the take() wait");
+            }
+            Thread.sleep(1);
+        }
+        ReentrantLock headLock = bufferHeadLock();
+        headLock.lock();
+        try {
+            // Real interrupt: wakes the condition wait, which clears the flag. The woken taker
+            // must re-acquire the head lock before its InterruptedException surfaces, so it
+            // queues on the lock held here and cannot run ahead of close().
+            taker.interrupt();
+            while (!headLock.hasQueuedThread(taker)) {
+                if (System.nanoTime() > deadline) {
+                    fail("taker never queued on the head lock");
+                }
+                Thread.sleep(1);
+            }
+            // close() lands deterministically inside the window between the real interrupt and
+            // the taker's catch block: closed = true, buffer terminated.
+            queue.close();
+        } finally {
+            headLock.unlock();
+        }
+        assertTrue(finished.await(10, TimeUnit.SECONDS), "take() never returned");
+        assertNotNull(thrown.get(), "take() must fail here, not return a message");
+        assertTrue(flagAfter.get(),
+                "the real interrupt flag was lost: take() threw " + thrown.get());
+    }
+
+    /** The private head lock of the queue's buffer, taken by reflection. */
+    private ReentrantLock bufferHeadLock() throws Exception {
+        Field bufferField = V5ReceiveQueue.class.getDeclaredField("buffer");
+        bufferField.setAccessible(true);
+        GrowableArrayBlockingQueue<?> buffer =
+                (GrowableArrayBlockingQueue<?>) bufferField.get(queue);
+        Field headLockField = GrowableArrayBlockingQueue.class.getDeclaredField("headLock");
+        headLockField.setAccessible(true);
+        return (ReentrantLock) headLockField.get(buffer);
     }
 
     @Test
