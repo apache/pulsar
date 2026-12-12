@@ -1203,6 +1203,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug()
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
+                            pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                             if (dispatcher != null) {
                                 dispatcher.cursorIsReset();
                                 dispatcher.afterAckMessages(null, finalPosition);
