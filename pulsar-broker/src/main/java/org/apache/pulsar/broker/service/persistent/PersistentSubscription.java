@@ -24,6 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -53,6 +55,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -136,6 +139,13 @@ public class PersistentSubscription extends AbstractSubscription {
     private final PendingAckHandle pendingAckHandle;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
+    private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
+    // Dispatchers armed by the in-flight backlog clear. Any dispatcher that starts buffering for
+    // it registers here and is released when the clear settles, whenever it attached.
+    private volatile List<PersistentDispatcherMultipleConsumers> inProgressBacklogClearBufferingDispatchers;
+    // Keep the last admitted reset identity after completion, including failed resets. A local seek
+    // supersedes a previously received remote target even when the mark-delete position is unchanged.
+    private volatile CompletableFuture<Void> lastCursorResetFuture;
     // Guarded by this; unlike the reset fence, retirement must never reopen this subscription.
     private boolean nonDurableCursorCleanupStarted;
     private volatile Boolean replicatedControlled;
@@ -287,6 +297,19 @@ public class PersistentSubscription extends AbstractSubscription {
                         return FutureUtil.failedFuture(new ServerMetadataException("Unsupported subscription type"));
                     }
                     dispatcher = reuseOrCreateDispatcher(dispatcher, consumer);
+                    List<PersistentDispatcherMultipleConsumers> bufferingDispatchers =
+                            inProgressBacklogClearBufferingDispatchers;
+                    if (bufferingDispatchers != null
+                            && dispatcher instanceof PersistentDispatcherMultipleConsumers created) {
+                        // A dispatcher created while a backlog clear is running buffers from the
+                        // start, so a delayed entry it reads before the clear settles is not
+                        // erased by that cleanup. Register it so the settle releases it even if
+                        // it attached after the cleanup already started.
+                        created.startBufferingDelayedMessagesForBacklogClear();
+                        if (!bufferingDispatchers.contains(created)) {
+                            bufferingDispatchers.add(created);
+                        }
+                    }
                 } else {
                     Optional<CompletableFuture<Void>> compatibilityError =
                             checkForConsumerCompatibilityErrorWithDispatcher(dispatcher, consumer);
@@ -326,13 +349,6 @@ public class PersistentSubscription extends AbstractSubscription {
                 break;
             case Failover:
                 int partitionIndex = TopicName.getPartitionIndex(topicName);
-                if (partitionIndex < 0) {
-                    // For non partition topics, use a negative index so
-                    // dispatcher won't sort consumers before picking
-                    // an active consumer for the topic.
-                    partitionIndex = -1;
-                }
-
                 if (dispatcher == null || dispatcher.getType() != SubType.Failover) {
                     previousDispatcher = dispatcher;
                     dispatcher = new PersistentDispatcherSingleActiveConsumer(cursor, SubType.Failover,
@@ -470,6 +486,43 @@ public class PersistentSubscription extends AbstractSubscription {
         if (currentDispatcher != null) {
             currentDispatcher.notifyChannelWritable(consumer);
         }
+    }
+
+    /**
+     * Atomically admit a received remote ACK against local seek admission. The controller calls this
+     * outside its lifecycle lock; getters used while holding that lock must remain non-blocking.
+     */
+    CompletableFuture<Void> acknowledgeReplicatedSubscriptionMessage(Position position, Position admittedMarkDelete,
+            CompletableFuture<Void> admittedReset, boolean admittedDuringReset) {
+        return FutureUtil.supplySafely(() -> {
+            CompletableFuture<Void> ackFuture;
+            Position markDeleteBeforeAck;
+            synchronized (this) {
+                if (admittedDuringReset || lastCursorResetFuture != admittedReset
+                        || admittedReset != null && !admittedReset.isDone()
+                        || cursor.getMarkDeletedPosition().compareTo(admittedMarkDelete) < 0) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                markDeleteBeforeAck = cursor.getMarkDeletedPosition();
+                // resetCursor uses the same monitor for admission. Start the ACK before a later
+                // reset can be admitted, without waiting for asynchronous persistence to complete.
+                ackFuture = acknowledgeMessageAsync(Collections.singletonList(position), AckType.Cumulative,
+                        Collections.emptyMap());
+            }
+            // The remote cluster's ACK moves the mark-delete position past entries that local consumers may still
+            // hold, and they might never ACK them. The ACK can complete synchronously, so attach this outside the
+            // monitor to avoid running the dispatcher's cleanup, which takes the dispatcher's lock, while holding it.
+            // A failed ACK can still have moved the in-memory mark-delete position, since the cursor updates it
+            // before persisting it, and the controller doesn't retry an update the position already covers. Clean up
+            // whenever the position moved, and keep the ACK's own outcome.
+            return ackFuture.whenComplete((__, ackFailure) -> {
+                Dispatcher currentDispatcher = dispatcher;
+                if (currentDispatcher != null && (ackFailure == null
+                        || cursor.getMarkDeletedPosition().compareTo(markDeleteBeforeAck) > 0)) {
+                    currentDispatcher.markDeletePositionMoveForward();
+                }
+            });
+        });
     }
 
     public CompletableFuture<Void> acknowledgeMessageAsync(List<Position> positions, AckType ackType,
@@ -829,45 +882,136 @@ public class PersistentSubscription extends AbstractSubscription {
     @Override
     public CompletableFuture<Void> clearBacklog() {
         CompletableFuture<Void> future = new CompletableFuture<>();
+        synchronized (this) {
+            if (inProgressBacklogClearFuture != null) {
+                // The cursor samples the backlog tail per invocation, so the in-flight clear can
+                // miss entries published after it started. Queue a fresh clear behind it that
+                // runs whether the predecessor succeeds or fails: only the queued caller's own
+                // invocation clears its backlog.
+                return inProgressBacklogClearFuture.handle((ignore, ignoreEx) -> null)
+                        .thenCompose(ignore -> clearBacklog());
+            }
+            inProgressBacklogClearFuture = future;
+            inProgressBacklogClearBufferingDispatchers = new ArrayList<>();
+            if (dispatcher instanceof PersistentDispatcherMultipleConsumers persistentDispatcher) {
+                persistentDispatcher.startBufferingDelayedMessagesForBacklogClear();
+                inProgressBacklogClearBufferingDispatchers.add(persistentDispatcher);
+            }
+        }
 
         log.debug()
                 .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
                 .log("Backlog size before clearing");
-
-        cursor.asyncClearBacklog(new ClearBacklogCallback() {
-            @Override
-            public void clearBacklogComplete(Object ctx) {
-                log.debug()
-                        .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
-                        .log("Backlog size after clearing");
-                if (dispatcher != null) {
-                    dispatcher.clearDelayedMessages().whenComplete((__, ex) -> {
-                        if (ex != null) {
-                            future.completeExceptionally(ex);
+        try {
+            cursor.asyncClearBacklog(new ClearBacklogCallback() {
+                @Override
+                public void clearBacklogComplete(Object ctx) {
+                    // Run off the cursor's mark-delete thread: the finalization takes the
+                    // dispatcher and subscription monitors, and the cursor invokes callbacks while
+                    // holding pendingMarkDeleteOps.
+                    topic.getOrderedExecutor().execute(() -> {
+                        log.debug()
+                                .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
+                                .log("Backlog size after clearing");
+                        Dispatcher currentDispatcher = dispatcher;
+                        if (currentDispatcher != null) {
+                            CompletableFuture<Void> cleanup;
+                            try {
+                                // The cleanup runs on the dispatcher enrolled at completion time.
+                                // A replacement enrolled during the cursor clear was armed from
+                                // its creation, so its tracker holds no positions it read, while
+                                // the cleanup removes the replaced dispatcher's snapshots, which
+                                // its close does not. clearDelayedMessagesAfterBacklogClear()
+                                // releases the buffered entries when the delayed-state cleanup
+                                // settles, including on cleanup failure.
+                                cleanup = currentDispatcher.clearDelayedMessagesAfterBacklogClear();
+                            } catch (RuntimeException e) {
+                                cleanup = FutureUtil.failedFuture(e);
+                            }
+                            cleanup.whenComplete((__, ex) -> {
+                                settleInProgressBacklogClear();
+                                if (ex != null) {
+                                    future.completeExceptionally(ex);
+                                } else {
+                                    future.complete(null);
+                                }
+                            });
+                            currentDispatcher.markDeletePositionMoveForward();
+                            currentDispatcher.afterAckMessages(null, ctx);
                         } else {
+                            settleInProgressBacklogClear();
                             future.complete(null);
                         }
                     });
-                    dispatcher.markDeletePositionMoveForward();
-                    dispatcher.afterAckMessages(null, ctx);
-                } else {
-                    future.complete(null);
                 }
-            }
 
-            @Override
-            public void clearBacklogFailed(ManagedLedgerException exception, Object ctx) {
-                log.error()
-                        .exception(exception)
-                        .log("Failed to clear backlog");
-                future.completeExceptionally(exception);
-                if (dispatcher != null) {
-                    dispatcher.afterAckMessages(exception, ctx);
+                @Override
+                public void clearBacklogFailed(ManagedLedgerException exception, Object ctx) {
+                    topic.getOrderedExecutor().execute(() -> {
+                        log.error()
+                                .exception(exception)
+                                .log("Failed to clear backlog");
+                        if (dispatcher != null) {
+                            dispatcher.afterAckMessages(exception, ctx);
+                        }
+                        settleInProgressBacklogClear();
+                        future.completeExceptionally(exception);
+                    });
                 }
-            }
-        }, null);
+            }, null);
+        } catch (RuntimeException e) {
+            // A synchronous throw must not leave the fence and the buffering gate armed.
+            handleClearBacklogStartupFailure(future, e);
+        }
 
         return future;
+    }
+
+    /**
+     * Settle the in-flight backlog clear: release every dispatcher armed for it and clear the
+     * fence. A dispatcher can attach and arm after the cleanup already started, so the release
+     * cannot rely on the dispatcher observed at completion time; it goes through the armed
+     * registration instead. The releases finish before the fence drops: a clear that starts in
+     * a gap after the fence drop would have its gate reset by the previous clear's release. A
+     * release failure must not keep the clear's future open: the backlog itself was already
+     * cleared, so the failure is logged and the other releases proceed.
+     */
+    private void settleInProgressBacklogClear() {
+        while (true) {
+            List<PersistentDispatcherMultipleConsumers> bufferingDispatchers;
+            synchronized (this) {
+                bufferingDispatchers = inProgressBacklogClearBufferingDispatchers;
+                if (bufferingDispatchers == null || bufferingDispatchers.isEmpty()) {
+                    // No dispatcher armed meanwhile: the releases are done and the fence can drop.
+                    inProgressBacklogClearBufferingDispatchers = null;
+                    inProgressBacklogClearFuture = null;
+                    return;
+                }
+                inProgressBacklogClearBufferingDispatchers = new ArrayList<>();
+            }
+            // Release outside the monitor: the install takes the dispatcher monitor. Dispatchers
+            // that arm while these releases run land in the fresh registration above.
+            for (PersistentDispatcherMultipleConsumers dispatcher : bufferingDispatchers) {
+                try {
+                    dispatcher.releaseBufferedDelayedMessagesAfterBacklogClear();
+                } catch (RuntimeException e) {
+                    log.warn()
+                            .exception(e)
+                            .log("Failed to release the buffering gate of a dispatcher after the backlog clear");
+                }
+            }
+        }
+    }
+
+    private void handleClearBacklogStartupFailure(CompletableFuture<Void> future, RuntimeException e) {
+        log.error()
+                .exception(e)
+                .log("Failed to start clearing backlog");
+        if (dispatcher != null) {
+            dispatcher.afterAckMessages(new ManagedLedgerException(e.getMessage()), null);
+        }
+        settleInProgressBacklogClear();
+        future.completeExceptionally(e);
     }
 
     @Override
@@ -909,6 +1053,10 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
+    CompletableFuture<Void> getLastCursorResetFuture() {
+        return lastCursorResetFuture;
+    }
+
     @Override
     public CompletableFuture<Void> resetCursor(long timestamp) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -918,6 +1066,7 @@ public class PersistentSubscription extends AbstractSubscription {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
             inProgressResetCursorFuture = future;
+            lastCursorResetFuture = future;
         }
         PersistentMessageFinder persistentMessageFinder = new PersistentMessageFinder(topicName, cursor,
                 config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
@@ -993,6 +1142,7 @@ public class PersistentSubscription extends AbstractSubscription {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
             inProgressResetCursorFuture = future;
+            lastCursorResetFuture = future;
             if (dispatcher != null && dispatcher.isConsumerConnected()) {
                 disconnectFuture = dispatcher.disconnectActiveConsumers(true);
             } else {
@@ -1000,92 +1150,152 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        disconnectFuture.whenComplete((aVoid, throwable) -> {
-            if (dispatcher != null) {
-                dispatcher.resetCloseFuture();
-            }
-
-            if (throwable != null) {
-                log.error()
-                        .exception(throwable)
-                        .log("Failed to disconnect consumer from subscription");
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
-                future.completeExceptionally(
-                        new SubscriptionBusyException("Failed to disconnect consumers from subscription"));
-                return;
-            }
-
-            log.info()
-                    .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
-
-            CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
-            if (topic.getTopicCompactionService() == null) {
-                forceReset.complete(false);
-            } else {
-                topic.getTopicCompactionService().getLastCompactedPosition().thenAccept(lastCompactedPosition -> {
-                    Position resetTo = finalPosition;
-                    if (lastCompactedPosition != null && resetTo.compareTo(lastCompactedPosition.getLedgerId(),
-                            lastCompactedPosition.getEntryId()) <= 0) {
-                        forceReset.complete(true);
-                    } else {
-                        forceReset.complete(false);
+        disconnectFuture
+                .handle((ignore, throwable) -> {
+                    if (dispatcher != null) {
+                        dispatcher.resetCloseFuture();
                     }
-                }).exceptionally(ex -> {
-                    // Without readable compacted data, let the managed ledger validate the reset
-                    // against the original entries. Ordinary readers must still be able to seek;
-                    // compacted reads continue to surface the compaction failure independently.
-                    forceReset.complete(false);
+
+                    if (throwable != null) {
+                        log.error()
+                                .exception(throwable)
+                                .log("Failed to disconnect consumer from subscription");
+
+                        throw new CompletionException(
+                                new SubscriptionBusyException(
+                                        "Failed to disconnect consumers from subscription"));
+                    }
+
+                    log.info()
+                            .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
+                    return null;
+                })
+                .thenCompose(__ -> clearDelayedStateForReset())
+                .thenCompose(__ -> {
+                    CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
+                    if (topic.getTopicCompactionService() == null) {
+                        forceReset.complete(false);
+                    } else {
+                        topic.getTopicCompactionService().getLastCompactedPosition()
+                                .thenAccept(lastCompactedPosition -> {
+                                    Position resetTo = finalPosition;
+                                    if (lastCompactedPosition != null
+                                            && resetTo.compareTo(lastCompactedPosition.getLedgerId(),
+                                            lastCompactedPosition.getEntryId()) <= 0) {
+                                        forceReset.complete(true);
+                                    } else {
+                                        forceReset.complete(false);
+                                    }
+                                }).exceptionally(ex -> {
+                                    // Without readable compacted data, let the managed ledger validate the reset
+                                    // against the original entries. Ordinary readers must still be able to seek;
+                                    // compacted reads continue to surface the compaction failure independently.
+                                    forceReset.complete(false);
+                                    return null;
+                                });
+                    }
+                    return forceReset;
+                })
+                .thenAccept(forceResetValue -> {
+                    cursor.asyncResetCursor(finalPosition, forceResetValue, new AsyncCallbacks.ResetCursorCallback() {
+                        @Override
+                        public void resetComplete(Object ctx) {
+                            log.debug()
+                                    .attr("finalPosition", finalPosition)
+                                    .log("Successfully reset subscription to position");
+                            if (dispatcher != null) {
+                                dispatcher.cursorIsReset();
+                                dispatcher.afterAckMessages(null, finalPosition);
+                            }
+                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                            inProgressResetCursorFuture = null;
+                            future.complete(null);
+                        }
+
+                        @Override
+                        public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                            log.error()
+                                    .attr("finalPosition", finalPosition)
+                                    .exception(exception)
+                                    .log("Failed to reset subscription to position");
+                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                            inProgressResetCursorFuture = null;
+                            // todo - retry on InvalidCursorPositionException
+                            // or should we just ask user to retry one more time?
+                            if (exception instanceof InvalidCursorPositionException) {
+                                future.completeExceptionally(
+                                        new SubscriptionInvalidCursorPosition(exception.getMessage()));
+                            } else if (exception instanceof ConcurrentFindCursorPositionException) {
+                                future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
+                            } else {
+                                future.completeExceptionally(new BrokerServiceException(exception));
+                            }
+                        }
+                    });
+                }).exceptionally((e) -> {
+                    log.error()
+                            .exception(e)
+                            .log("Error while resetting cursor");
+                    IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                    inProgressResetCursorFuture = null;
+                    Throwable cause = FutureUtil.unwrapCompletionException(e);
+                    future.completeExceptionally(cause instanceof BrokerServiceException exception
+                            ? exception : new BrokerServiceException(cause));
                     return null;
                 });
-            }
-
-            forceReset.thenAccept(forceResetValue -> {
-                cursor.asyncResetCursor(finalPosition, forceResetValue, new AsyncCallbacks.ResetCursorCallback() {
-                    @Override
-                    public void resetComplete(Object ctx) {
-                        log.debug()
-                                .attr("finalPosition", finalPosition)
-                                .log("Successfully reset subscription to position");
-                        if (dispatcher != null) {
-                            dispatcher.cursorIsReset();
-                            dispatcher.afterAckMessages(null, finalPosition);
-                        }
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        future.complete(null);
-                    }
-
-                    @Override
-                    public void resetFailed(ManagedLedgerException exception, Object ctx) {
-                        log.error()
-                                .attr("finalPosition", finalPosition)
-                                .exception(exception)
-                                .log("Failed to reset subscription to position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        // todo - retry on InvalidCursorPositionException
-                        // or should we just ask user to retry one more time?
-                        if (exception instanceof InvalidCursorPositionException) {
-                            future.completeExceptionally(new SubscriptionInvalidCursorPosition(exception.getMessage()));
-                        } else if (exception instanceof ConcurrentFindCursorPositionException) {
-                            future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
-                        } else {
-                            future.completeExceptionally(new BrokerServiceException(exception));
-                        }
-                    }
-                });
-            }).exceptionally((e) -> {
-                log.error()
-                        .exception(e)
-                        .log("Error while resetting cursor");
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
-                future.completeExceptionally(new BrokerServiceException(e));
-                return null;
-            });
-        });
         return future;
+    }
+
+    /**
+     * Clears the delayed-delivery state before the cursor is reset, and always completes normally:
+     * the delayed state is a derived cache of the backlog, so a failed clear must not make the reset
+     * unusable. The clear futures only settle once every cursor-property write has completed, so
+     * continuing cannot race the reset persistence. A disconnect failure never reaches this method;
+     * it propagates to the caller as {@link SubscriptionBusyException}.
+     */
+    private CompletableFuture<Void> clearDelayedStateForReset() {
+        CompletableFuture<Void> clearFuture;
+        if (dispatcher != null) {
+            try {
+                clearFuture = dispatcher.clearDelayedMessagesAfterCursorReset();
+            } catch (RuntimeException e) {
+                // The cleanup failure policy below must not depend on the dispatcher not throwing
+                // synchronously; normalize it into the failed future that handler observes.
+                clearFuture = FutureUtil.failedFuture(e);
+            }
+        } else {
+            clearFuture = CompletableFuture.completedFuture(null);
+        }
+        return clearFuture
+                .handle((ignore, throwable) -> {
+                    if (throwable != null) {
+                        log.warn()
+                                .exception(throwable)
+                                .log("Failed to clear delayed delivery state before cursor reset, continuing");
+                    }
+                    return null;
+                })
+                .thenCompose(__ -> {
+                    // A dispatcher without a bucket tracker (subscription type switched to
+                    // Exclusive/Failover, or a tracker that fell back to the in-memory
+                    // implementation) leaves the bucket cursor properties behind even on a
+                    // successful clear, and a bucket tracker that already removed them makes this
+                    // a no-op. This is gated only on the factory type: the properties can predate a
+                    // delayed-delivery policy change, so a reset must clean them either way.
+                    if (topic.getBrokerService().getDelayedDeliveryTrackerFactory()
+                            instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory) {
+                        return bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor)
+                                .handle((ignore, throwable) -> {
+                                    if (throwable != null) {
+                                        log.warn().exception(throwable).log(
+                                                "Failed to clean residual bucket snapshots before cursor reset,"
+                                                        + " continuing");
+                                    }
+                                    return null;
+                                });
+                    }
+                    return CompletableFuture.completedFuture(null);
+                });
     }
 
     @Override
@@ -1290,9 +1500,7 @@ public class PersistentSubscription extends AbstractSubscription {
             this.close(true, Optional.empty()).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(ex -> {
-                log.error()
-                        .exception(ex)
-                        .log("Error disconnecting and closing subscription");
+                logDeleteFailure("Error disconnecting and closing subscription", ex, true);
                 closeSubscriptionFuture.completeExceptionally(ex);
                 return null;
             });
@@ -1300,9 +1508,7 @@ public class PersistentSubscription extends AbstractSubscription {
             this.closeCursor(true).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
-                log.error()
-                        .exception(exception)
-                        .log("Error closing subscription");
+                logDeleteFailure("Error closing subscription", exception, true);
                 closeSubscriptionFuture.completeExceptionally(exception);
                 return null;
             });
@@ -1329,14 +1535,37 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }).exceptionally(exception -> {
             IS_FENCED_UPDATER.set(this, FALSE);
-            log.error()
-                    .exception(exception)
-                    .log("Error deleting subscription");
+            logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
         });
 
         return deleteFuture;
+    }
+
+    /**
+     * Log a failure of one of the stages of the subscription delete.
+     *
+     * <p>Deleting a subscription that still has connected consumers is an expected precondition failure: the
+     * request is rejected with {@code 412 Precondition Failed} and the caller either closes the consumers first
+     * or repeats the delete with {@code force}. It says nothing about the health of the broker, so it is logged
+     * as a warning without a stack trace rather than as an error, which would page on a client-side mistake.
+     *
+     * <p>{@code logSubscriptionBusy} is set by the stage where the {@link SubscriptionBusyException} originates,
+     * so that it is reported once; the terminal stage logs it at debug level only, since it merely forwards the
+     * same failure to the caller.
+     */
+    private void logDeleteFailure(String message, Throwable exception, boolean logSubscriptionBusy) {
+        Throwable cause = FutureUtil.unwrapCompletionException(exception);
+        if (cause instanceof SubscriptionBusyException) {
+            if (logSubscriptionBusy) {
+                log.warn().exceptionMessage(cause).log(message);
+            } else {
+                log.debug().exceptionMessage(cause).log(message);
+            }
+        } else {
+            log.error().exception(cause).log(message);
+        }
     }
 
     /**
@@ -1474,8 +1703,15 @@ public class PersistentSubscription extends AbstractSubscription {
         return cursor.getEstimatedSizeSinceMarkDeletePosition();
     }
 
-    @SuppressWarnings("deprecation")
     public CompletableFuture<SubscriptionStatsImpl> getStatsAsync(GetStatsOptions getStatsOptions) {
+        long backlogSize = getStatsOptions.isSubscriptionBacklogSize()
+                ? topic.getManagedLedger().getEstimatedBacklogSize(cursor.getMarkDeletedPosition()) : -1;
+        return getStatsAsync(getStatsOptions, backlogSize);
+    }
+
+    @SuppressWarnings("deprecation")
+    CompletableFuture<SubscriptionStatsImpl> getStatsAsync(GetStatsOptions getStatsOptions,
+                                                           long backlogSize) {
         SubscriptionStatsImpl subStats = new SubscriptionStatsImpl();
         subStats.lastExpireTimestamp = lastExpireTimestamp;
         subStats.lastConsumedFlowTimestamp = lastConsumedFlowTimestamp;
@@ -1490,7 +1726,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
-                ConsumerStatsImpl consumerStats = consumer.getStats();
+                ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
                     subStats.consumers.add(consumerStats);
                 }
@@ -1511,9 +1747,6 @@ public class PersistentSubscription extends AbstractSubscription {
                             .map(range -> new int[]{range.getStart(), range.getEnd()})
                             .collect(Collectors.toList());
                 }
-                subStats.drainingHashesCount += consumerStats.drainingHashesCount;
-                subStats.drainingHashesClearedTotal += consumerStats.drainingHashesClearedTotal;
-                subStats.drainingHashesUnackedMessages += consumerStats.drainingHashesUnackedMessages;
             });
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
@@ -1564,12 +1797,7 @@ public class PersistentSubscription extends AbstractSubscription {
         subStats.msgBacklog = getNumberOfEntriesInBacklog(getStatsOptions.isGetPreciseBacklog());
         subStats.oldestBacklogMessageAgeSeconds =
                 topic.getBestEffortOldestUnacknowledgedMessageAgeSeconds(subName);
-        if (getStatsOptions.isSubscriptionBacklogSize()) {
-            subStats.backlogSize = topic.getManagedLedger()
-                    .getEstimatedBacklogSize(cursor.getMarkDeletedPosition());
-        } else {
-            subStats.backlogSize = -1;
-        }
+        subStats.backlogSize = backlogSize;
         subStats.msgBacklogNoDelayed = subStats.msgBacklog - subStats.msgDelayed;
         if (Subscription.isIndividualAckMode(subType)
                 && dispatcher instanceof AbstractPersistentDispatcherMultipleConsumers d
@@ -1605,6 +1833,25 @@ public class PersistentSubscription extends AbstractSubscription {
             subStats.earliestMsgPublishTimeInBacklog = -1;
             return CompletableFuture.completedFuture(subStats);
         }
+    }
+
+    private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
+                                                         GetStatsOptions options, SubscriptionStatsImpl subStats) {
+        if (options.isSkipDrainingHashStats()) {
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        if (options.isExcludeConsumers()) {
+            if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers stickyKeyDispatcher
+                    && stickyKeyDispatcher.getDrainingHashesTracker() != null) {
+                stickyKeyDispatcher.getDrainingHashesTracker().addToSubscriptionStats(consumer, subStats);
+            }
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        ConsumerStatsImpl stats = consumer.getStats();
+        subStats.drainingHashesCount += stats.drainingHashesCount;
+        subStats.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
+        subStats.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
+        return stats;
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(ManagedLedger ml, Position pos) {

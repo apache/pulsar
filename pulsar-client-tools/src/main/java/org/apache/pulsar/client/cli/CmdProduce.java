@@ -312,7 +312,9 @@ public class CmdProduce extends AbstractCmd {
                 messageBodies.add(fileBytes);
             }
         } catch (Exception e) {
-            STATIC_LOG.error().exception(e).log(e.getMessage());
+            if (!isInterruption(e)) {
+                STATIC_LOG.error().exception(e).log(e.getMessage());
+            }
         }
 
         return messageBodies;
@@ -365,71 +367,72 @@ public class CmdProduce extends AbstractCmd {
         WebSocketClient produceClient = new WebSocketClient(httpClient);
         produceClient.setMaxTextMessageSize(64 * 1024);
 
-        ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
         try {
-            if (authentication != null) {
-                authentication.start();
-                AuthenticationDataProvider authData = authentication.getAuthData(produceUri.getHost());
-                if (authData.hasDataForHttp()) {
-                    for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
-                        produceRequest.setHeader(kv.getKey(), kv.getValue());
+            ClientUpgradeRequest produceRequest = new ClientUpgradeRequest(produceUri);
+            try {
+                if (authentication != null) {
+                    authentication.start();
+                    AuthenticationDataProvider authData = authentication.getAuthData(produceUri.getHost());
+                    if (authData.hasDataForHttp()) {
+                        for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
+                            produceRequest.setHeader(kv.getKey(), kv.getValue());
+                        }
                     }
                 }
-            }
-        } catch (Exception e) {
-            log.error().exceptionMessage(e).log("Authentication plugin error");
-            return -1;
-        }
-
-        CompletableFuture<Void> connected = new CompletableFuture<>();
-        ProducerSocket produceSocket = new ProducerSocket(connected);
-        try {
-            produceClient.start();
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to start websocket-client");
-            return -1;
-        }
-
-        try {
-            log.info().attr("uri", produceUri).attr("request", produceRequest)
-                    .log("Trying to create websocket session");
-            produceClient.connect(produceSocket, produceRequest);
-            connected.get();
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to create web-socket session");
-            return -1;
-        }
-
-        try {
-            List<byte[]> messageBodies = generateMessageBodies(this.messages, this.messageFileNames, null);
-            RateLimiter limiter = (this.publishRate > 0) ? RateLimiter.create(this.publishRate) : null;
-            for (int i = 0; i < this.numTimesProduce; i++) {
-                int index = i * 10;
-                for (byte[] content : messageBodies) {
-                    if (limiter != null) {
-                        limiter.acquire();
-                    }
-                    produceSocket.send(index++, content).get(30, TimeUnit.SECONDS);
-                    numMessagesSent++;
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    log.error().exceptionMessage(e).log("Authentication plugin error");
                 }
+                return -1;
             }
-            produceSocket.close();
-        } catch (Exception e) {
-            log.error().exception(e).log("Error while producing messages");
-            returnCode = -1;
+
+            CompletableFuture<Void> connected = new CompletableFuture<>();
+            ProducerSocket produceSocket = new ProducerSocket(connected);
+            try {
+                produceClient.start();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    log.error().exception(e).log("Failed to start websocket-client");
+                }
+                return -1;
+            }
+
+            try {
+                log.info().attr("uri", produceUri).attr("request", produceRequest)
+                        .log("Trying to create websocket session");
+                produceClient.connect(produceSocket, produceRequest);
+                connected.get();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    log.error().exception(e).log("Failed to create web-socket session");
+                }
+                return -1;
+            }
+
+            try {
+                List<byte[]> messageBodies = generateMessageBodies(this.messages, this.messageFileNames, null);
+                RateLimiter limiter = (this.publishRate > 0) ? RateLimiter.create(this.publishRate) : null;
+                for (int i = 0; i < this.numTimesProduce; i++) {
+                    int index = i * 10;
+                    for (byte[] content : messageBodies) {
+                        if (limiter != null) {
+                            limiter.acquire();
+                        }
+                        produceSocket.send(index++, content).get(30, TimeUnit.SECONDS);
+                        numMessagesSent++;
+                    }
+                }
+                produceSocket.close();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    log.error().exception(e).log("Error while producing messages");
+                }
+                returnCode = -1;
+            } finally {
+                log.infof("%d messages successfully produced", numMessagesSent);
+            }
         } finally {
-            log.infof("%d messages successfully produced", numMessagesSent);
-        }
-
-        try {
-            produceClient.stop();
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to stop websocket-client");
-        }
-        try {
-            httpClient.stop();
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to stop http-client");
+            stopWebSocketClients(produceClient, httpClient, (msg, e) -> log.error().exception(e).log(msg));
         }
 
         return returnCode;

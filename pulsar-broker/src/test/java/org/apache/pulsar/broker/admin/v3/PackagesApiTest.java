@@ -190,28 +190,29 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
     @DataProvider(name = "invalidPackagePaths")
     public static Object[][] invalidPackagePaths() {
         return new Object[][]{
-            {"GET", "function/public/default/test/%2E%2E/metadata"},
-            {"GET", "function/public/default/test/%2E/metadata"},
-            {"GET", "function/public/default/%2E%2E/v1/metadata"},
-            {"GET", "function/public/default/test/v%5C1/metadata"},
-            {"GET", "function/public/default/test/%2E%2E"},
-            {"GET", "function/public/default/%2E%2E"},
-            {"GET", "function/public/%2E%2E"},
-            {"GET", "function/public/%2E"},
-            {"GET", "function/public/n%5Cs"},
-            {"DELETE", "function/public/default/test/%2E%2E"},
+            // dot segments are rejected by the web server before the request reaches the resource
+            {"GET", "function/public/default/test/%2E%2E/metadata", 400},
+            {"GET", "function/public/default/test/%2E/metadata", 400},
+            {"GET", "function/public/default/%2E%2E/v1/metadata", 400},
+            {"GET", "function/public/default/test/v%5C1/metadata", 412},
+            {"GET", "function/public/default/test/%2E%2E", 400},
+            {"GET", "function/public/default/%2E%2E", 400},
+            {"GET", "function/public/%2E%2E", 400},
+            {"GET", "function/public/%2E", 400},
+            {"GET", "function/public/n%5Cs", 412},
+            {"DELETE", "function/public/default/test/%2E%2E", 400},
         };
     }
 
     @Test(timeOut = 60000, dataProvider = "invalidPackagePaths")
-    public void testInvalidPackagePathIsRejectedAsPreconditionFailed(String method, String path) throws Exception {
+    public void testInvalidPackagePathIsRejected(String method, String path, int expectedStatus) throws Exception {
         // use a plain HTTP client so that the request is not validated on the client side
         URI uri = URI.create(brokerUrl.toString().replaceAll("/$", "") + "/admin/v3/packages/" + path);
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .method(method, HttpRequest.BodyPublishers.noBody())
                 .build();
         HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-        assertEquals(response.statusCode(), 412,
+        assertEquals(response.statusCode(), expectedStatus,
                 "Unexpected response for " + method + " " + uri + ": " + response.body());
     }
 }

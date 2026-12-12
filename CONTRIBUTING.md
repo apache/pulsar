@@ -72,7 +72,8 @@ Gradle's build-JDK requirement. Use `-PtestJavaVersion=17` as well to run ordina
 ./gradlew :pulsar-broker:assemble
 
 # Source-code conformance across all modules — license headers (rat + spotlessCheck) and checkstyle
-# (checkstyleMain + checkstyleTest). Fast: compiles nothing, never builds shadow jars.
+# (checkstyleMain + checkstyleTest). Fast: compiles nothing, never builds shadow jars. Each module has
+# its own quickCheck and sanityCheck, so `./gradlew :pulsar-broker:quickCheck` checks one module.
 ./gradlew quickCheck
 ./gradlew spotlessApply            # auto-fix license headers
 
@@ -82,6 +83,8 @@ Gradle's build-JDK requirement. Use `-PtestJavaVersion=17` as well to run ordina
 
 # Verify bundled-dependency LICENSE/NOTICE coverage (after changing a runtime dependency)
 ./gradlew checkBinaryLicense
+# Update the jar versions in the distribution LICENSE/NOTICE files after a dependency upgrade
+./gradlew updateBinaryLicense
 
 # Start a standalone Pulsar service (broker + bookie + metadata in one JVM)
 bin/pulsar standalone
@@ -133,7 +136,7 @@ single test that lives in one of those groups you must clear the exclusion:
 CI selects whole groups with `-PtestGroups=<groups>` and `-PexcludedTestGroups=<groups>` (e.g.
 `broker,broker-admin`); locally prefer `--tests` to scope to specific classes instead of running an
 entire group. CI splits `pulsar-broker` tests into groups (see
-`pulsar-build/run_unit_group_gradle.sh` and `gradle/verify-test-groups.gradle.kts`). Tests with no
+`pulsar-build/run_unit_group_gradle.sh` and `build-logic/conventions/src/main/kotlin/VerifyTestGroups.kt`). Tests with no
 group are treated as `other` at runtime. `./gradlew verifyTestGroups` reports group assignments and
 flags tests not covered by any CI group.
 
@@ -145,6 +148,21 @@ Test JVMs default to a `1300m` heap and up to four forks per task. Override thes
 `-PtestMaxHeapSize=1500m` and `-PtestMaxParallelForks=2`; `--max-workers=2` also limits
 concurrent workers across projects. Task-specific limits, such as the integration tests' single
 fork and `1G` heap, take precedence.
+
+`-PtestCpuCount=1` (or `TEST_CPU_COUNT=1`) makes test JVMs see a single CPU by passing
+`-XX:ActiveProcessorCount=1`, and the integration tests limit the CPUs of the Pulsar containers to
+the same count, like `docker run --cpus=1`. Thread pools, the common `ForkJoinPool` and Netty event
+loops size themselves by the CPU count, so this catches code that stalls or deadlocks on hosts with
+few CPUs. The scheduled JDK 25 CI run uses one CPU; the `test_cpu_count` input of a manually
+dispatched Pulsar CI or Pulsar CI Flaky run sets it.
+
+A test task deals its classes to its forks round-robin, in class name order, before any of them runs,
+so a few slow classes can end up on one fork. CI therefore runs most unit test groups as `testShards`.
+With `-PtestShards=4 -PtestShardDurations=<file>` (lines of `<seconds> <class name>`, which CI takes
+from the `unit-test-durations-<GROUP>` artifact of the group's latest successful run on master), it runs
+`testShard1` to `testShard4`, test tasks with one fork each that run in parallel when the configuration
+cache is on, with the classes packed longest-first by those durations; a class missing from the file goes
+by a hash of its name. Without recorded durations, `testShards` runs `test`.
 
 Use `-PtestForkEvery=50` to replace a test JVM after 50 detected test classes, limiting state
 retained across classes. The default is `0` (no class limit). Gradle counts candidate classes
@@ -166,7 +184,9 @@ instead of having retries mask them.
 ### Netty buffer leak detection
 
 Tests enable Netty's `paranoid` leak detection by default, using `ExtendedNettyLeakDetector`
-to include test names in leak reports and write `netty_leak_*.txt` files. Set
+to include test names in leak reports and write `netty_leak_*.txt` files. Leaks are detected with a
+GC after the test methods of each test class and when the test JVM finishes, and a report names the
+test that was running when the leaked buffer was allocated. Set
 `NETTY_LEAK_DUMP_DIR` to choose the output directory (the default is the JVM's temporary directory).
 
 `NETTY_LEAK_DETECTION=report` (the default) reports leaks without failing tests.
@@ -394,6 +414,40 @@ git merge <apache-pulsar-remote>/master
 
 (Rebasing onto an updated `master` is fine *before* the PR is opened — see the Personal CI loop above
 — but not after.)
+
+### Limit on open pull requests
+
+A contributor without write access to `apache/pulsar` can have at most **5 pull requests open** at the
+same time, draft pull requests included. Committers are not affected. The limit is configured with
+`creation_cap` in [`.asf.yaml`](.asf.yaml).
+
+- With 5 or more open pull requests, GitHub refuses a new one. You can open a new pull request once
+  fewer than 5 of yours are open, for example when one is merged or closed. Existing pull requests are
+  not closed, so a contributor with more than 5 open pull requests has to get below 5 first.
+- The limit is on pull requests open at the same time, not on how many you contribute over time. You
+  can keep working on branches in your fork and open the pull request when you are below the limit.
+- Reviewing other contributors' pull requests is welcome and is not limited.
+- If reviews of your pull requests are delayed, ask for a review on the dev@pulsar.apache.org mailing
+  list or in the Apache Pulsar Slack (see [Discussions](https://pulsar.apache.org/community/#section-discussions)).
+
+Review capacity is the project's bottleneck. The limit keeps the amount of work in progress
+manageable: a contributor at the limit responds to review feedback and gets a pull request merged or
+closed before opening the next one. It limits submission volume and does not judge anyone's tools;
+pull requests opened with AI tools count toward the same limit. Fully automated pull requests are not
+accepted in Pulsar: the contributor must be a human who personally reviews the change, submits it and
+takes responsibility for it, as described in [AI coding agents](#ai-coding-agents).
+
+#### Exemptions
+
+The GitHub logins listed in `bypass_users` in `.asf.yaml` are exempt from the limit. Exemptions are
+generally for regular contributors with a track record of merged pull requests and timely responses to
+review feedback, whose GitHub account has a public history.
+
+To request an exemption, send an email to dev@pulsar.apache.org with your GitHub login and a short
+description of your contributions. If your GitHub account is new, your profile doesn't show your real
+name, or your activity is private, explain why in the request, since otherwise it is hard to tell a
+person from an automated account. If there are no objections, a committer adds the login to
+`bypass_users` with a pull request.
 
 ### Reviewing pull requests
 

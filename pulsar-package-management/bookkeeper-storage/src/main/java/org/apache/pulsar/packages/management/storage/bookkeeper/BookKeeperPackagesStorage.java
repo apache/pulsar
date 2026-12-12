@@ -19,6 +19,7 @@
 package org.apache.pulsar.packages.management.storage.bookkeeper;
 
 import com.google.common.base.Strings;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -26,6 +27,9 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.distributedlog.DistributedLogConfiguration;
@@ -53,6 +57,13 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     public static final String ZK_SCHEME_IDENTIFIER = "zk:";
     final BookKeeperPackagesStorageConfiguration configuration;
     private Namespace namespace;
+    // Runs the blocking calls: opening a log, writing the data read to the caller's output stream and closing the
+    // namespace. Not the common pool, which can have a single worker that these calls would hold up. The threads
+    // are started on demand, end when idle and are daemon threads, since the broker doesn't close the storage.
+    private final ExecutorService executor =
+            Executors.newCachedThreadPool(new DefaultThreadFactory("pulsar-packages-bookkeeper-storage", true));
+    // Guarded by this
+    private CompletableFuture<Void> closeFuture;
 
     BookKeeperPackagesStorage(PackagesStorageConfiguration configuration) {
         this.configuration = new BookKeeperPackagesStorageConfiguration(configuration);
@@ -66,7 +77,11 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
             .setWriteQuorumSize(configuration.getPackagesReplicas())
             .setEnsembleSize(configuration.getPackagesReplicas())
             .setAckQuorumSize(configuration.getPackagesReplicas())
-            .setLockTimeout(DistributedLogConstants.LOCK_IMMEDIATE);
+            .setLockTimeout(DistributedLogConstants.LOCK_IMMEDIATE)
+            // A path is updated by deleting its log and writing a new one, whose log segment gets the same
+            // metadata path. The log segment metadata cache would keep the old segment on the broker that
+            // wrote it, and that broker would keep reading the old data.
+            .setLogSegmentCacheEnabled(false);
         if (!Strings.isNullOrEmpty(configuration.getBookkeeperClientAuthenticationPlugin())) {
             conf.setProperty("bkc.clientAuthProviderFactoryClass",
                 configuration.getBookkeeperClientAuthenticationPlugin());
@@ -126,13 +141,17 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
 
     private CompletableFuture<DistributedLogManager> openLogManagerAsync(String path) {
         CompletableFuture<DistributedLogManager> logFuture = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
-            try {
-                logFuture.complete(namespace.openLog(path));
-            } catch (IOException e) {
-                logFuture.completeExceptionally(e);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    logFuture.complete(namespace.openLog(path));
+                } catch (IOException e) {
+                    logFuture.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            logFuture.completeExceptionally(e);
+        }
         return logFuture;
     }
 
@@ -148,7 +167,7 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     public CompletableFuture<Void> readAsync(String path, OutputStream outputStream) {
         return openLogManagerAsync(path)
             .thenCompose(DLInputStream::openReaderAsync)
-            .thenCompose(dlInputStream -> dlInputStream.readAsync(outputStream))
+            .thenCompose(dlInputStream -> dlInputStream.readAsync(outputStream, executor))
             .thenCompose(DLInputStream::closeAsync);
     }
 
@@ -199,7 +218,17 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
         return result;    }
 
     @Override
-    public CompletableFuture<Void> closeAsync() {
-        return CompletableFuture.runAsync(() -> this.namespace.close());
+    public synchronized CompletableFuture<Void> closeAsync() {
+        // Closing again returns the first close's future, since the executor no longer accepts tasks
+        if (closeFuture == null) {
+            try {
+                closeFuture = CompletableFuture.runAsync(() -> this.namespace.close(), executor);
+            } catch (RejectedExecutionException e) {
+                closeFuture = CompletableFuture.failedFuture(e);
+            }
+            // The task submitted above still runs
+            executor.shutdown();
+        }
+        return closeFuture;
     }
 }

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import lombok.Data;
+import lombok.SneakyThrows;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
 import org.apache.pulsar.common.policies.data.DrainingHash;
 import org.apache.pulsar.common.util.DateFormatter;
@@ -31,7 +32,7 @@ import org.apache.pulsar.common.util.DateFormatter;
  */
 @Data
 @SuppressWarnings("deprecation") // Implements deprecated ConsumerStats fields for backward compatibility
-public class ConsumerStatsImpl implements ConsumerStats {
+public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
     /** the app id. */
     public String appId;
 
@@ -129,6 +130,13 @@ public class ConsumerStatsImpl implements ConsumerStats {
 
     /** Metadata (key/value strings) associated with this consumer. */
     public Map<String, String> metadata;
+
+    /** Return a shallow copy of the stats. Collection fields are shared until replaced. */
+    @Override
+    @SneakyThrows(CloneNotSupportedException.class)
+    public ConsumerStatsImpl clone() {
+        return (ConsumerStatsImpl) super.clone();
+    }
 
     public ConsumerStatsImpl add(ConsumerStatsImpl stats) {
         Objects.requireNonNull(stats);

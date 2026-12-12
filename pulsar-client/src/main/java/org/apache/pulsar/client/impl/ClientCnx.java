@@ -76,6 +76,7 @@ import org.apache.pulsar.client.impl.metrics.Unit;
 import org.apache.pulsar.client.impl.schema.SchemaInfoUtil;
 import org.apache.pulsar.client.impl.transaction.TransactionBufferHandler;
 import org.apache.pulsar.client.util.TimedCompletableFuture;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAckResponse;
@@ -228,7 +229,6 @@ public class ClientCnx extends PulsarHandler {
     @Getter(AccessLevel.PACKAGE)
     private final Semaphore pendingLookupRequestSemaphore;
     private final Semaphore maxLookupRequestSemaphore;
-    private final EventLoopGroup eventLoopGroup;
 
     private static final AtomicIntegerFieldUpdater<ClientCnx> NUMBER_OF_REJECTED_REQUESTS_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(ClientCnx.class, "numberOfRejectRequests");
@@ -361,7 +361,6 @@ public class ClientCnx extends PulsarHandler {
                 new Semaphore(conf.getMaxLookupRequest() - conf.getConcurrentLookupRequest(), false);
         this.waitingLookupRequests = Queues.newConcurrentLinkedQueue();
         this.authDriver = resolveAuthDriver(conf);
-        this.eventLoopGroup = eventLoopGroup;
         this.maxNumberOfRejectedRequestPerConnection = conf.getMaxNumberOfRejectedRequestPerConnection();
         this.operationTimeoutMs = conf.getOperationTimeoutMs();
         this.state = State.None;
@@ -387,7 +386,9 @@ public class ClientCnx extends PulsarHandler {
         this.remoteAddress = ctx.channel().remoteAddress();
         this.log = LOG.with().attr("channel", ctx.channel()).build();
 
-        this.timeoutTask = this.eventLoopGroup
+        // On the connection's own event loop, which also cancels it in channelInactive(): while the client shuts
+        // down, the other loops of the group can terminate before this one is done with the connection
+        this.timeoutTask = ctx.executor()
                 .scheduleAtFixedRate(catchingAndLoggingThrowables(this::checkRequestTimeout), operationTimeoutMs,
                         operationTimeoutMs, TimeUnit.MILLISECONDS);
 
@@ -597,6 +598,10 @@ public class ClientCnx extends PulsarHandler {
         }
 
         ctx.close();
+        if (cause instanceof OutOfMemoryError oomException) {
+            // Netty throws this error past the allocator, for example when a buffer fails to grow
+            PulsarByteBufAllocator.notifyOutOfMemory(oomException);
+        }
     }
 
     private void failOnTlsAuthenticationError(Throwable cause) {
@@ -1183,7 +1188,7 @@ public class ClientCnx extends PulsarHandler {
         if (firstOneWaiting != null) {
             maxLookupRequestSemaphore.release();
             // schedule a new lookup in.
-            eventLoopGroup.execute(() -> {
+            ctx.executor().execute(() -> {
                 long newId = firstOneWaiting.getLeft();
                 TimedCompletableFuture<LookupDataResult> newFuture = firstOneWaiting.getRight().getRight();
                 addPendingLookupRequests(newId, newFuture);
@@ -1254,6 +1259,9 @@ public class ClientCnx extends PulsarHandler {
             break;
         default:
             // don't close this ctx, otherwise it will close all consumers and producers which use this ctx
+            if (producer instanceof GeoReplicationProducerImpl geo) {
+                geo.recordReconnectRetry(this, sendError);
+            }
             producer.connectionClosed(this, Optional.empty(), Optional.empty());
         }
     }
@@ -1989,7 +1997,7 @@ public class ClientCnx extends PulsarHandler {
         long rejectedRequests = NUMBER_OF_REJECTED_REQUESTS_UPDATER.getAndIncrement(this);
         if (rejectedRequests == 0) {
             // schedule timer
-            eventLoopGroup.schedule(() -> NUMBER_OF_REJECTED_REQUESTS_UPDATER.set(ClientCnx.this, 0),
+            ctx.executor().schedule(() -> NUMBER_OF_REJECTED_REQUESTS_UPDATER.set(ClientCnx.this, 0),
                                     rejectedRequestResetTimeSec, TimeUnit.SECONDS);
         } else if (rejectedRequests >= maxNumberOfRejectedRequestPerConnection) {
             log.error().attr("received", NUMBER_OF_REJECTED_REQUESTS_UPDATER.get(ClientCnx.this))

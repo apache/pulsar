@@ -20,9 +20,12 @@ package org.apache.pulsar.bookie.rackawareness;
 
 import static org.apache.bookkeeper.feature.SettableFeatureProvider.DISABLE_ALL;
 import static org.apache.pulsar.bookie.rackawareness.BookieRackAffinityMapping.BOOKIE_INFO_ROOT_PATH;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -57,17 +60,22 @@ import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.net.BookieNode;
 import org.apache.bookkeeper.net.BookieSocketAddress;
 import org.apache.bookkeeper.net.NetworkTopology;
+import org.apache.bookkeeper.net.NetworkTopologyImpl;
 import org.apache.bookkeeper.proto.BookieAddressResolver;
 import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.apache.bookkeeper.stats.StatsLogger;
 import org.apache.bookkeeper.versioning.Version;
 import org.apache.bookkeeper.versioning.Versioned;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.common.policies.data.BookieInfo;
 import org.apache.pulsar.common.policies.data.BookiesRackConfiguration;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -108,6 +116,7 @@ public class BookieRackAffinityMappingTest {
         store.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
 
         // Case1: ZKCache is given
+        @Cleanup
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
@@ -123,15 +132,134 @@ public class BookieRackAffinityMappingTest {
     }
 
     @Test
-    public void testMultipleMetadataServiceUris() {
-        BookieRackAffinityMapping mapping1 = new BookieRackAffinityMapping();
+    public void testMultipleMetadataServiceUris() throws Exception {
         ClientConfiguration bkClientConf1 = new ClientConfiguration();
         bkClientConf1.setProperty("metadataServiceUri", "memory:local,memory:local");
         bkClientConf1.setProperty("zkTimeout", "100000");
 
+        // This previously threw an exception when the metadataServiceUri was a comma delimited list
+        try (MetadataStore uriStore = BookieRackAffinityMapping.getMetadataStore(bkClientConf1)) {
+            assertNotNull(uriStore);
+        }
+
+        // setConf creates its store from the same URI; closing the mapping closes that store
+        @Cleanup
+        BookieRackAffinityMapping mapping1 = new BookieRackAffinityMapping();
         mapping1.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
-        // This previously threw an exception when the metadataServiceUri was a comma delimited list.
         mapping1.setConf(bkClientConf1);
+        assertThat(mapping1.getOwnedStore()).isNotNull();
+    }
+
+    @Test
+    public void testCloseClosesTheStoreItCreated() {
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+        mapping.setConf(newMetadataServiceUriConf());
+        MetadataStore ownedStore = mapping.getOwnedStore();
+        assertThat(ownedStore).isNotNull();
+
+        mapping.close();
+
+        assertClosed(ownedStore);
+        assertThat(mapping.getOwnedStore()).isNull();
+        // Closing again is a no-op
+        mapping.close();
+    }
+
+    @Test
+    public void testSetConfAgainClosesThePreviouslyCreatedStore() {
+        @Cleanup
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+        mapping.setConf(newMetadataServiceUriConf());
+        MetadataStore firstStore = mapping.getOwnedStore();
+
+        mapping.setConf(newMetadataServiceUriConf());
+
+        assertClosed(firstStore);
+        assertThat(mapping.getOwnedStore()).isNotNull().isNotSameAs(firstStore);
+    }
+
+    @Test
+    public void testCloseLeavesAProvidedStoreOpen() throws Exception {
+        store.put(BOOKIE_INFO_ROOT_PATH, "{}".getBytes(), Optional.empty()).join();
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+        mapping.setConf(bkClientConf);
+        assertThat(mapping.getOwnedStore()).isNull();
+
+        mapping.close();
+
+        assertThat(store.get(BOOKIE_INFO_ROOT_PATH).get(10, TimeUnit.SECONDS)).isPresent();
+    }
+
+    @Test
+    public void testSetConfFailureFromMalformedBookieAddressClosesTheStoreItCreated() throws Exception {
+        @Cleanup
+        MetadataStore racksStore = MetadataStoreFactory.create("memory:rack-mapping-malformed-bookie",
+                MetadataStoreConfig.builder().build());
+        String data = "{\"group1\": {\"not a bookie id\": {\"rack\": \"/rack0\"}}}";
+        racksStore.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:rack-mapping-malformed-bookie");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+
+        assertThatThrownBy(() -> mapping.setConf(bkClientConf)).isInstanceOf(IllegalArgumentException.class);
+
+        // close() clears the owned store, so a store left set here would have stayed open
+        assertThat(mapping.getOwnedStore()).isNull();
+    }
+
+    private static ClientConfiguration newMetadataServiceUriConf() {
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "memory:local");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        return bkClientConf;
+    }
+
+    static void assertClosed(MetadataStore metadataStore) {
+        assertThatThrownBy(() -> metadataStore.get(BOOKIE_INFO_ROOT_PATH).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(MetadataStoreException.AlreadyClosedException.class);
+    }
+
+    @Test
+    public void testMetadataStoreConfigQueryParamsInMetadataServiceUri() throws Exception {
+        @Cleanup
+        MetadataStore racksStore = MetadataStoreFactory.create("memory:rack-mapping-query-params",
+                MetadataStoreConfig.builder().build());
+        String data = "{\"group1\": {\"" + bookie1
+                + "\": {\"rack\": \"/rack0\", \"hostname\": \"bookie1.example.com\"}}}";
+        racksStore.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
+
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        // The query string configures the store instead of becoming part of its URL, so the mapping reads the store
+        // the racks above were written to. No zkTimeout: the URI alone is enough.
+        bkClientConf.setProperty("metadataServiceUri",
+                "metadata-store:memory:rack-mapping-query-params?batchingEnabled=false&sessionTimeoutMillis=40000");
+        try (MetadataStore store = BookieRackAffinityMapping.getMetadataStore(bkClientConf)) {
+            bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
+            @Cleanup
+            BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+            mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+            mapping.setConf(bkClientConf);
+
+            assertEquals(mapping.resolve(Lists.newArrayList(bookie1.getHostName())).get(0), "/rack0");
+        }
+    }
+
+    @Test(expectedExceptions = RuntimeException.class, expectedExceptionsMessageRegExp = ".*must be greater than 0.*")
+    public void testInvalidMetadataStoreConfigQueryParamInMetadataServiceUri() {
+        @Cleanup
+        BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
+        ClientConfiguration bkClientConf = new ClientConfiguration();
+        bkClientConf.setProperty("metadataServiceUri", "metadata-store:memory:local?batchingMaxOperations=0");
+        bkClientConf.setProperty("zkTimeout", "100000");
+        mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
+        mapping.setConf(bkClientConf);
     }
 
     @Test
@@ -143,6 +271,7 @@ public class BookieRackAffinityMappingTest {
         store.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
 
         // Case1: ZKCache is given
+        @Cleanup
         BookieRackAffinityMapping mapping1 = new BookieRackAffinityMapping();
         ClientConfiguration bkClientConf1 = new ClientConfiguration();
         bkClientConf1.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
@@ -159,6 +288,7 @@ public class BookieRackAffinityMappingTest {
 
     @Test
     public void testNoBookieInfo() throws Exception {
+        @Cleanup
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
@@ -202,6 +332,8 @@ public class BookieRackAffinityMappingTest {
 
         store.put(BOOKIE_INFO_ROOT_PATH, jsonMapper.writeValueAsBytes(bookieMapping),
                 Optional.empty()).join();
+
+        @Cleanup
 
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         ClientConfiguration bkClientConf = new ClientConfiguration();
@@ -247,6 +379,7 @@ public class BookieRackAffinityMappingTest {
         store.put(BOOKIE_INFO_ROOT_PATH, data.getBytes(), Optional.empty()).join();
 
         // Case1: ZKCache is given
+        @Cleanup
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         Field field = BookieRackAffinityMapping.class.getDeclaredField("racksWithHost");
         field.setAccessible(true);
@@ -366,6 +499,8 @@ public class BookieRackAffinityMappingTest {
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);
 
+        @Cleanup
+
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         mapping.setBookieAddressResolver(BookieSocketAddress.LEGACY_BOOKIEID_RESOLVER);
         mapping.setConf(bkClientConf);
@@ -378,6 +513,17 @@ public class BookieRackAffinityMappingTest {
         repp.withDefaultRack(NetworkTopology.DEFAULT_REGION_AND_RACK);
 
         mapping.registerRackChangeListener(repp);
+
+        // Both loops below log on every call, hundreds of thousands of lines in all: quiet those loggers
+        Map<String, Level> quietLevels = Map.of(
+                BookieRackAffinityMapping.class.getName(), Level.WARN,
+                NetworkTopologyImpl.class.getName(), Level.WARN,
+                "org.apache.bookkeeper.client.TopologyAwareEnsemblePlacementPolicy", Level.ERROR);
+        Map<String, Level> originalLevels = new HashMap<>();
+        quietLevels.keySet().forEach(name -> originalLevels.put(name, LogManager.getLogger(name).getLevel()));
+        Configurator.setLevel(quietLevels);
+        @Cleanup
+        AutoCloseable restoreLevels = () -> Configurator.setLevel(originalLevels);
 
         @Cleanup("shutdownNow")
         ExecutorService executor1 = Executors.newSingleThreadExecutor();
@@ -425,6 +571,7 @@ public class BookieRackAffinityMappingTest {
         DefaultBookieAddressResolver defaultBookieAddressResolver =
                 new DefaultBookieAddressResolver(pulsarRegistrationClient);
         // Create and configure the mapping
+        @Cleanup
         BookieRackAffinityMapping mapping = new BookieRackAffinityMapping();
         ClientConfiguration bkClientConf = new ClientConfiguration();
         bkClientConf.setProperty(BookieRackAffinityMapping.METADATA_STORE_INSTANCE, store);

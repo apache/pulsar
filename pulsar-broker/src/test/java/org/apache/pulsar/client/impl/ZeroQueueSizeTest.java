@@ -23,12 +23,18 @@ import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -57,6 +63,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -83,6 +90,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         final String topicName = newTopicName();
         final String subscriptionName = "my-ex-subscription";
 
+        @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subscriptionName)
                 .receiverQueueSize(0).subscribe();
         consumer.receive(10, TimeUnit.SECONDS);
@@ -104,12 +112,14 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         final String messagePredicate = "my-message-";
 
         // 2. Create Producer
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
             .create();
 
         // 3. Create Consumer
+        @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName(subscriptionName).receiverQueueSize(0).subscribe();
 
@@ -138,6 +148,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         final String messagePredicate = "my-message-";
 
         // 2. Create Producer
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
@@ -146,6 +157,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         // 3. Create Consumer
         List<Message<byte[]>> messages = new ArrayList<>();
         CountDownLatch latch = new CountDownLatch(totalMessages);
+        @Cleanup
         ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName(subscriptionName).receiverQueueSize(0).messageListener((cons, msg) -> {
                     assertEquals(((ConsumerImpl) cons).numMessagesInQueue(), 0);
@@ -179,6 +191,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         final String messagePredicate = "my-message-";
 
         // 2. Create Producer
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
@@ -208,6 +221,9 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             assertEquals(consumers[i % numOfSubscribers].numMessagesInQueue(), 0);
             log.info("Consumer received : " + new String(message.getData()));
         }
+        for (ConsumerImpl<?> consumer : consumers) {
+            consumer.close();
+        }
     }
 
     @Test
@@ -217,6 +233,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         final String messagePredicate = "my-message-";
 
         // 2. Create Producer
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName)
             .enableBatching(false)
             .messageRoutingMode(MessageRoutingMode.SinglePartition)
@@ -244,6 +261,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
             log.info("Consumer received : " + new String(message.getData()));
         }
 
+        @Cleanup
         ConsumerImpl<byte[]> consumer2 = (ConsumerImpl<byte[]>) pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName(subscriptionName).receiverQueueSize(0).subscriptionType(SubscriptionType.Failover)
                 .consumerName("consumer-2").subscribe();
@@ -434,6 +452,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
                 .batchingMaxPublishDelay(10, TimeUnit.SECONDS)
                 .batchingMaxMessages(5);
 
+        @Cleanup
         Producer<byte[]> producer = producerBuilder.create();
 
         // send a batch message to trigger zeroQueueConsumer to close
@@ -604,6 +623,309 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
                 .getSubscriptions().get("sub").getConsumers();
         assertEquals(consumers.size(), 1);
         return consumers.get(0).getAvailablePermits();
+    }
+
+    private int getBrokerAvailablePermits(String topicName, String consumerName) throws Exception {
+        return admin.topics().getStats(topicName).getSubscriptions().get("sub").getConsumers().stream()
+                .filter(consumer -> consumerName.equals(consumer.getConsumerName()))
+                .findFirst().orElseThrow().getAvailablePermits();
+    }
+
+    @DataProvider
+    public Object[][] failedUnsubscribeListenerCompletionOrder() {
+        return new Object[][] {{true, false, false}, {false, false, false},
+                {true, true, false}, {true, true, true}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "failedUnsubscribeListenerCompletionOrder")
+    public void testFailedUnsubscribePreservesListenerPermit(boolean listenerFinishesBeforeError,
+                                                            boolean paused,
+                                                            boolean resumeDuringUnsubscribe) throws Exception {
+        String topic = newTopicName();
+        CountDownLatch listenerEntered = new CountDownLatch(1);
+        CountDownLatch releaseListener = new CountDownLatch(1);
+        CompletableFuture<Void> listenerFinished = new CompletableFuture<>();
+        CompletableFuture<Void> secondMessage = new CompletableFuture<>();
+        List<String> received = new CopyOnWriteArrayList<>();
+        try (PulsarClient client = newPulsarClient();
+             ConsumerImpl<String> consumer = (ConsumerImpl<String>) client.newConsumer(Schema.STRING)
+                     .topic(topic).subscriptionName("sub").consumerName("listener")
+                     .subscriptionType(SubscriptionType.Shared).receiverQueueSize(0)
+                     .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                     .messageListener((c, msg) -> {
+                         c.acknowledgeAsync(msg);
+                         received.add(msg.getValue());
+                         if ("first".equals(msg.getValue())) {
+                             listenerEntered.countDown();
+                             try {
+                                 assertThat(releaseListener.await(30, TimeUnit.SECONDS)).isTrue();
+                                 listenerFinished.complete(null);
+                             } catch (Throwable t) {
+                                 listenerFinished.completeExceptionally(t);
+                             }
+                         } else {
+                             secondMessage.complete(null);
+                         }
+                     }).subscribe();
+             Consumer<String> otherConsumer = client.newConsumer(Schema.STRING).topic(topic)
+                     .subscriptionName("sub").subscriptionType(SubscriptionType.Shared).receiverQueueSize(0)
+                     .subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            // The second consumer has no receive pending and therefore cannot take the listener's message.
+            producer.send("first");
+            assertThat(listenerEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            ClientCnx cnx = consumer.getClientCnx();
+            long epoch = consumer.getConnectionHandler().getEpoch();
+            if (paused) {
+                consumer.pause();
+            }
+            try (ConsumerResponseGate gate = new ConsumerResponseGate(consumer, BaseCommand.Type.UNSUBSCRIBE)) {
+                if (resumeDuringUnsubscribe) {
+                    // Accumulate a permit while Ready and paused, then resume while unsubscribe is pending.
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                    assertThat(consumer.getAvailablePermits()).isEqualTo(1);
+                }
+                // The real broker rejects this request because another consumer shares the subscription.
+                CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+                gate.responseHeld.get(10, TimeUnit.SECONDS);
+                assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closing);
+                if (listenerFinishesBeforeError) {
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                }
+                if (resumeDuringUnsubscribe) {
+                    consumer.resume();
+                }
+                gate.awaitWrites();
+                assertThat(gate.commands).as("permits remain deferred while unsubscribe is pending").isEmpty();
+
+                gate.completeResponse();
+                assertThatThrownBy(() -> unsubscribe.get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.BrokerMetadataException.class);
+                assertThat(consumer.isConnected()).isTrue();
+                assertThat(consumer.getClientCnx()).isSameAs(cnx);
+                assertThat(consumer.getConnectionHandler().getEpoch()).as("no reconnect replenishes permits")
+                        .isEqualTo(epoch);
+                if (!listenerFinishesBeforeError) {
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                }
+                if (paused && !resumeDuringUnsubscribe) {
+                    gate.awaitWrites();
+                    assertThat(gate.commands).as("unsubscribe failure preserves pause").isEmpty();
+                    assertThat(consumer.getAvailablePermits()).isEqualTo(1);
+                    consumer.resume();
+                }
+
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertThat(getBrokerAvailablePermits(topic, consumer.getConsumerName())).isEqualTo(1));
+                gate.awaitWrites();
+                assertThat(gate.commands).containsExactly(BaseCommand.Type.FLOW);
+                assertThat(gate.permits.get()).isEqualTo(1);
+                producer.send("second");
+                secondMessage.get(10, TimeUnit.SECONDS);
+                assertThat(received).containsExactly("first", "second");
+            } finally {
+                releaseListener.countDown();
+            }
+        } finally {
+            releaseListener.countDown();
+        }
+    }
+
+    @DataProvider
+    public Object[][] listenerReconnectCompletionOrder() {
+        return new Object[][] {{true, false}, {false, false}, {true, true}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "listenerReconnectCompletionOrder")
+    public void testListenerReconnectSendsAckBeforeSinglePermit(boolean listenerFinishesBeforeSubscribe,
+                                                              boolean resumeDuringSubscribe) throws Exception {
+        String topic = newTopicName();
+        CountDownLatch listenerEntered = new CountDownLatch(1);
+        CountDownLatch releaseListener = new CountDownLatch(1);
+        CompletableFuture<Void> listenerFinished = new CompletableFuture<>();
+        CompletableFuture<Void> secondMessage = new CompletableFuture<>();
+        List<String> received = new CopyOnWriteArrayList<>();
+        try (PulsarClient client = newPulsarClient();
+             ConsumerImpl<String> consumer = (ConsumerImpl<String>) client.newConsumer(Schema.STRING)
+                     .topic(topic).subscriptionName("sub").receiverQueueSize(0)
+                     .acknowledgmentGroupTime(1, TimeUnit.HOURS)
+                     .messageListener((c, msg) -> {
+                         c.acknowledgeAsync(msg);
+                         received.add(msg.getValue());
+                         if ("first".equals(msg.getValue())) {
+                             listenerEntered.countDown();
+                             try {
+                                 assertThat(releaseListener.await(30, TimeUnit.SECONDS)).isTrue();
+                                 listenerFinished.complete(null);
+                             } catch (Throwable t) {
+                                 listenerFinished.completeExceptionally(t);
+                             }
+                         } else {
+                             secondMessage.complete(null);
+                         }
+                     }).subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            producer.send("first");
+            assertThat(listenerEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            try (ConsumerResponseGate gate = new ConsumerResponseGate(consumer, BaseCommand.Type.SUBSCRIBE)) {
+                if (resumeDuringSubscribe) {
+                    // Finish while paused on the old connection, leaving one permit for resume() to flush.
+                    consumer.pause();
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                    assertThat(consumer.getAvailablePermits()).isEqualTo(1);
+                }
+
+                admin.topics().unload(topic);
+                gate.responseHeld.get(10, TimeUnit.SECONDS);
+                assertThat(consumer.getState()).isEqualTo(HandlerState.State.Connecting);
+
+                if (listenerFinishesBeforeSubscribe) {
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                    if (resumeDuringSubscribe) {
+                        consumer.resume();
+                    }
+                    gate.awaitWrites();
+                    assertThat(gate.commands).as("commands before the SUBSCRIBE response").isEmpty();
+                }
+
+                gate.completeResponse();
+                assertThat(consumer.isConnected()).isTrue();
+                if (!listenerFinishesBeforeSubscribe) {
+                    assertThat(gate.commands).as("the running listener still owns the permit")
+                            .containsExactly(BaseCommand.Type.ACK);
+                    releaseListener.countDown();
+                    listenerFinished.get(10, TimeUnit.SECONDS);
+                    awaitListenerTasks(consumer);
+                }
+                gate.awaitWrites();
+                assertThat(gate.commands).containsExactly(BaseCommand.Type.ACK, BaseCommand.Type.FLOW);
+                assertThat(gate.permits.get()).isEqualTo(1);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isEqualTo(1));
+
+                producer.send("second");
+                secondMessage.get(10, TimeUnit.SECONDS);
+                assertThat(received).containsExactly("first", "second");
+            } finally {
+                releaseListener.countDown();
+            }
+        } finally {
+            releaseListener.countDown();
+        }
+    }
+
+    private static void awaitListenerTasks(ConsumerImpl<?> consumer) throws Exception {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        consumer.externalPinnedExecutor.get().execute(() -> done.complete(null));
+        done.get(10, TimeUnit.SECONDS);
+    }
+
+    // Delay a real broker response without blocking the connection's event loop or replacing the broker.
+    private static final class ConsumerResponseGate extends ChannelDuplexHandler implements AutoCloseable {
+        private final ClientCnx cnx;
+        private final long consumerId;
+        private final BaseCommand.Type requestType;
+        private final CompletableFuture<Void> responseHeld = new CompletableFuture<>();
+        private final List<BaseCommand.Type> commands = new CopyOnWriteArrayList<>();
+        private final AtomicInteger permits = new AtomicInteger();
+        private long requestId = -1;
+        private ByteBuf response;
+        private ChannelHandlerContext context;
+
+        private ConsumerResponseGate(ConsumerImpl<?> consumer, BaseCommand.Type requestType) throws Exception {
+            cnx = consumer.getClientCnx();
+            consumerId = consumer.consumerId;
+            this.requestType = requestType;
+            cnx.channel().eventLoop().submit(() -> cnx.channel().pipeline()
+                    .addBefore(cnx.ctx().name(), "consumer-response-gate", this)).get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+            if (msg instanceof ByteBuf frame) {
+                ByteBuf view = frame.duplicate();
+                view.skipBytes(Integer.BYTES); // Outbound frames include the total length.
+                BaseCommand command = readCommand(view);
+                if (command.getType() == requestType) {
+                    if (requestType == BaseCommand.Type.SUBSCRIBE
+                            && command.getSubscribe().getConsumerId() == consumerId) {
+                        requestId = command.getSubscribe().getRequestId();
+                    } else if (requestType == BaseCommand.Type.UNSUBSCRIBE
+                            && command.getUnsubscribe().getConsumerId() == consumerId) {
+                        requestId = command.getUnsubscribe().getRequestId();
+                    }
+                } else if (requestId != -1) {
+                    if (command.getType() == BaseCommand.Type.FLOW
+                            && command.getFlow().getConsumerId() == consumerId) {
+                        commands.add(command.getType());
+                        permits.addAndGet(command.getFlow().getMessagePermits());
+                    } else if (command.getType() == BaseCommand.Type.ACK
+                            && command.getAck().getConsumerId() == consumerId) {
+                        commands.add(command.getType());
+                    }
+                }
+            }
+            super.write(ctx, msg, promise);
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            BaseCommand command = readCommand(((ByteBuf) msg).duplicate());
+            long responseRequestId = switch (command.getType()) {
+                case SUCCESS -> command.getSuccess().getRequestId();
+                case ERROR -> command.getError().getRequestId();
+                default -> -1;
+            };
+            if (requestId != -1 && responseRequestId == requestId) {
+                response = (ByteBuf) msg;
+                context = ctx;
+                responseHeld.complete(null);
+            } else {
+                super.channelRead(ctx, msg);
+            }
+        }
+
+        private static BaseCommand readCommand(ByteBuf view) {
+            int commandSize = view.readInt();
+            BaseCommand command = new BaseCommand();
+            command.parseFrom(view, commandSize);
+            return command;
+        }
+
+        private void awaitWrites() throws Exception {
+            cnx.channel().eventLoop().submit(() -> { }).get(10, TimeUnit.SECONDS);
+        }
+
+        private void completeResponse() throws Exception {
+            cnx.channel().eventLoop().submit(() -> {
+                ByteBuf frame = response;
+                response = null;
+                context.fireChannelRead(frame);
+            }).get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() throws Exception {
+            cnx.channel().eventLoop().submit(() -> {
+                if (response != null) {
+                    response.release();
+                    response = null;
+                }
+                cnx.channel().pipeline().remove(this);
+            }).get(10, TimeUnit.SECONDS);
+        }
     }
 
     @DataProvider
@@ -784,6 +1106,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
         AtomicBoolean running = new AtomicBoolean(false);
 
         final List<Integer> receivedMessages = Collections.synchronizedList(new ArrayList<>());
+        @Cleanup
         final Consumer<Integer> consumer = pulsarClient.newConsumer(Schema.INT32)
                 .topic(topicName)
                 .subscriptionName(subName)
@@ -800,6 +1123,7 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
                         object.notifyAll();
                     }
                 }).subscribe();
+        @Cleanup
         final Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
                 .topic(topicName)
                 .enableBatching(false)
@@ -885,5 +1209,134 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
                 .hasMessage("java.lang.InterruptedException: Queue is terminated")
                 .hasCauseInstanceOf(InterruptedException.class);
         producer.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testQueueTerminationLeavesInterruptFlagClear() throws Exception {
+        String topicName = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        long receiveFailedBefore = consumer.getStats().getNumReceiveFailed();
+
+        AtomicBoolean flagAfter = new AtomicBoolean(true);
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                caught.set(e);
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        // Wait until the thread is actually parked inside the queue wait rather than sleeping.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
+        consumer.close();
+        assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+
+        // Close is the signal, not an interrupt — the flag must stay clear.
+        assertTrue(caught.get() instanceof PulsarClientException);
+        Assert.assertFalse(flagAfter.get(),
+                "queue termination from close() must not set the interrupt flag");
+        // The termination branch must count the failed receive the same way the InterruptedException
+        // catch does, so stats reported to users don't silently undercount close-time failures.
+        Assert.assertEquals(consumer.getStats().getNumReceiveFailed(), receiveFailedBefore + 1,
+                "termination branch must bump the public receive-failed counter");
+    }
+
+    @Test(timeOut = 30000)
+    public void testRealInterruptRestoresFlagAfterPulsarClientException() throws Exception {
+        String topicName = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        AtomicBoolean flagAfter = new AtomicBoolean(false);
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                caught.set(e);
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        // Wait until the thread has actually entered the queue wait, otherwise the interrupt
+        // races with thread start and the test can report success while the flag was never cleared.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
+        t.interrupt();
+        assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+
+        assertTrue(caught.get() instanceof PulsarClientException);
+        assertTrue(flagAfter.get(),
+                "a real thread interrupt must leave the interrupt flag set so callers can react to it");
+    }
+
+    @Test(timeOut = 30000)
+    public void testInterruptPreservedAcrossConcurrentClose() throws Exception {
+        // Two receive() calls serialise through the zero-queue lock. The second thread is
+        // interrupted while it is waiting for the lock, then close() terminates the queue.
+        // When the second thread acquires the lock and enters take, the queue reports
+        // 'terminated', but the interrupt was real and the flag must survive.
+        String topicName = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        AtomicBoolean secondFlagAfter = new AtomicBoolean(false);
+        AtomicReference<Throwable> secondCaught = new AtomicReference<>();
+        CountDownLatch bothFinished = new CountDownLatch(2);
+
+        Thread first = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable ignored) {
+            } finally {
+                bothFinished.countDown();
+            }
+        });
+        Thread second = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                secondCaught.set(e);
+                secondFlagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                bothFinished.countDown();
+            }
+        });
+        first.start();
+        // Wait until the first thread actually holds the zero-queue lock and is parked inside
+        // the queue wait — observable as WAITING or TIMED_WAITING state.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                first.getState() == Thread.State.WAITING || first.getState() == Thread.State.TIMED_WAITING);
+        second.start();
+        // Wait until the second thread is parked on the ReentrantLock the first one holds.
+        // ReentrantLock contention parks the thread (WAITING), not a synchronized monitor (BLOCKED).
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                second.getState() == Thread.State.WAITING
+                        && Arrays.stream(second.getStackTrace())
+                                .anyMatch(f -> f.getMethodName().equals("internalReceive")));
+        // Interrupt before close so the second thread is already carrying the flag when the queue
+        // is terminated.
+        second.interrupt();
+        consumer.close();
+        assertTrue(bothFinished.await(5, TimeUnit.SECONDS));
+
+        assertTrue(secondCaught.get() instanceof PulsarClientException);
+        assertTrue(secondFlagAfter.get(),
+                "the second thread was interrupted before close(); its flag must survive even if the queue "
+                        + "reports terminated by the time take() runs");
     }
 }

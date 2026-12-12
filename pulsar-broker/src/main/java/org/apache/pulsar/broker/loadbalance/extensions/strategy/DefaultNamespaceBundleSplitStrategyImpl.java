@@ -247,23 +247,29 @@ public class DefaultNamespaceBundleSplitStrategyImpl implements NamespaceBundleS
                 log.warn().exception(e).logf(CANNOT_SPLIT_BUNDLE_MSG + " Failed to get split boundaries.", bundle);
                 continue;
             }
-            if (splitBoundary == null) {
+            var parentRange = namespaceBundle.getKeyRange();
+            // flow_or_qps_equally_divide can return several boundaries, repeated or on the parent's upper endpoint
+            // when topics share a hash. A Split has two children, so use the middle distinct one inside the range; a
+            // child over the limits splits again later. A result that only repeats one boundary is skipped, as before:
+            // all the traffic sits on one side of it, so the split would only use up a bundle.
+            List<Long> boundaries = splitBoundary == null ? List.of() : splitBoundary.stream()
+                    .filter(b -> parentRange.lowerEndpoint() < b && b < parentRange.upperEndpoint())
+                    .distinct()
+                    .toList();
+            boolean repeatedOnly = splitBoundary != null && splitBoundary.size() > 1
+                    && splitBoundary.stream().distinct().count() == 1;
+            if (boundaries.isEmpty() || repeatedOnly) {
                 counter.update(Failure, Unknown);
-                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The split boundaries is null.", bundle));
-                continue;
-            }
-            if (splitBoundary.size() != 1) {
-                counter.update(Failure, Unknown);
-                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " The size of split boundaries is not 1. "
+                log.warn(String.format(CANNOT_SPLIT_BUNDLE_MSG + " No usable split boundary inside the bundle range. "
                         + "splitBoundary:%s", bundle, splitBoundary));
                 continue;
             }
 
-            var parentRange = namespaceBundle.getKeyRange();
+            long boundary = boundaries.get((boundaries.size() - 1) / 2);
             var leftChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
-                    NamespaceBundleFactory.getRange(parentRange.lowerEndpoint(), splitBoundary.get(0)));
+                    NamespaceBundleFactory.getRange(parentRange.lowerEndpoint(), boundary));
             var rightChildBundle = namespaceBundleFactory.getBundle(namespaceBundle.getNamespaceObject(),
-                    NamespaceBundleFactory.getRange(splitBoundary.get(0), parentRange.upperEndpoint()));
+                    NamespaceBundleFactory.getRange(boundary, parentRange.upperEndpoint()));
             Map<String, Optional<String>> splitServiceUnitToDestBroker = Map.of(
                     leftChildBundle.getBundleRange(), Optional.empty(),
                     rightChildBundle.getBundleRange(), Optional.empty());
