@@ -442,12 +442,20 @@ public class BrokersBase extends AdminResource {
 
     @GET
     @Path("/version")
-    @ApiOperation(value = "Get version of current broker")
+    @ApiOperation(value = "Get version of current broker",
+            notes = "This operation requires Pulsar super-user privileges or the GET_VERSION broker operation.")
     @ApiResponses(value = {
             @ApiResponse(code = 200, message = "The Pulsar version", response = String.class),
+            @ApiResponse(code = 401, message = "Not authenticated, or not authorized for GET_VERSION"),
             @ApiResponse(code = 500, message = "Internal server error")})
-    public String version() throws Exception {
-        return PulsarVersion.getVersion();
+    public void version(@Suspended AsyncResponse asyncResponse) {
+        validateBothSuperuserAndBrokerOperation(pulsar().getConfig().getClusterName(), pulsar().getBrokerId(),
+                BrokerOperation.GET_VERSION)
+                .thenAccept(__ -> asyncResponse.resume(PulsarVersion.getVersion()))
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
     }
 
     @POST
