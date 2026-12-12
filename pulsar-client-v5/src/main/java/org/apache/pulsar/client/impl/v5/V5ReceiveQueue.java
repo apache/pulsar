@@ -354,14 +354,15 @@ final class V5ReceiveQueue<T> {
         }
         Message<T> msg;
         try {
-            msg = buffer.take();
+            msg = buffer.takeWithTerminationSignal();
         } catch (InterruptedException e) {
-            if (closed) {
-                // close() terminates the buffer, which wakes blocked takers this way.
-                throw alreadyClosed();
-            }
+            // Only a real interrupt lands here, even if close() overlapped with it.
             Thread.currentThread().interrupt();
             throw new PulsarClientException("Receive interrupted", e);
+        }
+        if (msg == null) {
+            // close() terminated the buffer, which wakes blocked takers this way.
+            throw alreadyClosed();
         }
         afterDirectPoll();
         return msg;
