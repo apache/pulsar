@@ -32,6 +32,12 @@ public interface TransactionLogReplayCallback {
     void replayComplete();
 
     /**
+     * Transaction log replay was cancelled because the coordinator is being unloaded.
+     */
+    default void replayCancelled() {
+    }
+
+    /**
      * Handle metadata entry.
      *
      * @param position the transaction operation position

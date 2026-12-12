@@ -19,6 +19,7 @@
 package org.apache.pulsar.transaction.coordinator;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.pulsar.transaction.coordinator.proto.TransactionMetadataEntry;
 
@@ -39,6 +40,19 @@ public interface TransactionLog {
      * @param transactionLogReplayCallback the call back for replaying the transaction log
      */
     void replayAsync(TransactionLogReplayCallback transactionLogReplayCallback);
+
+    /**
+     * Replay transaction log until the cancelled supplier returns true. A replay that is already in progress must
+     * stop issuing reads, release queued entries, and report the cancellation through
+     * {@link TransactionLogReplayCallback#replayCancelled()}.
+     *
+     * @param transactionLogReplayCallback the call back for replaying the transaction log
+     * @param cancelled whether the replay must stop
+     */
+    default void replayAsync(TransactionLogReplayCallback transactionLogReplayCallback,
+                             BooleanSupplier cancelled) {
+        replayAsync(transactionLogReplayCallback);
+    }
 
     /**
      * Close the transaction log.

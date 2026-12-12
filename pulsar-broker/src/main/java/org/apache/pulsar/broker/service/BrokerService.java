@@ -115,7 +115,6 @@ import org.apache.pulsar.bookie.rackawareness.IsolatedBookieEnsemblePlacementPol
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
-import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.cache.BundlesQuotas;
@@ -229,7 +228,6 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.ConnectionRateLimitOperationName;
 import org.apache.pulsar.opentelemetry.annotations.PulsarDeprecatedMetric;
 import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
-import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -3361,18 +3359,40 @@ public class BrokerService implements Closeable {
             boolean disconnectClients,
             boolean closeWithoutWaitingClientDisconnect, long timeout, TimeUnit unit,
             Map<String, CompletableFuture<Optional<Topic>>> topicFutures) {
+        final CompletableFuture<Void> coordinatorUnload;
+        if (getPulsar().getConfig().isTransactionCoordinatorEnabled()
+                && serviceUnit.getNamespaceObject().equals(NamespaceName.SYSTEM_NAMESPACE)
+                && getPulsar().getTransactionMetadataStoreService() != null) {
+            // Invalidate coordinators whose open has not started yet, and wait for started opens to close their
+            // stores before the bundle ownership is released.
+            coordinatorUnload = getPulsar().getTransactionMetadataStoreService()
+                    .unloadTransactionMetadataStores(serviceUnit);
+        } else {
+            coordinatorUnload = CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Integer> future = unloadServiceUnit(
                 serviceUnit, disconnectClients, closeWithoutWaitingClientDisconnect, topicFutures);
         ScheduledFuture<?> taskTimeout = executor().schedule(() -> {
             if (!future.isDone()) {
                 log.warn().attr("serviceUnit", serviceUnit).log("Unloading of has timed out");
-                // Complete the future with no error
+                // Complete the topic unload with no error. The coordinator unload is still awaited below.
                 future.complete(0);
             }
         }, timeout, unit);
 
         future.whenComplete((r, ex) -> taskTimeout.cancel(true));
-        return future;
+        CompletableFuture<Integer> result = new CompletableFuture<>();
+        future.whenComplete((count, topicError) ->
+                coordinatorUnload.whenComplete((v, coordinatorError) -> {
+                    if (topicError != null) {
+                        result.completeExceptionally(topicError);
+                    } else if (coordinatorError != null) {
+                        result.completeExceptionally(coordinatorError);
+                    } else {
+                        result.complete(count);
+                    }
+                }));
+        return result;
     }
 
     /**
@@ -3430,18 +3450,6 @@ public class BrokerService implements Closeable {
                         throw FutureUtil.wrapToCompletionException(e);
                     }));
         });
-
-        if (getPulsar().getConfig().isTransactionCoordinatorEnabled()
-                && serviceUnit.getNamespaceObject().equals(NamespaceName.SYSTEM_NAMESPACE)) {
-            TransactionMetadataStoreService metadataStoreService =
-                    this.getPulsar().getTransactionMetadataStoreService();
-            // if the store belongs to this bundle, remove and close the store
-            this.getPulsar().getTransactionMetadataStoreService().getStores().values().stream().filter(store ->
-                    serviceUnit.includes(SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN
-                            .getPartition((int) (store.getTransactionCoordinatorID().getId()))))
-                    .map(TransactionMetadataStore::getTransactionCoordinatorID)
-                    .forEach(tcId -> closeFutures.add(metadataStoreService.removeTransactionMetadataStore(tcId)));
-        }
 
         return FutureUtil.waitForAll(closeFutures).thenApply(v -> closeFutures.size());
     }
