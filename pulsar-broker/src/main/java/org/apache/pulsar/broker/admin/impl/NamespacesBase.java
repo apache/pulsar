@@ -2204,6 +2204,8 @@ public abstract class NamespacesBase extends AdminResource {
                     .attr("encryptionRequired", encryptionRequired)
                     .attr("namespace", namespaceName)
                     .log("Successfully set encryption required on namespace");
+        } catch (RestException pfe) {
+            throw pfe;
         } catch (Exception e) {
             log.error()
                     .attr("namespace", namespaceName)

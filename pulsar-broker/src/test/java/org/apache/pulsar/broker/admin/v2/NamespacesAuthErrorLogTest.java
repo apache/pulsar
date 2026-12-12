@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.v2;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -32,6 +33,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
@@ -117,6 +119,28 @@ public class NamespacesAuthErrorLogTest {
         }
     }
 
+    @DataProvider(name = "policyUpdateClientErrors")
+    public Object[][] policyUpdateClientErrors() {
+        return new Object[][] {
+                {new MetadataStoreException.NotFoundException("missing"), Status.NOT_FOUND},
+                {new MetadataStoreException.BadVersionException("stale"), Status.CONFLICT},
+        };
+    }
+
+    @Test(dataProvider = "policyUpdateClientErrors")
+    public void testModifyEncryptionRequiredClientErrorIsNotLoggedAtError(Exception failure, Status status)
+            throws Exception {
+        NamespaceResources resources = mock(NamespaceResources.class);
+        when(resources.getOperationTimeoutSec()).thenReturn(30);
+        when(resources.setPoliciesAsync(any(), any())).thenReturn(FutureUtil.failedFuture(failure));
+        try (TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class)) {
+            RestException e = expectThrows(RestException.class,
+                    () -> new PolicyUpdateNamespaces(resources).modifyEncryptionRequired(TENANT, NAMESPACE, true));
+            assertEquals(e.getResponse().getStatus(), status.getStatusCode());
+            assertEquals(countErrors(appender), 0);
+        }
+    }
+
     private static long countErrors(TestLogAppender appender) {
         return appender.getEvents().stream().filter(event -> Level.ERROR.equals(event.getLevel())).count();
     }
@@ -133,6 +157,30 @@ public class NamespacesAuthErrorLogTest {
             assertEquals(((RestException) captor.getValue()).getResponse().getStatus(), status.getStatusCode());
 
             return countErrors(appender);
+        }
+    }
+
+    /** Passes the authorization check and the read-only check, so that the policy update is reached. */
+    private static class PolicyUpdateNamespaces extends NamespacesUnderTest {
+        private final NamespaceResources resources;
+
+        PolicyUpdateNamespaces(NamespaceResources resources) {
+            super(Status.FORBIDDEN);
+            this.resources = resources;
+        }
+
+        @Override
+        public void validateNamespacePolicyOperation(NamespaceName namespaceName, PolicyName policy,
+                                                     PolicyOperation operation) {
+        }
+
+        @Override
+        public void validatePoliciesReadOnlyAccess() {
+        }
+
+        @Override
+        protected NamespaceResources namespaceResources() {
+            return resources;
         }
     }
 
