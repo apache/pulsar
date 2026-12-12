@@ -803,6 +803,7 @@ final class ScalableStreamConsumer<T>
                             resetAckWatermark(segmentId);
                             latestDelivered.remove(segmentId);
                             segmentReceiveEpoch.remove(segmentId);
+                            pendingTransactionalAcks.remove(segmentId);
                         }));
             }
         }
@@ -833,6 +834,7 @@ final class ScalableStreamConsumer<T>
                             lastCumulativeAcked.remove(seg.segmentId());
                             resetAckWatermark(seg.segmentId());
                             latestDelivered.remove(seg.segmentId());
+                            pendingTransactionalAcks.remove(seg.segmentId());
                         });
                 futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(), id ->
                         drained.thenCompose(__ -> createSegmentConsumerAsync(seg))));
@@ -1098,6 +1100,7 @@ final class ScalableStreamConsumer<T>
                             resetAckWatermark(segmentId);
                 latestDelivered.remove(segmentId);
                 segmentReceiveEpoch.remove(segmentId);
+                pendingTransactionalAcks.remove(segmentId);
                 v4Consumer.closeAsync();
                 return null;
             }
