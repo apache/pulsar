@@ -33,6 +33,8 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -50,6 +52,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursorPositionException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
@@ -113,6 +116,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private static final int FALSE = 0;
     private static final int TRUE = 1;
+    private static final long NO_CONSUMER_GENERATION = -1;
     private static final AtomicIntegerFieldUpdater<PersistentSubscription> IS_FENCED_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentSubscription.class, "isFenced");
     private volatile int isFenced = FALSE;
@@ -139,6 +143,9 @@ public class PersistentSubscription extends AbstractSubscription {
     private final PendingAckHandle pendingAckHandle;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
+    // Writes are guarded by this. The Failover dispatcher also reads this without taking the subscription lock.
+    // During timestamp lookup consumers are still connected and may acknowledge deliveries.
+    private volatile CompletionStage<Void> consumerAckResetCompletion;
     private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
     // Dispatchers armed by the in-flight backlog clear. Any dispatcher that starts buffering for
     // it registers here and is released when the clear settles, whenever it attached.
@@ -318,6 +325,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     }
                 }
 
+                consumer.setOrdinaryAckGeneration(pendingAckHandle.getOrdinaryAckGeneration());
                 return dispatcher.addConsumer(consumer);
             }
         });
@@ -527,6 +535,17 @@ public class PersistentSubscription extends AbstractSubscription {
 
     public CompletableFuture<Void> acknowledgeMessageAsync(List<Position> positions, AckType ackType,
                                                            Map<String, Long> properties) {
+        return acknowledgeMessageAsync(positions, ackType, properties, false, NO_CONSUMER_GENERATION);
+    }
+
+    public CompletableFuture<Void> acknowledgeIndividualMessagesFromConsumer(List<Position> positions,
+            Map<String, Long> properties, long ordinaryAckGeneration, boolean syncBatchState) {
+        return acknowledgeMessageAsync(positions, AckType.Individual, properties, syncBatchState,
+                ordinaryAckGeneration);
+    }
+
+    private CompletableFuture<Void> acknowledgeMessageAsync(List<Position> positions, AckType ackType,
+            Map<String, Long> properties, boolean syncBatchState, long ordinaryAckGeneration) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.updateLastActive();
         Position previousMarkDeletePosition = cursor.getMarkDeletedPosition();
@@ -545,7 +564,7 @@ public class PersistentSubscription extends AbstractSubscription {
             log.debug()
                     .attr("position", position)
                     .log("Cumulative ack on");
-            AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
+            AckCallback callback = new AckCallback(previousMarkDeletePosition, future, false);
             if (dispatcher instanceof AbstractDispatcherSingleActiveConsumer singleConsumerDispatcher) {
                 // For compacted consumer, we should ignore the position that does not exist in the managed ledger,
                 // otherwise, the `asyncMarkDelete` call could jump the read position to the active ledger, which will
@@ -570,11 +589,44 @@ public class PersistentSubscription extends AbstractSubscription {
             log.debug()
                     .attr("positions", positions)
                     .log("Individual acks on");
-            AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
-            cursor.asyncDelete(positions, callback, callback);
+            boolean fromConsumer = ordinaryAckGeneration != NO_CONSUMER_GENERATION;
+            AckCallback callback = new AckCallback(previousMarkDeletePosition, future, fromConsumer);
+            if (fromConsumer) {
+                // Seek takes this monitor before submitting its reset. Keep the whole command on one side
+                // of the seek, including when the old connection had already routed it to its Consumer.
+                synchronized (this) {
+                    if (consumerAckResetCompletion != null) {
+                        return CompletableFuture.failedFuture(new CursorResetInProgressException(
+                                consumerAckResetCompletion));
+                    }
+                    if (ordinaryAckGeneration != pendingAckHandle.getOrdinaryAckGeneration()) {
+                        return CompletableFuture.failedFuture(new SubscriptionFencedException(
+                                "A cursor reset superseded this consumer's acknowledgment"));
+                    }
+                    cursor.asyncDelete(positions, callback, callback);
+                }
+            } else {
+                cursor.asyncDelete(positions, callback, callback);
+            }
+            // Reset rejection is reported inline, before the cursor applies any part of the ACK.
+            if (callback.rejectedBeforeApplying) {
+                return future;
+            }
+            if (fromConsumer) {
+                // The cursor can complete inline. Attach dispatcher notification outside the admission
+                // monitor and after publishing the batch mask, before exposing the receipt to the consumer.
+                try {
+                    if (syncBatchState && !cursor.isClosed()) {
+                        pendingAckHandle.recordOrdinaryBatchAcks(ordinaryAckGeneration, positions);
+                    }
+                } catch (RuntimeException error) {
+                    return CompletableFuture.failedFuture(error);
+                }
+                future = future.whenComplete((ignored, error) -> callback.notifyDispatcher(error));
+            }
             if (config.isTransactionCoordinatorEnabled()) {
                 positions.forEach(position -> {
-                    if ((cursor.isMessageDeleted(position))) {
+                    if (cursor.isMessageDeleted(position)) {
                         pendingAckHandle.clearIndividualPosition(position);
                     }
                 });
@@ -608,10 +660,14 @@ public class PersistentSubscription extends AbstractSubscription {
     private final class AckCallback implements MarkDeleteCallback, DeleteCallback {
         private final Position previousMarkDeletePosition;
         private final CompletableFuture<Void> completionFuture;
+        private final boolean deferNotification;
+        private boolean rejectedBeforeApplying;
 
-        private AckCallback(Position previousMarkDeletePosition, CompletableFuture<Void> completionFuture) {
+        private AckCallback(Position previousMarkDeletePosition, CompletableFuture<Void> completionFuture,
+                boolean deferNotification) {
             this.previousMarkDeletePosition = previousMarkDeletePosition;
             this.completionFuture = completionFuture;
+            this.deferNotification = deferNotification;
         }
 
         @Override
@@ -621,7 +677,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     .attr("newMD", newMD)
                     .attr("oldMD", previousMarkDeletePosition)
                     .log("Mark deleted messages to position from position");
-            completeAck();
+            completeAck(null);
         }
 
         @Override
@@ -631,7 +687,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     .attr("oldMD", previousMarkDeletePosition)
                     .exceptionMessage(exception)
                     .log("Failed to mark delete for position");
-            failAck(exception);
+            completeAck(exception);
         }
 
         @Override
@@ -639,33 +695,42 @@ public class PersistentSubscription extends AbstractSubscription {
             log.debug()
                     .attr("oldMD", previousMarkDeletePosition)
                     .log("Deleted message");
-            completeAck();
+            completeAck(null);
         }
 
         @Override
         public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+            if (exception instanceof CursorResetInProgressException) {
+                rejectedBeforeApplying = true;
+                completionFuture.completeExceptionally(exception);
+                return;
+            }
             log.warn()
                     .attr("odMD", previousMarkDeletePosition)
                     .exceptionMessage(exception)
                     .log("Failed to delete message");
-            failAck(exception);
+            completeAck(exception);
         }
 
-        private void completeAck() {
-            Dispatcher currentDispatcher = dispatcher;
-            if (currentDispatcher != null) {
-                currentDispatcher.afterAckMessages(null, this);
+        private void completeAck(ManagedLedgerException error) {
+            if (!deferNotification) {
+                notifyDispatcher(error);
             }
-            notifyTheMarkDeletePositionChanged(previousMarkDeletePosition);
-            completionFuture.complete(null);
+            if (error == null) {
+                completionFuture.complete(null);
+            } else {
+                completionFuture.completeExceptionally(error);
+            }
         }
 
-        private void failAck(ManagedLedgerException exception) {
+        private void notifyDispatcher(Throwable error) {
             Dispatcher currentDispatcher = dispatcher;
             if (currentDispatcher != null) {
-                currentDispatcher.afterAckMessages(exception, this);
+                currentDispatcher.afterAckMessages(error, this);
             }
-            completionFuture.completeExceptionally(exception);
+            if (error == null) {
+                notifyTheMarkDeletePositionChanged(previousMarkDeletePosition);
+            }
         }
     }
 
@@ -1068,14 +1133,10 @@ public class PersistentSubscription extends AbstractSubscription {
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
         }
-        PersistentMessageFinder persistentMessageFinder = new PersistentMessageFinder(topicName, cursor,
-                config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
-                topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
-
         log.debug()
                 .attr("timestamp", timestamp)
                 .log("Resetting subscription to timestamp");
-        persistentMessageFinder.findMessages(timestamp, new AsyncCallbacks.FindEntryCallback() {
+        AsyncCallbacks.FindEntryCallback findCallback = new AsyncCallbacks.FindEntryCallback() {
             @Override
             public void findEntryComplete(Position position, Object ctx) {
                 final Position finalPosition;
@@ -1088,8 +1149,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .attr("timestamp", timestamp)
                                 .log("Unable to find position for timestamp."
                                         + "Unable to reset cursor to first position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
+                        releaseCursorResetFence();
                         future.completeExceptionally(
                                 new SubscriptionInvalidCursorPosition(
                                         "Unable to find position for specified timestamp"));
@@ -1111,15 +1171,22 @@ public class PersistentSubscription extends AbstractSubscription {
             public void findEntryFailed(ManagedLedgerException exception,
                                         Optional<Position> failedReadPosition, Object ctx) {
                 // todo - what can go wrong here that needs to be retried?
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
+                releaseCursorResetFence();
                 if (exception instanceof ConcurrentFindCursorPositionException) {
                     future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
                 } else {
                     future.completeExceptionally(new BrokerServiceException(exception));
                 }
             }
-        });
+        };
+        try {
+            PersistentMessageFinder finder = new PersistentMessageFinder(topicName, cursor,
+                    config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
+                    topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
+            finder.findMessages(timestamp, findCallback);
+        } catch (RuntimeException e) {
+            findCallback.findEntryFailed(ManagedLedgerException.getManagedLedgerException(e), Optional.empty(), null);
+        }
 
         return future;
     }
@@ -1128,6 +1195,36 @@ public class PersistentSubscription extends AbstractSubscription {
     public CompletableFuture<Void> resetCursor(Position finalPosition) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         return resetCursorInternal(finalPosition, future, false);
+    }
+
+    boolean isConsumerAckResetInProgress() {
+        return consumerAckResetCompletion != null;
+    }
+
+    private synchronized void releaseCursorResetFence() {
+        if (isConsumerAckResetInProgress() && dispatcher instanceof PersistentDispatcherSingleActiveConsumer failover
+                && failover.getType() == SubType.Failover) {
+            // Keep FLOW and read completions out until the dispatcher can resume from the cursor checkpoint.
+            // Use the same subscription-then-dispatcher lock order as reset admission and consumer attachment.
+            synchronized (failover) {
+                clearCursorResetFence();
+                if (fenceFuture == null) {
+                    try {
+                        failover.resumeAfterCursorReset();
+                    } catch (RejectedExecutionException e) {
+                        log.debug().exception(e).log("Could not resume Failover dispatcher after cursor reset");
+                    }
+                }
+            }
+        } else {
+            clearCursorResetFence();
+        }
+    }
+
+    private void clearCursorResetFence() {
+        consumerAckResetCompletion = null;
+        inProgressResetCursorFuture = null;
+        IS_FENCED_UPDATER.set(this, FALSE);
     }
 
     private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
@@ -1143,11 +1240,9 @@ public class PersistentSubscription extends AbstractSubscription {
             }
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
-            if (dispatcher != null && dispatcher.isConsumerConnected()) {
-                disconnectFuture = dispatcher.disconnectActiveConsumers(true);
-            } else {
-                disconnectFuture = CompletableFuture.completedFuture(null);
-            }
+            consumerAckResetCompletion = future.exceptionally(error -> null).minimalCompletionStage();
+            disconnectFuture = FutureUtil.supplySafely(() -> dispatcher != null && dispatcher.isConsumerConnected()
+                    ? dispatcher.disconnectActiveConsumers(true) : CompletableFuture.completedFuture(null));
         }
 
         disconnectFuture
@@ -1203,13 +1298,21 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug()
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
-                            if (dispatcher != null) {
-                                dispatcher.cursorIsReset();
-                                dispatcher.afterAckMessages(null, finalPosition);
-                            }
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            future.complete(null);
+                            pendingAckHandle.discardOrdinaryBatchAcks();
+                            Dispatcher current = dispatcher;
+                            refreshFailoverConsumersAfterReset(current).thenRun(() -> {
+                                if (current != null) {
+                                    current.cursorIsReset();
+                                    current.afterAckMessages(null, finalPosition);
+                                }
+                            }).whenComplete((ignored, error) -> {
+                                releaseCursorResetFence();
+                                if (error == null) {
+                                    future.complete(null);
+                                } else {
+                                    future.completeExceptionally(error);
+                                }
+                            });
                         }
 
                         @Override
@@ -1218,8 +1321,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .exception(exception)
                                     .log("Failed to reset subscription to position");
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
+                            releaseCursorResetFence();
                             // todo - retry on InvalidCursorPositionException
                             // or should we just ask user to retry one more time?
                             if (exception instanceof InvalidCursorPositionException) {
@@ -1236,8 +1338,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     log.error()
                             .exception(e)
                             .log("Error while resetting cursor");
-                    IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                    inProgressResetCursorFuture = null;
+                    releaseCursorResetFence();
                     Throwable cause = FutureUtil.unwrapCompletionException(e);
                     future.completeExceptionally(cause instanceof BrokerServiceException exception
                             ? exception : new BrokerServiceException(cause));
@@ -1296,6 +1397,25 @@ public class PersistentSubscription extends AbstractSubscription {
                     }
                     return CompletableFuture.completedFuture(null);
                 });
+    }
+
+    private CompletableFuture<Void> refreshFailoverConsumersAfterReset(Dispatcher current) {
+        if (current == null || current.getType() != SubType.Failover) {
+            return CompletableFuture.completedFuture(null);
+        }
+        // Failover disconnects only the active consumer. Let each remaining connection finish any ACK
+        // it had already routed before accepting ACKs from that consumer in the new generation.
+        long generation = pendingAckHandle.getOrdinaryAckGeneration();
+        List<CompletableFuture<Void>> updates = new ArrayList<>();
+        for (Consumer consumer : current.getConsumers()) {
+            try {
+                updates.add(CompletableFuture.runAsync(() -> consumer.setOrdinaryAckGeneration(generation),
+                        consumer.cnx()::execute));
+            } catch (RejectedExecutionException ignored) {
+                // A connection whose event loop has shut down cannot receive further ACK commands.
+            }
+        }
+        return FutureUtil.waitForAll(updates);
     }
 
     @Override
@@ -2026,10 +2146,6 @@ public class PersistentSubscription extends AbstractSubscription {
     @VisibleForTesting
     public ManagedCursor getCursor() {
         return cursor;
-    }
-
-    public void syncBatchPositionBitSetForPendingAck(Position position) {
-        this.pendingAckHandle.syncBatchPositionAckSetForTransaction(position);
     }
 
     public boolean checkIsCanDeleteConsumerPendingAck(Position position) {
