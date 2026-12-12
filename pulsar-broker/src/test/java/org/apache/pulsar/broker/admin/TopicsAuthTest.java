@@ -203,6 +203,8 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
         requests.add(Map.entry(base + "/getMessageIdByIndex", Invocation.Builder::get));
         requests.add(Map.entry(base + "/createMissedPartitions", b -> b.post(Entity.json(""))));
         requests.add(Map.entry(base + "/partitions", b -> b.put(Entity.json(3))));
+        requests.add(Map.entry("/admin/v2/non-persistent/" + testTenant + "/" + testNamespace + "/" + topicName
+                + "/partitions", b -> b.put(Entity.json(3))));
 
         try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
             WebTarget target = buildWebClient();
@@ -234,6 +236,23 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
                     .post(Entity.json(""))
                     .getStatus();
             Assert.assertEquals(status, 403);
+            Assert.assertEquals(webResourceLog.getEvents().stream()
+                    .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
+        }
+    }
+
+    @Test
+    public void testInvalidNonPersistentPartitionedTopicNameLogsNoError() throws Exception {
+        // The 412 answer for an invalid partitioned topic name is a client error, not a broker failure.
+        try (TestLogAppender webResourceLog = TestLogAppender.create(PulsarWebResource.class)) {
+            WebTarget target = buildWebClient();
+            int status = target.path("/admin/v2/non-persistent/" + testTenant + "/" + testNamespace
+                            + "/invalidName-partition-1/partitions")
+                    .request(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + ADMIN_TOKEN)
+                    .put(Entity.json(3))
+                    .getStatus();
+            Assert.assertEquals(status, 412);
             Assert.assertEquals(webResourceLog.getEvents().stream()
                     .filter(event -> event.getLevel() == Level.ERROR).toList(), List.of());
         }

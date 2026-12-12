@@ -229,10 +229,12 @@ public class NonPersistentTopics extends PersistentTopics {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly, properties);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to create partitioned topic");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to create partitioned topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
