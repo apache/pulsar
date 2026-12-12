@@ -1257,6 +1257,36 @@ public class ConsumerImplTest {
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
+    @Test
+    public void testSeekRemovesChunkMappingsOfQueuedMessages() {
+        // A reassembled chunked message registers its chunk message IDs in
+        // unAckedChunkedMessageIdSequenceMap when it is received (ConsumerImpl#messageReceived). A successful
+        // seek discards the messages still queued; they are never acknowledged, so their mappings must go too.
+        // A message already delivered to the application can still be acknowledged after the seek and keeps it.
+        MessageIdImpl queuedId = new MessageIdImpl(5, -1, -1);
+        MessageIdImpl deliveredId = new MessageIdImpl(8, -1, -1);
+        MessageIdImpl[] chunkMessageIds = {new MessageIdImpl(3, -1, -1), new MessageIdImpl(4, -1, -1)};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(queuedId, chunkMessageIds);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(deliveredId, chunkMessageIds);
+
+        @SuppressWarnings("unchecked")
+        MessageImpl<byte[]> queuedMessage = mock(MessageImpl.class);
+        when(queuedMessage.getMessageId()).thenReturn(queuedId);
+        consumer.incomingMessages.offer(queuedMessage);
+
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        assertThat(consumer.seekAsync(1L)).isCompleted();
+
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testAutoGenerateConsumerName() {
         Pattern consumerNamePattern = Pattern.compile("[a-zA-Z0-9]{5}");
