@@ -338,7 +338,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     public void acknowledgeCumulative(MessageId messageId, Transaction txn) {
         // Transactions on multi-topic are best-effort across per-topic consumers — each
         // per-topic ack is independently transactional. See note in the design doc.
-        fanOutCumulativeAck(messageId, (sc, vector) -> sc.ackUpToVector(vector));
+        fanOutCumulativeAck(messageId, (sc, vector) -> sc.ackUpToVector(vector, txn));
     }
 
     /**
