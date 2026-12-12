@@ -20,8 +20,10 @@ package org.apache.pulsar.broker.admin.v2;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response.Status;
 import java.util.List;
@@ -30,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -39,6 +42,7 @@ import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
@@ -68,6 +72,8 @@ public class NamespacesAuthErrorLogTest {
                         ns.getPermissions(response, TENANT, NAMESPACE)},
                 {"grantPermissionOnNamespace", (BiConsumer<Namespaces, AsyncResponse>) (ns, response) ->
                         ns.grantPermissionOnNamespace(response, TENANT, NAMESPACE, "role", Set.of(AuthAction.produce))},
+                {"getTopicHashPositions", (BiConsumer<Namespaces, AsyncResponse>) (ns, response) ->
+                        ns.getTopicHashPositions(TENANT, NAMESPACE, "0x00000000_0xffffffff", List.of(), response)},
         };
     }
 
@@ -88,6 +94,33 @@ public class NamespacesAuthErrorLogTest {
                 "a 500 answer of " + handler + " must be logged at ERROR");
     }
 
+    @Test
+    public void testMissingResourceGroupIsNotLoggedAtError() throws Exception {
+        ResourceGroupResources resources = mock(ResourceGroupResources.class);
+        when(resources.resourceGroupExists("rg")).thenReturn(false);
+        try (TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class)) {
+            RestException e = expectThrows(RestException.class,
+                    () -> new ResourceGroupNamespaces(resources).setNamespaceResourceGroup(TENANT, NAMESPACE, "rg"));
+            assertEquals(e.getResponse().getStatus(), Status.PRECONDITION_FAILED.getStatusCode());
+            assertEquals(countErrors(appender), 0);
+        }
+    }
+
+    @Test
+    public void testResourceGroupLookupFailureIsStillLoggedAtError() throws Exception {
+        ResourceGroupResources resources = mock(ResourceGroupResources.class);
+        when(resources.resourceGroupExists("rg")).thenThrow(new MetadataStoreException("boom"));
+        try (TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class)) {
+            expectThrows(RestException.class,
+                    () -> new ResourceGroupNamespaces(resources).setNamespaceResourceGroup(TENANT, NAMESPACE, "rg"));
+            assertTrue(countErrors(appender) > 0);
+        }
+    }
+
+    private static long countErrors(TestLogAppender appender) {
+        return appender.getEvents().stream().filter(event -> Level.ERROR.equals(event.getLevel())).count();
+    }
+
     private static long countErrorEvents(BiConsumer<Namespaces, AsyncResponse> call, Status status)
             throws Exception {
         try (TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class)) {
@@ -99,9 +132,31 @@ public class NamespacesAuthErrorLogTest {
             verify(asyncResponse).resume(captor.capture());
             assertEquals(((RestException) captor.getValue()).getResponse().getStatus(), status.getStatusCode());
 
-            return appender.getEvents().stream()
-                    .filter(event -> Level.ERROR.equals(event.getLevel()))
-                    .count();
+            return countErrors(appender);
+        }
+    }
+
+    /** Passes the authorization check and the read-only check, so that the resource group lookup is reached. */
+    private static class ResourceGroupNamespaces extends NamespacesUnderTest {
+        private final ResourceGroupResources resources;
+
+        ResourceGroupNamespaces(ResourceGroupResources resources) {
+            super(Status.FORBIDDEN);
+            this.resources = resources;
+        }
+
+        @Override
+        public void validateNamespacePolicyOperation(NamespaceName namespaceName, PolicyName policy,
+                                                     PolicyOperation operation) {
+        }
+
+        @Override
+        public void validatePoliciesReadOnlyAccess() {
+        }
+
+        @Override
+        protected ResourceGroupResources resourceGroupResources() {
+            return resources;
         }
     }
 

@@ -1303,7 +1303,7 @@ public class Namespaces extends NamespacesBase {
         internalGetTopicHashPositionsAsync(bundleRange, topics)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespaceName", namespaceName)
                                 .attr("bundle", bundleRange)

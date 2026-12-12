@@ -3364,10 +3364,12 @@ public abstract class NamespacesBase extends AdminResource {
                     throw new RestException(Status.PRECONDITION_FAILED, "ResourceGroup does not exist");
                 }
             } catch (Exception e) {
-                log.error()
-                        .attr("resourceGroup", rgName)
-                        .exceptionMessage(e)
-                        .log("Invalid ResourceGroup");
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("resourceGroup", rgName)
+                            .exceptionMessage(e)
+                            .log("Invalid ResourceGroup");
+                }
                 throw new RestException(e);
             }
         }
