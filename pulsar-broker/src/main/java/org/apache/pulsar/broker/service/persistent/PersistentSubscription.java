@@ -1170,6 +1170,10 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Keep recovery from reapplying the transactional ACKs the reset discards, or a restart would undo the
+                // reset. If the reset is not persisted, those ACKs are made recoverable again before the subscription
+                // is unfenced, since the cursor state they protect still stands.
+                .thenCompose(__ -> pendingAckHandle.beforeCursorReset())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1207,6 +1211,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 dispatcher.cursorIsReset();
                                 dispatcher.afterAckMessages(null, finalPosition);
                             }
+                            pendingAckHandle.afterCursorReset(true);
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
                             future.complete(null);
@@ -1218,29 +1223,33 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .exception(exception)
                                     .log("Failed to reset subscription to position");
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            // todo - retry on InvalidCursorPositionException
-                            // or should we just ask user to retry one more time?
-                            if (exception instanceof InvalidCursorPositionException) {
-                                future.completeExceptionally(
-                                        new SubscriptionInvalidCursorPosition(exception.getMessage()));
-                            } else if (exception instanceof ConcurrentFindCursorPositionException) {
-                                future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
-                            } else {
-                                future.completeExceptionally(new BrokerServiceException(exception));
-                            }
+                            pendingAckHandle.afterCursorReset(false).whenComplete((ignored, restoreError) -> {
+                                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                                inProgressResetCursorFuture = null;
+                                // todo - retry on InvalidCursorPositionException
+                                // or should we just ask user to retry one more time?
+                                if (exception instanceof InvalidCursorPositionException) {
+                                    future.completeExceptionally(
+                                            new SubscriptionInvalidCursorPosition(exception.getMessage()));
+                                } else if (exception instanceof ConcurrentFindCursorPositionException) {
+                                    future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
+                                } else {
+                                    future.completeExceptionally(new BrokerServiceException(exception));
+                                }
+                            });
                         }
                     });
                 }).exceptionally((e) -> {
                     log.error()
                             .exception(e)
                             .log("Error while resetting cursor");
-                    IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                    inProgressResetCursorFuture = null;
-                    Throwable cause = FutureUtil.unwrapCompletionException(e);
-                    future.completeExceptionally(cause instanceof BrokerServiceException exception
-                            ? exception : new BrokerServiceException(cause));
+                    pendingAckHandle.afterCursorReset(false).whenComplete((ignored, restoreError) -> {
+                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                        inProgressResetCursorFuture = null;
+                        Throwable cause = FutureUtil.unwrapCompletionException(e);
+                        future.completeExceptionally(cause instanceof BrokerServiceException exception
+                                ? exception : new BrokerServiceException(cause));
+                    });
                     return null;
                 });
         return future;
