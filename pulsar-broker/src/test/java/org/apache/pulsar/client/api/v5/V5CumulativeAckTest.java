@@ -414,6 +414,44 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
                 "the committed transaction must ack the position the aborted one did not"));
     }
 
+    /**
+     * A redelivery between a transactional cumulative ack and its commit does not void the ack:
+     * once the transaction commits, a later transaction whose vector repeats the position must
+     * still commit.
+     */
+    @Test
+    public void testTransactionalCumulativeAckCommittedAfterARedeliveryCountsAsAcked() throws Exception {
+        String subscription = "redelivery-in-txn-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        // Throw the consumer off both segments before the commit. A pending cumulative ack does not
+        // hold its messages back, so both are redelivered and each segment's delivery goes backwards.
+        disconnectSegmentConsumers(t.topic(), subscription);
+        Set<String> redelivered = new HashSet<>();
+        for (int i = 0; i < 2; i++) {
+            Message<String> msg = t.consumer().receive(Duration.ofSeconds(10));
+            assertNotNull(msg, "the pending-acked messages must be redelivered");
+            redelivered.add(msg.value());
+        }
+        assertEquals(redelivered, Set.of("phase1-a", "phase1-b"));
+        txn1.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the committed transactional ack must advance every segment's cursor"));
+
+        // Only the first segment receives new messages; the second one's committed position repeats.
+        t.producer().newMessage().key(t.key0()).value("phase2-a").send();
+        t.producer().newMessage().key(t.key0()).value("phase2-b").send();
+        last = receiveAll(t.consumer(), 2);
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn2);
+        txn2.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the second transaction must advance the busy segment's cursor"));
+    }
+
     /** A transactional client with a stream consumer on a 2-segment topic, and a key routing to each segment. */
     private record TwoSegments(PulsarClient client, String topic, Producer<String> producer,
                                StreamConsumer<String> consumer, String key0, String key1) {
@@ -498,6 +536,20 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
             }
         }
         return result;
+    }
+
+    /** Disconnect the consumers of {@code subscription} on every segment; the client reconnects on its own. */
+    private void disconnectSegmentConsumers(String topic, String subscription) throws Exception {
+        for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
+            var ref = getTopicReference(seg.getName());
+            if (ref.isEmpty()) {
+                continue;
+            }
+            var sub = ref.get().getSubscription(subscription);
+            if (sub != null) {
+                sub.getConsumers().forEach(c -> c.disconnect());
+            }
+        }
     }
 
     /**

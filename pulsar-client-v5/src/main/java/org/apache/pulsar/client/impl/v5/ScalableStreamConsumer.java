@@ -132,8 +132,9 @@ final class ScalableStreamConsumer<T>
      * redundant: a transactional ack that may still abort and a failed ack that never reached the
      * broker do not advance it, so retrying the same position afterwards still goes through. A
      * backwards delivery (the broker redelivering after a reconnect, seek or nack) bumps the
-     * generation, and a completion that captured an older one is rejected rather than
-     * resurrecting a position the broker may never have received.
+     * generation, and a plain completion that captured an older one is rejected rather than
+     * resurrecting a position the broker may never have received. A committed transactional ack
+     * is recorded whatever the generation: the broker confirmed the ack and the commit.
      * {@link #lastCumulativeAcked} keeps recording every attempt, which is what the PIP-486
      * release drain compares against.
      */
@@ -397,8 +398,8 @@ final class ScalableStreamConsumer<T>
             CompletableFuture<Void> ack = future.thenCompose(c ->
                     v4Txn == null ? c.acknowledgeCumulativeAsync(position)
                             : c.acknowledgeCumulativeAsync(position, v4Txn));
-            long issuedIn = generation;
             if (v4Txn == null) {
+                long issuedIn = generation;
                 Runnable hook = beforeAckWatermarkUpdateHook;
                 if (hook != null) {
                     hook.run();
@@ -410,7 +411,7 @@ final class ScalableStreamConsumer<T>
                 // watermark; an ack that did not complete before the commit is not recorded.
                 txnImpl.registerCommitAction(() -> {
                     if (ack.isDone() && !ack.isCompletedExceptionally()) {
-                        advanceAckWatermark(segmentId, issuedIn, position);
+                        advanceCommittedAckWatermark(segmentId, position);
                     }
                 });
             }
@@ -480,6 +481,24 @@ final class ScalableStreamConsumer<T>
                 return current;
             }
             return new AckWatermark(generation, position);
+        });
+    }
+
+    /**
+     * A transactional cumulative ack was committed: record its position for the deduplication in
+     * the segment's current generation. Unlike a plain completion, a redelivery since the ack was
+     * issued does not void it: the broker received the ack and the commit moved the cursor to it,
+     * so it would reject the same position again in a later transaction. Atomic per segment.
+     */
+    private void advanceCommittedAckWatermark(long segmentId, org.apache.pulsar.client.api.MessageId position) {
+        cumulativeAckWatermark.compute(segmentId, (id, current) -> {
+            if (current == null) {
+                return new AckWatermark(0, position);
+            }
+            if (current.position() != null && current.position().compareTo(position) >= 0) {
+                return current;
+            }
+            return new AckWatermark(current.generation(), position);
         });
     }
 
