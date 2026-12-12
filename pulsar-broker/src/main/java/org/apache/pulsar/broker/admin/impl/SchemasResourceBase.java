@@ -90,8 +90,15 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenApply(__ -> getSchemaId())
                 .thenCompose(schemaId -> {
+                    long longVersion;
+                    try {
+                        longVersion = Long.parseLong(version);
+                    } catch (NumberFormatException e) {
+                        throw new RestException(Response.Status.BAD_REQUEST,
+                                "Invalid schema version: " + version);
+                    }
                     ByteBuffer bbVersion = ByteBuffer.allocate(Long.BYTES);
-                    bbVersion.putLong(Long.parseLong(version));
+                    bbVersion.putLong(longVersion);
                     SchemaRegistryService schemaRegistryService = pulsar().getSchemaRegistryService();
                     SchemaVersion schemaVersion = schemaRegistryService.versionFromBytes(bbVersion.array());
                     return schemaRegistryService.getSchema(schemaId, schemaVersion);
