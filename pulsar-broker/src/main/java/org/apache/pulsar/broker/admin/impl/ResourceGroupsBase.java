@@ -18,41 +18,49 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
+import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
-import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.ResourceGroup;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 
 public abstract class ResourceGroupsBase extends AdminResource {
-    protected List<String> internalGetResourceGroups() {
-        try {
-            validateSuperUserAccess();
-            return resourceGroupResources().listResourceGroups();
-        } catch (Exception e) {
-            log.error().exception(e).log("Failed to get ResourceGroups list");
-            throw new RestException(e);
-        }
+    protected void internalGetResourceGroups(AsyncResponse response) {
+        readResourceGroupMetadata(response, ResourceGroupResources::listResourceGroupsAsync);
     }
 
-    protected ResourceGroup internalGetResourceGroup(String rgName) {
-        try {
-            validateSuperUserAccess();
-            ResourceGroup resourceGroup = resourceGroupResources().getResourceGroup(rgName)
-                    .orElseThrow(() -> new RestException(Response.Status.NOT_FOUND, "ResourceGroup does not exist"));
-            return resourceGroup;
-        } catch (RestException re) {
-            throw re;
-        } catch (Exception e) {
-            log.error()
-                    .attr("resourceGroup", rgName)
-                    .exception(e)
-                    .log("Failed to get ResourceGroup");
-            throw new RestException(e);
-        }
+    protected void internalGetResourceGroup(AsyncResponse response, String rgName) {
+        readResourceGroupMetadata(response, resources -> resources.getResourceGroupAsync(rgName)
+                .thenApply(group -> group.orElseThrow(() ->
+                        new RestException(Response.Status.NOT_FOUND, "ResourceGroup does not exist"))));
+    }
+
+    private <T> void readResourceGroupMetadata(AsyncResponse response,
+                                               Function<ResourceGroupResources, CompletableFuture<T>> read) {
+        validateSuperUserAccessAsync().copy().orTimeout(config().getMetadataStoreOperationTimeoutSeconds(), SECONDS)
+                .thenCompose(__ -> {
+                    ResourceGroupResources resources = resourceGroupResources();
+                    // Give this request its own timeout. The metadata cache can share the pending read across callers.
+                    return read.apply(resources).copy().orTimeout(resources.getOperationTimeoutSec(), SECONDS);
+                })
+                .thenAccept(response::resume)
+                .exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (!(cause instanceof RestException)) {
+                        log.error().exception(cause).log("Failed to read resource group metadata");
+                        cause = new RestException(cause);
+                    }
+                    response.resume(cause);
+                    return null;
+                });
     }
 
     protected void internalUpdateResourceGroup(String rgName, ResourceGroup rgConfig) {
