@@ -30,6 +30,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.google.common.collect.Range;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -58,6 +59,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.SeekResult;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.lang3.ArraySorter;
 import org.apache.commons.lang3.ArrayUtils;
@@ -93,6 +95,7 @@ import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -196,6 +199,86 @@ public class SubscriptionSeekTest extends BrokerTestBase {
         consumer.seek(messageIds.get(5));
         Message<byte[]> message = consumer.receive();
         assertThat(message.getMessageId()).isEqualTo(messageIds.get(6));
+    }
+
+    private enum Rollover {
+        NONE, BEFORE_SEARCH, AFTER_SEARCH
+    }
+
+    @DataProvider
+    public Object[][] seekPositionCases() {
+        return new Object[][] {
+                {Rollover.NONE, false}, {Rollover.NONE, true},
+                {Rollover.BEFORE_SEARCH, false}, {Rollover.BEFORE_SEARCH, true},
+                {Rollover.AFTER_SEARCH, false}, {Rollover.AFTER_SEARCH, true}
+        };
+    }
+
+    @Test(dataProvider = "seekPositionCases", timeOut = 45_000)
+    public void testSeekPositionWithConsumerAndReader(Rollover rollover, boolean inclusive) throws Exception {
+        String topic = TopicName.get(newTopicName()).toString();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.send("before");
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic)
+                .orElseThrow();
+        ManagedLedger ledger = persistentTopic.getManagedLedger();
+        Position last = ledger.getLastConfirmedEntry();
+        if (rollover == Rollover.BEFORE_SEARCH) {
+            rollLedger(ledger, last);
+        }
+        SeekResult result = ledger.asyncFindSeekPosition(Range.all(), entry -> false).get(5, TimeUnit.SECONDS);
+        assertThat(result).isInstanceOfSatisfying(SeekResult.Exhausted.class,
+                exhausted -> assertThat(exhausted.effectiveRange()).isEqualTo(Range.singleton(last)));
+        Position resume = result.seekPosition().orElseThrow();
+        if (rollover == Rollover.AFTER_SEARCH) {
+            rollLedger(ledger, last);
+        }
+        MessageId first = producer.send("first");
+        MessageId second = producer.send("second");
+        MessageId start = new MessageIdImpl(resume.getLedgerId(), resume.getEntryId(), -1);
+        // After a late rollover the old ledger's tail position will never identify a message.
+        // Exclusive clients drop the first message only when its ID actually equals the start ID.
+        if (rollover == Rollover.AFTER_SEARCH) {
+            assertThat(resume).isEqualTo(last.getNext());
+            assertThat(start).isLessThan(first);
+        } else {
+            assertThat(start).isEqualTo(first);
+        }
+        MessageId expected = inclusive || rollover == Rollover.AFTER_SEARCH ? first : second;
+        var consumerBuilder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .receiverQueueSize(1);
+        var readerBuilder = pulsarClient.newReader(Schema.STRING).topic(topic).startMessageId(start);
+        if (inclusive) {
+            consumerBuilder.startMessageIdInclusive();
+            readerBuilder.startMessageIdInclusive();
+        }
+        @Cleanup
+        var consumer = consumerBuilder.subscribe();
+        consumer.seek(start);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS)).as("consumer seek").isNotNull()
+                .extracting(Message::getMessageId).isEqualTo(expected);
+        @Cleanup
+        Reader<String> reader = readerBuilder.create();
+        assertThat(reader.readNext(5, TimeUnit.SECONDS)).as("reader start").isNotNull()
+                .extracting(Message::getMessageId).isEqualTo(expected);
+        reader.seek(start);
+        assertThat(reader.readNext(5, TimeUnit.SECONDS)).as("reader seek").isNotNull()
+                .extracting(Message::getMessageId).isEqualTo(expected);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void rollLedger(ManagedLedger ledger, Position last) {
+        ManagedLedgerConfig config = ledger.getConfig();
+        int limit = config.getMaxEntriesPerLedger();
+        config.setMaxEntriesPerLedger(1);
+        try {
+            ledger.rollCurrentLedgerIfFull();
+        } finally {
+            config.setMaxEntriesPerLedger(limit);
+        }
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> ledger.getLedgersInfo().lastKey() > last.getLedgerId());
     }
 
     @Test

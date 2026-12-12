@@ -133,6 +133,7 @@ import org.apache.bookkeeper.mledger.OffloadedLedgerHandle;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.SeekResult;
 import org.apache.bookkeeper.mledger.WaitingEntryCallBack;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
@@ -2912,6 +2913,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
+    public CompletableFuture<SeekResult> asyncFindSeekPosition(
+            Range<Position> range, Predicate<Entry> atOrAfterTarget) {
+        return OpFindSeekPosition.find(this, range, atOrAfterTarget);
+    }
+
+    @Override
     public CompletableFuture<Position> asyncFindPosition(Predicate<Entry> predicate) {
 
         CompletableFuture<Position> future = new CompletableFuture<>();
@@ -3018,9 +3025,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } else {
             LedgerInfo ledgerInfo = ledgers.get(ledgerId);
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
-                // Cursor is pointing to an empty ledger, there's no need to try opening it. Skip this ledger and
-                // move to the next one
-                opReadEntry.updateReadPosition(PositionFactory.create(opReadEntry.readPosition.getLedgerId() + 1, 0));
+                // Rollover publishes the new ledger in the map before switching the write handle.
+                // A reader at its first entry must not skip the ledger while it still looks empty.
+                if (ledgerInfo != null && currentLedger != null && ledgerId > currentLedger.getId()) {
+                    opReadEntry.updateReadPosition(opReadEntry.readPosition);
+                } else {
+                    opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
+                }
                 opReadEntry.checkReadCompletion();
                 return;
             }
