@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -89,6 +90,9 @@ public class Producer {
             .newUpdater(Producer.class, "pendingPublishAcks");
 
     private volatile boolean isClosed = false;
+    private volatile boolean fenced = false;
+    // Set when the close command of a fenced producer waits for a publish. Only used on the connection's thread.
+    private boolean closeCommandPending;
     private boolean removeFromTopicOnClose;
     private boolean cleanupStarted;
     private final CompletableFuture<Void> closeFuture;
@@ -278,6 +282,13 @@ public class Producer {
             return false;
         }
         if (isClosed) {
+            if (fenced) {
+                // An error would make the client reconnect the producer while it is still on this connection.
+                // The client fails the message when its reconnect after the close command is rejected.
+                int msgSize = headersAndPayload.readableBytes();
+                cnx.execute(() -> cnx.completedSendOperation(isNonPersistentTopic, msgSize));
+                return false;
+            }
             cnx.execute(() -> {
                 cnx.getCommandSender().sendSendError(producerId, sequenceId, ServerError.PersistenceError,
                         "Producer is closed");
@@ -401,6 +412,11 @@ public class Producer {
     private void publishOperationCompleted() {
         long newPendingPublishAcks = this.pendingPublishAcks - 1;
         pendingPublishAcksUpdater.lazySet(this, newPendingPublishAcks);
+
+        if (newPendingPublishAcks == 0 && closeCommandPending) {
+            closeCommandPending = false;
+            cnx.closeProducer(this);
+        }
 
         // Check the close future to avoid grabbing the mutex every time the pending acks goes down to 0
         if (newPendingPublishAcks == 0 && !closeFuture.isDone()) {
@@ -834,11 +850,45 @@ public class Producer {
         if (removeProducer) {
             topic.removeProducer(this);
         }
-        cnx.removedProducer(this);
+        if (fenced && cnx.isActive()) {
+            sendCloseCommand();
+        } else {
+            cnx.removedProducer(this);
+        }
 
         log.debug("Removed producer");
         closeFuture.complete(null);
         isDisconnecting.set(false);
+    }
+
+    /**
+     * Closes a producer that another producer fenced out. Unlike {@link #close(boolean)}, it also sends the close
+     * command to the client, so that the client stops using the producer and the connection ignores the messages
+     * that are already in flight. The close command follows the answers to the publishes that are pending now,
+     * because the client drops the answers for a producer that it has removed from the connection.
+     *
+     * @return completable future indicate completion of close
+     */
+    public CompletableFuture<Void> fence() {
+        fenced = true;
+        return close(true);
+    }
+
+    private void sendCloseCommand() {
+        try {
+            cnx.execute(() -> {
+                // close() can read no pending publish while a message is between the closed check and its count.
+                // This thread starts and completes the publishes, so that message is counted here.
+                if (pendingPublishAcks == 0) {
+                    cnx.closeProducer(this);
+                } else {
+                    closeCommandPending = true;
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            log.debug().exception(e).log("Failed to send the close command to the fenced producer");
+            cnx.removedProducer(this);
+        }
     }
 
     public CompletableFuture<Void> disconnect() {
