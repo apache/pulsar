@@ -582,7 +582,10 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * Broker evenly assigns partitioned topics to highest priority consumers.
      * </pre>
      *
-     * <p>Priority level has no effect on failover subscriptions for non-partitioned topics.
+     * <p>For Failover subscriptions on non-partitioned topics, the broker selects among the connected consumers
+     * with the highest priority. It uses consistent hashing by default. When
+     * {@code activeConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics} is enabled, it selects the one
+     * that subscribed first at that priority.
      *
      * @param priorityLevel the priority of this consumer
      * @return the consumer builder instance
