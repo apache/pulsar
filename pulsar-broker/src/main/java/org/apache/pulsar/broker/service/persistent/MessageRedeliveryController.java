@@ -159,6 +159,10 @@ public class MessageRedeliveryController {
         return messagesToRedeliver.isEmpty();
     }
 
+    public boolean contains(long ledgerId, long entryId) {
+        return messagesToRedeliver.contains(ledgerId, entryId);
+    }
+
     public void clear() {
         if (positionToStickyKeyHash != null) {
             positionToStickyKeyHash.clear();
