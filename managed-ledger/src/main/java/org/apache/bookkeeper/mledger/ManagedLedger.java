@@ -713,6 +713,89 @@ public interface ManagedLedger {
     CompletableFuture<Position> asyncFindPosition(Predicate<Entry> predicate);
 
     /**
+     * Finds the first retained, confirmed entry in {@code range} for which {@code atOrAfterTarget}
+     * is true, without moving a cursor. Each call limits its probes to the requested range through
+     * the last confirmed entry captured at the start of the search. Later appends and ledger rollover
+     * can affect where to resume, but cannot add a match to this search.
+     *
+     * <p>{@link SeekResult.Matched} identifies the first match. {@link SeekResult.Exhausted} gives
+     * a resume point when all candidates preceded the target. Both report the full effective range,
+     * including its first and last entries. {@link SeekResult.Empty} means there were no candidates.
+     * Use {@link SeekResult#seekPosition()} when either a match or a resume point is acceptable.
+     *
+     * <p>The predicate must be stable and monotone in position order, with zero or more false values
+     * followed by zero or more true values. For example, given nondecreasing timestamps, use
+     * {@code >=} for the first entry at or after the timestamp, or {@code >} to pass all ties.
+     * Equality alone can turn false again after a match and is unsuitable for this search.
+     * {@link Entry#getEntryTimestamp()} falls back to publish time if the broker timestamp is missing.
+     * Only use this example when the resulting timestamps are ordered.
+     * <pre>{@code
+     * Predicate<Entry> reached = entry -> entry.getEntryTimestamp() >= timestamp;
+     * CompletableFuture<SeekResult> search = ledger.asyncFindSeekPosition(Range.all(), reached);
+     * CompletableFuture<Void> seek = search.thenAccept(result -> {
+     *     switch (result) {
+     *         case SeekResult.Matched match -> cursor.seek(match.position());
+     *         case SeekResult.Exhausted exhausted -> cursor.seek(exhausted.resumePosition());
+     *         case SeekResult.Empty ignored -> {
+     *             // Keep the current position.
+     *         }
+     *     }
+     * });
+     * }</pre>
+     *
+     * <p>For entries with ordered broker indexes, each stored index identifies the last message in
+     * the batch. Read the matched entry inclusively and filter earlier messages within that batch.
+     * Signal a missing index so the caller can decide whether to scan the remaining entries.
+     * <pre>{@code
+     * Predicate<Entry> indexReached = entry -> Commands.peekBrokerEntryMetadataToLong(
+     *         entry.getDataBuffer(), metadata -> {
+     *             if (metadata == null || !metadata.hasIndex()) {
+     *                 throw new NoSuchElementException("Missing broker index");
+     *             }
+     *             return metadata.getIndex();
+     *         }) >= targetIndex;
+     * CompletableFuture<SeekResult> search = ledger.asyncFindSeekPosition(range, indexReached);
+     * CompletableFuture<Void> seek = search.thenAccept(result -> {
+     *     if (result instanceof SeekResult.Matched match) {
+     *         cursor.seek(match.position());
+     *     }
+     * });
+     * }</pre>
+     *
+     * <p>The predicate borrows the entry only during evaluation. It must not block, release or retain
+     * the entry, or modify its buffer. The search releases each probe without consuming a cursor's
+     * expected read from the cache. Throw if the entry cannot be classified. Returning false rules
+     * out the entry and everything before it. Binary search probes entries in unspecified order and
+     * cannot detect every unreadable entry or violation of monotonicity. When migrating from
+     * {@link #asyncFindPosition}, change a predicate such as {@code value < target} to
+     * {@code value >= target} and remove any release of the entry from the predicate.
+     *
+     * <p>The underlying read may reopen a handle and retry internally. Only the final read failure
+     * reaches the search. Once a probe fails, the search stops without retrying or skipping it, even
+     * if automatic skipping is enabled. See {@link ManagedLedgerException.FindPositionException} for
+     * a bounded retry example and {@link ManagedLedgerException.RangeChangedException} for restarting
+     * after a change to the retained range. A closed or fenced managed ledger reports its corresponding
+     * lifecycle exception.
+     *
+     * <p>The search has no built-in overall timeout. A single-entry read timeout does not cover opening
+     * an offloaded ledger. Range capture and cached probes can run on the calling thread before this
+     * method returns. Apply {@code orTimeout} directly to the returned future to bound the subsequent
+     * wait. If this deadline expires, the future reports a {@code TimeoutException} without probe progress.
+     * Cancellation or timeout on that future stops further probes once observed and leaves shared
+     * reads running. Cancelling a dependent stage does not cancel the search.
+     *
+     * @param range position bounds, open, closed or unbounded. Endpoints need not identify existing entries.
+     * @param atOrAfterTarget true when the entry is at or beyond the target
+     * @return a future containing a non-null result, or an exceptional future on failure, including
+     *         {@link IllegalArgumentException} for null arguments and {@link UnsupportedOperationException}
+     *         for implementations that do not support this operation
+     */
+    default CompletableFuture<SeekResult> asyncFindSeekPosition(
+            Range<Position> range, Predicate<Entry> atOrAfterTarget) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Seek search is not supported"));
+    }
+
+    /**
      * Get the ManagedLedgerInterceptor for ManagedLedger.
      * */
     ManagedLedgerInterceptor getManagedLedgerInterceptor();
