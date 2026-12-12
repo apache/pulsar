@@ -20,8 +20,14 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +35,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.testng.annotations.Test;
 
@@ -198,6 +205,25 @@ public class ScalableTopicsWatcherTest {
         assertThat(listener.calls).containsExactly(
                 "added [" + C + "] removed []",
                 "added [] removed [" + B + "]");
+    }
+
+    @Test
+    public void testErrorAfterInitialSnapshotSchedulesReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.getAnyBrokerProxyConnection()).thenReturn(new CompletableFuture<>());
+        when(v4Client.timer()).thenReturn(timer);
+        ScalableTopicsWatcher watcher =
+                new ScalableTopicsWatcher(v4Client, NamespaceName.get("public/default"), Map.of());
+        CompletableFuture<List<String>> initial = watcher.start();
+        watcher.onSnapshot(List.of(A, B));
+        assertThat(initial).isCompletedWithValue(List.of(A, B));
+
+        // The broker rejects the reconnect's subscribe while keeping the connection
+        // open: the watcher must retry with backoff instead of going dead.
+        watcher.onError(ServerError.ServiceNotReady, "Broker not ready");
+
+        verify(timer).newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS));
     }
 
     private static void awaitUninterruptibly(CountDownLatch latch) {

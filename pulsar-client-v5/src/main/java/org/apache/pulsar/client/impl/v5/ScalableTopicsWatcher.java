@@ -300,7 +300,19 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
             initialSnapshotFuture.completeExceptionally(
                     ClientCnx.getPulsarClientException(error, "WatchScalableTopics failed: " + error
                             + (message != null ? " - " + message : "")));
+            return;
         }
+        if (closed) {
+            return;
+        }
+        // The broker rejected a reconnect's subscribe (e.g. ServiceNotReady from a
+        // broker that is still starting during a rolling restart) and ClientCnx has
+        // already removed our registration, while the connection itself stays open,
+        // so connectionClosed() will not fire. Retry with backoff like every other
+        // reconnect failure, or namespace membership silently stops following
+        // topic changes for the life of the consumer.
+        cnx = null;
+        scheduleReconnect();
     }
 
     @Override
