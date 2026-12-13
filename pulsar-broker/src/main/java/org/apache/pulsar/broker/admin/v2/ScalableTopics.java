@@ -134,7 +134,7 @@ public class ScalableTopics extends AdminResource {
                                         namespaceName, propertyFilters)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isTopicListLimitRejection(ex)) {
+                    if (!isTopicListLimitRejection(ex) && isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("namespace", namespaceName)
                                 .exception(ex).log("Failed to list scalable topics");
                     }
@@ -237,8 +237,10 @@ public class ScalableTopics extends AdminResource {
                         asyncResponse.resume(new RestException(Response.Status.CONFLICT,
                                 "A migration or another creation of the scalable topic is in progress: " + tn));
                     } else {
-                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                                .exception(ex).log("Failed to create scalable topic");
+                        if (isNot307And4xxException(ex)) {
+                            log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                    .exception(ex).log("Failed to create scalable topic");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                     }
                     return null;
@@ -324,8 +326,10 @@ public class ScalableTopics extends AdminResource {
                                 "A creation of the scalable topic, or another migration, is in progress: "
                                         + scalableName));
                     } else {
-                        log.error().attr("clientAppId", clientAppId()).attr("topic", scalableName)
-                                .exception(ex).log("Failed to migrate topic to scalable");
+                        if (isNot307And4xxException(ex)) {
+                            log.error().attr("clientAppId", clientAppId()).attr("topic", scalableName)
+                                    .exception(ex).log("Failed to migrate topic to scalable");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                     }
                     return null;
@@ -544,8 +548,10 @@ public class ScalableTopics extends AdminResource {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to get metadata for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to get metadata for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -587,8 +593,10 @@ public class ScalableTopics extends AdminResource {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to get autoScalePolicy for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to get autoScalePolicy for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -691,8 +699,10 @@ public class ScalableTopics extends AdminResource {
                                 "Scalable topic not found: " + tn));
                         return null;
                     }
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to update autoScalePolicy for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to update autoScalePolicy for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -735,7 +745,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().getPermissionsAsync(tn))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to get permissions on scalable topic");
                     }
@@ -778,7 +788,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().grantPermissionAsync(tn, actions, role, null))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to grant permissions on scalable topic");
                     }
@@ -819,7 +829,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().revokePermissionAsync(tn, role))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to revoke permissions on scalable topic");
                     }
@@ -937,7 +947,7 @@ public class ScalableTopics extends AdminResource {
                                 "A migration or a creation of the scalable topic is in progress: " + tn));
                         return null;
                     }
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to delete scalable topic");
                     }
@@ -979,7 +989,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> onControllerLeader(tn, svc -> svc.getStats(tn)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to get stats for scalable topic");
                     }
@@ -1047,7 +1057,7 @@ public class ScalableTopics extends AdminResource {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .attr("segmentId", segmentId)
                                 .exception(ex).log("Failed to get segment stats for scalable topic");
@@ -1096,9 +1106,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to create subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to create subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1137,9 +1149,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to delete subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to delete subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1183,9 +1197,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to seek subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to seek subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1225,9 +1241,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to clear subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to clear subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1268,9 +1286,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to split segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to split segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1326,9 +1346,11 @@ public class ScalableTopics extends AdminResource {
                                 Response.Status.PRECONDITION_FAILED, cause.getMessage()));
                         return null;
                     }
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to rebucket segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to rebucket segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1370,10 +1392,12 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
-                            .attr("topic", tn).exception(ex)
-                            .log("Failed to merge segments");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
+                                .attr("topic", tn).exception(ex)
+                                .log("Failed to merge segments");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
