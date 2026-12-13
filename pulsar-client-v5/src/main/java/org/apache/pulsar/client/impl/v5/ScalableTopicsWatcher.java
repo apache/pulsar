@@ -106,6 +106,14 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
     private volatile Listener listener;
     private volatile ClientCnx cnx;
     private volatile boolean closed = false;
+    /**
+     * Whether the broker rejected the latest subscribe and no snapshot/diff has
+     * confirmed a live session since. While set, a reconnect's write success must
+     * not reset {@link #reconnectBackoff}: the write completes before the broker's
+     * rejection of that same subscribe can arrive, so resetting there would pin
+     * every rejection retry at the initial delay instead of backing off.
+     */
+    private volatile boolean subscribeRejected = false;
 
     /**
      * @param v4Client        the underlying v4 client used to open broker connections
@@ -181,6 +189,7 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
         log.info().attr("topics", topics.size()).log("Snapshot received");
         // Reset backoff on every successful snapshot — that's the broker confirming
         // the session is live and our local state is consistent.
+        subscribeRejected = false;
         reconnectBackoff.reset();
         boolean initial = !initialSnapshotFuture.isDone();
         // Replace local set so the next reconnect computes the right hash. The snapshot
@@ -208,6 +217,10 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
         }
         log.info().attr("added", added.size()).attr("removed", removed.size())
                 .log("Diff received");
+        // A diff likewise proves the session is live, so a rejection retry chain
+        // that finally landed starts fresh on the next disconnect.
+        subscribeRejected = false;
+        reconnectBackoff.reset();
         // Apply removed before added — covers rapid remove-then-add of the same name. Only
         // what changes the set is a change for the listener: the broker can report a topic of
         // the initial snapshot as added again.
@@ -300,7 +313,20 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
             initialSnapshotFuture.completeExceptionally(
                     ClientCnx.getPulsarClientException(error, "WatchScalableTopics failed: " + error
                             + (message != null ? " - " + message : "")));
+            return;
         }
+        if (closed) {
+            return;
+        }
+        // The broker rejected a reconnect's subscribe (e.g. ServiceNotReady from a
+        // broker that is still starting during a rolling restart) and ClientCnx has
+        // already removed our registration, while the connection itself stays open,
+        // so connectionClosed() will not fire. Retry with backoff like every other
+        // reconnect failure, or namespace membership silently stops following
+        // topic changes for the life of the consumer.
+        subscribeRejected = true;
+        cnx = null;
+        scheduleReconnect();
     }
 
     @Override
@@ -318,6 +344,13 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
                             "Connection closed before initial scalable-topics snapshot arrived"));
             return;
         }
+        // ClientCnx removes a rejected watcher's registration before calling
+        // onError, so reaching here means this connection's subscribe was not
+        // rejected: if an earlier rejection was followed by a silent hash-skip
+        // acceptance (no Snapshot/Diff to clear the flag), clear it now or the
+        // write-success backoff reset stays suppressed and plain disconnects
+        // keep doubling the delay toward the cap.
+        subscribeRejected = false;
         scheduleReconnect();
     }
 
@@ -369,8 +402,17 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
                                 // fresh. Crucial for the hash-skip path: the broker
                                 // emits no Snapshot, so onSnapshot's reset never
                                 // fires; without this, a chain of short blips keeps
-                                // the backoff at its peak forever.
-                                reconnectBackoff.reset();
+                                // the backoff at its peak forever. But not while a
+                                // rejection is outstanding: this write completing
+                                // says nothing about whether the broker accepts
+                                // the subscribe — its rejection, if any, arrives
+                                // afterwards — and resetting here would restart
+                                // every rejection retry at the initial delay.
+                                // onSnapshot/onDiff clear the flag and reset once
+                                // the broker confirms the session is live.
+                                if (!subscribeRejected) {
+                                    reconnectBackoff.reset();
+                                }
                             });
                 })
                 .exceptionally(ex -> {

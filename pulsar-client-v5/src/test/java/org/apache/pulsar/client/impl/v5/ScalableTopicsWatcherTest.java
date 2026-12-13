@@ -20,15 +20,28 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
+import io.netty.util.TimerTask;
+import io.netty.util.concurrent.GenericFutureListener;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.testng.annotations.Test;
 
@@ -198,6 +211,82 @@ public class ScalableTopicsWatcherTest {
         assertThat(listener.calls).containsExactly(
                 "added [" + C + "] removed []",
                 "added [] removed [" + B + "]");
+    }
+
+    @Test
+    public void testErrorAfterInitialSnapshotSchedulesReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.getAnyBrokerProxyConnection()).thenReturn(new CompletableFuture<>());
+        when(v4Client.timer()).thenReturn(timer);
+        ScalableTopicsWatcher watcher =
+                new ScalableTopicsWatcher(v4Client, NamespaceName.get("public/default"), Map.of());
+        CompletableFuture<List<String>> initial = watcher.start();
+        watcher.onSnapshot(List.of(A, B));
+        assertThat(initial).isCompletedWithValue(List.of(A, B));
+
+        // The broker rejects the reconnect's subscribe while keeping the connection
+        // open: the watcher must retry with backoff instead of going dead.
+        watcher.onError(ServerError.ServiceNotReady, "Broker not ready");
+
+        verify(timer).newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void testRejectedResubscribeRetriesBackOff() throws Exception {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        List<Long> delays = new ArrayList<>();
+        List<TimerTask> reconnectTasks = new ArrayList<>();
+        when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
+                .thenAnswer(invocation -> {
+                    reconnectTasks.add(invocation.getArgument(0));
+                    delays.add(invocation.getArgument(1));
+                    return mock(Timeout.class);
+                });
+        // A broker connection whose subscribe writes always succeed; whether the
+        // broker then accepts or rejects the subscribe is fed in via onError/onDiff.
+        ClientCnx cnx = mock(ClientCnx.class);
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        ChannelFuture writeFuture = mock(ChannelFuture.class);
+        when(cnx.isSupportsScalableTopics()).thenReturn(true);
+        when(cnx.ctx()).thenReturn(ctx);
+        when(ctx.writeAndFlush(any())).thenReturn(writeFuture);
+        when(writeFuture.isSuccess()).thenReturn(true);
+        when(writeFuture.addListener(any())).thenAnswer(invocation -> {
+            GenericFutureListener<ChannelFuture> listener = invocation.getArgument(0);
+            listener.operationComplete(writeFuture);
+            return writeFuture;
+        });
+        when(v4Client.getAnyBrokerProxyConnection())
+                .thenReturn(new CompletableFuture<>(), CompletableFuture.completedFuture(cnx));
+        when(v4Client.timer()).thenReturn(timer);
+        ScalableTopicsWatcher watcher =
+                new ScalableTopicsWatcher(v4Client, NamespaceName.get("public/default"), Map.of());
+        watcher.start();
+        watcher.onSnapshot(List.of(A, B));
+
+        // Three reject cycles: each reconnect's write succeeds, then the broker
+        // rejects that subscribe. The write success must not reset the backoff,
+        // or every retry is pinned at the initial ~100 ms delay.
+        for (int cycle = 0; cycle < 3; cycle++) {
+            watcher.onError(ServerError.AuthorizationError, "Rejected");
+            reconnectTasks.get(cycle).run(null);
+        }
+        watcher.onError(ServerError.AuthorizationError, "Rejected");
+
+        assertThat(delays).hasSize(4);
+        assertThat(delays.get(1)).isGreaterThan(delays.get(0));
+        assertThat(delays.get(2)).isGreaterThan(delays.get(1));
+        assertThat(delays.get(3)).isGreaterThan(delays.get(2));
+
+        // Once a diff confirms the session is live, the next rejection starts
+        // from the initial delay again.
+        reconnectTasks.get(3).run(null);
+        watcher.onDiff(List.of(C), List.of());
+        watcher.onError(ServerError.ServiceNotReady, "Broker not ready");
+        assertThat(delays).hasSize(5);
+        assertThat(delays.get(4)).isLessThan(delays.get(3));
     }
 
     private static void awaitUninterruptibly(CountDownLatch latch) {
