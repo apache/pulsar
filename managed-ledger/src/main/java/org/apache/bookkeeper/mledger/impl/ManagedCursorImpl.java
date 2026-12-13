@@ -2046,8 +2046,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .log("Expected reset readPosition, but another reset in progress");
                     }
                 }
-                failMarkDeletes(entriesToFail, new ManagedLedgerException.CursorAlreadyClosedException(
-                        "Cursor was reset to " + newReadPosition + " while the mark-delete was queued"));
+                failMarkDeletes(entriesToFail,
+                        new ManagedLedgerException.MarkDeleteInvalidatedException(
+                                "Mark-delete computed before the reset to " + newReadPosition
+                                        + " was queued and cannot be applied after it"));
                 updateLastActive();
                 callback.resetComplete(newReadPosition);
             }
@@ -3057,6 +3059,25 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void internalMarkDelete(final MarkDeleteEntry mdEntry) {
+        // While a cursor reset write is in flight, an acknowledgment's mark-delete must not reach the cursor
+        // ledger. Its position was computed from the pre-reset acknowledgment state that the reset replaces,
+        // so persisting it would append a record after the reset record, and recovery would load and apply
+        // that later record on top of the reset, undoing it. Reachable both from internalAsyncMarkDelete and
+        // from the queue flush that readOperationCompleted triggers, so the guard belongs here. Settle the
+        // request on the executor, the way the skip below does, to avoid running callbacks under this lock.
+        if (!mdEntry.resetsCursor && activeReset != null) {
+            log.info()
+                    .attr("position", mdEntry.newPosition)
+                    .log("Not persisting mark delete, a cursor reset is in flight");
+            final ManagedLedgerException exception =
+                    new ManagedLedgerException.MarkDeleteInvalidatedException(
+                            "Mark-delete at " + mdEntry.newPosition
+                                    + " was computed before a concurrent cursor reset and cannot be applied"
+                                    + " after it");
+            ledger.getExecutor().execute(() -> mdEntry.triggerFailed(exception));
+            return;
+        }
+
         // A cursor reset may move the mark-delete position backward, so it is never skipped in favor of a later
         // position persisted or being persisted by an acknowledgment
         if (!mdEntry.resetsCursor && persistentMarkDeletePosition != null

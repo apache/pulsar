@@ -133,6 +133,16 @@ public class ManagedLedgerException extends Exception {
         }
     }
 
+    /**
+     * A mark-delete was admitted before a cursor reset replaced the acknowledgment state it was
+     * computed from, so it can no longer be applied. The cursor itself stays open and usable.
+     */
+    public static class MarkDeleteInvalidatedException extends ManagedLedgerException {
+        public MarkDeleteInvalidatedException(String msg) {
+            super(msg);
+        }
+    }
+
     public static class ManagedLedgerAlreadyClosedException extends ManagedLedgerException {
         public ManagedLedgerAlreadyClosedException(String msg) {
             super(msg);
