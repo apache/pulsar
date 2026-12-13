@@ -1809,12 +1809,12 @@ public class CmdTopicPolicies extends CmdBase {
 
         @Option(names = {"-m", "--maxBlockSizeInBytes"},
                 description = "ManagedLedger offload max block Size in bytes, "
-                        + "default is the max block size of the driver in broker.conf")
+                        + "if not set, the broker's default for the driver is used")
         private Integer maxBlockSizeInBytes;
 
         @Option(names = {"-rb", "--readBufferSizeInBytes"},
                 description = "ManagedLedger offload read buffer size in bytes, "
-                        + "default is the read buffer size of the driver in broker.conf")
+                        + "if not set, the broker's default for the driver is used")
         private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes"}

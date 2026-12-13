@@ -2280,7 +2280,7 @@ public class CmdNamespaces extends CmdBase {
         @Option(
                 names = {"--maxBlockSize", "-mbs"},
                 description = "Max block size (eg: 32M, 64M), "
-                        + "default is the max block size of the driver in broker.conf",
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
         private Integer maxBlockSizeInBytes;
@@ -2288,7 +2288,7 @@ public class CmdNamespaces extends CmdBase {
         @Option(
                 names = {"--readBufferSize", "-rbs"},
                 description = "Read buffer size (eg: 1M, 5M), "
-                        + "default is the read buffer size of the driver in broker.conf",
+                        + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
         private Integer readBufferSizeInBytes;
