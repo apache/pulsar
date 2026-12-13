@@ -19,6 +19,8 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.impl.OffloadPrefixTest.assertEventuallyTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -42,8 +44,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import lombok.SneakyThrows;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LastConfirmedAndEntry;
 import org.apache.bookkeeper.client.api.LedgerEntries;
@@ -59,6 +63,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.OffloadedLedgerHandle;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.util.MockClock;
@@ -300,6 +305,30 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         ledger.delete();
     }
 
+
+    @Test
+    public void testAsyncFindPositionFailsWhenOffloadedLedgerCannotBeOpened() throws Exception {
+        AtomicLong failingLedgerId = new AtomicLong(-1);
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                               Map<String, String> offloadDriverMetadata) {
+                if (ledgerId == failingLedgerId.get()) {
+                    return CompletableFuture.failedFuture(new BKException.BKNoSuchLedgerExistsException());
+                }
+                return super.readOffloaded(ledgerId, uuid, offloadDriverMetadata);
+            }
+        };
+        ManagedLedgerImpl ledger = openLedgerWithOffloadedEntries(offloader, 250);
+        failingLedgerId.set(ledger.getLedgersInfoAsList().get(1).getLedgerId());
+
+        // A failed probe read must fail the future, not complete it with null:
+        // admin callers map null to "not found" or dereference it.
+        CompletableFuture<Position> future = ledger.asyncFindPosition(
+                entry -> Integer.parseInt(new String(entry.getDataAndRelease())) < 150);
+        assertThatThrownBy(future::get).hasCauseInstanceOf(ManagedLedgerException.class);
+        ledger.close();
+    }
 
     static class MockLedgerOffloader implements LedgerOffloader {
         ConcurrentHashMap<UUID, ReadHandle> offloads = new ConcurrentHashMap<UUID, ReadHandle>();
@@ -593,5 +622,23 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         public String toSafeString() {
             return toString();
         }
+    }
+
+    private ManagedLedgerImpl openLedgerWithOffloadedEntries(LedgerOffloader offloader, int numEntries)
+            throws Exception {
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setMaxEntriesPerLedger(100);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        for (int i = 0; i < numEntries; i++) {
+            ledger.addEntry(Integer.toString(i).getBytes());
+        }
+        ledger.offloadPrefix(ledger.getLastConfirmedEntry());
+        assertThat(ledger.getLedgersInfoAsList()).hasSize(3);
+        assertThat(ledger.getLedgersInfoAsList().get(1).getOffloadContext().isComplete()).isTrue();
+        return ledger;
     }
 }
