@@ -344,7 +344,7 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
             fail("Expected testCompatibility to reject invalid schema data");
         } catch (PulsarAdminException e) {
             assertEquals(e.getStatusCode(), 422);
-            assertTrue(e.getMessage().contains("Invalid schema definition data for AVRO schema"));
+            assertEquals(e.getMessage(), "Invalid schema definition data for AVRO schema");
         }
     }
 

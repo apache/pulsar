@@ -44,6 +44,7 @@ import jakarta.ws.rs.core.Response;
 import org.apache.pulsar.broker.admin.impl.SchemasResourceBase;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.protocol.schema.DeleteSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetAllVersionsSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetSchemaResponse;
@@ -352,8 +353,8 @@ public class SchemasResource extends SchemasResourceBase {
                 .exceptionally(ex -> {
                     Throwable root = FutureUtil.unwrapCompletionException(ex);
                     if (root instanceof InvalidSchemaDataException) {
-                        response.resume(Response.status(422, /* Unprocessable Entity */
-                                root.getMessage()).build());
+                        response.resume(new RestException(422, /* Unprocessable Entity */
+                                root.getMessage()));
                         return null;
                     }
                     if (shouldPrintErrorLog(ex)) {
