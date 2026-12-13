@@ -1021,7 +1021,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Tenant does not exist"),
-            @ApiResponse(responseCode = "409", description = "Partitioned topic does not exist"),
+            @ApiResponse(responseCode = "409", description = "Partitioned topic is being deleted"),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
@@ -1151,6 +1151,8 @@ public class PersistentTopics extends PersistentTopicsBase {
         @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
         @ApiResponse(responseCode = "404", description = "Namespace or topic or subscription does not exist"),
         @ApiResponse(responseCode = "405", description = "Method Not Allowed"),
+        @ApiResponse(responseCode = "409",
+                description = "Partitioned topic is being deleted or concurrent modification"),
         @ApiResponse(responseCode = "412",
                 description = "Invalid shadow source or attempt to change the source after topic creation"),
         @ApiResponse(responseCode = "500", description = "Internal server error"),
@@ -1171,7 +1173,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalUpdatePropertiesAsync(authoritative, properties)
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And404Exception(ex) && !isConflictException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -1193,7 +1195,8 @@ public class PersistentTopics extends PersistentTopicsBase {
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Partitioned topic does not exist"),
-            @ApiResponse(responseCode = "409", description = "Concurrent modification"),
+            @ApiResponse(responseCode = "409",
+                    description = "Concurrent modification or partitioned topic is being deleted"),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
@@ -1211,7 +1214,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalRemovePropertiesAsync(authoritative, key)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
                         log.error()
                                 .attr("key", key)
                                 .attr("topic", topicName)

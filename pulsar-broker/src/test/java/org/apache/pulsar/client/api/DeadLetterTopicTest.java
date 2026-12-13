@@ -45,6 +45,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1294,7 +1295,8 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
     }
 
     private CompletableFuture<Void> consumerReceiveForDLQ(Consumer<byte[]> consumer, AtomicInteger totalReceived,
-                                                          int sendMessages, int maxRedeliveryCount) {
+                                                          int sendMessages, int maxRedeliveryCount,
+                                                          Executor executor) {
         return CompletableFuture.runAsync(() -> {
             while (true) {
                 Message<byte[]> message;
@@ -1314,7 +1316,7 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
                     break;
                 }
             }
-        });
+        }, executor);
     }
 
     @Test
@@ -1370,8 +1372,13 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         producer.close();
 
         final AtomicInteger totalReceived = new AtomicInteger(0);
-        CompletableFuture.allOf(consumerReceiveForDLQ(consumer, totalReceived, sendMessages, maxRedeliveryCount),
-                        consumerReceiveForDLQ(otherConsumer, totalReceived, sendMessages, maxRedeliveryCount))
+        // The consumers receive concurrently, each on a thread of its own
+        @Cleanup("shutdownNow")
+        ExecutorService receivers = Executors.newFixedThreadPool(2);
+        CompletableFuture.allOf(
+                        consumerReceiveForDLQ(consumer, totalReceived, sendMessages, maxRedeliveryCount, receivers),
+                        consumerReceiveForDLQ(otherConsumer, totalReceived, sendMessages, maxRedeliveryCount,
+                                receivers))
                 .get(10, TimeUnit.SECONDS);
 
         String deadLetterTopic = topic + "-my-subscription-DLQ";

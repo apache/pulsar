@@ -75,7 +75,7 @@ public class Segments extends AdminResource {
 
     private TopicName segmentTopicName(String tenant, String namespace,
                                        String encodedTopic, String descriptor) {
-        return TopicName.get(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
+        return parseTopicName(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
                 + encodedTopic + "/" + descriptor);
     }
 

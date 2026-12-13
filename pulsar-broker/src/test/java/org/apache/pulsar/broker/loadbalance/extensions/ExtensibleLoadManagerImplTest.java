@@ -67,6 +67,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -736,6 +737,9 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
             final CountDownLatch cdl = new CountDownLatch(3);
 
             NamespaceBundle bundle = getBundleAsync(pulsar1, TopicName.get(topic)).get();
+            // The unload blocks, so it doesn't run on the common pool
+            @Cleanup("shutdownNow")
+            ExecutorService unloadExecutor = Executors.newSingleThreadExecutor();
             CompletableFuture<Void> unloadNamespaceBundle = CompletableFuture.runAsync(() -> {
                 try {
                     cdl.await();
@@ -743,7 +747,7 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
                 } catch (InterruptedException | PulsarAdminException e) {
                     fail();
                 }
-            });
+            }, unloadExecutor);
 
             MutableInt sendCount = new MutableInt();
             Awaitility.await().atMost(20, TimeUnit.SECONDS).ignoreExceptions().until(() -> {
@@ -839,6 +843,9 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
             var srcBrokerServiceUrl = admin.lookups().lookupTopic(topic);
             var dstBroker = srcBrokerServiceUrl.equals(pulsar1.getBrokerServiceUrl()) ? pulsar2 : pulsar1;
 
+            // The unload blocks, so it doesn't run on the common pool
+            @Cleanup("shutdownNow")
+            ExecutorService unloadExecutor = Executors.newSingleThreadExecutor();
             CompletableFuture<Void> unloadNamespaceBundle = CompletableFuture.runAsync(() -> {
                 try {
                     cdl.await();
@@ -847,7 +854,7 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
                 } catch (InterruptedException | PulsarAdminException e) {
                     fail();
                 }
-            });
+            }, unloadExecutor);
 
             MutableInt sendCount = new MutableInt();
             Awaitility.await().atMost(20, TimeUnit.SECONDS).ignoreExceptions().until(() -> {

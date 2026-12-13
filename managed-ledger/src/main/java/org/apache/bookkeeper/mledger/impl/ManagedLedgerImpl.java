@@ -5888,6 +5888,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                            UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
                                                                    oldInfo.getOffloadContext().getUidLsb());
                                            log.info().attr("ledgerId", ledgerId)
+                                                   .attr("oldUuid", oldUuid)
                                                    .attr("uuid", uuid)
                                                    .log("Found previous offload attempt, cleaning up");
                                            OffloadUtils.cleanupOffloaded(
