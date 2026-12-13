@@ -484,6 +484,9 @@ public class SchemaRegistryServiceImpl implements SchemaRegistryService {
                     result.complete(null);
                 } catch (IncompatibleSchemaException e) {
                     result.completeExceptionally(e);
+                } catch (RuntimeException e) {
+                    // e.g. a KEY_VALUE schema whose sub-schema type or properties cannot be decoded
+                    result.completeExceptionally(new IncompatibleSchemaException(e));
                 }
                 return result;
             } else {
