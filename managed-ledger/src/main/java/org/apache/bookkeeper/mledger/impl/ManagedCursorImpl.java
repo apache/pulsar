@@ -195,6 +195,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     public static final int TRUE = 1;
     // Set and cleared under pendingMarkDeleteOps. Volatile supports mark-delete admission.
     private volatile ResetAckStateSnapshot activeReset;
+    // Advanced under the cursor write lock when a durable reset replaces the ACK state.
+    // Admission reads it under the queue mutex, after asyncDelete has released the write lock.
+    private volatile long resetGeneration;
     private static final AtomicIntegerFieldUpdater<ManagedCursorImpl> PENDING_READ_OPS_UPDATER =
         AtomicIntegerFieldUpdater.newUpdater(ManagedCursorImpl.class, "pendingReadOps");
     @SuppressWarnings("unused")
@@ -2017,6 +2020,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
             readPosition = newReadPosition;
             persistentMarkDeletePosition = newMarkDeletePosition;
+            resetGeneration++;
         };
 
         VoidCallback finalCallback = new VoidCallback() {
@@ -2056,18 +2060,19 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             @Override
             public void operationFailed(ManagedLedgerException exception) {
-                List<MarkDeleteEntry> entriesToFail;
                 synchronized (pendingMarkDeleteOps) {
-                    entriesToFail = drainPendingMarkDeletes();
                     if (activeReset == snapshot) {
                         activeReset = null;
+                        // The ACK state is unchanged. Reads and ledger switches flush their own queues.
+                        if (state == State.Open && PENDING_READ_OPS_UPDATER.get(ManagedCursorImpl.this) == 0) {
+                            flushPendingMarkDeletes();
+                        }
                     } else {
                         log.error()
                                 .attr("readPosition", newReadPosition)
                                 .log("Expected reset readPosition, but another reset in progress");
                     }
                 }
-                failMarkDeletes(entriesToFail, exception);
                 callback.resetFailed(new ManagedLedgerException.InvalidCursorPositionException(
                         "unable to persist readPosition for cursor reset " + newReadPosition), newReadPosition);
             }
@@ -3019,6 +3024,13 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // We cannot write to the ledger during the switch, need to wait until the new metadata ledger is available
         synchronized (pendingMarkDeleteOps) {
+            // A complete reset can fit between computing the ACK and reaching this mutex.
+            if (callback instanceof IndividualAck ack && ack.generation() != resetGeneration) {
+                ledger.getExecutor().execute(() -> callback.markDeleteFailed(
+                        new ManagedLedgerException.MarkDeleteInvalidatedException(
+                                "Mark-delete at " + newPosition + " predates a cursor reset"), ctx));
+                return;
+            }
             // use given properties or when missing, use the properties from the previous field value
             MarkDeleteEntry last = pendingMarkDeleteOps.peekLast();
             Map<String, Long> propertiesToUse =
@@ -3045,10 +3057,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             case Open:
                 if (!mdEntry.resetsCursor && activeReset != null) {
-                    // A cursor reset is in flight and replaces the whole acknowledgment state. Queueing here,
-                    // under the same mutex the reset uses to publish activeReset, keeps the decision atomic with
-                    // the reset start, so an acknowledgment computed from the pre-reset state cannot slip in and
-                    // persist a record after the reset record. The reset completion settles the queue.
+                    // Admission and reset start share this mutex. Let the in-flight reset settle the queue.
                     pendingMarkDeleteOps.add(mdEntry);
                 } else if (PENDING_READ_OPS_UPDATER.get(this) > 0) {
                     // Wait until no read operation are pending
@@ -3293,6 +3302,19 @@ public class ManagedCursorImpl implements ManagedCursor {
         return true;
     }
 
+    private record IndividualAck(AsyncCallbacks.DeleteCallback callback, long generation)
+            implements MarkDeleteCallback {
+        @Override
+        public void markDeleteComplete(Object ctx) {
+            callback.deleteComplete(ctx);
+        }
+
+        @Override
+        public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+            callback.deleteFailed(exception, ctx);
+        }
+    }
+
     @Override
     public void asyncDelete(Iterable<Position> positions, AsyncCallbacks.DeleteCallback callback, Object ctx) {
         if (isClosed()) {
@@ -3304,6 +3326,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         Position newMarkDeletePosition = null;
 
         lock.writeLock().lock();
+        final long generation = resetGeneration;
         boolean skipMarkDeleteBecauseAckedNothing = false;
         boolean batchAckChanged = false;
         try {
@@ -3433,28 +3456,23 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
         }
 
-        // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
-            updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
-            callback.deleteComplete(ctx);
-            return;
+            boolean deferred;
+            synchronized (pendingMarkDeleteOps) {
+                deferred = activeReset == null && generation == resetGeneration;
+                if (deferred) {
+                    isDirty = true;
+                    updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
+                }
+            }
+            if (deferred) {
+                callback.deleteComplete(ctx);
+                return;
+            }
         }
 
         try {
-            internalAsyncMarkDelete(newMarkDeletePosition, null, new MarkDeleteCallback() {
-                @Override
-                public void markDeleteComplete(Object ctx) {
-                    callback.deleteComplete(ctx);
-                }
-
-                @Override
-                public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                    callback.deleteFailed(exception, ctx);
-                }
-
-            }, ctx, null);
-
+            internalAsyncMarkDelete(newMarkDeletePosition, null, new IndividualAck(callback, generation), ctx, null);
         } catch (Exception e) {
             log.warn().attr("errorMessage", e.getMessage()).exception(e).log("Error doing asyncDelete");
             log.debug()
