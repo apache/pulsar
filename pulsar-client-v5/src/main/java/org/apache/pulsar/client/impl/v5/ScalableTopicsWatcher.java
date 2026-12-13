@@ -344,6 +344,13 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
                             "Connection closed before initial scalable-topics snapshot arrived"));
             return;
         }
+        // ClientCnx removes a rejected watcher's registration before calling
+        // onError, so reaching here means this connection's subscribe was not
+        // rejected: if an earlier rejection was followed by a silent hash-skip
+        // acceptance (no Snapshot/Diff to clear the flag), clear it now or the
+        // write-success backoff reset stays suppressed and plain disconnects
+        // keep doubling the delay toward the cap.
+        subscribeRejected = false;
         scheduleReconnect();
     }
 
