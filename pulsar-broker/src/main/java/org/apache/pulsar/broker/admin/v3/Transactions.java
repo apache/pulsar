@@ -521,7 +521,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or mostSigBits is out of range."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access "
                     + "or being the owner of the transaction")})
