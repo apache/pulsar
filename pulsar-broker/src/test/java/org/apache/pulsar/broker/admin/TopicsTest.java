@@ -165,6 +165,40 @@ public class TopicsTest extends SharedPulsarBaseTest {
         }
     }
 
+    @DataProvider(name = "invalidPayloads")
+    public Object[][] invalidPayloads() throws JsonProcessingException {
+        String int32Schema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo());
+        return new Object[][] {
+                // no value schema: the default STRING schema
+                {null, "[{\"key\":\"my-key\"}]"},
+                {null, "[{\"key\":\"my-key\",\"payload\":null}]"},
+                {int32Schema, "[{\"key\":\"my-key\"}]"},
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
+                // one invalid message rejects the whole request
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"1\"},"
+                        + "{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
+        };
+    }
+
+    @Test(dataProvider = "invalidPayloads")
+    public void testProduceWithInvalidPayload(String valueSchema, String messages) throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(valueSchema);
+        producerMessages.setMessages(createMessages(messages));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(), responseCaptor.getValue().getMessage());
+        PersistentTopic topic = (PersistentTopic) getTopicIfExists(topicName).get().orElseThrow();
+        Assert.assertEquals(topic.getNumberOfEntries(), 0);
+    }
+
     static List<ProducerMessage> createMessages(String message) throws JsonProcessingException {
         return ObjectMapperFactory.getMapper().reader()
                 .forType(new TypeReference<List<ProducerMessage>>() {

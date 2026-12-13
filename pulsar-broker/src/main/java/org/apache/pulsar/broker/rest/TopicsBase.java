@@ -216,6 +216,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         ((LongSchemaVersion) schemaVersion).getVersion())).build());
                 return null;
             });
+        } catch (RestException e) {
+            asyncResponse.resume(e);
         } catch (Exception e) {
                 log.debug()
                         .attr("topic", topicName)
@@ -266,6 +268,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         ((LongSchemaVersion) schemaVersion).getVersion())).build());
                 return null;
             });
+        } catch (RestException e) {
+            asyncResponse.resume(e);
         } catch (Exception e) {
                 log.debug()
                         .attr("topic", topicName)
@@ -638,6 +642,9 @@ public class TopicsBase extends PersistentTopicsBase {
             } else if (message.getDeliverAfterMs() != 0) {
                 messageMetadata.setDeliverAtTime(messageMetadata.getEventTime() + message.getDeliverAfterMs());
             }
+            if (null == message.getPayload()) {
+                throw new RestException(Status.BAD_REQUEST, "Message payload is missing.");
+            }
             if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                 KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
@@ -715,7 +722,8 @@ public class TopicsBase extends PersistentTopicsBase {
                     .attr("value", input)
                     .attr("schema", new String(schema.getSchemaInfo().getSchema()))
                     .log("Fail to encode value with schema for rest produce request");
-            return new byte[0];
+            throw new RestException(Status.BAD_REQUEST, "Fail to encode value with "
+                    + schema.getSchemaInfo().getType() + " schema: " + e.getMessage());
         }
     }
 
