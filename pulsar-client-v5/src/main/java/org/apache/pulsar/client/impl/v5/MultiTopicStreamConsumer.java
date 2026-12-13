@@ -337,9 +337,11 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     @Override
     public void acknowledgeCumulative(MessageId messageId, Transaction txn) {
         // Every per-topic slice is acked inside the same transaction, so no slice takes effect
-        // unless the transaction commits. The fan-out itself is not atomic across topics, so a
-        // slice that cannot be acked at all fails the call (see fanOutCumulativeAck) and the
-        // application can abort rather than silently commit a partial ack.
+        // unless the transaction commits. The fan-out itself is not atomic across topics. A
+        // slice for a topic still in the matching set but not yet attached fails the call (see
+        // fanOutCumulativeAck), so the application can abort rather than silently commit a
+        // partial ack; a slice for a topic that has left the matching set is skipped, and its
+        // unacked messages redeliver if the topic re-attaches (at-least-once).
         fanOutCumulativeAck(messageId, true, (sc, vector) -> sc.ackUpToVector(vector, txn));
     }
 
