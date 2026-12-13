@@ -26,6 +26,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import java.util.ArrayList;
@@ -35,10 +37,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.TopicName;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class DagWatchClientTest {
@@ -73,6 +77,53 @@ public class DagWatchClientTest {
         watch.connectionClosed();
 
         verify(v4Client, never()).timer();
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseDuringReconnectDoesNotOpenSessionOnNewConnection() throws Exception {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        // attach() asks for the feature flag after its first `closed` check and before it publishes the
+        // connection: park it there, so that close() runs while the connection is not visible to it.
+        ClientCnx cnx = mock(ClientCnx.class);
+        CountDownLatch attachParked = new CountDownLatch(1);
+        CountDownLatch releaseAttach = new CountDownLatch(1);
+        when(cnx.isSupportsScalableTopics()).thenAnswer(invocation -> {
+            attachParked.countDown();
+            releaseAttach.await();
+            return true;
+        });
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        when(ctx.writeAndFlush(any())).thenReturn(mock(ChannelFuture.class));
+        when(cnx.ctx()).thenReturn(ctx);
+        when(v4Client.getConnection(TOPIC)).thenReturn(CompletableFuture.completedFuture(cnx));
+        DagWatchClient watch = watchWithLayout(v4Client);
+
+        watch.connectionClosed();
+        ArgumentCaptor<TimerTask> reconnect = ArgumentCaptor.forClass(TimerTask.class);
+        verify(timer).newTimeout(reconnect.capture(), anyLong(), any(TimeUnit.class));
+        Thread reconnectThread = new Thread(() -> {
+            try {
+                reconnect.getValue().run(null);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        reconnectThread.start();
+        try {
+            assertThat(attachParked.await(10, TimeUnit.SECONDS)).isTrue();
+            watch.close();
+        } finally {
+            releaseAttach.countDown();
+        }
+        reconnectThread.join(TimeUnit.SECONDS.toMillis(10));
+        assertThat(reconnectThread.isAlive()).isFalse();
+
+        // The watch was closed before the connection was attached: nothing may be left registered on it,
+        // and no lookup may open a broker-side session that nothing would close.
+        verify(cnx, never()).registerDagWatchSession(anyLong(), any());
+        verify(ctx, never()).writeAndFlush(any());
     }
 
     @Test
