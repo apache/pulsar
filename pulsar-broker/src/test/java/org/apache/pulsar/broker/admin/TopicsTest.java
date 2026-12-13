@@ -840,6 +840,25 @@ public class TopicsTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testProduceWithPrimitiveSchemaWithoutData() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Primitive value schema without a schema definition, like Schema.STRING whose data is empty
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema("{\"type\":\"STRING\"}");
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.OK.getStatusCode());
+        ProducerAcks response = (ProducerAcks) responseCaptor.getValue().getEntity();
+        Assert.assertEquals(response.getMessagePublishResults().size(), 1);
+        Assert.assertEquals(response.getMessagePublishResults().get(0).getErrorCode(), 0);
+    }
+
+    @Test
     public void testProduceWithKeySchemaWithoutData() throws Exception {
         String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
         admin.topics().createNonPartitionedTopic(topicName);

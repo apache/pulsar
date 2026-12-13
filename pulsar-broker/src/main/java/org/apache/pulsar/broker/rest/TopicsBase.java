@@ -556,6 +556,11 @@ public class TopicsBase extends PersistentTopicsBase {
             if (null == valueSchemaInfo.getName()) {
                 valueSchemaInfo.setName(valueSchemaInfo.getType().toString());
             }
+            // A schema without schema data is treated as empty data, so that the schema
+            // validator checks it instead of a later step failing on null.
+            if (null == valueSchemaInfo.getSchema()) {
+                valueSchemaInfo.setSchema(new byte[0]);
+            }
             // Value schema only
             if (keySchema == null || keySchema.isEmpty()) {
                 return SchemaData.builder()
@@ -575,13 +580,8 @@ public class TopicsBase extends PersistentTopicsBase {
                 if (null == keySchemaInfo.getName()) {
                     keySchemaInfo.setName(keySchemaInfo.getType().toString());
                 }
-                // A sub-schema without schema data is encoded as empty data, so that the
-                // schema validator checks it instead of KeyValue.encode failing on null.
                 if (null == keySchemaInfo.getSchema()) {
                     keySchemaInfo.setSchema(new byte[0]);
-                }
-                if (null == valueSchemaInfo.getSchema()) {
-                    valueSchemaInfo.setSchema(new byte[0]);
                 }
                 SchemaInfo schemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KVSchema-"
                                 + topicName.getPartitionedTopicName(),
