@@ -18,18 +18,24 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.TopicPolicies;
 import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -115,5 +121,75 @@ public class CmdSetOffloadPoliciesTest {
         assertNull(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(),
                 "the policy must not carry a read buffer size when --readBufferSize is not given, "
                         + "otherwise it shadows the broker.conf value");
+    }
+
+    @Test
+    public void testNamespaceSetOffloadPoliciesOmitsBlockSizeWithS3Driver() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+        assertTrue(cmd.run("set-offload-policies public/default -d aws-s3 -r us-east-1 -b test-bucket".split("\\s+")));
+
+        ArgumentCaptor<OffloadPolicies> captor = ArgumentCaptor.forClass(OffloadPolicies.class);
+        verify(namespaces).setOffloadPolicies(eq("public/default"), captor.capture());
+        OffloadPolicies policies = captor.getValue();
+        assertNull(policies.getManagedLedgerOffloadMaxBlockSizeInBytes());
+        assertNull(policies.getManagedLedgerOffloadReadBufferSizeInBytes());
+        assertNull(policies.getS3ManagedLedgerOffloadMaxBlockSizeInBytes());
+        assertNull(policies.getS3ManagedLedgerOffloadReadBufferSizeInBytes());
+    }
+
+    @Test
+    public void testTopicSetOffloadPoliciesSendsBlockSizeWhenOptionsAreGiven() throws Exception {
+        Topics topics = mock(Topics.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topics()).thenReturn(topics);
+
+        CmdTopics cmd = new CmdTopics(() -> admin);
+        assertTrue(cmd.run(("set-offload-policies persistent://public/default/t -d google-cloud-storage"
+                + " --maxBlockSize 32M --readBufferSize 2M").split("\\s+")));
+
+        ArgumentCaptor<OffloadPolicies> captor = ArgumentCaptor.forClass(OffloadPolicies.class);
+        verify(topics).setOffloadPolicies(eq("persistent://public/default/t"), captor.capture());
+        OffloadPolicies policies = captor.getValue();
+        assertEquals(policies.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(32 * 1024 * 1024));
+        assertEquals(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * 1024 * 1024));
+    }
+
+    @Test
+    public void testTopicPoliciesSetOffloadPoliciesSendsBlockSizeWhenOptionsAreGiven() throws Exception {
+        TopicPolicies topicPolicies = mock(TopicPolicies.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topicPolicies(false)).thenReturn(topicPolicies);
+
+        CmdTopicPolicies cmd = new CmdTopicPolicies(() -> admin);
+        assertTrue(cmd.run(("set-offload-policies persistent://public/default/t -d google-cloud-storage"
+                + " -m 33554432 -rb 2097152").split("\\s+")));
+
+        ArgumentCaptor<OffloadPolicies> captor = ArgumentCaptor.forClass(OffloadPolicies.class);
+        verify(topicPolicies).setOffloadPolicies(eq("persistent://public/default/t"), captor.capture());
+        OffloadPolicies policies = captor.getValue();
+        assertEquals(policies.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(32 * 1024 * 1024));
+        assertEquals(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * 1024 * 1024));
+    }
+
+    @DataProvider
+    public Object[][] nonPositiveSizeOptions() {
+        return new Object[][] {{"-m 0"}, {"-m -1"}, {"-rb 0"}, {"-rb -1"}};
+    }
+
+    @Test(dataProvider = "nonPositiveSizeOptions")
+    public void testTopicPoliciesSetOffloadPoliciesRejectsNonPositiveSize(String option) throws Exception {
+        TopicPolicies topicPolicies = mock(TopicPolicies.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topicPolicies(false)).thenReturn(topicPolicies);
+
+        CmdTopicPolicies cmd = new CmdTopicPolicies(() -> admin);
+        assertFalse(cmd.run(("set-offload-policies persistent://public/default/t -d google-cloud-storage "
+                + option).split("\\s+")));
+
+        verify(topicPolicies, never()).setOffloadPolicies(anyString(), any());
     }
 }
