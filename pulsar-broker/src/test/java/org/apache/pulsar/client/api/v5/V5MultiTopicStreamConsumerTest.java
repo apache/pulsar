@@ -251,10 +251,11 @@ public class V5MultiTopicStreamConsumerTest extends V5ClientBaseTest {
         Producer<String> pa = client.newProducer(Schema.string()).topic(topicA).create();
         @Cleanup
         Producer<String> pb = client.newProducer(Schema.string()).topic(topicB).create();
+        String subscription = "multi-stream-txn-cumulative";
         @Cleanup
         StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
                 .namespace(getNamespace())
-                .subscriptionName("multi-stream-txn-cumulative")
+                .subscriptionName(subscription)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
                 .subscribe();
 
@@ -278,6 +279,15 @@ public class V5MultiTopicStreamConsumerTest extends V5ClientBaseTest {
         consumer.acknowledgeCumulative(last, firstTxn);
         consumer.acknowledgeCumulative(last, firstTxn);
         firstTxn.commit();
+
+        // Wait until the broker has applied the first commit before starting the
+        // second transaction: the coordinator answers commit() once the decision
+        // is published, but the subscription applies it later, and until it does
+        // the pending cumulative ack still rejects a second transaction's ack
+        // (TransactionConflictException at the second commit).
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscriptionBacklog(subscription, topicA, topicB), 0L,
+                        "first transaction's commit must be applied before the second starts"));
 
         // Second transaction where only topic A has a new message: the vector still names
         // topic B at its already-acked position, which must be skipped rather than

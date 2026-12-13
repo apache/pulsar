@@ -362,17 +362,24 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             PerTopic<T> state = perTopic.get(entry.getKey());
             ScalableStreamConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
             if (consumer == null) {
-                if (transactional) {
-                    // Silently dropping this slice would let the transaction commit a partial
-                    // ack. Fail the call instead so the application can abort; slices already
-                    // fanned out in this call roll back with the transaction.
+                if (transactional && state != null) {
+                    // The topic is still in the matching set but its consumer has not
+                    // attached yet. Silently dropping this slice would let the
+                    // transaction commit a partial ack, so fail the call instead and
+                    // let the application abort; slices already fanned out in this
+                    // call roll back with the transaction.
                     throw new IllegalStateException("Topic " + entry.getKey()
                             + " is not attached, so its slice of the transactional cumulative ack"
                             + " cannot be issued; abort the transaction instead of committing a"
                             + " partial ack");
                 }
-                // Topic left the matching set since this message was enqueued: we've
-                // detached it and no longer ack removed topics, so skip its slice.
+                // Topic left the matching set since this message was enqueued
+                // (state == null): we've detached it and no longer ack removed
+                // topics, so skip its slice, as the plain ack does. Throwing here
+                // would make every message received before the topic left
+                // un-ackable in a transaction; if the topic is re-attached its
+                // unacked messages come back, which is the at-least-once
+                // behaviour this class already documents.
                 continue;
             }
             action.accept(consumer, entry.getValue());
