@@ -23,13 +23,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchema;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchemaGenerator;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.avro.NameValidator;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.proto.DataRecordOuterClass;
 import org.apache.pulsar.broker.service.schema.validator.StructSchemaDataValidator.CompatibleNameValidator;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
 import org.apache.pulsar.client.impl.schema.ProtobufSchema;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
+import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
@@ -127,6 +132,41 @@ public class SchemaDataValidatorTest {
             .data("bad-schema".getBytes(UTF_8))
             .build();
         SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @DataProvider(name = "invalidKeyValueSubSchemaProperties")
+    public static Object[][] invalidKeyValueSubSchemaProperties() {
+        return new Object[][] {
+            { "key.schema.type", "FOO" },
+            { "value.schema.type", "FOO" },
+            { "key.schema.properties", "not-json{" },
+            { "value.schema.properties", "[\"not\", \"an\", \"object\"]" },
+        };
+    }
+
+    @Test
+    public void testKeyValueValidatorSuccess() throws Exception {
+        SchemaData data = keyValueSchemaData("key.schema.type", SchemaType.STRING.name());
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(dataProvider = "invalidKeyValueSubSchemaProperties", expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalidSubSchemaProperties(String property, String value) throws Exception {
+        SchemaData data = keyValueSchemaData(property, value);
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    private static SchemaData keyValueSchemaData(String property, String value) {
+        SchemaInfo keyValueSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            "KeyValue", Schema.STRING.getSchemaInfo(), Schema.STRING.getSchemaInfo(),
+            KeyValueEncodingType.INLINE);
+        Map<String, String> properties = new HashMap<>(keyValueSchemaInfo.getProperties());
+        properties.put(property, value);
+        return SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(keyValueSchemaInfo.getSchema())
+            .props(properties)
+            .build();
     }
 
     @Test

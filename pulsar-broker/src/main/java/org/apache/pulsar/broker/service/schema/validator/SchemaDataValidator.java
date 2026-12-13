@@ -91,8 +91,13 @@ public interface SchemaDataValidator {
                 throw new InvalidSchemaDataException(
                     "Schema " + schemaData.getType() + " is a client-side schema type");
             case KEY_VALUE:
-                KeyValue<SchemaData, SchemaData> kvSchema =
-                    KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                KeyValue<SchemaData, SchemaData> kvSchema;
+                try {
+                    kvSchema = KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                } catch (RuntimeException e) {
+                    // e.g. an unknown sub-schema type or sub-schema properties that are not a JSON object
+                    throw new InvalidSchemaDataException("Invalid KEY_VALUE schema: " + e.getMessage(), e);
+                }
                 validateSchemaData(kvSchema.getKey(), allowLegacyJacksonFormat);
                 validateSchemaData(kvSchema.getValue(), allowLegacyJacksonFormat);
                 break;
