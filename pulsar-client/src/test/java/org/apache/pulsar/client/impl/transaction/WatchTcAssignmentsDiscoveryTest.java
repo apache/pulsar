@@ -37,6 +37,9 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -153,5 +156,41 @@ public class WatchTcAssignmentsDiscoveryTest {
         } finally {
             discovery.close();
         }
+    }
+
+    @Test
+    public void testCloseDuringAttachRemovesTheRegisteredWatcher() throws Exception {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.getConfiguration()).thenReturn(new ClientConfigurationData());
+        ClientCnx control = mock(ClientCnx.class);
+        Channel controlChannel = mock(Channel.class);
+        ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+        when(control.ctx()).thenReturn(context);
+        when(context.writeAndFlush(any())).thenAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            return new DefaultChannelPromise(controlChannel, ImmediateEventExecutor.INSTANCE).setSuccess();
+        });
+        doReturn(CompletableFuture.completedFuture(control)).when(client).getTcAssignmentsWatchConnection();
+        WatchTcAssignmentsDiscovery discovery = new WatchTcAssignmentsDiscovery(client);
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        Thread closer = new Thread(discovery::close, "close-watch-discovery");
+        doAnswer(invocation -> {
+            // attach() is in flight: it has passed its check of `closed` and published the connection but
+            // has not registered the watcher yet. Close the discovery from another thread at this point and
+            // let attach() go on once the closer is either blocked behind it or done.
+            closer.start();
+            Awaitility.await().atMost(Duration.ofSeconds(10)).until(() ->
+                    closer.getState() == Thread.State.BLOCKED || closer.getState() == Thread.State.TERMINATED);
+            events.add("register");
+            return null;
+        }).when(control).registerTcAssignmentsWatcher(anyLong(), any());
+        doAnswer(invocation -> events.add("remove")).when(control).removeTcAssignmentsWatcher(anyLong());
+
+        discovery.start();
+        closer.join(TimeUnit.SECONDS.toMillis(10));
+
+        assertThat(closer.isAlive()).isFalse();
+        // The watcher registered by the in-flight attach() must be removed by close(), not left behind.
+        assertThat(events).containsExactly("register", "remove");
     }
 }
