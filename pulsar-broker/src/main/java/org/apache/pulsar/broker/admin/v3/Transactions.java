@@ -496,12 +496,14 @@ public class Transactions extends TransactionsBase {
             internalGetPositionStatsPendingAckStats(authoritative, subName, position, batchIndex)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        log.warn()
-                                .attr("position", position)
-                                .attr("topic", topicName)
-                                .attr("subscription", subName)
-                                .exception(ex)
-                                .log("Failed to check position stats");
+                        if (isNot307And4xxException(ex)) {
+                            log.warn()
+                                    .attr("position", position)
+                                    .attr("topic", topicName)
+                                    .attr("subscription", subName)
+                                    .exception(ex)
+                                    .log("Failed to check position stats");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                         return null;
                     });
