@@ -127,14 +127,12 @@ final class ScalableStreamConsumer<T>
 
     /**
      * Per segment, the highest position whose plain (non-transactional) cumulative ack has
-     * completed at the v4 consumer, or whose transactional cumulative ack was committed, tagged
-     * with the delivery generation it belongs to. Only this decides whether a later ack is
-     * redundant: a transactional ack that may still abort and a failed ack that never reached the
-     * broker do not advance it, so retrying the same position afterwards still goes through. A
-     * backwards delivery (the broker redelivering after a reconnect, seek or nack) bumps the
-     * generation, and a plain completion that captured an older one is rejected rather than
-     * resurrecting a position the broker may never have received. A committed transactional ack
-     * is recorded whatever the generation: the broker confirmed the ack and the commit.
+     * completed at the v4 consumer, tagged with the delivery generation it belongs to. Only this
+     * decides whether a later ack is redundant: a transactional ack may still abort and a failed
+     * ack never reached the broker, so neither advances it and retrying the same position
+     * afterwards still goes through. A backwards delivery (the broker redelivering after a
+     * reconnect, seek or nack) bumps the generation, and a completion that captured an older one
+     * is rejected rather than resurrecting a position the broker may never have received.
      * {@link #lastCumulativeAcked} keeps recording every attempt, which is what the PIP-486
      * release drain compares against.
      */
@@ -152,6 +150,18 @@ final class ScalableStreamConsumer<T>
      */
     private final ConcurrentHashMap<org.apache.pulsar.client.api.transaction.Transaction,
             ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId>> txnCumulativeAcked =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Per segment, the highest position a committed transaction of this consumer cumulatively
+     * acked. The commit moved the subscription's mark-delete position to it, and the broker fails
+     * a transactional cumulative ack at or below the mark-delete position, and with it the whole
+     * transaction, so such acks are skipped. Unlike {@link #cumulativeAckWatermark}, a backwards
+     * delivery does not clear it: the broker redelivers messages whose cumulative ack is still
+     * pending in a transaction, and the commit holds whether the redelivery is handled before or
+     * after it. Cleared only when the segment leaves this consumer and on close.
+     */
+    private final ConcurrentHashMap<Long, org.apache.pulsar.client.api.MessageId> committedTxnAckFloor =
             new ConcurrentHashMap<>();
 
     /** Test seam: runs after a plain ack has been issued and before its completion is observed. */
@@ -389,9 +399,16 @@ final class ScalableStreamConsumer<T>
                 }
                 generation = watermark.generation();
             }
-            if (v4Txn != null && !advanceTxnCumulativeAck(v4Txn, segmentId, position)) {
-                // This transaction already acked the segment up to here or beyond.
-                return;
+            if (v4Txn != null) {
+                var committed = committedTxnAckFloor.get(segmentId);
+                if (committed != null && committed.compareTo(position) >= 0) {
+                    // A committed transaction already acked the segment up to here or beyond.
+                    return;
+                }
+                if (!advanceTxnCumulativeAck(v4Txn, segmentId, position)) {
+                    // This transaction already acked the segment up to here or beyond.
+                    return;
+                }
             }
             lastCumulativeAcked.merge(segmentId, position,
                     (a, b) -> a.compareTo(b) >= 0 ? a : b);
@@ -408,10 +425,11 @@ final class ScalableStreamConsumer<T>
             } else if (v4Txn instanceof TransactionImpl txnImpl) {
                 // The position counts as acked only once the transaction commits. Registered
                 // before the commit can complete, so a later transaction sees the advanced
-                // watermark; an ack that did not complete before the commit is not recorded.
+                // floor; an ack that did not complete before the commit is not recorded.
                 txnImpl.registerCommitAction(() -> {
                     if (ack.isDone() && !ack.isCompletedExceptionally()) {
-                        advanceCommittedAckWatermark(segmentId, position);
+                        committedTxnAckFloor.merge(segmentId, position,
+                                (a, b) -> a.compareTo(b) >= 0 ? a : b);
                     }
                 });
             }
@@ -481,24 +499,6 @@ final class ScalableStreamConsumer<T>
                 return current;
             }
             return new AckWatermark(generation, position);
-        });
-    }
-
-    /**
-     * A transactional cumulative ack was committed: record its position for the deduplication in
-     * the segment's current generation. Unlike a plain completion, a redelivery since the ack was
-     * issued does not void it: the broker received the ack and the commit moved the cursor to it,
-     * so it would reject the same position again in a later transaction. Atomic per segment.
-     */
-    private void advanceCommittedAckWatermark(long segmentId, org.apache.pulsar.client.api.MessageId position) {
-        cumulativeAckWatermark.compute(segmentId, (id, current) -> {
-            if (current == null) {
-                return new AckWatermark(0, position);
-            }
-            if (current.position() != null && current.position().compareTo(position) >= 0) {
-                return current;
-            }
-            return new AckWatermark(current.generation(), position);
         });
     }
 
@@ -581,6 +581,7 @@ final class ScalableStreamConsumer<T>
                     lastCumulativeAcked.clear();
                     cumulativeAckWatermark.clear();
                     txnCumulativeAcked.clear();
+                    committedTxnAckFloor.clear();
                 })
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
@@ -762,6 +763,7 @@ final class ScalableStreamConsumer<T>
                             sharedSegmentUnacked.remove(segmentId);
                             lastCumulativeAcked.remove(segmentId);
                             resetAckWatermark(segmentId);
+                            committedTxnAckFloor.remove(segmentId);
                             latestDelivered.remove(segmentId);
                             segmentReceiveEpoch.remove(segmentId);
                         }));
@@ -793,6 +795,7 @@ final class ScalableStreamConsumer<T>
                             sharedSegmentUnacked.remove(seg.segmentId());
                             lastCumulativeAcked.remove(seg.segmentId());
                             resetAckWatermark(seg.segmentId());
+                            committedTxnAckFloor.remove(seg.segmentId());
                             latestDelivered.remove(seg.segmentId());
                         });
                 futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(), id ->
@@ -1057,6 +1060,7 @@ final class ScalableStreamConsumer<T>
                 sharedSegmentUnacked.remove(segmentId);
                 lastCumulativeAcked.remove(segmentId);
                             resetAckWatermark(segmentId);
+                committedTxnAckFloor.remove(segmentId);
                 latestDelivered.remove(segmentId);
                 segmentReceiveEpoch.remove(segmentId);
                 v4Consumer.closeAsync();

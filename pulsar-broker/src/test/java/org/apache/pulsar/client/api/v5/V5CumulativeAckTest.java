@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
@@ -452,6 +453,60 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
                 "the second transaction must advance the busy segment's cursor"));
     }
 
+    /**
+     * A committed transactional ack keeps counting as acked when the receive loop handles the
+     * broker's redelivery of the acked messages only after the commit: the redelivery goes backwards
+     * and resets the segment's plain-ack watermark, but the commit has moved the cursor for good.
+     */
+    @Test
+    public void testTransactionalCumulativeAckCommittedBeforeARedeliveryIsHandledCountsAsAcked()
+            throws Exception {
+        String subscription = "redelivery-after-commit-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        // Fill the receive queue (1000 messages by default) from the second segment without
+        // receiving, which pauses that segment's receive loop: the redelivery below waits in its
+        // v4 consumer until we drain.
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            sends.add(t.producer().async().newMessage().key(t.key1()).value("fill-" + i).send());
+        }
+        CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get();
+        // A pending cumulative ack does not hold its messages back: once the broker has dispatched
+        // the redelivery to the reconnected consumers, the commit can no longer stop it.
+        var disconnected = disconnectSegmentConsumers(t.topic(), subscription);
+        Awaitility.await().untilAsserted(() -> assertTrue(
+                redeliveryDispatched(t.topic(), subscription, disconnected),
+                "the broker must redeliver to the reconnected consumers"));
+        txn1.commit();
+
+        MessageId redelivered = null;
+        while (redelivered == null) {
+            Message<String> msg = t.consumer().receive(Duration.ofSeconds(10));
+            assertNotNull(msg, "the pending-acked message must be redelivered");
+            if (msg.value().equals("phase1-b")) {
+                redelivered = msg.id();
+            }
+        }
+        // Its vector repeats positions txn1 committed on both segments.
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(redelivered, txn2);
+        txn2.commit();
+
+        MessageId newest = redelivered;
+        for (Message<String> msg; (msg = t.consumer().receive(Duration.ofSeconds(2))) != null;) {
+            newest = msg.id();
+        }
+        Transaction txn3 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(newest, txn3);
+        txn3.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the last transaction must ack everything"));
+    }
+
     /** A transactional client with a stream consumer on a 2-segment topic, and a key routing to each segment. */
     private record TwoSegments(PulsarClient client, String topic, Producer<String> producer,
                                StreamConsumer<String> consumer, String key0, String key1) {
@@ -538,8 +593,13 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
         return result;
     }
 
-    /** Disconnect the consumers of {@code subscription} on every segment; the client reconnects on its own. */
-    private void disconnectSegmentConsumers(String topic, String subscription) throws Exception {
+    /**
+     * Disconnect the consumers of {@code subscription} on every segment; the client reconnects on its own.
+     * Returns the broker consumers that were disconnected.
+     */
+    private List<org.apache.pulsar.broker.service.Consumer> disconnectSegmentConsumers(String topic,
+            String subscription) throws Exception {
+        List<org.apache.pulsar.broker.service.Consumer> disconnected = new ArrayList<>();
         for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
             var ref = getTopicReference(seg.getName());
             if (ref.isEmpty()) {
@@ -547,9 +607,42 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
             }
             var sub = ref.get().getSubscription(subscription);
             if (sub != null) {
-                sub.getConsumers().forEach(c -> c.disconnect());
+                for (var c : sub.getConsumers()) {
+                    disconnected.add(c);
+                    c.disconnect();
+                }
             }
         }
+        return disconnected;
+    }
+
+    /**
+     * Whether, on every segment, {@code subscription} has a consumer other than the {@code disconnected}
+     * ones, and the broker has dispatched messages to each of them.
+     */
+    private boolean redeliveryDispatched(String topic, String subscription,
+            List<org.apache.pulsar.broker.service.Consumer> disconnected) throws Exception {
+        for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
+            var ref = getTopicReference(seg.getName());
+            if (ref.isEmpty()) {
+                continue;
+            }
+            var sub = ref.get().getSubscription(subscription);
+            if (sub == null) {
+                continue;
+            }
+            var consumers = sub.getConsumers();
+            if (consumers.isEmpty()) {
+                return false;
+            }
+            for (var c : consumers) {
+                // Identity: a reconnected consumer equals the one it replaces (same id and address).
+                if (disconnected.stream().anyMatch(d -> d == c) || c.getMsgOutCounter() == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
