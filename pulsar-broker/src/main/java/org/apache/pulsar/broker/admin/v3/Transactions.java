@@ -113,7 +113,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification")})
     public void getTransactionInBufferStats(@Suspended final AsyncResponse asyncResponse,
                                             @QueryParam("authoritative")
@@ -155,7 +156,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification")})
     public void getTransactionInPendingAckStats(@Suspended final AsyncResponse asyncResponse,
                                                 @QueryParam("authoritative")
@@ -284,7 +286,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification")})
     public void getTransactionMetadata(@Suspended final AsyncResponse asyncResponse,
                                        @QueryParam("authoritative")
@@ -309,7 +312,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification")})
     public void getSlowTransactions(@Suspended final AsyncResponse asyncResponse,
                                     @QueryParam("authoritative")
@@ -332,6 +336,7 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not "
                     + "configured with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "404", description = "Transaction coordinator not found"),
+            @ApiResponse(responseCode = "400", description = "coordinatorId is not a valid number"),
             @ApiResponse(responseCode = "405", description = "Broker doesn't use MLTransactionMetadataStore!"),
             @ApiResponse(responseCode = "409", description = "Concurrent modification")})
     public void getCoordinatorInternalStats(@Suspended final AsyncResponse asyncResponse,
@@ -524,7 +529,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
-            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"),
+            @ApiResponse(responseCode = "400", description = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(responseCode = "409", description = "Concurrent modification"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access "
                     + "or being the owner of the transaction")})
