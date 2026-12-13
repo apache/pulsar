@@ -591,6 +591,56 @@ public class TopicReaderTest extends SharedPulsarBaseTest {
         log.info().attr("method", methodName).log("Exiting test");
     }
 
+    @DataProvider
+    public static Object[][] variationsForHasMessageAvailableAfterDiscard() {
+        return new Object[][] {
+                // send-plain-message-first / batching
+                {false, false},
+                {false, true},
+                {true, false},
+                {true, true},
+        };
+    }
+
+    @Test(dataProvider = "variationsForHasMessageAvailableAfterDiscard")
+    public void testHasMessageAvailableAfterDiscardingUndecryptableLastMessage(boolean sendPlainMessageFirst,
+                                                                             boolean enableBatch) throws Exception {
+        final String topicName = newTopicName();
+
+        if (sendPlainMessageFirst) {
+            @Cleanup
+            Producer<byte[]> producer = pulsarClient.newProducer()
+                    .topic(topicName)
+                    .enableBatching(enableBatch)
+                    .create();
+            producer.send("plain-message".getBytes());
+        }
+        @Cleanup
+        Producer<byte[]> encryptingProducer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(enableBatch)
+                .addEncryptionKey("client-ecdsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-ecdsa.pem")
+                .create();
+        encryptingProducer.send("encrypted-message".getBytes());
+
+        // Without a CryptoKeyReader the encrypted message, which is the last one of the topic, is discarded
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topicName)
+                .startMessageId(MessageId.earliest)
+                .cryptoFailureAction(ConsumerCryptoFailureAction.DISCARD)
+                .create();
+
+        if (sendPlainMessageFirst) {
+            assertTrue(reader.hasMessageAvailable());
+            Message<byte[]> msg = reader.readNext(5, TimeUnit.SECONDS);
+            assertEquals(new String(msg.getData()), "plain-message");
+        }
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
+    }
+
     @Test
     public void testMultiReaderECDSAEncryption() throws Exception {
         log.info().attr("method", methodName).log("Starting test");
