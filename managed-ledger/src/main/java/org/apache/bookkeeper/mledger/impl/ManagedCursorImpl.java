@@ -2056,7 +2056,9 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             @Override
             public void operationFailed(ManagedLedgerException exception) {
+                List<MarkDeleteEntry> entriesToFail;
                 synchronized (pendingMarkDeleteOps) {
+                    entriesToFail = drainPendingMarkDeletes();
                     if (activeReset == snapshot) {
                         activeReset = null;
                     } else {
@@ -2065,6 +2067,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .log("Expected reset readPosition, but another reset in progress");
                     }
                 }
+                failMarkDeletes(entriesToFail, exception);
                 callback.resetFailed(new ManagedLedgerException.InvalidCursorPositionException(
                         "unable to persist readPosition for cursor reset " + newReadPosition), newReadPosition);
             }
@@ -3041,7 +3044,13 @@ public class ManagedCursorImpl implements ManagedCursor {
                 break;
 
             case Open:
-                if (PENDING_READ_OPS_UPDATER.get(this) > 0) {
+                if (!mdEntry.resetsCursor && activeReset != null) {
+                    // A cursor reset is in flight and replaces the whole acknowledgment state. Queueing here,
+                    // under the same mutex the reset uses to publish activeReset, keeps the decision atomic with
+                    // the reset start, so an acknowledgment computed from the pre-reset state cannot slip in and
+                    // persist a record after the reset record. The reset completion settles the queue.
+                    pendingMarkDeleteOps.add(mdEntry);
+                } else if (PENDING_READ_OPS_UPDATER.get(this) > 0) {
                     // Wait until no read operation are pending
                     pendingMarkDeleteOps.add(mdEntry);
                 } else {

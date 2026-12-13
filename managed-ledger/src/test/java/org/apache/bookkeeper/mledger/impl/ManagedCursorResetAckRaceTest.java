@@ -441,4 +441,106 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getCursorLedgerLastEntry()).isEqualTo(1);
         assertThat(cursor.getReadPosition()).isEqualTo(resetPosition);
     }
+
+    /**
+     * A reset that fails must still settle the mark-deletes queued while it was in flight. Without that
+     * the callbacks strand: the reset no longer holds them, and nothing reflushes a queue whose entries
+     * were admitted only because of the reset.
+     */
+    @Test
+    public void testQueuedAckSettlesWhenResetFails() throws Exception {
+        CountDownLatch resetMarkDeleteStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseResetMarkDelete = new CompletableFuture<>();
+        AtomicBoolean pauseResetMarkDelete = new AtomicBoolean(false);
+        AtomicBoolean failResetMarkDelete = new AtomicBoolean(false);
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl pausingFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return new ManagedLedgerImpl(this, bk, store, config, scheduledExecutor, name, ownershipChecker) {
+                    @Override
+                    protected ManagedCursorImpl createCursor(BookKeeper bookKeeper, String cursorName) {
+                        return new ManagedCursorImpl(bookKeeper, this, cursorName) {
+                            @Override
+                            void internalMarkDelete(MarkDeleteEntry mdEntry) {
+                                if (mdEntry.resetsCursor
+                                        && pauseResetMarkDelete.compareAndSet(false, true)) {
+                                    resetMarkDeleteStarted.countDown();
+                                    releaseResetMarkDelete.whenComplete((ignored, error) -> {
+                                        if (failResetMarkDelete.get()) {
+                                            mdEntry.callback.markDeleteFailed(
+                                                    new ManagedLedgerException.MetaStoreException(
+                                                            "injected reset failure"), mdEntry.ctx);
+                                        } else {
+                                            super.internalMarkDelete(mdEntry);
+                                        }
+                                    });
+                                    return;
+                                }
+                                super.internalMarkDelete(mdEntry);
+                            }
+                        };
+                    }
+                };
+            }
+        };
+
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0);
+        ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) pausingFactory.open("ack-settles-when-reset-fails", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+
+        List<Position> positions = addEntries(ledger, 10);
+
+        // Hold the reset's mark-delete in flight.
+        Position resetPosition = positions.get(5);
+        CompletableFuture<Void> resetFuture = new CompletableFuture<>();
+        pauseResetMarkDelete.set(false);
+        cursor.asyncResetCursor(resetPosition, false, new ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                resetFuture.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                resetFuture.completeExceptionally(exception);
+            }
+        });
+        assertThat(resetMarkDeleteStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // Individual ACK queued while the reset is in flight.
+        Position ackPosition = positions.get(7);
+        CompletableFuture<Void> ackFuture = new CompletableFuture<>();
+        cursor.asyncDelete(ackPosition, new DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                ackFuture.complete(null);
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                ackFuture.completeExceptionally(exception);
+            }
+        }, ackPosition);
+
+        failResetMarkDelete.set(true);
+        releaseResetMarkDelete.complete(null);
+
+        // The reset must fail.
+        assertThat(resetFuture).isCompletedExceptionally();
+        // And the queued ACK callback must settle rather than strand.
+        try {
+            ackFuture.get(10, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException executionException) {
+            assertThat(executionException.getCause()).isInstanceOf(ManagedLedgerException.class);
+        } catch (java.util.concurrent.TimeoutException timeoutException) {
+            fail("queued ACK callback was stranded when the reset failed", timeoutException);
+        }
+
+        // The reset did not take effect, so the read position was not moved.
+        assertThat(cursor.getReadPosition()).isNotEqualTo(resetPosition);
+    }
 }
