@@ -2065,19 +2065,19 @@ public class CmdTopics extends CmdBase {
 
         @Option(
                 names = {"-m", "--maxBlockSizeInBytes", "--maxBlockSize", "-mbs"},
-                description = "Max block size (eg: 32M, 64M), default is 64MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Max block size (eg: 32M, 64M), "
+                + "default is the max block size of the driver in broker.conf",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+        private Integer maxBlockSizeInBytes;
 
         @Option(
                 names = {"-rb", "--readBufferSizeInBytes", "--readBufferSize", "-rbs"},
-                description = "Read buffer size (eg: 1M, 5M), default is 1MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Read buffer size (eg: 1M, 5M), "
+                + "default is the read buffer size of the driver in broker.conf",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+        private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes", "--offloadAfterThreshold", "-oat"}
                 , description = "Offload after threshold size (eg: 1M, 5M)", required = false,

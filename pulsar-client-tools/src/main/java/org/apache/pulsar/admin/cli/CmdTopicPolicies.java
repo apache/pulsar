@@ -1808,14 +1808,14 @@ public class CmdTopicPolicies extends CmdBase {
         private String s3RoleSessionName;
 
         @Option(names = {"-m", "--maxBlockSizeInBytes"},
-                description = "ManagedLedger offload max block Size in bytes,"
-                        + "s3 and google-cloud-storage requires this parameter")
-        private int maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+                description = "ManagedLedger offload max block Size in bytes, "
+                        + "default is the max block size of the driver in broker.conf")
+        private Integer maxBlockSizeInBytes;
 
         @Option(names = {"-rb", "--readBufferSizeInBytes"},
-                description = "ManagedLedger offload read buffer size in bytes,"
-                        + "s3 and google-cloud-storage requires this parameter")
-        private int readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+                description = "ManagedLedger offload read buffer size in bytes, "
+                        + "default is the read buffer size of the driver in broker.conf")
+        private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes"}
                 , description = "ManagedLedger offload threshold in bytes")
@@ -1871,10 +1871,14 @@ public class CmdTopicPolicies extends CmdBase {
                         "Either s3ManagedLedgerOffloadRegion or s3ManagedLedgerOffloadServiceEndpoint must be set"
                                 + " if s3 offload enabled");
             }
-            positiveCheck("maxBlockSizeInBytes", maxBlockSizeInBytes);
-            maxValueCheck("maxBlockSizeInBytes", maxBlockSizeInBytes, Integer.MAX_VALUE);
-            positiveCheck("readBufferSizeInBytes", readBufferSizeInBytes);
-            maxValueCheck("readBufferSizeInBytes", readBufferSizeInBytes, Integer.MAX_VALUE);
+            if (maxBlockSizeInBytes != null) {
+                positiveCheck("maxBlockSizeInBytes", maxBlockSizeInBytes);
+                maxValueCheck("maxBlockSizeInBytes", maxBlockSizeInBytes, Integer.MAX_VALUE);
+            }
+            if (readBufferSizeInBytes != null) {
+                positiveCheck("readBufferSizeInBytes", readBufferSizeInBytes);
+                maxValueCheck("readBufferSizeInBytes", readBufferSizeInBytes, Integer.MAX_VALUE);
+            }
 
             OffloadedReadPriority offloadedReadPriority = OffloadPoliciesImpl.DEFAULT_OFFLOADED_READ_PRIORITY;
 
