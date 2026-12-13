@@ -876,6 +876,25 @@ public class TopicsTest extends SharedPulsarBaseTest {
         Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
     }
 
+    @Test(timeOut = 30000)
+    public void testProduceWithNestedKeyValueKeySchemaWithoutDataDoesNotHang() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // A nested KEY_VALUE key schema without schema data makes the schema validator throw a runtime
+        // exception synchronously; the request must still be answered with an error instead of hanging.
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema("{\"type\":\"KEY_VALUE\"}");
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertTrue(responseCaptor.getValue().getResponse().getStatus() >= 400);
+    }
+
     private static ProducerMessages createMessagesWithInvalidAvroSchema() throws JsonProcessingException {
         SchemaInfoImpl valueSchema = new SchemaInfoImpl();
         valueSchema.setType(SchemaType.AVRO);

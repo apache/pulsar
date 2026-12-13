@@ -505,21 +505,15 @@ public class TopicsBase extends PersistentTopicsBase {
         CompletableFuture<SchemaVersion> result = new CompletableFuture<>();
         Throwable lastFailure = null;
         for (int index = 0; index < partitions.size(); index++) {
-            CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
             String topicPartitionName = topicName.getPartition(partitions.get(index)).toString();
-            pulsar().getBrokerService().getTopic(topicPartitionName, false)
-            .thenAccept(topic -> {
-                if (topic.isEmpty()) {
-                    future.completeExceptionally(new BrokerServiceException.TopicNotFoundException(
-                            "Topic " + topicPartitionName + " not found"));
-                } else {
-                    topic.get().addSchema(schemaData).thenAccept(schemaVersion -> future.complete(schemaVersion))
-                    .exceptionally(exception -> {
-                        future.completeExceptionally(exception);
-                        return null;
-                    });
-                }
-            });
+            // Compose instead of completing a separate future in a callback, so that a failure to get the topic
+            // or an exception thrown by addSchema() fails this future instead of leaving the wait below hanging.
+            CompletableFuture<SchemaVersion> future = pulsar().getBrokerService()
+                    .getTopic(topicPartitionName, false)
+                    .thenCompose(topic -> topic.isEmpty()
+                            ? FutureUtil.failedFuture(new BrokerServiceException.TopicNotFoundException(
+                                    "Topic " + topicPartitionName + " not found"))
+                            : topic.get().addSchema(schemaData));
             try {
                 result.complete(future.get());
                 break;
