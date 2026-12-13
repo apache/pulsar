@@ -20,6 +20,7 @@ package org.apache.pulsar.client.api;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -48,6 +49,7 @@ import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ConnectionHandler;
+import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
@@ -682,6 +684,59 @@ public class TopicReaderTest extends SharedPulsarBaseTest {
             assertTrue(connectionHandler.getEpoch() > epoch);
             assertTrue(reader.isConnected());
         });
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
+    }
+
+    @Test(dataProvider = "subscriptionModes")
+    public void testHasMessageAvailableAfterDiscardingUndecryptableLastMessageAndReconnectingWithQueuedMessage(
+            SubscriptionMode subscriptionMode) throws Exception {
+        final String topicName = newTopicName();
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+        producer.send("plain-message".getBytes());
+        @Cleanup
+        Producer<byte[]> encryptingProducer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .addEncryptionKey("client-ecdsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-ecdsa.pem")
+                .create();
+        encryptingProducer.send("encrypted-message".getBytes());
+
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topicName)
+                .subscriptionName("reader-sub")
+                .loadConf(Map.of("subscriptionMode", subscriptionMode,
+                        "subscriptionInitialPosition", SubscriptionInitialPosition.Earliest))
+                .startMessageId(MessageId.earliest)
+                .cryptoFailureAction(ConsumerCryptoFailureAction.DISCARD)
+                .create();
+        // The plain message stays in the receiver queue
+        ConsumerImpl<byte[]> consumer = ((ReaderImpl<byte[]>) reader).getConsumer();
+        Awaitility.await().untilAsserted(() -> assertEquals(consumer.numMessagesInQueue(), 1));
+        if (subscriptionMode == SubscriptionMode.Durable) {
+            // The encrypted message has been discarded and its acknowledgment persisted, so it isn't redelivered
+            Awaitility.await().untilAsserted(() -> assertNotEquals(admin.topics().getInternalStats(topicName)
+                    .cursors.get("reader-sub").individuallyDeletedMessages, "[]"));
+        }
+
+        // The plain message, which was still in the receiver queue, is redelivered after the reconnection
+        ConnectionHandler connectionHandler = consumer.getConnectionHandler();
+        long epoch = connectionHandler.getEpoch();
+        admin.topics().unload(topicName);
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(connectionHandler.getEpoch() > epoch);
+            assertTrue(reader.isConnected());
+        });
+        assertTrue(reader.hasMessageAvailable());
+        Message<byte[]> msg = reader.readNext(5, TimeUnit.SECONDS);
+        assertEquals(new String(msg.getData()), "plain-message");
         assertNull(reader.readNext(1, TimeUnit.SECONDS));
         Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
     }

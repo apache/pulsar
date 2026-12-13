@@ -183,8 +183,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // The last entry that was acknowledged and dropped without being delivered to the application, e.g. a message that
     // could not be decrypted with ConsumerCryptoFailureAction.DISCARD. It is set on the internal pinned executor, after
     // the messages received before it have been enqueued, and reset by a seek and by a reconnection, unless the
-    // subscription is durable and no message before it is to be redelivered (see clearReceiverQueue).
+    // subscription is durable (see clearReceiverQueue).
     private volatile MessageIdAdv lastDiscardedEntryId = null;
+    // The last message that was in the receiver queue when it was cleared on a reconnection of a durable subscription.
+    // It is redelivered, so lastDiscardedEntryId is not relied upon until it has been dequeued again.
+    private volatile MessageIdAdv lastMessageToRedeliver = null;
 
     private final long lookupDeadline;
     private final long maxMessageUncompressedSize;
@@ -1279,11 +1282,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         incomingMessages.drainTo(currentMessageQueue);
         // A non-durable subscription restarts from startMessageId, so the entries that were discarded on the previous
         // connection are redelivered and discarded again. A durable subscription keeps their acknowledgments and
-        // doesn't redeliver them, so the record stays valid as long as no message received before it is to be
-        // redelivered, i.e. the receiver queue was empty.
-        if (subscriptionMode != SubscriptionMode.Durable || !currentMessageQueue.isEmpty()
-                || seekStatus.get() != SeekStatus.NOT_STARTED) {
+        // doesn't redeliver them, so the record stays valid, but the messages that were in the receiver queue are
+        // redelivered and are still to come until the last of them has been dequeued.
+        if (subscriptionMode != SubscriptionMode.Durable || seekStatus.get() != SeekStatus.NOT_STARTED) {
             lastDiscardedEntryId = null;
+            lastMessageToRedeliver = null;
+        } else if (!currentMessageQueue.isEmpty()) {
+            MessageIdAdv lastMessageInQueue =
+                    (MessageIdAdv) currentMessageQueue.get(currentMessageQueue.size() - 1).getMessageId();
+            if (lastMessageToRedeliver == null || lastMessageInQueue.compareTo(lastMessageToRedeliver) > 0) {
+                lastMessageToRedeliver = lastMessageInQueue;
+            }
         }
         MessageIdAdv nextMessageInQueue =
                 currentMessageQueue.isEmpty() ? null : (MessageIdAdv) currentMessageQueue.get(0).getMessageId();
@@ -3216,6 +3225,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
                 lastDiscardedEntryId = null;
+                lastMessageToRedeliver = null;
             }
             if (future != null) {
                 future.complete(null);
@@ -3288,11 +3298,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     public CompletableFuture<Boolean> hasMessageAvailableAsync() {
         final CompletableFuture<Boolean> booleanFuture = new CompletableFuture<>();
 
-        // Read it before checking the queue: the messages received before the discarded entry are enqueued before the
-        // entry is recorded
-        final MessageIdAdv lastDiscardedEntryId = this.lastDiscardedEntryId;
-        if (incomingMessages != null && !incomingMessages.isEmpty()) {
-            return CompletableFuture.completedFuture(true);
+        final MessageIdAdv lastDiscardedEntryId;
+        // A reconnection clears the receiver queue under the same lock
+        synchronized (this) {
+            // Read it before checking the queue: the messages received before the discarded entry are enqueued before
+            // the entry is recorded. It isn't used while messages that were in the receiver queue on a reconnection are
+            // still to be redelivered.
+            lastDiscardedEntryId = lastMessageToRedeliver != null
+                    && lastMessageToRedeliver.compareTo(lastDequeuedMessageId) > 0 ? null : this.lastDiscardedEntryId;
+            if (incomingMessages != null && !incomingMessages.isEmpty()) {
+                return CompletableFuture.completedFuture(true);
+            }
         }
 
         // we haven't read yet. use startMessageId for comparison
