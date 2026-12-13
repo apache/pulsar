@@ -335,6 +335,20 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testCompatibilityReturnsUnprocessableEntityForInvalidSchemaData() throws Exception {
+        // An empty AVRO schema definition is invalid schema data: the compatibility endpoint must answer 422
+        String topicName = getNamespace() + "/testCompatibilityInvalidSchemaData";
+        PostSchemaPayload payload = new PostSchemaPayload("AVRO", "", new HashMap<>());
+        try {
+            admin.schemas().testCompatibility(topicName, payload);
+            fail("Expected testCompatibility to reject invalid schema data");
+        } catch (PulsarAdminException e) {
+            assertEquals(e.getStatusCode(), 422);
+            assertEquals(e.getMessage(), "Invalid schema definition data for AVRO schema");
+        }
+    }
+
+    @Test
     public void testCompatibilityWithEmpty() throws Exception {
         List<Schema<?>> checkSchemas = List.of(
                 Schema.STRING,
