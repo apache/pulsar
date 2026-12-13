@@ -599,11 +599,12 @@ public class PositionRangeSetTest {
         // toRanges, deserialize via build, and confirm the resulting range set is identical.
         PositionRangeSet original = newSet();
         original.addOpenClosed(0, 0, 0, 5);
-        original.addOpenClosed(0, 10, 0, 100);
+        original.addOpenClosed(0, 10, 0, 30);
         original.addOpenClosed(1, 0, 1, 50);
-        original.addOpenClosed(3, 200, 3, 300);
+        original.addOpenClosed(3, 20, 3, 30);
 
         Map<Long, long[]> serialized = original.toRanges(Integer.MAX_VALUE);
+        assertFalse(serialized.isEmpty(), "this fixture must exercise bitmap encoding");
         PositionRangeSet restored = newSet();
         restored.build(serialized);
 
@@ -612,6 +613,40 @@ public class PositionRangeSetTest {
         for (Range<Position> r : original.asRanges()) {
             assertTrue(restored.contains(r.lowerEndpoint().getLedgerId(), r.lowerEndpoint().getEntryId() + 1));
         }
+    }
+
+    @Test
+    public void testToRangesRejectsOversizedDenseBitmap() {
+        PositionRangeSet rangeSet = newSet();
+        // A pinned mark-delete followed by 35M ACKed entries: only 700 ranges, but a >5 MB bitmap.
+        for (int ledgerId = 1; ledgerId <= 700; ledgerId++) {
+            rangeSet.addOpenClosed(ledgerId, -1, ledgerId, 49999);
+        }
+        assertEquals(rangeSet.size(), 700);
+        assertTrue(rangeSet.toRanges(200000).isEmpty(),
+                "use complete message ranges instead of allocating an oversized dense bitmap");
+        assertEquals(rangeSet.size(), 700, "choosing a persistence encoding must not change the ACK state");
+    }
+
+    @Test
+    public void testToRangesRejectsHighEntryIdBeforeAllocatingDenseArray() {
+        PositionRangeSet rangeSet = newSet();
+        rangeSet.addOpenClosed(Long.MAX_VALUE, Integer.MAX_VALUE - 1L, Long.MAX_VALUE, Integer.MAX_VALUE);
+        assertTrue(rangeSet.toRanges(1).isEmpty());
+        assertTrue(rangeSet.contains(Long.MAX_VALUE, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void testToRangesKeepsCompactFragmentedBitmap() {
+        PositionRangeSet rangeSet = newSet();
+        for (int entryId = 1; entryId < 1000; entryId += 2) {
+            rangeSet.addOpenClosed(1, entryId - 1, 1, entryId);
+        }
+        Map<Long, long[]> serialized = rangeSet.toRanges(500);
+        assertFalse(serialized.isEmpty());
+        PositionRangeSet recovered = newSet();
+        recovered.build(serialized);
+        assertEquals(recovered.asRanges(), rangeSet.asRanges());
     }
 
     @Test

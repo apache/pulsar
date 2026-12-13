@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableInt;
+import org.apache.commons.lang3.mutable.MutableLong;
 import org.apache.pulsar.common.util.collections.LongBitmap;
 import org.apache.pulsar.common.util.collections.LongBitmaps;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet;
@@ -310,17 +311,42 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         Map<Long, long[]> internalBitSetMap = new HashMap<>();
         // Count actual ranges, not acknowledged entries, to match the configured limit.
         MutableInt rangeCount = new MutableInt();
-        forEachRawRange((lowerLedgerId, lowerEntryId, upperLedgerId, upperEntryId) ->
-                rangeCount.addAndGet(1) <= maxRanges);
+        MutableLong messageRangesSize = new MutableLong();
+        forEachRawRange((lowerLedgerId, lowerEntryId, upperLedgerId, upperEntryId) -> {
+            if (rangeCount.addAndGet(1) > maxRanges) {
+                return false;
+            }
+            // Four int64 tags plus the tag/length headers of two endpoints and the enclosing
+            // MessageRange take ten bytes (all three payloads are smaller than 128 bytes).
+            messageRangesSize.add(10L + varIntSize(lowerLedgerId) + varIntSize(lowerEntryId)
+                    + varIntSize(upperLedgerId) + varIntSize(upperEntryId));
+            return true;
+        });
         if (rangeCount.intValue() > maxRanges) {
             // An empty result tells the caller to use the MessageRange representation.
             // Return no partial bitmap: the caller treats a non-empty map as a complete snapshot.
             return internalBitSetMap;
         }
+        long bitmapSizeUpperBound = 0;
+        for (Map.Entry<Long, LongBitmap> entry : rangeBitmapMap.entrySet()) {
+            // LongListMap.values is an unpacked int64 list: at most 10 varint bytes plus a tag per
+            // word. Estimate before allocating dense arrays, which can be huge even for one range.
+            long words = entry.getValue().lastPresentValue() / Long.SIZE + 1;
+            long payloadSize = 1 + varIntSize(entry.getKey()) + words * 11;
+            bitmapSizeUpperBound += 1 + varIntSize(payloadSize) + payloadSize;
+            if (bitmapSizeUpperBound > messageRangesSize.longValue()) {
+                return internalBitSetMap;
+            }
+        }
         rangeBitmapMap.forEach((ledgerId, bitmap) -> {
             internalBitSetMap.put(ledgerId, bitmap.serializeToLongArray());
         });
         return internalBitSetMap;
+    }
+
+    private static int varIntSize(long value) {
+        // Protobuf int64 uses seven bits per byte; negative values occupy ten bytes.
+        return Math.max(1, (Long.SIZE - Long.numberOfLeadingZeros(value) + 6) / 7);
     }
 
     @Override
