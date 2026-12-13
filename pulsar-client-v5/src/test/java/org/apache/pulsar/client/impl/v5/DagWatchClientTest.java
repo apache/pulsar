@@ -26,6 +26,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.Timer;
@@ -36,9 +37,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.TopicName;
@@ -124,6 +127,71 @@ public class DagWatchClientTest {
         // and no lookup may open a broker-side session that nothing would close.
         verify(cnx, never()).registerDagWatchSession(anyLong(), any());
         verify(ctx, never()).writeAndFlush(any());
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseWhileAttachIsRegisteringWritesCloseAfterLookup() throws Exception {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.isSupportsScalableTopics()).thenReturn(true);
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        // Park the attach thread on its first ctx() call: by then cnx is published and the session is
+        // registered, but the lookup has not been written yet. Later ctx() calls, the ones from close(),
+        // return immediately, so only the attach thread ever waits here.
+        CountDownLatch attachParked = new CountDownLatch(1);
+        CountDownLatch releaseAttach = new CountDownLatch(1);
+        AtomicBoolean firstCtx = new AtomicBoolean(true);
+        when(cnx.ctx()).thenAnswer(invocation -> {
+            if (firstCtx.compareAndSet(true, false)) {
+                attachParked.countDown();
+                awaitUninterruptibly(releaseAttach);
+            }
+            return ctx;
+        });
+        // Record the write order by decoding each frame at call time; the buffer is released right after,
+        // as the real pipeline would.
+        List<BaseCommand.Type> writeOrder = new CopyOnWriteArrayList<>();
+        when(ctx.writeAndFlush(any())).thenAnswer(invocation -> {
+            ByteBuf frame = invocation.getArgument(0);
+            BaseCommand cmd = new BaseCommand();
+            try {
+                frame.skipBytes(4); // total size
+                int cmdSize = (int) frame.readUnsignedInt();
+                cmd.parseFrom(frame, cmdSize);
+                // Copy the fields out of the buffer so they survive the release below.
+                cmd.materialize();
+            } finally {
+                frame.release();
+            }
+            writeOrder.add(cmd.getType());
+            return mock(ChannelFuture.class);
+        });
+        when(v4Client.getConnection(TOPIC)).thenReturn(CompletableFuture.completedFuture(cnx));
+        DagWatchClient watch = new DagWatchClient(v4Client, TopicName.get(TOPIC));
+
+        Thread attachThread = new Thread(watch::start, "dag-watch-attach");
+        Thread closeThread = new Thread(watch::close, "dag-watch-close");
+        try {
+            attachThread.start();
+            assertThat(attachParked.await(10, TimeUnit.SECONDS)).isTrue();
+            closeThread.start();
+            // close() waits on the lock until attach() has written the lookup; without the lock it
+            // completes and writes the close first. Which one happens is not asserted here: the write
+            // order below is what the lock guarantees either way.
+            closeThread.join(TimeUnit.SECONDS.toMillis(1));
+        } finally {
+            // Let the attach thread finish even if an assertion above failed.
+            releaseAttach.countDown();
+        }
+        attachThread.join(TimeUnit.SECONDS.toMillis(10));
+        closeThread.join(TimeUnit.SECONDS.toMillis(10));
+        assertThat(attachThread.isAlive()).isFalse();
+        assertThat(closeThread.isAlive()).isFalse();
+
+        // The lookup must reach the wire before the close of the session it opened.
+        assertThat(writeOrder).containsExactly(
+                BaseCommand.Type.SCALABLE_TOPIC_LOOKUP,
+                BaseCommand.Type.SCALABLE_TOPIC_CLOSE);
     }
 
     @Test
