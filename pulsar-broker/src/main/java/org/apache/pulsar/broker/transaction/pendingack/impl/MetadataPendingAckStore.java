@@ -328,12 +328,18 @@ public class MetadataPendingAckStore implements PendingAckStore {
         TxnID txnID = TxnIds.fromKey(txnIdKey);
         PendingAckHandleImpl h = handle;
         CompletableFuture<Void> handleCall;
-        if (h == null) {
-            handleCall = CompletableFuture.completedFuture(null);
-        } else if (state == TxnState.COMMITTED) {
-            handleCall = h.commitTxn(txnID, Map.of(), 0L);
-        } else {
-            handleCall = h.abortTxn(txnID, null, 0L);
+        try {
+            if (h == null) {
+                handleCall = CompletableFuture.completedFuture(null);
+            } else if (state == TxnState.COMMITTED) {
+                handleCall = h.commitTxn(txnID, Map.of(), 0L);
+            } else {
+                handleCall = h.abortTxn(txnID, null, 0L);
+            }
+        } catch (Throwable t) {
+            // For example, the handle's executor rejects the task: fail this apply like a failed handle call, so
+            // the txn is tracked again and the callers waiting for this apply are not left hanging.
+            handleCall = FutureUtil.failedFuture(t);
         }
         handleCall.whenComplete((__, err) -> {
             synchronized (lock) {

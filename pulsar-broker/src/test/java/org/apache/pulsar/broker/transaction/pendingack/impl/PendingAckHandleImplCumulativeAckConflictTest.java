@@ -90,17 +90,21 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     /**
      * Holds the first header read of txn1, which is the reconcile triggered by the commit event, so the decision
-     * stays published-but-unapplied until the test releases it. Later reads pass through.
+     * stays published-but-unapplied until the test releases it. Later reads pass through. TestNG runs all the tests
+     * of the class on one instance, so {@link #setUp()} creates the gate anew for each test.
      */
-    private final CompletableFuture<Void> releaseReconcile = new CompletableFuture<>();
-    private final CountDownLatch reconcileReadStarted = new CountDownLatch(1);
-    private final AtomicInteger txn1HeaderReads = new AtomicInteger();
+    private CompletableFuture<Void> releaseReconcile;
+    private CountDownLatch reconcileReadStarted;
+    private AtomicInteger txn1HeaderReads;
 
     @BeforeMethod
     public void setUp() throws Exception {
         txn1 = new TxnID(1, 1);
         txn2 = new TxnID(2, 0);
         txn1Key = TxnIds.toKey(txn1);
+        releaseReconcile = new CompletableFuture<>();
+        reconcileReadStarted = new CountDownLatch(1);
+        txn1HeaderReads = new AtomicInteger();
 
         store = MetadataStoreFactory.create("memory:local",
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
@@ -142,7 +146,9 @@ public class PendingAckHandleImplCumulativeAckConflictTest {
 
     @AfterMethod(alwaysRun = true)
     public void tearDown() throws Exception {
-        releaseReconcile.complete(null);
+        if (releaseReconcile != null) {
+            releaseReconcile.complete(null);
+        }
         if (handle != null) {
             handle.closeAsync().get(10, TimeUnit.SECONDS);
         }
