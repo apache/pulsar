@@ -182,8 +182,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
     // The last entry that was acknowledged and dropped without being delivered to the application, e.g. a message that
     // could not be decrypted with ConsumerCryptoFailureAction.DISCARD. It is set on the internal pinned executor, after
-    // the messages received before it have been enqueued, and reset when the receiver queue is cleared by a
-    // reconnection or a seek.
+    // the messages received before it have been enqueued, and reset by a seek and by a reconnection, unless the
+    // subscription is durable and no message before it is to be redelivered (see clearReceiverQueue).
     private volatile MessageIdAdv lastDiscardedEntryId = null;
 
     private final long lookupDeadline;
@@ -1275,10 +1275,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     @VisibleForTesting
     void clearReceiverQueue(boolean updateStartMessageId) {
-        // The entries that were discarded on the previous connection are discarded again when they are redelivered
-        lastDiscardedEntryId = null;
         List<Message<?>> currentMessageQueue = new ArrayList<>(incomingMessages.size());
         incomingMessages.drainTo(currentMessageQueue);
+        // A non-durable subscription restarts from startMessageId, so the entries that were discarded on the previous
+        // connection are redelivered and discarded again. A durable subscription keeps their acknowledgments and
+        // doesn't redeliver them, so the record stays valid as long as no message received before it is to be
+        // redelivered, i.e. the receiver queue was empty.
+        if (subscriptionMode != SubscriptionMode.Durable || !currentMessageQueue.isEmpty()
+                || seekStatus.get() != SeekStatus.NOT_STARTED) {
+            lastDiscardedEntryId = null;
+        }
         MessageIdAdv nextMessageInQueue =
                 currentMessageQueue.isEmpty() ? null : (MessageIdAdv) currentMessageQueue.get(0).getMessageId();
         // release messages if they are pooled messages
@@ -2672,10 +2678,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     private void recordDiscardedEntry(long ledgerId, long entryId, ClientCnx currentCnx) {
         final long seekCountOnDiscard = seekCount.get();
+        final long epochOnDiscard = getConnectionHandler().getEpoch();
         final MessageIdAdv discardedEntryId = new MessageIdImpl(ledgerId, entryId, getPartitionIndex());
         internalPinnedExecutor.execute(() -> {
             synchronized (this) {
-                if (currentCnx == cnx() && seekCountOnDiscard == seekCount.get()) {
+                if (currentCnx == cnx() && epochOnDiscard == getConnectionHandler().getEpoch()
+                        && seekCountOnDiscard == seekCount.get()) {
                     lastDiscardedEntryId = discardedEntryId;
                 }
             }

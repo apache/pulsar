@@ -47,6 +47,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
+import org.apache.pulsar.client.impl.ConnectionHandler;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
@@ -637,6 +638,50 @@ public class TopicReaderTest extends SharedPulsarBaseTest {
             Message<byte[]> msg = reader.readNext(5, TimeUnit.SECONDS);
             assertEquals(new String(msg.getData()), "plain-message");
         }
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
+    }
+
+    @DataProvider
+    public static Object[][] subscriptionModes() {
+        return new Object[][] {{SubscriptionMode.NonDurable}, {SubscriptionMode.Durable}};
+    }
+
+    @Test(dataProvider = "subscriptionModes")
+    public void testHasMessageAvailableAfterDiscardingUndecryptableLastMessageAndReconnecting(
+            SubscriptionMode subscriptionMode) throws Exception {
+        final String topicName = newTopicName();
+
+        @Cleanup
+        Producer<byte[]> encryptingProducer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .addEncryptionKey("client-ecdsa.pem")
+                .defaultCryptoKeyReader("file:./src/test/resources/certificate/public-key.client-ecdsa.pem")
+                .create();
+        encryptingProducer.send("encrypted-message".getBytes());
+
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader()
+                .topic(topicName)
+                .subscriptionName("reader-sub")
+                .loadConf(Map.of("subscriptionMode", subscriptionMode,
+                        "subscriptionInitialPosition", SubscriptionInitialPosition.Earliest))
+                .startMessageId(MessageId.earliest)
+                .cryptoFailureAction(ConsumerCryptoFailureAction.DISCARD)
+                .create();
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
+
+        // A durable subscription doesn't redeliver the discarded entry after the reconnection, a non-durable one
+        // redelivers it and it is discarded again
+        ConnectionHandler connectionHandler = ((ReaderImpl<byte[]>) reader).getConsumer().getConnectionHandler();
+        long epoch = connectionHandler.getEpoch();
+        admin.topics().unload(topicName);
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(connectionHandler.getEpoch() > epoch);
+            assertTrue(reader.isConnected());
+        });
         assertNull(reader.readNext(1, TimeUnit.SECONDS));
         Awaitility.await().untilAsserted(() -> assertFalse(reader.hasMessageAvailable()));
     }
