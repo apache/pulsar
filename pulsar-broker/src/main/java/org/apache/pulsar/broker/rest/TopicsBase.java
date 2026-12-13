@@ -575,6 +575,14 @@ public class TopicsBase extends PersistentTopicsBase {
                 if (null == keySchemaInfo.getName()) {
                     keySchemaInfo.setName(keySchemaInfo.getType().toString());
                 }
+                // A sub-schema without schema data is encoded as empty data, so that the
+                // schema validator checks it instead of KeyValue.encode failing on null.
+                if (null == keySchemaInfo.getSchema()) {
+                    keySchemaInfo.setSchema(new byte[0]);
+                }
+                if (null == valueSchemaInfo.getSchema()) {
+                    valueSchemaInfo.setSchema(new byte[0]);
+                }
                 SchemaInfo schemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KVSchema-"
                                 + topicName.getPartitionedTopicName(),
                         keySchemaInfo, valueSchemaInfo,

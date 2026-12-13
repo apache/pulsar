@@ -839,6 +839,24 @@ public class TopicsTest extends SharedPulsarBaseTest {
         Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
     }
 
+    @Test
+    public void testProduceWithKeySchemaWithoutData() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Key schema with a type but without a schema definition
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema("{\"type\":\"AVRO\"}");
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
+    }
+
     private static ProducerMessages createMessagesWithInvalidAvroSchema() throws JsonProcessingException {
         SchemaInfoImpl valueSchema = new SchemaInfoImpl();
         valueSchema.setType(SchemaType.AVRO);
