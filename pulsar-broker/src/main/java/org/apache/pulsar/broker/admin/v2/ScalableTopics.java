@@ -1479,6 +1479,10 @@ public class ScalableTopics extends AdminResource {
                                         ? lookupResult.getLookupData().getHttpUrlTls()
                                         : lookupResult.getLookupData().getHttpUrl();
                                 if (redirectUrl == null) {
+                                    log.warn().attr("topic", tn).attr("leaderBrokerId", leaderBrokerId)
+                                            .attr("https", isRequestHttps())
+                                            .log("Cannot redirect scalable-topic admin request: controller"
+                                                    + " leader broker has no web service URL configured");
                                     return FutureUtil.failedFuture(new RestException(
                                             Response.Status.PRECONDITION_FAILED,
                                             "Controller leader broker " + leaderBrokerId
