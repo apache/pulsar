@@ -221,7 +221,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         .attr("topic", topicName)
                         .exception(e.getCause())
                         .log("Fail publish messages to single partition with rest produce message request for topic");
-                        asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
+                        asyncResponse.resume(e instanceof RestException ? e
+                                : new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
         }
     }
 
@@ -271,7 +272,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         .attr("topic", topicName)
                         .exceptionMessage(e)
                         .log("Fail to publish messages with rest produce message request");
-                        asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
+                        asyncResponse.resume(e instanceof RestException ? e
+                                : new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
         }
     }
 
@@ -627,7 +629,13 @@ public class TopicsBase extends PersistentTopicsBase {
                 }
             }
             if (null != message.getEventTime() && !message.getEventTime().isEmpty()) {
-                messageMetadata.setEventTime(Long.parseLong(message.getEventTime()));
+                long eventTime;
+                try {
+                    eventTime = Long.parseLong(message.getEventTime());
+                } catch (NumberFormatException e) {
+                    throw new RestException(Status.BAD_REQUEST, "Invalid eventTime: " + message.getEventTime());
+                }
+                messageMetadata.setEventTime(eventTime);
             }
             if (message.isDisableReplication()) {
                 messageMetadata.clearReplicateTo();
