@@ -326,6 +326,29 @@ public class ScalableTopicRequestMetricsTest {
     }
 
     @Test
+    public void failedStartOfReplacedNamespaceWatchKeepsReplacement() {
+        var resources = spyScalableResources();
+        var firstListing = new CompletableFuture<List<String>>();
+        doReturn(firstListing)
+                .doCallRealMethod()
+                .when(resources).findScalableTopicsByPropertiesAsync(any(), any());
+        connect();
+        channel.writeInbound(Commands.newWatchScalableTopics(1, "public/default", null, null));
+        channel.writeInbound(Commands.newWatchScalableTopics(1, "public/default", null, null));
+        assertThat(readResponse().getWatchScalableTopicsUpdate().hasError()).isFalse();
+        assertSessions("namespace", 1);
+        verify(resources).deregisterNamespaceListener(namespaceSessions.get(0));
+        // The replaced watcher fails to start: its cleanup must not drop the watcher that replaced it.
+        firstListing.completeExceptionally(new IllegalStateException("metadata read failed"));
+        assertThat(readResponse().getWatchScalableTopicsUpdate().hasError()).isTrue();
+        assertSessions("namespace", 1);
+        verify(resources, never()).deregisterNamespaceListener(namespaceSessions.get(1));
+        channel.close();
+        assertSessions("namespace", 0);
+        verify(resources).deregisterNamespaceListener(namespaceSessions.get(1));
+    }
+
+    @Test
     public void subscribeMeasuresFirstResponseNotRegistrationCompletion() {
         var service = ownMock(mock(ScalableTopicService.class));
         when(brokerService.getScalableTopicService()).thenReturn(service);
