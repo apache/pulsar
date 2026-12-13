@@ -1509,32 +1509,6 @@ public class Consumer {
         }
     }
 
-    /**
-     * Remove all pending acks up to the given mark-delete position and decrement the consumer's unacked message
-     * counter by the remaining unacked count for each removed entry, without triggering the draining hash handler.
-     *
-     * <p>This is used in Key_Shared subscriptions when the mark-delete position advances, to avoid prematurely
-     * decrementing the draining hash ref count and breaking the ordering guarantee for sticky key delivery.
-     *
-     * @param markDeleteLedgerId the ledger ID up to which to remove pending acks
-     * @param markDeleteEntryId the entry ID up to which to remove pending acks
-     */
-    public void removePendingAcksUpToPositionWithoutDrainingHandler(long markDeleteLedgerId, long markDeleteEntryId) {
-        if (pendingAcks == null) {
-            return;
-        }
-
-        MutableInt mutableTotalUnacked = new MutableInt(0);
-        pendingAcks.removeAllUpToWithoutDrainingHandler(markDeleteLedgerId, markDeleteEntryId,
-                (ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
-                    mutableTotalUnacked.add(remainingUnacked);
-                });
-        int totalUnacked = mutableTotalUnacked.intValue();
-        if (totalUnacked > 0) {
-            decrementUnackedMessagesAndReconcileBlockedState(totalUnacked);
-        }
-    }
-
     public int getPriorityLevel() {
         return priorityLevel;
     }

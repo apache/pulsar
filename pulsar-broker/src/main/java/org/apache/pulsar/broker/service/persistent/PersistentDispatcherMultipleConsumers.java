@@ -727,11 +727,18 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public void markDeletePositionMoveForward() {
+        markDeletePositionMoveForward(true);
+    }
+
+    protected void markDeletePositionMoveForward(boolean removePendingAcks) {
         Position markDeletePosition = cursor.getMarkDeletedPosition();
         if (markDeletePosition != null) {
             synchronized (this) {
                 // Replay positions and sticky-key hash counts must be updated under the dispatcher lock.
                 redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
+                if (!removePendingAcks) {
+                    return;
+                }
                 // removeConsumer debits a removed consumer's unacked messages under the same lock. Holding it here
                 // keeps a consumer that removeConsumer has already debited from being debited again for the same
                 // pending acks: consumerList only holds consumers that are still registered.
