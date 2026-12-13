@@ -126,6 +126,7 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.PRODUCE)
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsyncWithoutAuth())
                 .thenCompose(schemaCompatibilityStrategy -> {
+                    checkSchemaPresent(payload);
                     byte[] data;
                     if (SchemaType.KEY_VALUE.name().equals(payload.getType())) {
                         try {
@@ -155,6 +156,7 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> validateSchemaCompatibilityAccessAsync())
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsync())
                 .thenCompose(strategy -> {
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
@@ -175,6 +177,7 @@ public class SchemasResourceBase extends AdminResource {
     public CompletableFuture<Long> getVersionBySchemaAsync(PostSchemaPayload payload, boolean authoritative) {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> {
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
@@ -239,6 +242,16 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> validateAdminAccessForTenantAsync(topicName.getTenant()));
     }
 
+    /**
+     * A payload without the "schema" field is the client's error and is answered with 400. An empty schema stays
+     * valid: types without a definition, such as STRING, send one.
+     */
+    private static void checkSchemaPresent(PostSchemaPayload payload) {
+        if (payload.getSchema() == null) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Schema is required");
+        }
+    }
+
     private CompletableFuture<Void> validateSchemaCompatibilityAccessAsync() {
         return validateAdminAccessForTenantAsync(topicName.getTenant()).exceptionallyCompose(ex -> {
             Throwable cause = FutureUtil.unwrapCompletionException(ex);
@@ -257,6 +270,6 @@ public class SchemasResourceBase extends AdminResource {
     }
 
     protected boolean shouldPrintErrorLog(Throwable ex) {
-        return isNot307And404Exception(ex);
+        return isNot307And404And400Exception(ex);
     }
 }
