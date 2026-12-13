@@ -169,6 +169,8 @@ public class TopicsTest extends SharedPulsarBaseTest {
     public Object[][] invalidPayloads() throws JsonProcessingException {
         String int32Schema = ObjectMapperFactory.getMapper().getObjectMapper()
                 .writeValueAsString(Schema.INT32.getSchemaInfo());
+        String booleanSchema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo());
         return new Object[][] {
                 // no value schema: the default STRING schema
                 {null, "[{\"key\":\"my-key\"}]"},
@@ -178,6 +180,7 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 // one invalid message rejects the whole request
                 {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"1\"},"
                         + "{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
+                {booleanSchema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
         };
     }
 
@@ -383,6 +386,36 @@ public class TopicsTest extends SharedPulsarBaseTest {
             msg = consumer.receive(2, TimeUnit.SECONDS);
             Assert.assertEquals(expectedMsg.get(i), Schema.INT64.decode(msg.getData()));
             Assert.assertEquals("my-key", msg.getKey());
+        }
+    }
+
+    @Test
+    public void testProduceWithBooleanSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        @Cleanup
+        Consumer<Boolean> consumer = pulsarClient.newConsumer(Schema.BOOL)
+                .topic(topicName)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("["
+                + "{\"key\":\"my-key\",\"payload\":\"true\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"FALSE\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"True\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.OK.getStatusCode());
+        for (boolean expected : new boolean[] {true, false, true}) {
+            Message<Boolean> msg = consumer.receive(2, TimeUnit.SECONDS);
+            Assert.assertNotNull(msg);
+            Assert.assertEquals(msg.getValue(), Boolean.valueOf(expected));
         }
     }
 

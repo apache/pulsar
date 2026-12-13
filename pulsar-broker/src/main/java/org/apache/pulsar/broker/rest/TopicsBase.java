@@ -682,6 +682,10 @@ public class TopicsBase extends PersistentTopicsBase {
                 case DOUBLE:
                     return schema.encode(Double.parseDouble(input));
                 case BOOLEAN:
+                    // Boolean.parseBoolean() turns any other value into false
+                    if (!"true".equalsIgnoreCase(input) && !"false".equalsIgnoreCase(input)) {
+                        throw new IllegalArgumentException("Invalid boolean value: " + input);
+                    }
                     return schema.encode(Boolean.parseBoolean(input));
                 case BYTES:
                     return schema.encode(input.getBytes());

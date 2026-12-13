@@ -51,6 +51,8 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing or cannot be encoded with the schema"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
@@ -83,6 +85,8 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a partition of a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing or cannot be encoded with the schema"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
@@ -117,6 +121,8 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing or cannot be encoded with the schema"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
@@ -151,6 +157,8 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200",
                     description = "Produce message to a partition of a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing or cannot be encoded with the schema"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
