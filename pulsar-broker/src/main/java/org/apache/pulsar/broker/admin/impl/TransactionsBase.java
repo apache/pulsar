@@ -210,7 +210,7 @@ public abstract class TransactionsBase extends AdminResource {
                     asyncResponse.resume(new RestException(NOT_FOUND, e.getCause()));
                     return;
                 }
-                asyncResponse.resume(new RestException(e.getCause()));
+                resumeAsyncResponseExceptionally(asyncResponse, e.getCause());
             } else {
                 asyncResponse.resume(new RestException(e));
             }
@@ -327,7 +327,7 @@ public abstract class TransactionsBase extends AdminResource {
 
                 FutureUtil.waitForAll(completableFutures).whenComplete((v, e) -> {
                     if (e != null) {
-                        asyncResponse.resume(new RestException(e.getCause()));
+                        resumeAsyncResponseExceptionally(asyncResponse, e);
                         return;
                     }
 

@@ -93,6 +93,19 @@ public class PersistentTopicsPartitionFailureStatusTest {
         assertThat(error.getResponse().getStatus()).isEqualTo(409);
     }
 
+    @Test
+    public void testDeleteSubscriptionKeepsPartitionStatus() throws Exception {
+        PartitionedTopics topics = new PartitionedTopics(2);
+        topics.requestDeleteSubscription();
+
+        topics.deletes.get(1).complete(null);
+        topics.deletes.get(0).completeExceptionally(new PulsarAdminException.ConflictException(
+                new IllegalStateException("partition is fenced"), "conflict", 409));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(409);
+    }
+
     private static RestException resumedError(AsyncResponse response) {
         ArgumentCaptor<RestException> result = ArgumentCaptor.forClass(RestException.class);
         verify(response).resume(result.capture());
@@ -108,6 +121,7 @@ public class PersistentTopicsPartitionFailureStatusTest {
         private final AsyncResponse response = mock(AsyncResponse.class);
         private final List<CompletableFuture<List<String>>> subscriptions = new ArrayList<>();
         private final List<CompletableFuture<Void>> compactions = new ArrayList<>();
+        private final List<CompletableFuture<Void>> deletes = new ArrayList<>();
         private final PartitionedTopicMetadata metadata;
 
         private PartitionedTopics(int partitions) throws Exception {
@@ -127,6 +141,9 @@ public class PersistentTopicsPartitionFailureStatusTest {
                 CompletableFuture<Void> compaction = new CompletableFuture<>();
                 compactions.add(compaction);
                 when(adminTopics.triggerCompactionAsync(eq(partition))).thenReturn(compaction);
+                CompletableFuture<Void> delete = new CompletableFuture<>();
+                deletes.add(delete);
+                when(adminTopics.deleteSubscriptionAsync(eq(partition), eq("sub"), eq(false))).thenReturn(delete);
             }
         }
 
@@ -136,6 +153,16 @@ public class PersistentTopicsPartitionFailureStatusTest {
 
         private void requestCompaction() {
             internalTriggerCompaction(response, true);
+        }
+
+        /**
+         * Answers the failure the way the REST endpoint (v2 PersistentTopics#deleteSubscription) does.
+         */
+        private void requestDeleteSubscription() {
+            internalDeleteSubscriptionAsync("sub", true, false).exceptionally(ex -> {
+                resumeAsyncResponseExceptionally(response, ex);
+                return null;
+            });
         }
 
         @Override
@@ -150,6 +177,12 @@ public class PersistentTopicsPartitionFailureStatusTest {
 
         @Override
         public CompletableFuture<Void> validateTopicOperationAsync(TopicName topic, TopicOperation operation) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> validateTopicOperationAsync(TopicName topic, TopicOperation operation,
+                                                                   String subscription) {
             return CompletableFuture.completedFuture(null);
         }
 
