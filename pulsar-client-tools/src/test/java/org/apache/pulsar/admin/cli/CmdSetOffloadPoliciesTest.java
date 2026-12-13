@@ -41,8 +41,8 @@ import org.testng.annotations.Test;
 /**
  * Tests for the {@code set-offload-policies} command of {@link CmdNamespaces}, {@link CmdTopics} and
  * {@link CmdTopicPolicies}: {@code --maxBlockSize} and {@code --readBufferSize} must be sent to the broker only
- * when the user passes them, so a policy set without these options does not shadow the block and read buffer
- * sizes configured in broker.conf.
+ * when the user passes them, so a policy set without these options leaves the block and read buffer sizes to
+ * the broker's defaults for the driver.
  */
 public class CmdSetOffloadPoliciesTest {
 
@@ -60,10 +60,10 @@ public class CmdSetOffloadPoliciesTest {
         OffloadPolicies policies = captor.getValue();
         assertNull(policies.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(),
                 "the policy must not carry a max block size when --maxBlockSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
         assertNull(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(),
                 "the policy must not carry a read buffer size when --readBufferSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
     }
 
     @Test
@@ -97,10 +97,10 @@ public class CmdSetOffloadPoliciesTest {
         OffloadPolicies policies = captor.getValue();
         assertNull(policies.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(),
                 "the policy must not carry a max block size when --maxBlockSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
         assertNull(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(),
                 "the policy must not carry a read buffer size when --readBufferSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
     }
 
     @Test
@@ -117,10 +117,10 @@ public class CmdSetOffloadPoliciesTest {
         OffloadPolicies policies = captor.getValue();
         assertNull(policies.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(),
                 "the policy must not carry a max block size when --maxBlockSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
         assertNull(policies.getGcsManagedLedgerOffloadReadBufferSizeInBytes(),
                 "the policy must not carry a read buffer size when --readBufferSize is not given, "
-                        + "otherwise it shadows the broker.conf value");
+                        + "otherwise it overrides the broker's default");
     }
 
     @Test
