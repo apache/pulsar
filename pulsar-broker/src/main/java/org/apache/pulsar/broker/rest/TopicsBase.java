@@ -135,6 +135,10 @@ public class TopicsBase extends PersistentTopicsBase {
                             }
                         }).exceptionally(e -> {
                             log.debug().exceptionMessage(e).log("Fail to publish message");
+                            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                                asyncResponse.resume(restException);
+                                return null;
+                            }
                             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                                     "Fail to publish message:"
                                             + e.getMessage()));
@@ -175,6 +179,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         log.debug()
                                 .attr("localizedMessage", e.getLocalizedMessage())
                                 .log("Fail to publish message to single partition");
+                        if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                            asyncResponse.resume(restException);
+                            return null;
+                        }
                                         asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                                                 "Fail to publish message"
                             + "to single partition: "
@@ -453,7 +461,13 @@ public class TopicsBase extends PersistentTopicsBase {
             SchemaRegistry.SchemaAndMetadata schemaAndMetadata;
             try {
                 schemaAndMetadata = pulsar().getSchemaRegistryService().getSchema(id, schemaVersion).get();
-                future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                if (schemaAndMetadata == null) {
+                    // The schema registry completes with null when the version is not stored for the topic.
+                    future.completeExceptionally(new RestException(Status.NOT_FOUND,
+                            "Schema version " + schemaVersion.getVersion() + " not found for topic " + topicName));
+                } else {
+                    future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                }
             } catch (Exception e) {
                     log.debug()
                             .attr("version", schemaVersion.getVersion())
