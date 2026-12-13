@@ -2030,8 +2030,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                 } finally {
                     lock.writeLock().unlock();
                 }
+                List<MarkDeleteEntry> entriesToFail;
                 synchronized (pendingMarkDeleteOps) {
-                    pendingMarkDeleteOps.clear();
+                    // Drain the queued mark-deletes instead of dropping them. A read can stay pending while the
+                    // reset write is in flight, so an individual ACK that arrived in the meantime is still sitting
+                    // in this queue. Failing it here completes its callback exactly once, which a bare clear() would
+                    // lose. The entries were computed from the pre-reset acknowledgment state the reset replaces,
+                    // so they must not be persisted on top of the reset record.
+                    entriesToFail = drainPendingMarkDeletes();
                     if (activeReset == snapshot) {
                         activeReset = null;
                     } else {
@@ -2040,6 +2046,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .log("Expected reset readPosition, but another reset in progress");
                     }
                 }
+                failMarkDeletes(entriesToFail, new ManagedLedgerException.CursorAlreadyClosedException(
+                        "Cursor was reset to " + newReadPosition + " while the mark-delete was queued"));
                 updateLastActive();
                 callback.resetComplete(newReadPosition);
             }
