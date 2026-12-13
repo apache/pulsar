@@ -197,17 +197,17 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Created cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    if (isNot307And4xxException(ex)) {
-                        log.error()
-                                .attr("cluster", cluster)
-                                .exception(ex)
-                                .log("Failed to create cluster");
-                    }
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     if (realCause instanceof IllegalArgumentException) {
                         asyncResponse.resume(new RestException(PRECONDITION_FAILED,
                                 "Cluster name is not valid"));
                         return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .exception(ex)
+                                .log("Failed to create cluster");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -258,16 +258,16 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Updated cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
+                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
+                    if (realCause instanceof MetadataStoreException.NotFoundException) {
+                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("cluster", cluster)
                                 .exception(ex)
                                 .log("Failed to update cluster");
-                    }
-                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    if (realCause instanceof MetadataStoreException.NotFoundException) {
-                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
-                        return null;
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -301,16 +301,16 @@ public class ClustersBase extends AdminResource {
                             policies.orElseThrow(() -> new RestException(Status.NOT_FOUND, "Cluster does not exist")));
                 })
                 .exceptionally(ex -> {
+                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
+                    if (realCause instanceof MetadataStoreException.NotFoundException) {
+                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("cluster", cluster)
                                 .exception(ex)
                                 .log("Failed to get cluster migration");
-                    }
-                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    if (realCause instanceof MetadataStoreException.NotFoundException) {
-                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
-                        return null;
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -367,16 +367,16 @@ public class ClustersBase extends AdminResource {
                     log.info().attr("cluster", cluster).log("Updated cluster");
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
+                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
+                    if (realCause instanceof MetadataStoreException.NotFoundException) {
+                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("cluster", cluster)
                                 .exception(ex)
                                 .log("Failed to update cluster");
-                    }
-                    Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    if (realCause instanceof MetadataStoreException.NotFoundException) {
-                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
-                        return null;
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
@@ -419,15 +419,15 @@ public class ClustersBase extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 }).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
+                    if (realCause instanceof NotFoundException) {
+                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("peerClusters", peerClusterNames)
                                 .exceptionMessage(ex)
                                 .log("Failed to validate peer-cluster list");
-                    }
-                    if (realCause instanceof NotFoundException) {
-                        asyncResponse.resume(new RestException(Status.NOT_FOUND, "Cluster does not exist"));
-                        return null;
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;

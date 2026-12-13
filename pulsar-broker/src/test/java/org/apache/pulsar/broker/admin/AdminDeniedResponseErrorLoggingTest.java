@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import java.util.LinkedHashSet;
 import lombok.SneakyThrows;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.impl.auth.AuthenticationToken;
+import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.security.MockedPulsarStandalone;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.Assert;
@@ -35,12 +37,15 @@ import org.testng.annotations.Test;
  * A 401 answer to an admin request is the correct response to a caller that lacks the required
  * rights, not a broker failure. The cluster, tenant and broker admin handlers must therefore not
  * report such an answer at ERROR level with a stack trace, the way the sibling topic handlers
- * already skip every 4xx with {@code isNot307And4xxException()}. See apache/pulsar#27987.
+ * already skip every 4xx with {@code isNot307And4xxException()}. The same holds for a 4xx answer
+ * that a handler maps from a non-REST cause, such as a missing cluster or an invalid cluster name.
+ * See apache/pulsar#27987.
  */
 @Test(groups = "broker-admin")
 public class AdminDeniedResponseErrorLoggingTest extends MockedPulsarStandalone {
 
     private PulsarAdmin nobodyAdmin;
+    private PulsarAdmin superUserAdmin;
 
     @SneakyThrows
     @BeforeClass(alwaysRun = true)
@@ -53,6 +58,10 @@ public class AdminDeniedResponseErrorLoggingTest extends MockedPulsarStandalone 
                 .serviceHttpUrl(getPulsarService().getWebServiceAddress())
                 .authentication(new AuthenticationToken(NOBODY_TOKEN))
                 .build();
+        this.superUserAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(SUPER_USER_TOKEN))
+                .build();
     }
 
     @SneakyThrows
@@ -61,6 +70,10 @@ public class AdminDeniedResponseErrorLoggingTest extends MockedPulsarStandalone 
         if (nobodyAdmin != null) {
             nobodyAdmin.close();
             nobodyAdmin = null;
+        }
+        if (superUserAdmin != null) {
+            superUserAdmin.close();
+            superUserAdmin = null;
         }
         super.close();
     }
@@ -84,19 +97,50 @@ public class AdminDeniedResponseErrorLoggingTest extends MockedPulsarStandalone 
                 "Failed to get the information of the leader broker.");
     }
 
+    @Test
+    public void testUpdateMissingClusterLogsNoError() throws Exception {
+        // The handler maps the metadata store's NotFoundException to 404.
+        assertAnsweredWithoutErrorLog(PulsarAdminException.NotFoundException.class,
+                () -> superUserAdmin.clusters().updateCluster("no-such-cluster",
+                        ClusterData.builder().serviceUrl("http://localhost:8080").build()),
+                "Failed to update cluster");
+    }
+
+    @Test
+    public void testSetPeersOfMissingClusterLogsNoError() throws Exception {
+        // The handler maps the metadata store's NotFoundException to 404.
+        assertAnsweredWithoutErrorLog(PulsarAdminException.NotFoundException.class,
+                () -> superUserAdmin.clusters().updatePeerClusterNames("no-such-cluster", new LinkedHashSet<>()),
+                "Failed to validate peer-cluster list");
+    }
+
+    @Test
+    public void testCreateClusterWithInvalidNameLogsNoError() throws Exception {
+        // The handler maps the IllegalArgumentException of the name check to 412.
+        assertAnsweredWithoutErrorLog(PulsarAdminException.PreconditionFailedException.class,
+                () -> superUserAdmin.clusters().createCluster("bad!name",
+                        ClusterData.builder().serviceUrl("http://localhost:8080").build()),
+                "Failed to create cluster");
+    }
+
     private void assertDeniedWithoutErrorLog(Assert.ThrowingRunnable call, String errorMessage) throws Exception {
+        // A role without super-user rights must be denied with 401.
+        assertAnsweredWithoutErrorLog(PulsarAdminException.NotAuthorizedException.class, call, errorMessage);
+    }
+
+    private void assertAnsweredWithoutErrorLog(Class<? extends PulsarAdminException> expectedAnswer,
+                                               Assert.ThrowingRunnable call, String errorMessage) throws Exception {
         try (TestLogAppender logAppender = TestLogAppender.create(PulsarWebResource.class)) {
             logAppender.clearEvents();
 
-            // A role without super-user rights must be denied with 401.
-            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, call);
+            Assert.assertThrows(expectedAnswer, call);
 
-            var denialErrors = logAppender.getEvents().stream()
+            var clientErrorLogs = logAppender.getEvents().stream()
                     .filter(event -> event.getLevel() == Level.ERROR)
                     .filter(event -> event.getMessage().toString().contains(errorMessage))
                     .toList();
-            Assert.assertEquals(denialErrors.size(), 0,
-                    "A 401 denial must not be logged at ERROR, but got: " + denialErrors);
+            Assert.assertEquals(clientErrorLogs.size(), 0,
+                    "A 4xx answer must not be logged at ERROR, but got: " + clientErrorLogs);
         }
     }
 }
