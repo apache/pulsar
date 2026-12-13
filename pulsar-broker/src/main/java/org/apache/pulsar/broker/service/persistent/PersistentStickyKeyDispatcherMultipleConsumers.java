@@ -877,10 +877,53 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
     @Override
     public void markDeletePositionMoveForward() {
-        super.markDeletePositionMoveForward();
+        // When draining hashes tracking is enabled, use the method that doesn't trigger the draining hash
+        // handler to avoid prematurely decrementing the ref count and breaking the ordering guarantee for
+        // Key_Shared subscriptions. See Issue #25627: pending-acks cleanup on mark-delete advance can break
+        // ordering.
+        //
+        // Note: We need to synchronize on this dispatcher to maintain the same locking behavior as the
+        // parent class's markDeletePositionMoveForward(). This is important for coordination with other
+        // operations like removeConsumer that also need to acquire the dispatcher monitor.
+        synchronized (this) {
+            if (drainingHashesRequired && drainingHashesTracker != null) {
+                removePendingAcksUpToMarkDeletePosition();
+            } else {
+                super.markDeletePositionMoveForward();
+            }
+        }
         // reschedule a read with a backoff after moving the mark-delete position forward since there might have
         // been consumers that were blocked by hash and couldn't make progress
         reScheduleReadWithKeySharedUnblockingInterval();
+    }
+
+    /**
+     * Remove pending acks up to the mark-delete position without triggering the draining hash handler.
+     * This is needed to avoid prematurely decrementing the draining hash ref count during
+     * mark-delete cleanup, which would break the ordering guarantee for Key_Shared subscriptions.
+     *
+     * <p>Note: Unlike {@link PersistentDispatcherMultipleConsumers#markDeletePositionMoveForward()},
+     * this method directly removes pending acks on each consumer's PendingAcksMap without going through
+     * the draining handler callback. The cursor position is already at the mark-delete position when
+     * this method is called - the actual position advancement happens elsewhere (e.g., via asyncMarkDelete).
+     */
+    private void removePendingAcksUpToMarkDeletePosition() {
+        final Position markDeletePosition = cursor.getMarkDeletedPosition();
+        if (markDeletePosition == null) {
+            return;
+        }
+        final long markDeleteLedgerId = markDeletePosition.getLedgerId();
+        final long markDeleteEntryId = markDeletePosition.getEntryId();
+
+        // First, remove entries from the redelivery messages map (as the parent class does)
+        redeliveryMessages.removeAllUpTo(markDeleteLedgerId, markDeleteEntryId);
+
+        // Then, remove pending acks on each consumer without triggering the draining hash handler
+        for (Consumer consumer : consumerList) {
+            if (consumer != null) {
+                consumer.removePendingAcksUpToPositionWithoutDrainingHandler(markDeleteLedgerId, markDeleteEntryId);
+            }
+        }
     }
 
     /**
