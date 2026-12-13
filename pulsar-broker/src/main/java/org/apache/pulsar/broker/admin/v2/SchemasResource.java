@@ -329,6 +329,7 @@ public class SchemasResource extends SchemasResourceBase {
             @ApiResponse(responseCode = "403", description = "Client is not authenticated"),
             @ApiResponse(responseCode = "404", description = "Tenant or Namespace or Topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Failed to find the ownership for the topic"),
+            @ApiResponse(responseCode = "422", description = "Invalid schema data"),
             @ApiResponse(responseCode = "500", description = "Internal Server Error"),
     })
     public void testCompatibility(
@@ -349,6 +350,12 @@ public class SchemasResource extends SchemasResourceBase {
                                 .schemaCompatibilityStrategy(pair.getRight().name()).build())
                         .build()))
                 .exceptionally(ex -> {
+                    Throwable root = FutureUtil.unwrapCompletionException(ex);
+                    if (root instanceof InvalidSchemaDataException) {
+                        response.resume(Response.status(422, /* Unprocessable Entity */
+                                root.getMessage()).build());
+                        return null;
+                    }
                     if (shouldPrintErrorLog(ex)) {
                         log.error()
                                 .attr("topic", topicName)
