@@ -61,6 +61,8 @@ import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry;
+import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
+import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.exceptions.SchemaException;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.broker.web.RestProducerContext;
@@ -135,9 +137,7 @@ public class TopicsBase extends PersistentTopicsBase {
                             }
                         }).exceptionally(e -> {
                             log.debug().exceptionMessage(e).log("Fail to publish message");
-                            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
-                                    "Fail to publish message:"
-                                            + e.getMessage()));
+                            asyncResponse.resume(toPublishFailure(e, "Fail to publish message:"));
                             return null;
                         });
             }
@@ -175,10 +175,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         log.debug()
                                 .attr("localizedMessage", e.getLocalizedMessage())
                                 .log("Fail to publish message to single partition");
-                                        asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
-                                                "Fail to publish message"
-                            + "to single partition: "
-                            + e.getMessage()));
+                                        asyncResponse.resume(toPublishFailure(e, "Fail to publish message"
+                            + "to single partition: "));
                     return null;
                 });
             }
@@ -186,6 +184,19 @@ public class TopicsBase extends PersistentTopicsBase {
             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
                     + e.getMessage()));
         }
+    }
+
+    // Answer a schema error caused by the request with a client error, as the admin schema endpoint does.
+    private static RestException toPublishFailure(Throwable e, String messagePrefix) {
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        if (cause instanceof RestException restException) {
+            return restException;
+        } else if (cause instanceof InvalidSchemaDataException) {
+            return new RestException(422 /* Unprocessable Entity */, cause.getMessage());
+        } else if (cause instanceof IncompatibleSchemaException) {
+            return new RestException(Status.CONFLICT, cause.getMessage());
+        }
+        return new RestException(Status.INTERNAL_SERVER_ERROR, messagePrefix + e.getMessage());
     }
 
     private void internalPublishMessagesToPartition(TopicName topicName, ProducerMessages request,
@@ -477,8 +488,9 @@ public class TopicsBase extends PersistentTopicsBase {
                                 future.completeExceptionally(e);
             }
         } else {
-            // Indicating exception.
-            future.complete(Pair.of(null, null));
+            // The key or value schema of the request could not be parsed.
+            future.completeExceptionally(new RestException(Status.BAD_REQUEST,
+                    "Fail to parse the key or value schema of the request."));
         }
         return future;
     }
@@ -490,6 +502,7 @@ public class TopicsBase extends PersistentTopicsBase {
         String topic1 = topicName.getPartitionedTopicName();
         List<Integer> partitions = restProducerContext().getPartitionIndexes(topic1);
         CompletableFuture<SchemaVersion> result = new CompletableFuture<>();
+        Throwable lastFailure = null;
         for (int index = 0; index < partitions.size(); index++) {
             CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
             String topicPartitionName = topicName.getPartition(partitions.get(index)).toString();
@@ -510,6 +523,7 @@ public class TopicsBase extends PersistentTopicsBase {
                 result.complete(future.get());
                 break;
             } catch (Exception e) {
+                    lastFailure = FutureUtil.unwrapCompletionException(e);
                     log.debug()
                             .attr("partitionedTopicName", topicName.getPartitionedTopicName())
                             .attr("value", partitions.get(index))
@@ -518,7 +532,9 @@ public class TopicsBase extends PersistentTopicsBase {
         }
         // Not able to add schema to any partition
         if (!result.isDone()) {
-            result.completeExceptionally(new SchemaException("Unable to add schema " + schemaData
+            // Keep the cause, so that the caller can tell an invalid or incompatible schema from a broker failure
+            result.completeExceptionally(lastFailure != null ? lastFailure
+                    : new SchemaException("Unable to add schema " + schemaData
                     + " to topic " + topicName.getPartitionedTopicName()));
         }
         return result;
