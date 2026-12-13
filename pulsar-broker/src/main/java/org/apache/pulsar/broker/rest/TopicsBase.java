@@ -480,8 +480,9 @@ public class TopicsBase extends PersistentTopicsBase {
                 sv = addSchema(schemaData).get();
                 future.complete(Pair.of(schemaData, sv));
             } catch (Exception e) {
+                    byte[] schemaBytes = schemaData.getData();
                     log.debug()
-                            .attr("schema", new String(schemaData.toSchemaInfo().getSchema()))
+                            .attr("schema", schemaBytes == null ? "" : new String(schemaBytes))
                             .attr("topic", topicName)
                             .exceptionMessage(e)
                             .log("Fail to add schema for topic");
