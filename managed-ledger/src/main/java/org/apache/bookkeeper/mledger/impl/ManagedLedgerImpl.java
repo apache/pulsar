@@ -2301,8 +2301,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void findEntryFailed(ManagedLedgerException exception, Optional<Position> failedReadPosition,
                                         Object ctx) {
-                log.warn("[{}] Unable to find position for predicate {}.", name, predicate);
-                future.complete(null);
+                // Propagate the storage failure: completing with null would make callers
+                // report a read error as "not found" (or fail with a NullPointerException).
+                log.warn("[{}] Unable to find position for predicate {}. failedReadPosition={}", name, predicate,
+                        failedReadPosition.orElse(null), exception);
+                future.completeExceptionally(exception);
             }
         };
         long max = getNumberOfEntries() - 1;
