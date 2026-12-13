@@ -23,13 +23,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchema;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchemaGenerator;
+import java.nio.ByteBuffer;
 import org.apache.avro.NameValidator;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.proto.DataRecordOuterClass;
 import org.apache.pulsar.broker.service.schema.validator.StructSchemaDataValidator.CompatibleNameValidator;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
 import org.apache.pulsar.client.impl.schema.ProtobufSchema;
+import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
+import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
@@ -108,6 +113,50 @@ public class SchemaDataValidatorTest {
             .data(new byte[0])
             .build();
         SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @DataProvider(name = "malformedKeyValueSchemaData")
+    public static Object[][] malformedKeyValueSchemaData() {
+        return new Object[][] {
+            // empty
+            { new byte[0] },
+            // shorter than the 4-byte key length
+            { new byte[] { 0, 0 } },
+            // key length larger than the remaining data
+            { ByteBuffer.allocate(4).putInt(100).array() },
+            // negative key length other than -1
+            { ByteBuffer.allocate(4).putInt(-2).array() },
+            // key without the value length
+            { ByteBuffer.allocate(4).putInt(0).array() },
+        };
+    }
+
+    @Test
+    public void testKeyValueValidatorSuccess() throws Exception {
+        SchemaInfo kvSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            Schema.STRING, Schema.INT32, KeyValueEncodingType.SEPARATED);
+        SchemaDataValidator.validateSchemaData(SchemaData.fromSchemaInfo(kvSchemaInfo));
+    }
+
+    @Test(dataProvider = "malformedKeyValueSchemaData", expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalid(byte[] schemaData) throws Exception {
+        SchemaData data = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(schemaData)
+            .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalidNestedKeyValue() throws Exception {
+        SchemaInfo emptyKeyValueSchemaInfo = SchemaInfoImpl.builder()
+            .name("KeyValue")
+            .type(SchemaType.KEY_VALUE)
+            .schema(new byte[0])
+            .build();
+        SchemaInfo kvSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            "KeyValue", emptyKeyValueSchemaInfo, Schema.STRING.getSchemaInfo(), KeyValueEncodingType.SEPARATED);
+        SchemaDataValidator.validateSchemaData(SchemaData.fromSchemaInfo(kvSchemaInfo));
     }
 
     @Test(dataProvider = "structSchemas")
