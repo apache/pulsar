@@ -549,6 +549,9 @@ public class TopicsBase extends PersistentTopicsBase {
             SchemaInfoImpl valueSchemaInfo = valueSchema == null || valueSchema.isEmpty()
                     ? (SchemaInfoImpl) StringSchema.utf8().getSchemaInfo() :
                     SCHEMA_INFO_READER.readValue(valueSchema);
+            if (valueSchemaInfo == null || valueSchemaInfo.getType() == null) {
+                throw new IOException("The value schema has no type");
+            }
             if (null == valueSchemaInfo.getName()) {
                 valueSchemaInfo.setName(valueSchemaInfo.getType().toString());
             }
@@ -565,6 +568,9 @@ public class TopicsBase extends PersistentTopicsBase {
             } else {
                 // Key_Value schema
                 SchemaInfoImpl keySchemaInfo = SCHEMA_INFO_READER.readValue(keySchema);
+                if (keySchemaInfo == null || keySchemaInfo.getType() == null) {
+                    throw new IOException("The key schema has no type");
+                }
                 if (null == keySchemaInfo.getName()) {
                     keySchemaInfo.setName(keySchemaInfo.getType().toString());
                 }

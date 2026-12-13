@@ -793,6 +793,36 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 Response.Status.BAD_REQUEST.getStatusCode());
     }
 
+    @Test
+    public void testProduceWithSchemaWithoutType() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Value schema without a name and a type
+        ProducerMessages valueSchemaRequest = new ProducerMessages();
+        valueSchemaRequest.setValueSchema("{}");
+        valueSchemaRequest.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, valueSchemaRequest);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        // Key schema with a name but without a type
+        ProducerMessages keySchemaRequest = new ProducerMessages();
+        keySchemaRequest.setKeySchema("{\"name\":\"no-type\"}");
+        keySchemaRequest.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        keySchemaRequest.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, keySchemaRequest);
+        responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
     private static ProducerMessages createMessagesWithInvalidAvroSchema() throws JsonProcessingException {
         SchemaInfoImpl valueSchema = new SchemaInfoImpl();
         valueSchema.setType(SchemaType.AVRO);
