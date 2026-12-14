@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import lombok.Cleanup;
@@ -122,7 +123,7 @@ public class V5LayoutChangeDuringCreateTest extends V5ClientBaseTest {
         ClientSegmentLayout initialLayout = dagWatch.start().get(30, SECONDS);
         // What CheckpointConsumerBuilderV5 does for a consumer outside a consumer group.
         CompletableFuture<CheckpointConsumer<String>> creating = ScalableCheckpointConsumer.createUnmanagedAsync(
-                client, Schema.string(), dagWatch, initialLayout, Checkpoint.earliest(), null);
+                client, Schema.string(), dagWatch, initialLayout, Checkpoint.earliest(), null, Map.of());
         assertThat(holding.attachRequests()).containsExactlyElementsOf(segmentTopics(initialLayout));
 
         List<String> children = splitAndAwait(topic, dagWatch, initialLayout);

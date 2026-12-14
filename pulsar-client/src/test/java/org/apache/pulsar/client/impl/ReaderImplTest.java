@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertTrue;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -98,5 +100,33 @@ public class ReaderImplTest {
         builder.messageCrypto(new MessageCryptoBc("ctx1", true));
         assertNotNull(builder.create());
         assertNotNull(builder.getConf().getMessageCrypto());
+    }
+
+    @Test
+    public void testReaderPropertiesReachConsumerConfiguration() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.setTopicName("topicName");
+        readerConfiguration.getProperties().put("key1", "value1");
+        readerConfiguration.getProperties().put("key2", "value2");
+        ReaderImpl<byte[]> reader = new ReaderImpl<>(
+                client,
+                readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(),
+                new CompletableFuture<>(),
+                Schema.BYTES);
+
+        assertEquals(reader.getConsumer().conf.getProperties(), Map.of("key1", "value1", "key2", "value2"));
+    }
+
+    @Test
+    public void testReaderConfigurationCloneCopiesProperties() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.getProperties().put("key1", "value1");
+
+        ReaderConfigurationData<byte[]> clone = readerConfiguration.clone();
+        clone.getProperties().put("key2", "value2");
+
+        assertEquals(readerConfiguration.getProperties(), Map.of("key1", "value1"));
+        assertEquals(clone.getProperties(), Map.of("key1", "value1", "key2", "value2"));
     }
 }
