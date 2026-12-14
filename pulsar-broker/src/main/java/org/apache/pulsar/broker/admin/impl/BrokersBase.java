@@ -95,7 +95,7 @@ public class BrokersBase extends AdminResource {
                     asyncResponse.resume(activeBrokers);
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         LOG.error("[{}] Fail to get active brokers, cluster={}", clientAppId(), cluster, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -143,7 +143,9 @@ public class BrokersBase extends AdminResource {
                     asyncResponse.resume(brokerInfo);
                 })
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to get the information of the leader broker.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to get the information of the leader broker.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -168,7 +170,7 @@ public class BrokersBase extends AdminResource {
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         LOG.error("[{}] Failed to get the namespace ownership status. cluster={}, broker={}",
                                 clientAppId(), cluster, brokerId);
                     }
@@ -197,7 +199,10 @@ public class BrokersBase extends AdminResource {
                     LOG.info("[{}] Updated Service configuration {}/{}", clientAppId(), configName, configValue);
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    LOG.error("[{}] Failed to update configuration {}/{}", clientAppId(), configName, configValue, ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to update configuration {}/{}", clientAppId(), configName, configValue,
+                        ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -222,7 +227,9 @@ public class BrokersBase extends AdminResource {
                     LOG.info("[{}] Successfully to delete dynamic configuration {}", clientAppId(), configName);
                     asyncResponse.resume(Response.ok().build());
                 }).exceptionally(ex -> {
-                    LOG.error("[{}] Failed to delete dynamic configuration {}", clientAppId(), configName, ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to delete dynamic configuration {}", clientAppId(), configName, ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -242,7 +249,9 @@ public class BrokersBase extends AdminResource {
                 .thenCompose(__ -> dynamicConfigurationResources().getDynamicConfigurationAsync())
                 .thenAccept(configOpt -> asyncResponse.resume(configOpt.orElseGet(Collections::emptyMap)))
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to get all dynamic configuration.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to get all dynamic configuration.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -259,7 +268,9 @@ public class BrokersBase extends AdminResource {
                 BrokerOperation.LIST_DYNAMIC_CONFIGURATIONS)
                 .thenAccept(__ -> asyncResponse.resume(pulsar().getBrokerService().getDynamicConfiguration()))
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to get all dynamic configuration names.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to get all dynamic configuration names.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -275,7 +286,9 @@ public class BrokersBase extends AdminResource {
                 BrokerOperation.LIST_RUNTIME_CONFIGURATIONS)
                 .thenAccept(__ -> asyncResponse.resume(pulsar().getBrokerService().getRuntimeConfiguration()))
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to get runtime configuration.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to get runtime configuration.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -324,7 +337,9 @@ public class BrokersBase extends AdminResource {
                 BrokerOperation.GET_INTERNAL_CONFIGURATION_DATA)
                 .thenAccept(__ -> asyncResponse.resume(pulsar().getInternalConfigurationData()))
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to get internal configuration data.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to get internal configuration data.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -345,7 +360,9 @@ public class BrokersBase extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 } , pulsar().getBrokerService().getBacklogQuotaChecker())
                 .exceptionally(ex -> {
-                    LOG.error("[{}] Failed to trigger backlog quota check.", clientAppId(), ex);
+                    if (isNot307And4xxException(ex)) {
+                        LOG.error("[{}] Failed to trigger backlog quota check.", clientAppId(), ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -396,7 +413,7 @@ public class BrokersBase extends AdminResource {
                     if (!isRedirectException(ex)) {
                         if (isNotFoundException(ex)) {
                             LOG.warn("[{}] Failed to run health check: {}", clientAppId(), ex.getMessage());
-                        } else {
+                        } else if (!is4xxRestException(ex)) {
                             LOG.error("[{}] Failed to run health check.", clientAppId(), ex);
                         }
                     }
@@ -484,7 +501,9 @@ public class BrokersBase extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-            LOG.error("[{}] Failed to shutdown broker gracefully", clientAppId(), ex);
+            if (isNot307And4xxException(ex)) {
+                LOG.error("[{}] Failed to shutdown broker gracefully", clientAppId(), ex);
+            }
             resumeAsyncResponseExceptionally(asyncResponse, ex);
             return null;
         });
