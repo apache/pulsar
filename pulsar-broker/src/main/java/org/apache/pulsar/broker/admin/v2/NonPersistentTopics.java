@@ -107,7 +107,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, actEx);
@@ -151,7 +151,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -316,7 +316,7 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -492,7 +492,7 @@ public class NonPersistentTopics extends PersistentTopics {
                                 () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
                         .thenAccept(asyncResponse::resume)
                         .exceptionally(ex -> {
-                            if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                                         namespaceName, bundleRange, ex);
                             }
@@ -501,7 +501,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                         namespaceName, bundleRange, ex);
             }
