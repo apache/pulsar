@@ -662,7 +662,7 @@ public abstract class AdminResource extends PulsarWebResource {
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
                                 .log("Failed to create partitioned topic");
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
