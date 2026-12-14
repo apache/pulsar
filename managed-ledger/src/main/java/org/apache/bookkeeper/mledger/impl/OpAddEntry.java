@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCountUtil;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -259,8 +260,10 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
 
         long ledgerId = ledger != null ? ledger.getId() : ((Position) ctx).getLedgerId();
         // Don't insert to the entry cache for the ShadowManagedLedger
-        if (!(ml instanceof ShadowManagedLedgerImpl) && ml.hasActiveCursors()) {
-            // Avoid caching entries if no cursor has been created
+        // Avoid caching entries if no cursor has been created, and once the close removed the entry cache from the
+        // factory: an add that completes after that must not fill it again
+        if (!(ml instanceof ShadowManagedLedgerImpl) && ml.state != ManagedLedgerImpl.State.Closed
+                && ml.hasActiveCursors()) {
             EntryImpl entry = EntryImpl.create(ledgerId, entryId, data);
             // EntryCache.insert: duplicates entry by allocating new entry and data. so, recycle entry after calling
             // insert
@@ -272,11 +275,21 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
         ManagedLedgerImpl.ENTRIES_ADDED_COUNTER_UPDATER.incrementAndGet(ml);
         ml.lastConfirmedEntry = lastEntry;
 
-        if (closeWhenDone) {
+        // A closed managed ledger closes the current ledger itself. Its close waits for this completion, and not for
+        // the callback of another close of the ledger
+        if (closeWhenDone && ml.state != ManagedLedgerImpl.State.Closed) {
             log.info("[{}] Closing ledger {} for being full", ml.getName(), ledgerId);
             // `data` will be released in `closeComplete`
             if (ledger != null) {
-                ledger.asyncClose(this, ctx);
+                // This add left the queue of the pending adds, so a close of the managed ledger waits for its callback
+                CompletableFuture<Void> completion = ml.trackAddThatClosesItsLedger();
+                ledger.asyncClose((rc, lh, closeCtx) -> {
+                    try {
+                        closeComplete(rc, lh, closeCtx);
+                    } finally {
+                        completion.complete(null);
+                    }
+                }, ctx);
             }
         } else {
             updateLatency();

@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.opentelemetry.api.OpenTelemetry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -132,27 +133,33 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
 
         // Trigger a single eviction in background. While the eviction is running we stop inserting entries in the cache
         if (currentSize > evictionTriggerThreshold && evictionInProgress.compareAndSet(false, true)) {
-            mlFactory.getScheduledExecutor().execute(() -> {
-                // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
-                // percentage limit
-                long sizeToEvict = currentSize - (long) (maxSize * cacheEvictionWatermark);
-                long startTime = System.nanoTime();
-                log.info("Triggering cache eviction. total size: {} Mb -- Need to discard: {} Mb", currentSize / MB,
-                        sizeToEvict / MB);
+            try {
+                mlFactory.getScheduledExecutor().execute(() -> {
+                    // Trigger a new cache eviction cycle to bring the used memory below the cacheEvictionWatermark
+                    // percentage limit
+                    long sizeToEvict = currentSize - (long) (maxSize * cacheEvictionWatermark);
+                    long startTime = System.nanoTime();
+                    log.info("Triggering cache eviction. total size: {} Mb -- Need to discard: {} Mb",
+                            currentSize / MB, sizeToEvict / MB);
 
-                try {
-                    evictionPolicy.doEviction(Lists.newArrayList(caches.values()), sizeToEvict);
+                    try {
+                        evictionPolicy.doEviction(Lists.newArrayList(caches.values()), sizeToEvict);
 
-                    long endTime = System.nanoTime();
-                    double durationMs = TimeUnit.NANOSECONDS.toMicros(endTime - startTime) / 1000.0;
+                        long endTime = System.nanoTime();
+                        double durationMs = TimeUnit.NANOSECONDS.toMicros(endTime - startTime) / 1000.0;
 
-                    log.info("Eviction completed. Removed {} Mb in {} ms", (currentSize - this.currentSize.get()) / MB,
-                            durationMs);
-                } finally {
-                    mlFactoryMBean.recordCacheEviction();
-                    evictionInProgress.set(false);
-                }
-            });
+                        log.info("Eviction completed. Removed {} Mb in {} ms",
+                                (currentSize - this.currentSize.get()) / MB, durationMs);
+                    } finally {
+                        mlFactoryMBean.recordCacheEviction();
+                        evictionInProgress.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                // The factory is shutting down and clears the cache. The insert that asked for the eviction must not
+                // fail: it runs in the completion of an add, which would lose its callback
+                evictionInProgress.set(false);
+            }
         }
 
         return currentSize < maxSize;
