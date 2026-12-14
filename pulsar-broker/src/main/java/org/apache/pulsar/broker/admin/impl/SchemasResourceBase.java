@@ -90,8 +90,15 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenApply(__ -> getSchemaId())
                 .thenCompose(schemaId -> {
+                    long longVersion;
+                    try {
+                        longVersion = Long.parseLong(version);
+                    } catch (NumberFormatException e) {
+                        throw new RestException(Response.Status.BAD_REQUEST,
+                                "Invalid schema version: " + version);
+                    }
                     ByteBuffer bbVersion = ByteBuffer.allocate(Long.BYTES);
-                    bbVersion.putLong(Long.parseLong(version));
+                    bbVersion.putLong(longVersion);
                     SchemaRegistryService schemaRegistryService = pulsar().getSchemaRegistryService();
                     SchemaVersion schemaVersion = schemaRegistryService.versionFromBytes(bbVersion.array());
                     return schemaRegistryService.getSchema(schemaId, schemaVersion);
@@ -126,6 +133,7 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.PRODUCE)
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsyncWithoutAuth())
                 .thenCompose(schemaCompatibilityStrategy -> {
+                    validatePayloadPresent(payload);
                     checkSchemaPresent(payload);
                     byte[] data;
                     if (SchemaType.KEY_VALUE.name().equals(payload.getType())) {
@@ -156,6 +164,7 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> validateSchemaCompatibilityAccessAsync())
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsync())
                 .thenCompose(strategy -> {
+                    validatePayloadPresent(payload);
                     checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
@@ -177,6 +186,7 @@ public class SchemasResourceBase extends AdminResource {
     public CompletableFuture<Long> getVersionBySchemaAsync(PostSchemaPayload payload, boolean authoritative) {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> {
+                    validatePayloadPresent(payload);
                     checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
@@ -269,7 +279,14 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> validateTopicOperationAsync(topicName, operation));
     }
 
+    private static void validatePayloadPresent(PostSchemaPayload payload) {
+        // An empty request body is decoded to a null payload.
+        if (payload == null) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Schema payload is required");
+        }
+    }
+
     protected boolean shouldPrintErrorLog(Throwable ex) {
-        return isNot307And404And400Exception(ex);
+        return isNot307And4xxException(ex);
     }
 }
