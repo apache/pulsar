@@ -943,6 +943,22 @@ public class PatternMultiTopicsConsumerImplTest {
     }
 
     @Test
+    public void testPendingReceiveSurvivesLossOfLastPatternMatch() throws Exception {
+        String topic = "persistent://tenant/namespace/first-match";
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        PatternMultiTopicsConsumerImpl<byte[]> parent = createPatternMultiTopicsConsumer(pattern);
+        parent.subscribeAsync(topic, true).get(5, TimeUnit.SECONDS);
+        var read = parent.receiveAsync();
+        parent.consumers.get(topic).connectionFailed(new PulsarClientException.TopicDoesNotExistException(topic));
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(read).isNotDone();
+        assertThat(parent.hasNextPendingReceive()).isTrue();
+        parent.closeAsync().get(5, TimeUnit.SECONDS);
+        assertThat(read).isCompletedExceptionally();
+    }
+
+    @Test
     public void testLateFailedChildCallbackAfterCloseDoesNotScheduleCleanup() throws Exception {
         internalExecutor = spy(internalExecutor);
         doReturn(internalExecutor).when(clientMock).getInternalExecutorService();

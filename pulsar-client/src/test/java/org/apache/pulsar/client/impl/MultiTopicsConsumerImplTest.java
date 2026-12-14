@@ -398,6 +398,106 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test
+    public void testPendingReceivesFailWhenLastPartitionClosesPermanently() throws Exception {
+        String topic = "persistent://public/default/receive-close";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setBatchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(10).build());
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer(conf);
+        when(parent.client.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(1)));
+        parent.subscribeAsync(topic, true).get(5, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> child = parent.consumers.get(topic + "-partition-0");
+        var single = parent.receiveAsync();
+        var batch = parent.batchReceiveAsync();
+        var childRead = child.receiveAsync();
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertTrue(parent.hasNextPendingReceive());
+        assertTrue(parent.hasPendingBatchReceive());
+        assertFalse(childRead.isDone());
+
+        var deleted = new PulsarClientException.TopicDoesNotExistException("Topic deleted during reconnect");
+        assertFalse(child.connectionFailed(deleted));
+        for (var read : List.of(single, batch, childRead, parent.receiveAsync(), parent.batchReceiveAsync(),
+                child.receiveAsync())) {
+            assertReceiveClosed(read, deleted);
+        }
+        assertFalse(parent.hasNextPendingReceive());
+        assertFalse(parent.hasPendingBatchReceive());
+        parent.closeAsync().get(5, TimeUnit.SECONDS);
+    }
+
+    private static void assertReceiveClosed(CompletableFuture<?> read, Throwable cause) {
+        Throwable error = expectThrows(ExecutionException.class, () -> read.get(2, TimeUnit.SECONDS)).getCause();
+        assertTrue(error instanceof PulsarClientException.AlreadyClosedException, error.toString());
+        assertSame(error.getCause(), cause);
+    }
+
+    @Test
+    public void testHealthyChildContinuesAfterAnotherChildCloses() throws Exception {
+        String topic = "persistent://public/default/surviving-partition";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        when(parent.client.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        parent.subscribeAsync(topic, true).get(5, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> first = parent.consumers.get(topic + "-partition-0");
+        ConsumerImpl<byte[]> second = parent.consumers.get(topic + "-partition-1");
+        var read = parent.receiveAsync();
+        first.connectionFailed(new PulsarClientException.TopicDoesNotExistException("First partition deleted"));
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertFalse(read.isDone());
+        second.enqueueMessageAndCheckBatchReceive(newMessage(second.getTopic(), 1, 1, 1));
+        // The mocked client timer does not run the child's batch timeout.
+        internalExecutor.submit(() -> second.notifyPendingBatchReceivedCallBack()).get(5, TimeUnit.SECONDS);
+        assertEquals(read.get(2, TimeUnit.SECONDS).getTopicName(), second.getTopic());
+        parent.closeAsync().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testUnsubscribingLastHealthyChildEndsPendingReceives() throws Exception {
+        String firstTopic = "persistent://public/default/deleted-topic";
+        String secondTopic = "persistent://public/default/unsubscribed-topic";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        parent.subscribeAsync(firstTopic, true).get(5, TimeUnit.SECONDS);
+        parent.subscribeAsync(secondTopic, true).get(5, TimeUnit.SECONDS);
+        var read = parent.receiveAsync();
+        var cause = new PulsarClientException.TopicDoesNotExistException(firstTopic);
+        parent.consumers.get(firstTopic).connectionFailed(cause);
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertFalse(read.isDone());
+        ConsumerImpl<byte[]> unsubscribed = parent.consumers.get(secondTopic);
+        var childRead = unsubscribed.receiveAsync();
+        var childBatch = unsubscribed.batchReceiveAsync();
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        parent.unsubscribeAsync(secondTopic).get(5, TimeUnit.SECONDS);
+
+        assertReceiveClosed(childRead, null);
+        assertReceiveClosed(childBatch, null);
+        assertReceiveClosed(read, cause);
+        parent.closeAsync().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testLateChildFailureLeavesReplacementUsable() throws Exception {
+        String topic = "persistent://public/default/replaced-topic";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        parent.subscribeAsync(topic, true).get(5, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> previous = parent.consumers.get(topic);
+        var read = parent.receiveAsync();
+        parent.unsubscribeAsync(topic).get(5, TimeUnit.SECONDS);
+        parent.subscribeAsync(topic, true).get(5, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> replacement = parent.consumers.get(topic);
+        assertTrue(previous != replacement);
+        previous.connectionFailed(new PulsarClientException.TopicDoesNotExistException("Previous subscription"));
+        internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertFalse(read.isDone());
+        replacement.enqueueMessageAndCheckBatchReceive(newMessage(topic, 1, 1, -1));
+        internalExecutor.submit(() -> replacement.notifyPendingBatchReceivedCallBack()).get(5, TimeUnit.SECONDS);
+        assertEquals(read.get(2, TimeUnit.SECONDS).getTopicName(), topic);
+        parent.closeAsync().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testReceiveAsyncCanBeCancelled() {
         // given
         MultiTopicsConsumerImpl<byte[]> consumer = createMultiTopicsConsumer();

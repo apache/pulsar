@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -107,6 +108,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     // sum of topicPartitions, simple topic has 1, partitioned topic equals to partition number.
     AtomicInteger allTopicPartitionsNumber;
 
+    private volatile boolean hasUnrecoverableChild;
     private volatile boolean paused = false;
     private final Object pauseMutex = new Object();
     // timeout related to auto check and subscribe partition increasement
@@ -261,9 +263,50 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
         if (getState() == State.Ready) {
             newConsumers.forEach(consumer -> {
+                // A pattern subscription can acquire new topics even after losing every current child.
+                if (!(this instanceof PatternMultiTopicsConsumerImpl<?>)) {
+                    consumer.unrecoverableError.thenRunAsync(() -> {
+                        if (consumers.get(consumer.getTopic()) == consumer) {
+                            hasUnrecoverableChild = true;
+                            failReceivesIfAllChildrenClosed();
+                        }
+                    }, internalPinnedExecutor);
+                }
                 consumer.initializeReceiverQueuePermits();
                 internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
             });
+        }
+    }
+
+    @Override
+    protected Throwable getReceiveCloseCause() {
+        Throwable cause = null;
+        if (hasUnrecoverableChild) {
+            for (ConsumerImpl<T> child : consumers.values()) {
+                cause = child.getReceiveCloseCause();
+                if (cause == null) {
+                    break;
+                }
+            }
+        }
+        return cause;
+    }
+
+    private void failReceivesIfAllChildrenClosed() {
+        Throwable cause = getReceiveCloseCause();
+        if (cause != null) {
+            failPendingReceives(cause);
+        }
+    }
+
+    private void removeChild(ConsumerImpl<?> child) {
+        if (consumers.remove(child.getTopic(), child) && hasUnrecoverableChild) {
+            // Removing the last healthy child can leave only permanently closed children.
+            try {
+                internalPinnedExecutor.execute(this::failReceivesIfAllChildrenClosed);
+            } catch (RejectedExecutionException ignored) {
+                failReceivesIfAllChildrenClosed();
+            }
         }
     }
 
@@ -516,10 +559,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 notifyPendingBatchReceivedCallBack(result);
             } else {
                 expectMoreIncomingMessages();
-                OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
-                pendingBatchReceives.add(opBatchReceive);
-                triggerBatchReceiveTimeoutTask();
-                cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
+                addPendingBatchReceive(result, cancellationHandler);
             }
             resumeReceivingFromPausedConsumersIfNeeded();
         });
@@ -534,8 +574,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             Message<T> message = incomingMessages.poll();
             if (message == null) {
                 expectMoreIncomingMessages();
-                pendingReceives.add(result);
-                cancellationHandler.setCancelAction(() -> pendingReceives.remove(result));
+                addPendingReceive(result, cancellationHandler);
             } else {
                 decreaseIncomingMessageSize(message);
                 checkState(message instanceof TopicMessageImpl);
@@ -1459,7 +1498,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 consumer2.closeAsync().whenComplete((r, ex) -> {
                     consumer2.subscribeFuture().completeExceptionally(error);
                     allTopicPartitionsNumber.decrementAndGet();
-                    consumers.remove(consumer2.getTopic());
+                    removeChild(consumer2);
                     if (toCloseNum.decrementAndGet() == 0) {
                         log.warn().attr("topic", topicName)
                                 .exceptionMessage(error)
@@ -1502,7 +1541,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             .whenComplete((r, ex) -> {
                 if (ex == null) {
                     consumersToUnsub.forEach(consumer1 -> {
-                        consumers.remove(consumer1.getTopic());
+                        removeChild(consumer1);
                         pausedConsumers.remove(consumer1);
                         allTopicPartitionsNumber.decrementAndGet();
                     });
@@ -1637,7 +1676,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     // Remove the consumers that belong to the deleted partitioned topic
                     if (partitionedTopicName.equals(topicName)) {
                         futures.add(e.getValue().closeAsync());
-                        consumers.remove(e.getKey());
+                        removeChild(e.getValue());
                     }
                 }
 
