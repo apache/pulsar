@@ -3954,9 +3954,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     if (throwable != null) {
                                         log.error("[{}] Failed to terminate topic {}", clientAppId(),
                                                 topicNamePartition, throwable);
-                                        asyncResponse.resume(new RestException(throwable));
+                                    } else {
+                                        messageIds.put(finalI, messageId);
                                     }
-                                    messageIds.put(finalI, messageId);
                                 }));
                     } catch (Exception e) {
                         log.error("[{}] Failed to terminate topic {}", clientAppId(), topicNamePartition,
@@ -3966,14 +3966,15 @@ public class PersistentTopicsBase extends AdminResource {
                 }
                 FutureUtil.waitForAll(futures).handle((result, exception) -> {
                     if (exception != null) {
-                        Throwable t = exception.getCause();
+                        Throwable t = FutureUtil.unwrapCompletionException(exception);
                         if (t instanceof NotFoundException) {
                             asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                     getTopicNotFoundErrorMessage(topicName.toString())));
                         } else {
                             log.error("[{}] Failed to terminate topic {}", clientAppId(), topicName, t);
-                            asyncResponse.resume(new RestException(t));
+                            resumeAsyncResponseExceptionally(asyncResponse, t);
                         }
+                        return null;
                     }
                     asyncResponse.resume(messageIds);
                     return null;
