@@ -38,10 +38,10 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ImmediateEventExecutor;
-import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -157,6 +157,25 @@ public class WatchTcAssignmentsDiscoveryTest {
      */
     @Test
     public void testCloseDuringInFlightSnapshotLeavesNoHandler() throws Exception {
+        assertCloseDuringInFlightSnapshotLeavesNoHandler(Map.of(0L, new String[] {
+                "pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"}));
+    }
+
+    /**
+     * Same race, with a snapshot whose later coordinator has no usable leader URL. Rejecting that
+     * entry must neither abort the snapshot before its re-check of {@code closed} nor leave the
+     * handler that the snapshot inserted for the earlier coordinator behind.
+     */
+    @Test
+    public void testCloseDuringInFlightSnapshotWithUnusableLeaderUriLeavesNoHandler() throws Exception {
+        Map<Long, String[]> leaders = new LinkedHashMap<>();
+        leaders.put(0L, new String[] {"pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"});
+        leaders.put(1L, new String[] {"", null});
+        assertCloseDuringInFlightSnapshotLeavesNoHandler(leaders);
+    }
+
+    private void assertCloseDuringInFlightSnapshotLeavesNoHandler(Map<Long, String[]> leaders)
+            throws Exception {
         final String snapshotThreadName = "tc-assignments-snapshot-race";
         PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
                 .serviceUrl("pulsar://service.invalid:6650").build());
@@ -211,9 +230,14 @@ public class WatchTcAssignmentsDiscoveryTest {
             assertThat(watcher).isNotNull();
 
             parkSnapshotConfigurationCall.set(true);
-            Thread snapshot = new Thread(() -> watcher.onSnapshot(1, Map.of(0L, new String[] {
-                    "pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"})),
-                    snapshotThreadName);
+            AtomicReference<Throwable> snapshotFailure = new AtomicReference<>();
+            Thread snapshot = new Thread(() -> {
+                try {
+                    watcher.onSnapshot(leaders.size(), leaders);
+                } catch (Throwable t) {
+                    snapshotFailure.set(t);
+                }
+            }, snapshotThreadName);
             snapshot.setDaemon(true);
             snapshot.start();
             // The snapshot passed onSnapshot()'s closed check (close() has not been called yet)
@@ -240,6 +264,7 @@ public class WatchTcAssignmentsDiscoveryTest {
             closer.join(TimeUnit.SECONDS.toMillis(10));
             assertThat(snapshot.isAlive()).as("snapshot thread finished").isFalse();
             assertThat(closer.isAlive()).as("close() finished").isFalse();
+            assertThat(snapshotFailure.get()).as("onSnapshot() must not throw").isNull();
 
             // close() has returned: the discovery must not hold a handler for the coordinator. A
             // handler created by the racing snapshot must have been closed or never created.
@@ -272,7 +297,6 @@ public class WatchTcAssignmentsDiscoveryTest {
         final String closeThreadName = "tc-assignments-close-sweep-race";
         PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
                 .serviceUrl("pulsar://service.invalid:6650").build());
-        WatchTcAssignmentsDiscovery discovery = new WatchTcAssignmentsDiscovery(client);
         CountDownLatch snapshotBeforeInsert = new CountDownLatch(1);
         CountDownLatch releaseInsert = new CountDownLatch(1);
         CountDownLatch snapshotAfterInsert = new CountDownLatch(1);
@@ -353,11 +377,8 @@ public class WatchTcAssignmentsDiscoveryTest {
                 delegate.clear();
             }
         };
+        WatchTcAssignmentsDiscovery discovery = new WatchTcAssignmentsDiscovery(client, map);
         try {
-            Field handlersField = WatchTcAssignmentsDiscovery.class.getDeclaredField("handlers");
-            handlersField.setAccessible(true);
-            handlersField.set(discovery, map);
-
             LookupService lookup = mock(LookupService.class);
             when(lookup.isBinaryProtoLookupService()).thenReturn(true);
             when(lookup.resolveHost()).thenReturn(

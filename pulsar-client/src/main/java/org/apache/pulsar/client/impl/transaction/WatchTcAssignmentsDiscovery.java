@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.transaction;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -55,7 +56,7 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     private final long watchId = WATCH_ID_GENERATOR.incrementAndGet();
     private final Backoff reconnectBackoff;
 
-    private final Map<Long, TransactionMetaStoreHandler> handlers = new ConcurrentHashMap<>();
+    private final Map<Long, TransactionMetaStoreHandler> handlers;
     private final AtomicLong epoch = new AtomicLong(0);
     private volatile int parallelism;
 
@@ -66,7 +67,14 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     private volatile boolean useProxy;
 
     WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient) {
+        this(pulsarClient, new ConcurrentHashMap<>());
+    }
+
+    @VisibleForTesting
+    WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient,
+                                Map<Long, TransactionMetaStoreHandler> handlers) {
         this.pulsarClient = pulsarClient;
+        this.handlers = handlers;
         this.reconnectBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(100))
                 .maxBackoff(Duration.ofSeconds(30))
@@ -162,8 +170,8 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
         boolean proxy = this.useProxy;
         for (Map.Entry<Long, String[]> e : leaders.entrySet()) {
             long tcId = e.getKey();
-            URI leaderUri = selectLeaderUri(e.getValue()[0], e.getValue()[1]);
             try {
+                URI leaderUri = selectLeaderUri(e.getValue()[0], e.getValue()[1]);
                 handlers.compute(tcId, (id, existing) -> {
                     if (existing == null) {
                         TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
