@@ -613,7 +613,13 @@ public class TopicsBase extends PersistentTopicsBase {
         List<Message<?>> pulsarMessages = new ArrayList<>();
 
         messages = producerMessages.getMessages();
+        if (messages == null) {
+            throw new RestException(Status.BAD_REQUEST, "Messages list is missing.");
+        }
         for (ProducerMessage message : messages) {
+            if (message == null) {
+                throw new RestException(Status.BAD_REQUEST, "Messages list contains a null message.");
+            }
             MessageMetadata messageMetadata = new MessageMetadata();
             messageMetadata.setProducerName(producerName);
             messageMetadata.setPublishTime(System.currentTimeMillis());
