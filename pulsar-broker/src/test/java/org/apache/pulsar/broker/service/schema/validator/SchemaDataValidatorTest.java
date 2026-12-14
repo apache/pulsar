@@ -23,13 +23,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchema;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchemaGenerator;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.avro.NameValidator;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.proto.DataRecordOuterClass;
 import org.apache.pulsar.broker.service.schema.validator.StructSchemaDataValidator.CompatibleNameValidator;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
 import org.apache.pulsar.client.impl.schema.ProtobufSchema;
+import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
+import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
@@ -106,6 +112,33 @@ public class SchemaDataValidatorTest {
             .type(type)
             .data(new byte[0])
             .build();
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueSchemaWithInvalidEncodingTypeRejected() throws Exception {
+        // A KEY_VALUE schema carrying an unknown kv.encoding.type value must be rejected when it is
+        // registered, because KeyValueSchemaInfo.decodeKeyValueEncodingType() fails on it later
+        // (issue #28073: the validator never reads the parent schema's kv.encoding.type property).
+        SchemaInfo valid = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KeyValue",
+            Schema.STRING.getSchemaInfo(), Schema.BYTES.getSchemaInfo(), KeyValueEncodingType.INLINE);
+        Map<String, String> properties = new HashMap<>(valid.getProperties());
+        properties.put("kv.encoding.type", "FOO");
+        SchemaData data = SchemaData.fromSchemaInfo(SchemaInfoImpl.builder()
+            .name(valid.getName())
+            .type(valid.getType())
+            .schema(valid.getSchema())
+            .properties(properties)
+            .build());
+
+        // Sanity: the same stored schema makes the downstream decode throw, as the issue describes.
+        try {
+            KeyValueSchemaInfo.decodeKeyValueEncodingType(data.toSchemaInfo());
+            Assert.fail("Expected IllegalArgumentException when decoding kv.encoding.type=FOO");
+        } catch (IllegalArgumentException expected) {
+            // the downstream decode fails on the invalid value
+        }
+
         SchemaDataValidator.validateSchemaData(data);
     }
 
