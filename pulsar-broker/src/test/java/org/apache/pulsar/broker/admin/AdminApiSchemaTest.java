@@ -178,7 +178,8 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
             admin.schemas().createSchema(topicName, foo1SchemaInfo);
             fail("Should have failed");
         } catch (PulsarAdminException.ConflictException e) {
-            assertTrue(e.getMessage().contains("HTTP 409"));
+            assertEquals(e.getStatusCode(), 409);
+            assertTrue(e.getMessage().contains("Error during schema compatibility check"), e.getMessage());
         }
 
         namespace = SharedPulsarCluster.TENANT_NAME + "/testnotfound";
