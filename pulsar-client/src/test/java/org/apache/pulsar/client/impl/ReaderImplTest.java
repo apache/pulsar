@@ -119,6 +119,24 @@ public class ReaderImplTest {
     }
 
     @Test
+    public void testMultiTopicsReaderPropertiesReachConsumerConfiguration() {
+        ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
+        readerConfiguration.getTopicNames().add("topicName1");
+        readerConfiguration.getTopicNames().add("topicName2");
+        readerConfiguration.getProperties().put("key1", "value1");
+        readerConfiguration.getProperties().put("key2", "value2");
+        MultiTopicsReaderImpl<byte[]> reader = new MultiTopicsReaderImpl<>(
+                client,
+                readerConfiguration,
+                ClientTestFixtures.createMockedExecutorProvider(),
+                new CompletableFuture<>(),
+                Schema.BYTES);
+
+        assertEquals(reader.getMultiTopicsConsumer().conf.getProperties(),
+                Map.of("key1", "value1", "key2", "value2"));
+    }
+
+    @Test
     public void testReaderConfigurationCloneCopiesProperties() {
         ReaderConfigurationData<byte[]> readerConfiguration = new ReaderConfigurationData<>();
         readerConfiguration.getProperties().put("key1", "value1");

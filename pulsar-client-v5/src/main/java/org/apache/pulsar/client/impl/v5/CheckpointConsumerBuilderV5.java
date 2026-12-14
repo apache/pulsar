@@ -18,8 +18,8 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.v5.Checkpoint;
 import org.apache.pulsar.client.api.v5.CheckpointConsumer;
@@ -42,7 +42,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
     private String consumerName;
     private String consumerGroup;
     private ConsumerEncryptionPolicy encryptionPolicy;
-    private final Map<String, String> properties = new LinkedHashMap<>();
+    private final Map<String, String> properties = new TreeMap<>();
 
     CheckpointConsumerBuilderV5(PulsarClientV5 client, Schema<T> v5Schema) {
         this.client = client;
@@ -67,7 +67,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
 
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
         // Snapshot now: the builder may be reused or changed while the consumer is being created.
-        Map<String, String> readerProperties = new LinkedHashMap<>(properties);
+        Map<String, String> readerProperties = new TreeMap<>(properties);
 
         if (consumerGroup != null && !consumerGroup.isEmpty()) {
             // Managed: register with the broker's subscription coordinator under the
