@@ -165,6 +165,46 @@ public class TopicsTest extends SharedPulsarBaseTest {
         }
     }
 
+    @Test
+    public void testProduceWithNonNumericEventTime() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createMessagesWithNonNumericEventTime());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid eventTime: abc");
+    }
+
+    @Test
+    public void testProduceToPartitionWithNonNumericEventTime() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createMessagesWithNonNumericEventTime());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid eventTime: abc");
+    }
+
+    private static ProducerMessages createMessagesWithNonNumericEventTime() throws JsonProcessingException {
+        Schema<String> schema = StringSchema.utf8();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("["
+                + "{\"key\":\"my-key\",\"payload\":\"RestProducer:1\",\"eventTime\":\"abc\",\"sequenceId\":1}]"));
+        return producerMessages;
+    }
+
     static List<ProducerMessage> createMessages(String message) throws JsonProcessingException {
         return ObjectMapperFactory.getMapper().reader()
                 .forType(new TypeReference<List<ProducerMessage>>() {
