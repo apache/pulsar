@@ -4343,14 +4343,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                             // update is failed or not. Because we have a retry on the connection loss,
                                             // it is possible to get a BadVersion or other exception after retrying.
                                             // So we don't clean up the data if it has metadata operation exception.
-                                            log.error("[{}] Failed to update offloaded metadata for the ledgerId {}, "
-                                                            + "the offloaded data will not be cleaned up",
-                                                    name, ledgerId, exception);
+                                            log.error("[{}] Failed to update offloaded metadata for the ledgerId {}"
+                                                            + " uuid {}, the offloaded data will not be cleaned up",
+                                                    name, ledgerId, uuid, exception);
                                             return;
                                         } else {
-                                            log.error("[{}] Failed to offload data for the ledgerId {}, "
+                                            log.error("[{}] Failed to offload data for the ledgerId {} uuid {}, "
                                                             + "clean up the offloaded data",
-                                                    name, ledgerId, exception);
+                                                    name, ledgerId, uuid, exception);
                                         }
                                         OffloadUtils.cleanupOffloaded(
                                             ledgerId, uuid, config,
@@ -4363,8 +4363,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 .whenComplete((ignore, exception) -> {
                         if (exception != null) {
                             lastOffloadFailureTimestamp = System.currentTimeMillis();
-                            log.warn("[{}] Exception occurred for ledgerId {} timestamp {} during offload", name,
-                                    ledgerId, lastOffloadFailureTimestamp, exception);
+                            log.warn("[{}] Exception occurred for ledgerId {} uuid {} timestamp {} during offload",
+                                    name, ledgerId, uuid, lastOffloadFailureTimestamp, exception);
                             Position newFirstUnoffloaded = PositionFactory.create(ledgerId, 0);
                             if (newFirstUnoffloaded.compareTo(firstUnoffloaded) > 0) {
                                 newFirstUnoffloaded = firstUnoffloaded;

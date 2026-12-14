@@ -202,8 +202,8 @@ public final class OffloadUtils {
                 () -> mlConfig.getLedgerOffloader().deleteOffloaded(ledgerId, uuid, metadataMap),
                 executor, name).whenComplete((ignored, exception) -> {
             if (exception != null) {
-                log.warn("[{}] Error cleaning up offload for {}, (cleanup reason: {})",
-                        name, ledgerId, cleanupReason, exception);
+                log.warn("[{}] Error cleaning up offload for {} uuid {}, (cleanup reason: {})",
+                        name, ledgerId, uuid.toString(), cleanupReason, exception);
             }
         });
     }
