@@ -916,6 +916,10 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
                 admin.transactions().getPositionStatsInPendingAck(topic, subscriptionName,
                         messageId.getLedgerId(), messageId.getEntryId(), 10);
         assertEquals(positionStatsInPendingAckStats.state, PositionInPendingAckStats.State.InvalidPosition);
+        positionStatsInPendingAckStats =
+                admin.transactions().getPositionStatsInPendingAck(topic, subscriptionName,
+                        messageId.getLedgerId(), messageId.getEntryId(), -1);
+        assertEquals(positionStatsInPendingAckStats.state, PositionInPendingAckStats.State.InvalidPosition);
 
     }
 
@@ -936,6 +940,18 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
             fail();
         } catch (ExecutionException e) {
             assertTrue(e.getCause() instanceof CoordinatorException.TransactionNotFoundException);
+        }
+    }
+
+    @Test
+    public void testAbortTransactionWithOutOfRangeMostSigBits() throws Exception {
+        for (long mostSigBits : new long[] {-1L, Integer.MAX_VALUE + 1L}) {
+            try {
+                admin.transactions().abortTransaction(new TxnID(mostSigBits, 1));
+                fail("abortTransaction should fail for mostSigBits=" + mostSigBits);
+            } catch (PulsarAdminException ex) {
+                assertEquals(ex.getStatusCode(), HttpStatus.SC_BAD_REQUEST);
+            }
         }
     }
 

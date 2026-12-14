@@ -89,6 +89,11 @@ public class SchemaRegistryServiceWithSchemaDataValidator implements SchemaRegis
     @Override
     public CompletableFuture<SchemaVersion> getSchemaVersionBySchemaData(List<SchemaAndMetadata> schemaAndMetadataList,
                                                                          SchemaData schemaData) {
+        try {
+            SchemaDataValidator.validateSchemaData(schemaData, allowLegacyJacksonFormat);
+        } catch (InvalidSchemaDataException e) {
+            return FutureUtil.failedFuture(e);
+        }
         return this.service.getSchemaVersionBySchemaData(schemaAndMetadataList, schemaData);
     }
 
