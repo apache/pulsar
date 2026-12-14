@@ -58,6 +58,10 @@ final class OpFindSeekPosition {
             OpFindSeekPosition op = new OpFindSeekPosition(ledger, range, atOrAfterTarget);
             FutureUtil.completeAfter(op.result, op.search(0, op.positions.size()));
             return op.result;
+        } catch (RangeChangedException changed) {
+            // Deletion can fence the ledger and remove the first candidate during range capture.
+            ManagedLedgerException failure = lifecycleFailure(ledger);
+            return CompletableFuture.failedFuture(failure != null ? failure : changed);
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(t);
         }
@@ -226,23 +230,30 @@ final class OpFindSeekPosition {
         return stopped != null ? stopped : CompletableFuture.failedFuture(failure);
     }
 
+    private static @Nullable ManagedLedgerException lifecycleFailure(ManagedLedgerImpl ledger) {
+        State state = ledger.getState();
+        if (state == State.Closed) {
+            return new ManagedLedgerAlreadyClosedException("Managed ledger is closed");
+        }
+        return state != null && state.isFenced() ? new ManagedLedgerFencedException() : null;
+    }
+
     // Let the caller release any unread entry before completing the public future.
     private @Nullable CompletableFuture<SeekResult> stopIfInvalid(@Nullable FindPositionException probeFailure) {
         if (result.isDone()) {
             return result;
         }
-        State state = ledger.getState();
-        if (state == State.Closed || (state != null && state.isFenced())) {
-            ManagedLedgerException failure = state == State.Closed
-                    ? new ManagedLedgerAlreadyClosedException("Managed ledger is closed")
-                    : new ManagedLedgerFencedException();
+        // Deletion fences before trimming. Check the state after observing any removal.
+        boolean valid = positions.isValid(ledger);
+        ManagedLedgerException failure = lifecycleFailure(ledger);
+        if (failure != null) {
             if (probeFailure != null) {
                 // The probe can fail independently of a concurrent close or fence.
                 failure.addSuppressed(probeFailure);
             }
             return CompletableFuture.failedFuture(failure);
         }
-        if (!positions.isValid(ledger)) {
+        if (!valid) {
             return CompletableFuture.failedFuture(new RangeChangedException(requested, probeFailure));
         }
         return null;

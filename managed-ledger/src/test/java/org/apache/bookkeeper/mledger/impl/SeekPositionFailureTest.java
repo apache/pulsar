@@ -367,6 +367,58 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void deletionTakesPrecedenceOverTrimDuringCapture() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = openWithRollover("seek-delete-capture");
+        Position first = source.addEntry(new byte[]{1});
+        source.addEntry(new byte[]{2});
+        Position last = source.addEntry(new byte[]{3});
+        assertThat(last.getLedgerId()).isNotEqualTo(first.getLedgerId());
+        ManagedLedgerImpl ledger = spy(source);
+        var metadata = new ConcurrentSkipListMap<>(source.getLedgersInfo());
+        doReturn(metadata).when(ledger).getLedgersInfo();
+        doAnswer(invocation -> {
+            Position confirmed = (Position) invocation.callRealMethod();
+            // asyncDelete fences before truncating the prefix.
+            ledger.setFencedForDeletion();
+            metadata.remove(first.getLedgerId());
+            return confirmed;
+        }).when(ledger).getLastConfirmedEntry();
+
+        failureOf(ledger.asyncFindSeekPosition(Range.all(), entry -> true), ManagedLedgerFencedException.class);
+        verify(ledger, never()).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+    }
+
+    @Test
+    public void deletionDuringValidationPreservesTheFailedProbe() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl source = openWithRollover("seek-delete-validation");
+        Position first = source.addEntry(new byte[]{1});
+        source.addEntry(new byte[]{2});
+        Position last = source.addEntry(new byte[]{3});
+        assertThat(last.getLedgerId()).isNotEqualTo(first.getLedgerId());
+        ManagedLedgerImpl ledger = spy(source);
+        var metadata = new ConcurrentSkipListMap<>(source.getLedgersInfo());
+        doReturn(metadata).when(ledger).getLedgersInfo();
+        AtomicBoolean evaluated = new AtomicBoolean();
+        doAnswer(invocation -> {
+            Position confirmed = (Position) invocation.callRealMethod();
+            if (evaluated.get()) {
+                ledger.setFencedForDeletion();
+                metadata.remove(first.getLedgerId());
+            }
+            return confirmed;
+        }).when(ledger).getLastConfirmedEntry();
+        IllegalArgumentException error = new IllegalArgumentException("missing index");
+        ManagedLedgerFencedException failure = failureOf(ledger.asyncFindSeekPosition(Range.all(), entry -> {
+            evaluated.set(true);
+            throw error;
+        }), ManagedLedgerFencedException.class);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertProbeFailure(failure.getSuppressed()[0], Stage.EVALUATE, first, Range.closed(first, last), error);
+    }
+
+    @Test
     public void trimDuringCaptureCannotSilentlyShortenOrEmptyTheRange() throws Exception {
         @Cleanup
         ManagedLedgerImpl source = openWithRollover("seek-trim-capture");
