@@ -1835,8 +1835,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         try {
             if (StringUtils.isNotBlank(offloadPolicies.getManagedLedgerOffloadDriver())) {
                 // Policies that do not set the offloaders directory use the broker's one.
-                String offloadersDirectory = Objects.requireNonNullElse(offloadPolicies.getOffloadersDirectory(),
-                        config.getOffloadersDirectory());
+                String offloadersDirectory = offloadPolicies.getOffloadersDirectory();
+                if (offloadersDirectory == null) {
+                    offloadersDirectory = config.getOffloadersDirectory();
+                }
                 checkNotNull(offloadersDirectory,
                     "Offloader driver is configured to be '%s' but no offloaders directory is configured.",
                         offloadPolicies.getManagedLedgerOffloadDriver());
