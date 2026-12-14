@@ -34,6 +34,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -81,6 +82,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -101,6 +103,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -2770,6 +2773,75 @@ public class ServerCnxTest {
 
         // cleanup.
         backGroundExecutor.close();
+        channel.finish();
+    }
+
+    @Test
+    public void testCloseNotificationsNotScheduledWithoutInterceptor() throws Exception {
+        assertNull(brokerService.getInterceptor());
+        resetChannel();
+        ServerCnx cnx = spy(serverCnx);
+
+        cnx.scheduleNotifyProducerClosed(mock(Producer.class));
+        cnx.scheduleNotifyConsumerClosed(mock(Consumer.class));
+
+        verify(cnx, never()).execute(any());
+    }
+
+    @Test
+    public void testScheduledCloseNotificationsRunInlineWhenEventLoopRejects() {
+        TransportCnx cnx = mock(TransportCnx.class, CALLS_REAL_METHODS);
+        doThrow(new RejectedExecutionException("event loop shut down")).when(cnx).execute(any());
+        Producer producer = mock(Producer.class);
+        Consumer consumer = mock(Consumer.class);
+
+        cnx.scheduleNotifyProducerClosed(producer);
+        cnx.scheduleNotifyConsumerClosed(consumer);
+
+        verify(cnx).notifyProducerClosed(producer);
+        verify(cnx).notifyConsumerClosed(consumer);
+    }
+
+    @Test(timeOut = 30000)
+    public void testExclusiveProducerDisconnectedDuringEpochWriteReleasesOwnership() throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        // Pause the topic epoch write so the connection closes while exclusive admission is in flight
+        CompletableFuture<Runnable> epochWrite = new CompletableFuture<>();
+        doAnswer(invocationOnMock -> {
+            UpdatePropertiesCallback callback = invocationOnMock.getArgument(2);
+            Object ctx = invocationOnMock.getArgument(3);
+            epochWrite.complete(() -> callback.updatePropertiesComplete(Collections.emptyMap(), ctx));
+            return null;
+        }).when(ledgerMock).asyncSetProperty(anyString(), anyString(), any(UpdatePropertiesCallback.class), any());
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "exclusive-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Exclusive, Optional.empty(), false));
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(epochWrite.isDone());
+        });
+
+        PersistentTopic topicRef = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        channel.close().get();
+
+        // Admission completes after the disconnect; its completion path must remove the producer
+        epochWrite.get().run();
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(topicRef.getProducers().isEmpty());
+        });
+
+        // Exclusive ownership was released: a new producer can join
+        resetChannel();
+        setChannelConnected();
+        channel.writeInbound(Commands.newProducer(successTopicName, 2 /* producer id */, 2 /* request id */,
+                "shared-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Shared, Optional.empty(), false));
+        assertEquals(getResponse().getClass(), CommandProducerSuccess.class);
+
         channel.finish();
     }
 
