@@ -22,15 +22,23 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.scalable.ScalableTopicHashing;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -325,6 +333,316 @@ public class V5CumulativeAckTest extends V5ClientBaseTest {
         consumer.acknowledgeCumulative(last);
         Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(topic, subscription), 0L,
                 "the ordinary ack after the abort must advance the cursor"));
+    }
+
+    /**
+     * Every id of a stream consumer carries a position vector naming every segment the consumer
+     * has delivered from, not just the message's own segment. A transactional cumulative ack must
+     * not fail the transaction when one of those segments is idle, i.e. a committed transaction
+     * already acked it up to the same position.
+     */
+    @Test
+    public void testTransactionalCumulativeAckCommitsWhenASegmentIsIdle() throws Exception {
+        String subscription = "idle-segment-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        // The first transactional cumulative ack covers both segments and commits.
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        txn1.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the committed transactional ack must advance every segment's cursor"));
+
+        // Only the first segment receives new messages; the second one stays idle.
+        t.producer().newMessage().key(t.key0()).value("phase2-a").send();
+        t.producer().newMessage().key(t.key0()).value("phase2-b").send();
+        last = receiveAll(t.consumer(), 2);
+
+        // The vector repeats the idle segment's already-acked position: the transaction must commit.
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn2);
+        txn2.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the second transaction must advance the busy segment's cursor"));
+    }
+
+    /**
+     * Two cumulative acks in one transaction whose second one repeats a segment's position from
+     * the first must not fail the transaction.
+     */
+    @Test
+    public void testTwoTransactionalCumulativeAcksRepeatingASegmentPositionCommit() throws Exception {
+        String subscription = "repeat-in-txn-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId first = sendOnePerSegmentAndReceive(t, subscription);
+        t.producer().newMessage().key(t.key0()).value("phase2-a").send();
+        t.producer().newMessage().key(t.key0()).value("phase2-b").send();
+        MessageId second = receiveAll(t.consumer(), 2);
+
+        Transaction txn = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(first, txn);
+        // Only the first segment moved since the first ack.
+        t.consumer().acknowledgeCumulative(second, txn);
+        txn.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the committed transaction must advance every segment's cursor"));
+    }
+
+    /**
+     * A segment position acked only by an aborted transaction is not acked: a later transaction
+     * whose vector repeats that position must still ack it.
+     */
+    @Test
+    public void testTransactionalCumulativeAckAfterAbortStillAcksTheRepeatedPosition() throws Exception {
+        String subscription = "repeat-after-abort-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        txn1.abort();
+        assertEquals(subscriptionBacklog(t.topic(), subscription), 2L,
+                "an aborted transactional ack must not move the cursors");
+
+        // Only the first segment receives a new message; the second one's position repeats.
+        t.producer().newMessage().key(t.key0()).value("phase2").send();
+        last = receiveAll(t.consumer(), 1);
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn2);
+        txn2.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the committed transaction must ack the position the aborted one did not"));
+    }
+
+    /**
+     * A redelivery between a transactional cumulative ack and its commit does not void the ack:
+     * once the transaction commits, a later transaction whose vector repeats the position must
+     * still commit.
+     */
+    @Test
+    public void testTransactionalCumulativeAckCommittedAfterARedeliveryCountsAsAcked() throws Exception {
+        String subscription = "redelivery-in-txn-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        // Throw the consumer off both segments before the commit. A pending cumulative ack does not
+        // hold its messages back, so both are redelivered and each segment's delivery goes backwards.
+        disconnectSegmentConsumers(t.topic(), subscription);
+        Set<String> redelivered = new HashSet<>();
+        for (int i = 0; i < 2; i++) {
+            Message<String> msg = t.consumer().receive(Duration.ofSeconds(10));
+            assertNotNull(msg, "the pending-acked messages must be redelivered");
+            redelivered.add(msg.value());
+        }
+        assertEquals(redelivered, Set.of("phase1-a", "phase1-b"));
+        txn1.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the committed transactional ack must advance every segment's cursor"));
+
+        // Only the first segment receives new messages; the second one's committed position repeats.
+        t.producer().newMessage().key(t.key0()).value("phase2-a").send();
+        t.producer().newMessage().key(t.key0()).value("phase2-b").send();
+        last = receiveAll(t.consumer(), 2);
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn2);
+        txn2.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the second transaction must advance the busy segment's cursor"));
+    }
+
+    /**
+     * A committed transactional ack keeps counting as acked when the receive loop handles the
+     * broker's redelivery of the acked messages only after the commit: the redelivery goes backwards
+     * and resets the segment's plain-ack watermark, but the commit has moved the cursor for good.
+     */
+    @Test
+    public void testTransactionalCumulativeAckCommittedBeforeARedeliveryIsHandledCountsAsAcked()
+            throws Exception {
+        String subscription = "redelivery-after-commit-sub";
+        TwoSegments t = twoSegmentTopic(subscription);
+        MessageId last = sendOnePerSegmentAndReceive(t, subscription);
+
+        Transaction txn1 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(last, txn1);
+        // Fill the receive queue (1000 messages by default) from the second segment without
+        // receiving, which pauses that segment's receive loop: the redelivery below waits in its
+        // v4 consumer until we drain.
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            sends.add(t.producer().async().newMessage().key(t.key1()).value("fill-" + i).send());
+        }
+        CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new)).get();
+        // A pending cumulative ack does not hold its messages back: once the broker has dispatched
+        // the redelivery to the reconnected consumers, the commit can no longer stop it.
+        var disconnected = disconnectSegmentConsumers(t.topic(), subscription);
+        Awaitility.await().untilAsserted(() -> assertTrue(
+                redeliveryDispatched(t.topic(), subscription, disconnected),
+                "the broker must redeliver to the reconnected consumers"));
+        txn1.commit();
+
+        MessageId redelivered = null;
+        while (redelivered == null) {
+            Message<String> msg = t.consumer().receive(Duration.ofSeconds(10));
+            assertNotNull(msg, "the pending-acked message must be redelivered");
+            if (msg.value().equals("phase1-b")) {
+                redelivered = msg.id();
+            }
+        }
+        // Its vector repeats positions txn1 committed on both segments.
+        Transaction txn2 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(redelivered, txn2);
+        txn2.commit();
+
+        MessageId newest = redelivered;
+        for (Message<String> msg; (msg = t.consumer().receive(Duration.ofSeconds(2))) != null;) {
+            newest = msg.id();
+        }
+        Transaction txn3 = t.client().newTransaction();
+        t.consumer().acknowledgeCumulative(newest, txn3);
+        txn3.commit();
+        Awaitility.await().untilAsserted(() -> assertEquals(subscriptionBacklog(t.topic(), subscription), 0L,
+                "the last transaction must ack everything"));
+    }
+
+    /** A transactional client with a stream consumer on a 2-segment topic, and a key routing to each segment. */
+    private record TwoSegments(PulsarClient client, String topic, Producer<String> producer,
+                               StreamConsumer<String> consumer, String key0, String key1) {
+    }
+
+    private TwoSegments twoSegmentTopic(String subscription) throws Exception {
+        PulsarClient txnClient = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        String topic = newScalableTopic(2);
+        // Keep the layout stable so the keys below keep routing to the same two segments.
+        admin.scalableTopics().setAutoScalePolicy(topic,
+                AutoScalePolicyOverride.builder().enabled(false).build());
+        Awaitility.await().untilAsserted(() -> assertEquals(admin.scalableTopics().getMetadata(topic)
+                .getSegments().values().stream().filter(seg -> seg.isActive()).count(), 2L,
+                "expected 2 active segments"));
+        List<String> keys = keysRoutingToEachActiveSegment(topic);
+        assertEquals(keys.size(), 2, "must find a routing key for every active segment");
+
+        Producer<String> producer = track(txnClient.newProducer(Schema.string())
+                .topic(topic)
+                .create());
+        StreamConsumer<String> consumer = track(txnClient.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe());
+        return new TwoSegments(txnClient, topic, producer, consumer, keys.get(0), keys.get(1));
+    }
+
+    /**
+     * Send one message to each segment, receive both, and check that each segment holds one
+     * unacked message. Returns the id of the last message received, whose vector names both.
+     */
+    private MessageId sendOnePerSegmentAndReceive(TwoSegments t, String subscription) throws Exception {
+        t.producer().newMessage().key(t.key0()).value("phase1-a").send();
+        t.producer().newMessage().key(t.key1()).value("phase1-b").send();
+        MessageId last = receiveAll(t.consumer(), 2);
+        List<Long> backlogs = subscriptionBacklogPerSegment(t.topic(), subscription);
+        assertEquals(backlogs, List.of(1L, 1L), "one message must sit unacked on each segment");
+        return last;
+    }
+
+    /**
+     * One key per active segment of {@code topic}, computed with the same hash the V5 producer's
+     * segment router uses: the high 16 bits of the key's Murmur3_32 must fall in the segment's
+     * inclusive hash range.
+     */
+    private List<String> keysRoutingToEachActiveSegment(String topic) throws Exception {
+        var meta = admin.scalableTopics().getMetadata(topic);
+        Map<Long, String> keys = new LinkedHashMap<>();
+        long active = meta.getSegments().values().stream().filter(seg -> seg.isActive()).count();
+        for (int candidate = 0; keys.size() < active && candidate < 10_000; candidate++) {
+            String key = "key-" + candidate;
+            int hash = ScalableTopicHashing.segmentHash(
+                    ScalableTopicHashing.murmur(key.getBytes(StandardCharsets.UTF_8)));
+            for (var seg : meta.getSegments().values()) {
+                if (!seg.isActive() || keys.containsKey(seg.getSegmentId())) {
+                    continue;
+                }
+                var range = seg.getHashRange();
+                if (hash >= range.getStart() && hash <= range.getEnd()) {
+                    keys.put(seg.getSegmentId(), key);
+                }
+            }
+        }
+        return new ArrayList<>(keys.values());
+    }
+
+    /** Backlog of {@code subscription} on each segment that has it. */
+    private List<Long> subscriptionBacklogPerSegment(String topic, String subscription) throws Exception {
+        List<Long> result = new ArrayList<>();
+        for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
+            var ref = getTopicReference(seg.getName());
+            if (ref.isEmpty()) {
+                continue;
+            }
+            var sub = ref.get().getSubscription(subscription);
+            if (sub != null) {
+                result.add(sub.getNumberOfEntriesInBacklog(true));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Disconnect the consumers of {@code subscription} on every segment; the client reconnects on its own.
+     * Returns the broker consumers that were disconnected.
+     */
+    private List<org.apache.pulsar.broker.service.Consumer> disconnectSegmentConsumers(String topic,
+            String subscription) throws Exception {
+        List<org.apache.pulsar.broker.service.Consumer> disconnected = new ArrayList<>();
+        for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
+            var ref = getTopicReference(seg.getName());
+            if (ref.isEmpty()) {
+                continue;
+            }
+            var sub = ref.get().getSubscription(subscription);
+            if (sub != null) {
+                for (var c : sub.getConsumers()) {
+                    disconnected.add(c);
+                    c.disconnect();
+                }
+            }
+        }
+        return disconnected;
+    }
+
+    /**
+     * Whether, on every segment, {@code subscription} has a consumer other than the {@code disconnected}
+     * ones, and the broker has dispatched messages to each of them.
+     */
+    private boolean redeliveryDispatched(String topic, String subscription,
+            List<org.apache.pulsar.broker.service.Consumer> disconnected) throws Exception {
+        for (var seg : admin.scalableTopics().getStats(topic).getLayout().getSegments().values()) {
+            var ref = getTopicReference(seg.getName());
+            if (ref.isEmpty()) {
+                continue;
+            }
+            var sub = ref.get().getSubscription(subscription);
+            if (sub == null) {
+                continue;
+            }
+            var consumers = sub.getConsumers();
+            if (consumers.isEmpty()) {
+                return false;
+            }
+            for (var c : consumers) {
+                // Identity: a reconnected consumer equals the one it replaces (same id and address).
+                if (disconnected.stream().anyMatch(d -> d == c) || c.getMsgOutCounter() == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
