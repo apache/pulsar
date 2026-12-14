@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Position;
@@ -115,6 +116,19 @@ public class Producer {
     private final SchemaVersion schemaVersion;
     private final String clientAddress; // IP address only, no port number included
     private final AtomicBoolean isDisconnecting = new AtomicBoolean(false);
+
+    /** Broker interceptor create/close lifecycle state, see {@link BrokerInterceptorLifecycle}. */
+    private volatile int brokerInterceptorState = BrokerInterceptorLifecycle.NEW;
+    private static final AtomicIntegerFieldUpdater<Producer> BROKER_INTERCEPTOR_STATE_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Producer.class, "brokerInterceptorState");
+    /**
+     * Bit i is set when interceptor i (see {@code BrokerInterceptors}) returned normally from {@code producerCreated}.
+     * Bits for interceptors 64 and up go in {@link #brokerInterceptorCreatedOverflow}, which stays null unless more
+     * than 64 interceptors are configured. Both are written on the connection event loop before the transition to
+     * CREATED, which publishes them.
+     */
+    private long brokerInterceptorCreatedMask;
+    private long[] brokerInterceptorCreatedOverflow;
 
     public Producer(Topic topic, TransportCnx cnx, long producerId, String producerName, String appId,
             boolean isEncrypted, Map<String, String> metadata, SchemaVersion schemaVersion, long epoch,
@@ -634,12 +648,17 @@ public class Producer {
             if (this.chunked) {
                 producer.stats.recordChunkedMsgIn();
             }
-            producer.publishOperationCompleted();
-            if (producer.brokerInterceptor != null) {
-                producer.brokerInterceptor.messageProduced(
-                        (ServerCnx) producer.cnx, producer, startTimeNs, ledgerId, entryId, this);
+            try {
+                if (producer.brokerInterceptor != null) {
+                    producer.brokerInterceptor.messageProduced(
+                            (ServerCnx) producer.cnx, producer, startTimeNs, ledgerId, entryId, this);
+                }
+            } finally {
+                // After the last ack, closeNow schedules producerClosed on the connection executor; run it only after
+                // messageProduced for this publish. Always decrement pending acks even when the plugin throws.
+                producer.publishOperationCompleted();
+                recycle();
             }
-            recycle();
         }
 
         private void sendSendReceiptResponseRepl() {
@@ -837,8 +856,45 @@ public class Producer {
         cnx.removedProducer(this);
 
         log.debug("Removed producer");
+        // closeNow is often reached under the topic write lock; run interceptor callbacks on the connection thread.
+        cnx.scheduleNotifyProducerClosed(this);
         closeFuture.complete(null);
         isDisconnecting.set(false);
+    }
+
+    /**
+     * Internal broker API, not for plugin use: records that interceptor {@code interceptorIndex} returned normally from
+     * {@code producerCreated}, so it receives the matching close callback. Called by {@code BrokerInterceptors}.
+     */
+    public void markBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        if (interceptorIndex < Long.SIZE) {
+            brokerInterceptorCreatedMask |= 1L << interceptorIndex;
+        } else {
+            brokerInterceptorCreatedOverflow = BrokerInterceptorLifecycle.setOverflowBit(
+                    brokerInterceptorCreatedOverflow, interceptorIndex);
+        }
+    }
+
+    /** Internal broker API, not for plugin use. See {@link #markBrokerInterceptorCreatedNotified(int)}. */
+    public boolean wasBrokerInterceptorCreatedNotified(int interceptorIndex) {
+        return BrokerInterceptorLifecycle.isCreatedBitSet(brokerInterceptorCreatedMask,
+                brokerInterceptorCreatedOverflow, interceptorIndex);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#startCreate}. */
+    boolean startBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.startCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#finishCreate}. */
+    boolean finishBrokerInterceptorCreate() {
+        return BrokerInterceptorLifecycle.finishCreate(BROKER_INTERCEPTOR_STATE_UPDATER, this);
+    }
+
+    /** See {@link BrokerInterceptorLifecycle#claimClose}; true only if some {@code producerCreated} succeeded. */
+    boolean claimBrokerInterceptorClose() {
+        return BrokerInterceptorLifecycle.claimClose(BROKER_INTERCEPTOR_STATE_UPDATER, this)
+                && (brokerInterceptorCreatedMask != 0 || brokerInterceptorCreatedOverflow != null);
     }
 
     public CompletableFuture<Void> disconnect() {
@@ -907,6 +963,11 @@ public class Producer {
     @VisibleForTesting
     long getPendingPublishAcks() {
         return pendingPublishAcks;
+    }
+
+    @VisibleForTesting
+    boolean isClosed() {
+        return isClosed;
     }
 
     public CompletableFuture<Void> checkPermissionsAsync() {
