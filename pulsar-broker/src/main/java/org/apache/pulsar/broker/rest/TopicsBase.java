@@ -137,6 +137,10 @@ public class TopicsBase extends PersistentTopicsBase {
                     if (log.isDebugEnabled()) {
                         log.debug("Fail to publish message: " + e.getMessage());
                     }
+                    if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                        asyncResponse.resume(restException);
+                        return null;
+                    }
                     asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message:"
                             + e.getMessage()));
                     return null;
@@ -178,6 +182,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         }).exceptionally(e -> {
                     if (log.isDebugEnabled()) {
                         log.debug("Fail to publish message to single partition: " + e.getLocalizedMessage());
+                    }
+                    if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                        asyncResponse.resume(restException);
+                        return null;
                     }
                     asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message"
                             + "to single partition: "
@@ -495,7 +503,13 @@ public class TopicsBase extends PersistentTopicsBase {
             SchemaRegistry.SchemaAndMetadata schemaAndMetadata;
             try {
                 schemaAndMetadata = pulsar().getSchemaRegistryService().getSchema(id, schemaVersion).get();
-                future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                if (schemaAndMetadata == null) {
+                    // The schema registry completes with null when the version is not stored for the topic.
+                    future.completeExceptionally(new RestException(Status.NOT_FOUND,
+                            "Schema version " + schemaVersion.getVersion() + " not found for topic " + topicName));
+                } else {
+                    future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                }
             } catch (Exception e) {
                 if (log.isDebugEnabled()) {
                     log.debug("Fail to retrieve schema of version {} for topic {}: {}",
