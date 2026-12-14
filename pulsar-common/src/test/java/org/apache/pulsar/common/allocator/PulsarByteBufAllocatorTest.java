@@ -26,6 +26,7 @@ import io.netty.buffer.AdaptiveByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufAllocatorMetric;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.ResourceLeakDetector;
@@ -153,6 +154,36 @@ public class PulsarByteBufAllocatorTest {
         properties.setProperty("pulsar.allocator.broken.type", "invalid");
         assertThatThrownBy(() -> registry.getOrCreate("broken")).isInstanceOf(IllegalArgumentException.class);
         assertThat(registry.getAllocatorMetric("broken")).isNull();
+    }
+
+    @Test
+    public void requestPoolCountsLiveAllocationsIncludingRetainedViewsAndHugeBuffers() {
+        var pool = PulsarByteBufAllocator.createRequestPool();
+        var backend = pool.backend();
+        var metric = backend.metric();
+        assertThat(metric.smallCacheSize()).isEqualTo(PooledByteBufAllocator.defaultSmallCacheSize() / 2);
+        assertThat(metric.normalCacheSize()).isEqualTo(PooledByteBufAllocator.defaultNormalCacheSize() / 2);
+        assertThat(metric.chunkSize()).isEqualTo(PooledByteBufAllocator.DEFAULT.metric().chunkSize());
+        assertThat(metric.numDirectArenas()).isEqualTo(PooledByteBufAllocator.defaultNumDirectArena());
+        ByteBuf root = pool.allocator().ioBuffer(1 << 20);
+        ByteBuf small = root.retainedSlice(0, 8192);
+        root.release();
+        long baseline = backend.pinnedDirectMemory();
+        try {
+            assertThat(baseline).isGreaterThanOrEqualTo(1L << 20);
+            int hugeSize = metric.chunkSize() + 1;
+            ByteBuf huge = pool.allocator().directBuffer(hugeSize);
+            try {
+                assertThat(backend.pinnedDirectMemory()).isGreaterThanOrEqualTo(baseline + hugeSize);
+                assertThat(metric.usedDirectMemory()).isGreaterThanOrEqualTo(backend.pinnedDirectMemory());
+            } finally {
+                huge.release();
+            }
+            assertThat(backend.pinnedDirectMemory()).isEqualTo(baseline);
+        } finally {
+            small.release();
+        }
+        assertThat(backend.pinnedDirectMemory()).isZero();
     }
 
     @Test
