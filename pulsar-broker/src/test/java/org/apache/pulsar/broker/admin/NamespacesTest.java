@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -63,6 +64,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -876,6 +878,30 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
 
         // cleanup
         resetBroker();
+    }
+
+    @Test
+    public void testForceDeleteNamespaceBundleSkipsTopicListing() throws Exception {
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        NamespaceName namespace = NamespaceName.get(testTenant, "test-force-delete-bundle");
+        TopicName topic = TopicName.get("persistent://" + namespace + "/topic");
+        admin.namespaces().createNamespace(namespace.toString(), 1);
+        admin.topics().createNonPartitionedTopic(topic.toString());
+        NamespaceBundle bundle = namespaceService.getBundle(topic);
+        assertTrue(namespaceService.checkOwnershipPresent(bundle));
+        AtomicInteger topicListCalls = new AtomicInteger();
+        doAnswer(invocation -> {
+            topicListCalls.incrementAndGet();
+            return invocation.callRealMethod();
+        }).when(namespaceService).getListOfPersistentTopics(namespace);
+
+        assertThrows(PulsarAdminException.ConflictException.class,
+                () -> admin.namespaces().deleteNamespaceBundle(namespace.toString(), bundle.getBundleRange()));
+        assertEquals(topicListCalls.getAndSet(0), 1);
+
+        admin.namespaces().deleteNamespaceBundle(namespace.toString(), bundle.getBundleRange(), true);
+        assertFalse(namespaceService.checkOwnershipPresent(bundle));
+        assertEquals(topicListCalls.get(), 0);
     }
 
     @Test

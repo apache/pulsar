@@ -64,7 +64,6 @@ import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
 import org.eclipse.jetty.ee10.websocket.server.JettyWebSocketServlet;
 import org.eclipse.jetty.ee10.websocket.server.config.JettyWebSocketServletContainerInitializer;
-import org.eclipse.jetty.http.UriCompliance;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
@@ -153,7 +152,7 @@ public class WebService implements AutoCloseable {
                 .anyMatch(a -> "https".equalsIgnoreCase(a.getAddress().getScheme()));
 
         HttpConfiguration httpConfig = new HttpConfiguration();
-        httpConfig.setUriCompliance(UriCompliance.LEGACY);
+        httpConfig.setUriCompliance(PathSegmentValidationHandler.URI_COMPLIANCE);
         if (config.isWebServiceTrustXForwardedFor()) {
             httpConfig.addCustomizer(new ForwardedRequestCustomizer());
         }
@@ -473,7 +472,7 @@ public class WebService implements AutoCloseable {
 
             // Metrics handler
             StatisticsHandler stats = new StatisticsHandler();
-            stats.setHandler(handlerCollection);
+            stats.setHandler(new PathSegmentValidationHandler(handlerCollection));
             try {
                 jettyStatisticsCollector = new JettyStatisticsCollector(stats);
                 PrometheusRegistry.defaultRegistry.register(jettyStatisticsCollector);

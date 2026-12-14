@@ -47,6 +47,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,6 +205,9 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
 
         MetadataCache<MyClass> objCache2 = store2.getMetadataCache(MyClass.class);
         AtomicReference<MyClass> storeObj = new AtomicReference<MyClass>();
+        // The listener's task blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService listenerExecutor = Executors.newSingleThreadExecutor();
         store2.registerCancellableListener(n -> {
             if (n.getType() == NotificationType.Modified) {
                 CompletableFuture.runAsync(() -> {
@@ -212,7 +217,7 @@ public class MetadataCacheTest extends BaseMetadataStoreTest {
                     } catch (Exception e) {
                         log.error().attr("message", e.getMessage()).log("Got exception");
                     }
-                });
+                }, listenerExecutor);
             }
         });
 

@@ -1213,6 +1213,7 @@ public class TestReplicationWorker extends BookKeeperClusterTestCase {
             throws MetadataException, CompatibilityException, KeeperException,
             InterruptedException, ReplicationException.UnavailableException, UnknownHostException {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
         TestStatsProvider statsProvider = new TestStatsProvider();
         TestStatsLogger statsLogger = statsProvider.getStatsLogger(AUDITOR_SCOPE);

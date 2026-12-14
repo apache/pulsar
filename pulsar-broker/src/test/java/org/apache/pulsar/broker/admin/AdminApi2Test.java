@@ -66,6 +66,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -318,7 +320,10 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
             }
         }
         // Deleting a namespace takes many metadata updates, each waiting for the metadata store's next batch, so
-        // delete the namespaces concurrently
+        // delete the namespaces concurrently. The deletions block, so they don't run on the common pool, which can
+        // have a single worker and which the broker also uses.
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceDeletionExecutor = Executors.newCachedThreadPool();
         List<String> tenants = admin.tenants().getTenants();
         List<CompletableFuture<Void>> namespaceDeletions = new ArrayList<>();
         for (String tenant : tenants) {
@@ -329,7 +334,7 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
-                }));
+                }, namespaceDeletionExecutor));
             }
         }
         FutureUtil.waitForAll(namespaceDeletions).get();
@@ -1576,6 +1581,9 @@ public class AdminApi2Test extends MockedPulsarServiceBaseTest {
         assertEquals(future.get(), Map.of("key1", "value1", "key2", "value2", "new-key", "new-value"));
 
         admin.namespaces().unload(namespace);
+        // The unload released the bundle's ownership. Loading a topic of a namespace this broker does not own fails
+        // with ServiceUnitNotReadyException, so look the topic up first, as a client does, to own the bundle again.
+        admin.lookups().lookupTopic(topicName);
         persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, true).get()
                 .orElseThrow();
         stats = admin.topics().getInternalStats(topicName);

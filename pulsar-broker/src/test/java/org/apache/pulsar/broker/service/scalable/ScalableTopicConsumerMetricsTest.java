@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -48,6 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.scalable.SubscriptionCoordinator.ConsumerStats;
 import org.apache.pulsar.broker.service.scalable.SubscriptionCoordinator.RebalanceReason;
@@ -273,7 +275,10 @@ public class ScalableTopicConsumerMetricsTest {
                 var sample = CompletableFuture.supplyAsync(() ->
                         sample(registry, "rebalance_total", "rebalance_reason", "consumer_join"), executor);
                 collecting.get(5, TimeUnit.SECONDS);
-                CompletableFuture.runAsync(first::close).get(5, TimeUnit.SECONDS);
+                // The close would block behind the collection on a regression, so it doesn't run on the common pool
+                @Cleanup("shutdownNow")
+                ExecutorService closer = Executors.newSingleThreadExecutor();
+                CompletableFuture.runAsync(first::close, closer).get(5, TimeUnit.SECONDS);
                 resume.complete(ConsumerStats.EMPTY);
                 assertThat(sample.get(5, TimeUnit.SECONDS)).isEqualTo(2);
                 assertThat(sample(registry, "rebalance_total", "rebalance_reason", "consumer_join")).isEqualTo(2);

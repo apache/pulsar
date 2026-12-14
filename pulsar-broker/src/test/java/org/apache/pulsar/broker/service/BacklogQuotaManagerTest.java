@@ -52,6 +52,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
@@ -2531,14 +2533,19 @@ public class BacklogQuotaManagerTest {
                 assertEquals(topic.getBacklogQuota(destination_storage).getLimitSize(), quotaSizeLimit));
 
         BlockingBacklogQuotaManager backlogQuotaManager = new BlockingBacklogQuotaManager(pulsar);
+        // Use a dedicated executor: the eviction task blocks by design, and running it and topic.close() on the
+        // shared ForkJoinPool common pool can leave close() queued behind it when the pool has few free workers.
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> evictionFuture = CompletableFuture.runAsync(
-                () -> backlogQuotaManager.handleExceededBacklogQuota(topic, destination_storage, false));
+                () -> backlogQuotaManager.handleExceededBacklogQuota(topic, destination_storage, false), executor);
         try {
             backlogQuotaManager.awaitBeforeMutation();
             CompletableFuture<Void> closeFuture;
             // Hold off subscription.close() so the cursor remains writable after topic close starts.
             synchronized (sub) {
-                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false)).thenCompose(future -> future);
+                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false), executor)
+                        .thenCompose(future -> future);
                 Awaitility.await().untilAsserted(() -> assertTrue(topic.isClosingOrDeleting()));
                 assertFalse(((ManagedCursorImpl) sub.getCursor()).isClosed());
                 backlogQuotaManager.allowMutationPointToContinue();
@@ -2595,14 +2602,19 @@ public class BacklogQuotaManagerTest {
                 assertEquals(topic.getBacklogQuota(message_age).getLimitTime(), 1));
 
         BlockingBacklogQuotaManager backlogQuotaManager = new BlockingBacklogQuotaManager(pulsar);
+        // Use a dedicated executor: the eviction task blocks by design, and running it and topic.close() on the
+        // shared ForkJoinPool common pool can leave close() queued behind it when the pool has few free workers.
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> evictionFuture = CompletableFuture.runAsync(
-                () -> backlogQuotaManager.handleExceededBacklogQuota(topic, message_age, false));
+                () -> backlogQuotaManager.handleExceededBacklogQuota(topic, message_age, false), executor);
         try {
             backlogQuotaManager.awaitBeforeMutation();
             CompletableFuture<Void> closeFuture;
             // Hold off subscription.close() so the cursor remains writable after topic close starts.
             synchronized (sub) {
-                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false)).thenCompose(future -> future);
+                closeFuture = CompletableFuture.supplyAsync(() -> topic.close(false), executor)
+                        .thenCompose(future -> future);
                 Awaitility.await().untilAsserted(() -> assertTrue(topic.isClosingOrDeleting()));
                 assertFalse(((ManagedCursorImpl) sub.getCursor()).isClosed());
                 backlogQuotaManager.allowMutationPointToContinue();

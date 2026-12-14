@@ -33,11 +33,13 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import org.apache.pulsar.client.api.Authentication;
+import org.apache.pulsar.policies.data.loadbalancer.LoadManagerReport;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.Request;
 import org.eclipse.jetty.io.Content;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AdminProxyHandlerTest {
@@ -158,5 +160,78 @@ public class AdminProxyHandlerTest {
             // then
             assertEquals(consumedBytes, inputBuffer, "i=" + i);
         }
+    }
+
+    @DataProvider
+    public static Object[][] baseUrls() {
+        return new Object[][]{{"http://localhost:8080"}, {"http://localhost:8080/"}};
+    }
+
+    @Test(dataProvider = "baseUrls")
+    public void testRewriteTargetToConfiguredBroker(String brokerWebServiceUrl) {
+        ProxyConfiguration proxyConfiguration = new ProxyConfiguration();
+        proxyConfiguration.setBrokerWebServiceURL(brokerWebServiceUrl);
+        AdminProxyHandler handler = newInitializedHandler(proxyConfiguration, mock(BrokerDiscoveryProvider.class));
+
+        assertEquals(handler.rewriteTarget(request("/admin/v2/brokers/test", null)),
+                "http://localhost:8080/admin/v2/brokers/test");
+        assertEquals(handler.rewriteTarget(request("/admin/v2/namespaces/public", "a=1&b=2")),
+                "http://localhost:8080/admin/v2/namespaces/public?a=1&b=2");
+        // the request path is forwarded as received
+        assertEquals(handler.rewriteTarget(request("/admin/v2/brokers//test", null)),
+                "http://localhost:8080/admin/v2/brokers//test");
+    }
+
+    @Test(dataProvider = "baseUrls")
+    public void testRewriteTargetToConfiguredFunctionWorker(String functionWorkerWebServiceUrl) {
+        ProxyConfiguration proxyConfiguration = new ProxyConfiguration();
+        proxyConfiguration.setBrokerWebServiceURL("http://localhost:8081");
+        proxyConfiguration.setFunctionWorkerWebServiceURL(functionWorkerWebServiceUrl);
+        AdminProxyHandler handler = newInitializedHandler(proxyConfiguration, mock(BrokerDiscoveryProvider.class));
+
+        assertEquals(handler.rewriteTarget(request("/admin/v3/functions/public/default/f1", null)),
+                "http://localhost:8080/admin/v3/functions/public/default/f1");
+        assertEquals(handler.rewriteTarget(request("/admin/v2/brokers/test", null)),
+                "http://localhost:8081/admin/v2/brokers/test");
+    }
+
+    @Test(dataProvider = "baseUrls")
+    public void testRewriteTargetToDiscoveredBroker(String webServiceUrl) throws Exception {
+        LoadManagerReport broker = mock(LoadManagerReport.class);
+        when(broker.getWebServiceUrl()).thenReturn(webServiceUrl);
+        BrokerDiscoveryProvider discoveryProvider = mock(BrokerDiscoveryProvider.class);
+        when(discoveryProvider.nextBroker()).thenReturn(broker);
+        AdminProxyHandler handler = newInitializedHandler(new ProxyConfiguration(), discoveryProvider);
+
+        assertEquals(handler.rewriteTarget(request("/admin/v2/brokers/test", null)),
+                "http://localhost:8080/admin/v2/brokers/test");
+    }
+
+    private static AdminProxyHandler newInitializedHandler(ProxyConfiguration proxyConfiguration,
+                                                           BrokerDiscoveryProvider discoveryProvider) {
+        HttpClient httpClient = mock(HttpClient.class);
+        AdminProxyHandler handler = new AdminProxyHandler(proxyConfiguration, discoveryProvider,
+                mock(Authentication.class)) {
+            @Override
+            protected HttpClient createHttpClient() {
+                return httpClient;
+            }
+        };
+        ServletConfig servletConfig = mock(ServletConfig.class);
+        when(servletConfig.getServletName()).thenReturn("AdminProxyHandler");
+        when(servletConfig.getServletContext()).thenReturn(mock(ServletContext.class));
+        try {
+            handler.init(servletConfig);
+        } catch (ServletException e) {
+            throw new IllegalStateException(e);
+        }
+        return handler;
+    }
+
+    private static HttpServletRequest request(String requestUri, String queryString) {
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getRequestURI()).thenReturn(requestUri);
+        when(request.getQueryString()).thenReturn(queryString);
+        return request;
     }
 }

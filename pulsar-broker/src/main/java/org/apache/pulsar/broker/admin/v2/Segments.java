@@ -75,7 +75,7 @@ public class Segments extends AdminResource {
 
     private TopicName segmentTopicName(String tenant, String namespace,
                                        String encodedTopic, String descriptor) {
-        return TopicName.get(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
+        return parseTopicName(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
                 + encodedTopic + "/" + descriptor);
     }
 
@@ -129,8 +129,10 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to create segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to create segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -180,8 +182,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to terminate segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to terminate segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -228,9 +232,11 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to create subscription on segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to create subscription on segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -283,9 +289,11 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to delete subscription on segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to delete subscription on segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -337,8 +345,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(sub.getNumberOfEntriesInBacklog(false));
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to get segment subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to get segment subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -411,9 +421,11 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription).attr("timestampMs", timestampMs)
-                            .exception(ex).log("Failed to seek segment subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription).attr("timestampMs", timestampMs)
+                                .exception(ex).log("Failed to seek segment subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -466,9 +478,11 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to clear segment subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to clear segment subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -516,8 +530,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to delete segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to delete segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
