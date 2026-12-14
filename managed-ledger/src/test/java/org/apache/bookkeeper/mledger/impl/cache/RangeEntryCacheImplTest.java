@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -42,6 +43,7 @@ import org.apache.bookkeeper.client.impl.LedgerEntryImpl;
 import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryMBeanImpl;
@@ -178,6 +180,43 @@ public class RangeEntryCacheImplTest {
             // Check while the cached entry is still alive; clearing the cache would also free an uncopied source.
             assertThat(source.refCnt()).isZero();
         } finally {
+            rangeEntryCache.clear();
+        }
+    }
+
+    @Test
+    public void shouldClearOnlySharedPublishEntriesAndPreserveRetainedReaders() {
+        RangeEntryCacheManagerImpl mockEntryCacheManager = createEntryCacheManager();
+        RangeEntryCacheImpl rangeEntryCache = new RangeEntryCacheImpl(mockEntryCacheManager, createManagedLedger());
+        when(mockEntryCacheManager.isMarkSharedPublishEntries()).thenReturn(true);
+        for (int i = 0; i < 3; i++) {
+            ByteBuf data = Unpooled.buffer().writeByte(i);
+            EntryImpl source = EntryImpl.create(7, i, data);
+            data.release();
+            try {
+                if (i == 1) {
+                    assertThat(rangeEntryCache.insert(source, false)).isTrue();
+                } else {
+                    when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(i == 2);
+                    assertThat(rangeEntryCache.insert(source)).isTrue();
+                }
+            } finally {
+                source.release();
+            }
+        }
+        var cache = rangeEntryCache.getEntries();
+        var retained = cache.get(PositionFactory.create(7, 0));
+        try {
+            rangeEntryCache.clearSharedPublishEntries();
+            rangeEntryCache.clearSharedPublishEntries();
+            assertThat(cache.getSize()).isEqualTo(2);
+            assertThat(cache.exists(PositionFactory.create(7, 0))).isFalse();
+            assertThat(cache.exists(PositionFactory.create(7, 1))).isTrue();
+            assertThat(cache.exists(PositionFactory.create(7, 2))).isTrue();
+            assertThat(retained.getDataBuffer().readByte()).isZero();
+            verify(mockEntryCacheManager).entriesRemoved(1L, 1);
+        } finally {
+            retained.release();
             rangeEntryCache.clear();
         }
     }

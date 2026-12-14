@@ -108,6 +108,7 @@ import org.apache.pulsar.bookie.rackawareness.IsolatedBookieEnsemblePlacementPol
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -351,6 +352,9 @@ public class BrokerService implements Closeable {
     private final List<Channel> listenChannels = new ArrayList<>(2);
     private Channel listenChannel;
     private Channel listenChannelTls;
+
+    @Getter(AccessLevel.PACKAGE)
+    private volatile RequestFrameMemoryController requestFrameMemoryController;
 
     private BrokerInterceptor interceptor;
     private final EntryFilterProvider entryFilterProvider;
@@ -634,6 +638,19 @@ public class BrokerService implements Closeable {
         if (bindAddresses.size() == 0) {
             throw new IllegalArgumentException("At least one broker bind address must be configured");
         }
+        if (serviceConfig.getInProgressRequestFrameMemoryLimitEnabled() != RequestFrameMemoryMode.DISABLED) {
+            var managers = managedLedgerStorage.getStorageClasses().stream()
+                    .map(storage -> storage.getManagedLedgerFactory().getEntryCacheManager())
+                    .filter(RangeEntryCacheManagerImpl.class::isInstance)
+                    .map(RangeEntryCacheManagerImpl.class::cast).distinct().toList();
+            requestFrameMemoryController = RequestFrameMemoryController.create(
+                    serviceConfig.getInProgressRequestFrameMemoryLimitEnabled(),
+                    serviceConfig::getMaxMessagePublishBufferSizeInMB, pulsar.getOpenTelemetry().getMeter(),
+                    this::notifyRequestMemoryChanged,
+                    () -> managers.forEach(RangeEntryCacheManagerImpl::clearSharedPublishEntries));
+            managers.forEach(manager -> manager.setMarkSharedPublishEntries(true));
+            requestFrameMemoryController.start();
+        }
         for (BindAddress a : bindAddresses) {
             InetSocketAddress addr = new InetSocketAddress(a.getAddress().getHost(), a.getAddress().getPort());
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
@@ -887,6 +904,8 @@ public class BrokerService implements Closeable {
     public CompletableFuture<Void> closeAsync() {
         try {
             log.info("Shutting down Pulsar Broker service");
+            var requestMemoryStopped = requestFrameMemoryController == null
+                    ? CompletableFuture.<Void>completedFuture(null) : requestFrameMemoryController.closeAsync();
 
             // unregister non-static metrics collectors
             pendingTopicLoadRequests.unregister();
@@ -919,16 +938,16 @@ public class BrokerService implements Closeable {
             }
 
             CompletableFuture<CompletableFuture<Void>> cancellableDownstreamFutureReference = new CompletableFuture<>();
-            log.info("Event loops shutting down gracefully...");
-            List<CompletableFuture<?>> shutdownEventLoops = new ArrayList<>();
-            shutdownEventLoops.add(shutdownEventLoopGracefully("acceptor", acceptorGroup));
-            shutdownEventLoops.add(shutdownEventLoopGracefully("worker", workerGroup));
-            for (final var pair : protocolHandlersWorkerGroups) {
-                shutdownEventLoops.add(shutdownEventLoopGracefully(pair.getLeft(), pair.getRight()));
-            }
-
-            CompletableFuture<Void> shutdownFuture =
-                    CompletableFuture.allOf(shutdownEventLoops.toArray(new CompletableFuture[0]))
+            CompletableFuture<Void> shutdownFuture = requestMemoryStopped.thenCompose(__ -> {
+                log.info("Event loops shutting down gracefully...");
+                List<CompletableFuture<?>> shutdownEventLoops = new ArrayList<>();
+                shutdownEventLoops.add(shutdownEventLoopGracefully("acceptor", acceptorGroup));
+                shutdownEventLoops.add(shutdownEventLoopGracefully("worker", workerGroup));
+                for (final var pair : protocolHandlersWorkerGroups) {
+                    shutdownEventLoops.add(shutdownEventLoopGracefully(pair.getLeft(), pair.getRight()));
+                }
+                return CompletableFuture.allOf(shutdownEventLoops.toArray(new CompletableFuture[0]));
+            })
                             .handle((v, t) -> {
                                 if (t != null) {
                                     log.warn("Error shutting down event loops gracefully", t);
@@ -1039,6 +1058,18 @@ public class BrokerService implements Closeable {
                 log.warn("Failed to shut down event loop {} after {} ms: {}", name, elapsedMs, e.getMessage());
             }
         });
+    }
+
+    private void notifyRequestMemoryChanged() {
+        for (var loop : workerGroup) {
+            try {
+                loop.execute(() -> ServerCnx.requestMemoryChanged(requestFrameMemoryController));
+            } catch (RejectedExecutionException e) {
+                if (!loop.isShuttingDown()) {
+                    log.warn("Failed to notify connections of request memory pressure", e);
+                }
+            }
+        }
     }
 
     private CompletableFuture<Void> closeChannel(Channel channel) {
@@ -3385,6 +3416,13 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("managedLedgerCacheSizeMB", (managedLedgerCacheSizeMB) -> {
             defaultManagedLedgerFactory.getEntryCacheManager()
                     .updateCacheSizeAndThreshold(((int) managedLedgerCacheSizeMB) * 1024L * 1024L);
+        });
+
+        registerConfigurationListener("maxMessagePublishBufferSizeInMB", ignored -> {
+            var controller = requestFrameMemoryController;
+            if (controller != null) {
+                controller.limitChanged();
+            }
         });
 
         registerConfigurationListener("managedLedgerCacheCopyEntries", copyEntries -> {
