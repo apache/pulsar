@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
+import static org.mockito.Mockito.doAnswer;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import java.util.Collections;
@@ -27,20 +28,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -49,6 +56,11 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker-admin")
 public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
+
+    @Override
+    protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+        return BrokerTestUtil.spyWithoutRecordingInvocations(brokerService);
+    }
 
     // The test methods use topics of their own, so they share one broker
     @BeforeClass
@@ -81,6 +93,37 @@ public class IncrementPartitionsTest extends MockedPulsarServiceBaseTest {
 
         admin.topics().updatePartitionedTopic(partitionedTopicName, 20);
         assertEquals(admin.topics().getPartitionedTopicMetadata(partitionedTopicName).partitions, 20);
+    }
+
+    @Test
+    public void testConcurrentExpansionCannotReducePartitionCount() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://prop-xyz/ns1/concurrent-expansion");
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        CompletableFuture<Void> firstRead = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        var brokerService = pulsar.getBrokerService();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            var lookup = (CompletableFuture<PartitionedTopicMetadata>) invocation.callRealMethod();
+            return lookup.thenCompose(metadata -> {
+                firstRead.complete(null);
+                return resume.thenApply(__ -> metadata);
+            });
+        }).doCallRealMethod().when(brokerService)
+                .fetchPartitionedTopicMetadataAsync(TopicName.get(topic));
+
+        // Force bypasses the separate check for unexpected physical partitions. It still forbids shrinking.
+        var smaller = admin.topics().updatePartitionedTopicAsync(topic, 4, true, true);
+        try {
+            firstRead.get(10, TimeUnit.SECONDS);
+            admin.topics().updatePartitionedTopic(topic, 8, true, true);
+        } finally {
+            resume.complete(null);
+        }
+        var failure = smaller.handle((__, error) -> error).get(10, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getPartitionedTopicMetadata(topic).partitions, 8);
+        assertEquals(((PulsarAdminException) FutureUtil.unwrapCompletionException(failure)).getStatusCode(), 422);
     }
 
     @Test
