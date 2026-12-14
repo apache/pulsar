@@ -18,14 +18,18 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -94,5 +98,31 @@ public class PersistentTopicTerminateTest extends ProducerConsumerBase {
         // Cleanup.
         consumer.close();
         admin.topics().delete(topicName, false);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testResetCursorByTimestampOnReloadedEmptyTerminatedTopic() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        String subscriptionName = "seek-subscription";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        admin.topics().terminateTopic(topicName);
+        admin.topics().unload(topicName);
+
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        assertThat(topic.getManagedLedger().isTerminated()).isTrue();
+        assertThat(topic.getManagedLedger().getLedgersInfo()).isEmpty();
+        PersistentSubscription subscription = topic.getSubscription(subscriptionName);
+        assertThat(subscription).isNotNull();
+
+        long timestamp = System.currentTimeMillis();
+        // The second reset also reaches the search only if the first reset cleared the fence.
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            assertThat(subscription.resetCursor(timestamp)).as("reset attempt %s", attempt)
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(SubscriptionInvalidCursorPosition.class);
+        }
     }
 }
