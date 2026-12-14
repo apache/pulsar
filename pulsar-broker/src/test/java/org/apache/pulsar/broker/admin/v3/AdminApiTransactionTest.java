@@ -1404,14 +1404,15 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         Map<String, String> postRequests = Map.of(
                 "abortTransaction/abc/1", "mostSigBits",
                 "abortTransaction/1/abc", "leastSigBits");
-        HttpClient httpClient = HttpClient.newHttpClient();
-        for (Map.Entry<String, String> entry : getRequests.entrySet()) {
-            assertBadRequest(httpClient, transactionsRequest(entry.getKey()).GET().build(), entry.getValue());
-        }
-        for (Map.Entry<String, String> entry : postRequests.entrySet()) {
-            assertBadRequest(httpClient,
-                    transactionsRequest(entry.getKey()).POST(HttpRequest.BodyPublishers.noBody()).build(),
-                    entry.getValue());
+        try (HttpClient httpClient = HttpClient.newHttpClient()) {
+            for (Map.Entry<String, String> entry : getRequests.entrySet()) {
+                assertBadRequest(httpClient, transactionsRequest(entry.getKey()).GET().build(), entry.getValue());
+            }
+            for (Map.Entry<String, String> entry : postRequests.entrySet()) {
+                assertBadRequest(httpClient,
+                        transactionsRequest(entry.getKey()).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        entry.getValue());
+            }
         }
     }
 
