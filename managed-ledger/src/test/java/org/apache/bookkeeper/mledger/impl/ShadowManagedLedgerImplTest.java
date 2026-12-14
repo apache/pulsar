@@ -20,6 +20,10 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -38,6 +42,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -49,6 +54,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -238,6 +244,42 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    @Test
+    public void testFailedShadowTrimDoesNotRestoreLedgersDeletedBySource() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_failure");
+        long lastLedger = source.ledgers.lastKey();
+        var store = spy(metadataStore);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow = (ShadowManagedLedgerImpl) shadowFactory.open("shadow_trim_failure", config);
+
+        CompletableFuture<Stat> write = new CompletableFuture<>();
+        doReturn(write).doCallRealMethod().when(store)
+                .put(eq("/managed-ledgers/" + shadow.getName()), any(byte[].class), any());
+        CompletableFuture<Void> shadowTrim = new CompletableFuture<>();
+        shadow.internalTrimLedgers(true, shadowTrim);
+        try {
+            assertFalse(shadowTrim.isDone());
+            assertEquals(ledgerIds(shadow), Set.of(lastLedger));
+            CompletableFuture<Void> sourceTrim = new CompletableFuture<>();
+            source.internalTrimLedgers(true, sourceTrim);
+            sourceTrim.get(5, TimeUnit.SECONDS);
+            assertEquals(ledgerIds(source), Set.of(lastLedger));
+            // Roll the source so the shadow observes a newer ledger list before its own write fails.
+            source.addEntry(new byte[10]);
+            Awaitility.await().until(() -> shadow.ledgers.lastKey() > lastLedger
+                    && ledgerIds(shadow).equals(ledgerIds(source)));
+        } finally {
+            write.completeExceptionally(new MetadataStoreException("shadow trim failed"));
+        }
+        assertThatThrownBy(() -> shadowTrim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        shadow.setProperty("after-failure", "value");
+        assertEquals(shadowFactory.getManagedLedgerInfo(shadow.getName()).ledgers.stream()
+                .map(li -> li.ledgerId).collect(Collectors.toSet()), ledgerIds(source));
     }
 
     @Test
