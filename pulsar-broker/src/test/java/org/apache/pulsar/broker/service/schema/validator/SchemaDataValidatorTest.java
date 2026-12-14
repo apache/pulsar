@@ -184,6 +184,19 @@ public class SchemaDataValidatorTest {
         SchemaDataValidator.validateSchemaData(data);
     }
 
+    @Test
+    public void testKeyValueValidatorInvalidSubSchemaWithoutExceptionMessage() {
+        // an empty nested KEY_VALUE sub-schema fails to decode with an exception that has no message
+        SchemaData data = keyValueSchemaData("key.schema.type", SchemaType.KEY_VALUE.name());
+        try {
+            SchemaDataValidator.validateSchemaData(data);
+            Assert.fail("validateSchemaData should reject the invalid KEY_VALUE sub-schema");
+        } catch (InvalidSchemaDataException e) {
+            Assert.assertEquals(e.getMessage(), "Invalid KEY_VALUE schema");
+            Assert.assertNotNull(e.getCause());
+        }
+    }
+
     private static SchemaData keyValueSchemaData(String property, String value) {
         SchemaInfo keyValueSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
             "KeyValue", Schema.STRING.getSchemaInfo(), Schema.STRING.getSchemaInfo(),
