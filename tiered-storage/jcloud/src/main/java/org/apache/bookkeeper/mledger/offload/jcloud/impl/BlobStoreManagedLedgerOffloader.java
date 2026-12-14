@@ -49,6 +49,7 @@ import org.apache.bookkeeper.mledger.LedgerOffloader.OffloadHandle.OfferEntryRes
 import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadata;
 import org.apache.bookkeeper.mledger.OffloadedLedgerMetadataConsumer;
 import org.apache.bookkeeper.mledger.Position;
@@ -84,9 +85,11 @@ import org.jclouds.blobstore.options.PutOptions;
 import org.jclouds.domain.Location;
 import org.jclouds.domain.LocationBuilder;
 import org.jclouds.domain.LocationScope;
+import org.jclouds.http.HttpResponseException;
 import org.jclouds.io.Payload;
 import org.jclouds.io.Payloads;
 import org.jclouds.io.payloads.InputStreamPayload;
+import org.jclouds.rest.AuthorizationException;
 
 /**
  * Tiered Storage Offloader that is backed by a JCloud Blob Store.
@@ -236,7 +239,6 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
         final String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
         CompletableFuture<Void> promise = new CompletableFuture<>();
         scheduler.chooseThread(readHandle.getId()).execute(() -> {
-            final BlobStore writeBlobStore = getBlobStore(config.getBlobStoreLocation());
             log.info().attr("ledgerId", readHandle.getId()).attr("uuid", uuid)
                     .attr("extraMetadata", extraMetadata)
                     .attr("location", config.getBlobStoreLocation())
@@ -263,7 +265,9 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             List<MultipartPart> parts = Lists.newArrayList();
 
             // init multi part upload for data block.
+            final BlobStore writeBlobStore;
             try {
+                writeBlobStore = getBlobStore(config.getBlobStoreLocation());
                 BlobBuilder blobBuilder = writeBlobStore.blobBuilder(dataBlockKey);
                 Map<String, String> objectMetadata = new HashMap<>(userMetadata);
                 objectMetadata.put("role", "data");
@@ -277,7 +281,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                         .log("Initiating multipart upload");
                 mpu = writeBlobStore.initiateMultipartUpload(config.getBucket(), blob.getMetadata(), new PutOptions());
             } catch (Throwable t) {
-                promise.completeExceptionally(t);
+                promise.completeExceptionally(classifyWriteFailure(t));
                 return;
             }
 
@@ -336,7 +340,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
                 this.offloaderStats.recordWriteToStorageError(topicName);
                 this.offloaderStats.recordOffloadError(topicName);
-                promise.completeExceptionally(t);
+                promise.completeExceptionally(classifyWriteFailure(t));
                 return;
             }
 
@@ -372,11 +376,26 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
                 this.offloaderStats.recordWriteToStorageError(topicName);
                 this.offloaderStats.recordOffloadError(topicName);
-                promise.completeExceptionally(t);
+                promise.completeExceptionally(classifyWriteFailure(t));
                 return;
             }
         });
         return promise;
+    }
+
+    private static Throwable classifyWriteFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof AuthorizationException) {
+                return new OffloadStorageWriteException(error);
+            }
+            if (cause instanceof HttpResponseException http && http.getResponse() != null) {
+                int status = http.getResponse().getStatusCode();
+                if (status == 401 || status == 403 || status == 429 || (status >= 500 && status < 600)) {
+                    return new OffloadStorageWriteException(error);
+                }
+            }
+        }
+        return error;
     }
 
     BlobStore blobStore;

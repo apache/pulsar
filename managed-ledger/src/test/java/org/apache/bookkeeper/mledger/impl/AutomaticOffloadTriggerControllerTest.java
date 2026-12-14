@@ -19,11 +19,22 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.testng.annotations.Test;
 
 public class AutomaticOffloadTriggerControllerTest {
@@ -47,6 +58,41 @@ public class AutomaticOffloadTriggerControllerTest {
         assertThat(controller.completeRun()).isTrue();
         assertThat(controller.completeRun()).isFalse();
         assertThat(controller.requestRun()).isTrue();
+    }
+
+    @Test
+    public void delayedRetryCoalescesTriggersAndResetsAfterRecovery() {
+        AutomaticOffloadTriggerController controller = new AutomaticOffloadTriggerController();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> timer = mock(ScheduledFuture.class);
+        List<Runnable> tasks = new ArrayList<>();
+        List<Long> delays = new ArrayList<>();
+        doAnswer(call -> {
+            tasks.add(call.getArgument(0));
+            delays.add(call.getArgument(1));
+            return timer;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        assertThat(controller.requestRun()).isTrue();
+        AtomicInteger runs = new AtomicInteger();
+        for (int i = 0; i < 9; i++) {
+            controller.backOff(scheduler, runs::incrementAndGet);
+            assertThat(controller.requestRun()).isFalse();
+            tasks.get(i).run();
+        }
+        assertThat(runs.get()).isEqualTo(9);
+        assertThat(delays.get(0)).isBetween(5000L, 5250L);
+        assertThat(delays.get(1)).isBetween(9500L, 10500L);
+        assertThat(delays.get(8)).isBetween(570000L, 600000L);
+
+        controller.resetBackoff();
+        controller.backOff(scheduler, runs::incrementAndGet);
+        assertThat(delays.get(9)).isBetween(5000L, 5250L);
+        controller.close();
+        verify(timer).cancel(false);
+        tasks.get(9).run();
+        assertThat(runs.get()).isEqualTo(9);
+        assertThat(controller.requestRun()).isFalse();
     }
 
     @Test(timeOut = 30000)

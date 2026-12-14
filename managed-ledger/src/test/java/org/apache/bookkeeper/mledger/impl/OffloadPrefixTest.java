@@ -26,6 +26,7 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
@@ -35,6 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,6 +52,7 @@ import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.OffloadStorageWriteException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
@@ -1236,6 +1239,90 @@ public class OffloadPrefixTest extends MockedBookKeeperTestCase {
         assertEventuallyTrue(() -> offloader.offloadedLedgers().size() == 2);
         List<Long> allLedgerIds = ledger.getLedgersInfoAsList().stream().map(LedgerInfo::getLedgerId).toList();
         assertEquals(offloader.offloadedLedgers(), Set.of(allLedgerIds.get(0), allLedgerIds.get(1)));
+    }
+
+    @Test
+    public void explicitOffloadReturnsStorageFailureAndReleasesMutex() throws Exception {
+        OffloadStorageWriteException denied = new OffloadStorageWriteException(new IOException("storage unavailable"));
+        AtomicInteger attempts = new AtomicInteger();
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<Void> offload(ReadHandle ledger, UUID uuid, Map<String, String> extraMetadata) {
+                if (attempts.incrementAndGet() == 1) {
+                    return CompletableFuture.failedFuture(denied);
+                }
+                return super.offload(ledger, uuid, extraMetadata);
+            }
+        };
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        offloader.getOffloadPolicies().setManagedLedgerOffloadThresholdInBytes(-1L);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("explicit-offload", config);
+        for (int i = 0; i < 21; i++) {
+            ledger.addEntry(buildEntry(10, "entry-" + i));
+        }
+        Position end = ledger.getLastConfirmedEntry();
+        Assert.assertSame(Assert.expectThrows(OffloadStorageWriteException.class,
+                () -> ledger.offloadPrefix(end)), denied);
+        assertEquals(attempts.get(), 1);
+        ledger.offloadPrefix(end);
+        assertEquals(offloader.offloadedLedgers().size(), 2);
+    }
+
+    @DataProvider
+    public Object[][] pendingOffloadTrigger() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "pendingOffloadTrigger")
+    public void automaticOffloadBacksOffAfterStorageFailure(boolean pendingTrigger) throws Exception {
+        CompletableFuture<Void> firstUpload = new CompletableFuture<>();
+        List<Long> attempts = new CopyOnWriteArrayList<>();
+        MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            @Override
+            public CompletableFuture<Void> offload(ReadHandle ledger, UUID uuid, Map<String, String> extraMetadata) {
+                attempts.add(ledger.getId());
+                return attempts.size() == 1 ? firstUpload : super.offload(ledger, uuid, extraMetadata);
+            }
+        };
+        ManagedLedgerConfig config = defaultConfig();
+        config.setMaxEntriesPerLedger(10);
+        config.setRetentionTime(10, TimeUnit.MINUTES);
+        config.setRetentionSizeInMB(10);
+        config.setLedgerOffloader(offloader);
+        offloader.getOffloadPolicies().setManagedLedgerOffloadThresholdInBytes(-1L);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("offload-backoff", config);
+        for (int i = 0; i < 21; i++) {
+            ledger.addEntry(buildEntry(10, "entry-" + i));
+        }
+        List<Long> ids = ledger.getLedgersInfoAsList().stream().map(LedgerInfo::getLedgerId).toList();
+        assertEquals(ids.size(), 3);
+        List<Long> metadataPuts = new CopyOnWriteArrayList<>();
+        metadataStore.failConditional(new MetadataStoreException("unused"), (operation, path) -> {
+            if (operation == FaultInjectionMetadataStore.OperationType.PUT
+                    && path.equals("/managed-ledgers/offload-backoff")) {
+                metadataPuts.add(System.nanoTime());
+            }
+            return false;
+        });
+        offloader.getOffloadPolicies().setManagedLedgerOffloadThresholdInBytes(0L);
+        ledger.maybeOffloadInBackground(ManagedLedgerImpl.AUTOMATIC_OFFLOAD_TRIGGER);
+        Awaitility.await().until(() -> attempts.size() == 1);
+        assertEquals(metadataPuts.size(), 1);
+        if (pendingTrigger) {
+            ledger.maybeOffloadInBackground(ManagedLedgerImpl.AUTOMATIC_OFFLOAD_TRIGGER);
+        }
+        long failedAt = System.nanoTime();
+        firstUpload.completeExceptionally(new OffloadStorageWriteException(new IOException("storage unavailable")));
+
+        Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> ledger.getLedgersInfoAsList().stream()
+                .filter(info -> info.getOffloadContext().isComplete()).count() == 2);
+        assertEquals(attempts, List.of(ids.get(0), ids.get(0), ids.get(1)));
+        assertTrue(metadataPuts.get(1) - failedAt >= TimeUnit.SECONDS.toNanos(5),
+                "the next metadata prepare must wait for the storage backoff");
     }
 
     @Test
