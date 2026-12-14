@@ -19,9 +19,12 @@
 package org.apache.pulsar.common.allocator;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.util.ResourceLeakDetector;
 import io.netty.util.concurrent.FastThreadLocal;
+import io.netty.util.internal.SystemPropertyUtil;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -123,6 +126,14 @@ public class PulsarByteBufAllocator {
             log.debug("Is Pooled: {} -- Exit on OOM: {}", isPooled, isExitOnOutOfMemory);
         }
 
+        return createByteBufAllocator(isPooled, pooledAllocator, isExitOnOutOfMemory, outOfMemoryPolicy,
+                leakDetectionPolicy);
+    }
+
+    private static ByteBufAllocator createByteBufAllocator(boolean isPooled, ByteBufAllocator pooledAllocator,
+                                                           boolean isExitOnOutOfMemory,
+                                                           OutOfMemoryPolicy outOfMemoryPolicy,
+                                                           LeakDetectionPolicy leakDetectionPolicy) {
         ByteBufAllocatorBuilder builder = ByteBufAllocatorBuilder.create()
                 .leakDetectionPolicy(leakDetectionPolicy)
                 .pooledAllocator(pooledAllocator)
@@ -174,5 +185,57 @@ public class PulsarByteBufAllocator {
                 .map(LeakDetectionPolicy::parseLevel)
                 .max(Comparator.comparingInt(Enum::ordinal))
                 .orElse(LeakDetectionPolicy.Disabled);
+    }
+
+    /** The channel-facing OOM policy wrapper and the pool whose counters cover its allocations. */
+    public static final class RequestPool {
+        private final ByteBufAllocator allocator;
+        private final PooledByteBufAllocator backend;
+
+        public RequestPool(ByteBufAllocator allocator, PooledByteBufAllocator backend) {
+            this.allocator = allocator;
+            this.backend = backend;
+        }
+
+        public ByteBufAllocator allocator() {
+            return allocator;
+        }
+
+        public PooledByteBufAllocator backend() {
+            return backend;
+        }
+    }
+
+    public static RequestPool createRequestPool() {
+        if (!SystemPropertyUtil.getBoolean("io.netty.trackPinnedMemory", true)) {
+            throw new IllegalArgumentException(
+                    "Plaintext request memory accounting requires io.netty.trackPinnedMemory=true");
+        }
+        PooledByteBufAllocator pool = new PooledByteBufAllocator(true, PooledByteBufAllocator.defaultNumHeapArena(),
+                PooledByteBufAllocator.defaultNumDirectArena(), PooledByteBufAllocator.defaultPageSize(),
+                PooledByteBufAllocator.defaultMaxOrder(), PooledByteBufAllocator.defaultSmallCacheSize() / 2,
+                PooledByteBufAllocator.defaultNormalCacheSize() / 2,
+                PooledByteBufAllocator.defaultUseCacheForAllThreads());
+        if (!pool.isDirectBufferPooled()) {
+            throw new IllegalArgumentException("Plaintext request memory accounting requires a pooled direct arena");
+        }
+        boolean exitOnOom = Boolean.parseBoolean(System.getProperty("pulsar.allocator.broker-request.exit_on_oom",
+                System.getProperty(PULSAR_ALLOCATOR_EXIT_ON_OOM)));
+        ByteBufAllocator allocator = createByteBufAllocator(true, pool, exitOnOom, OutOfMemoryPolicy.ThrowException,
+                LeakDetectionPolicy.parseLevel(ResourceLeakDetector.getLevel().name()));
+        long baseline = pool.pinnedDirectMemory();
+        ByteBuf probe = allocator.ioBuffer(64, 64);
+        try {
+            if (!probe.isDirect() || baseline < 0 || pool.pinnedDirectMemory() <= baseline
+                    || pool.metric().usedDirectMemory() < 0) {
+                throw new IllegalStateException("Plaintext request pool probe failed; enable Netty pinned tracking");
+            }
+        } finally {
+            probe.release();
+        }
+        if (pool.pinnedDirectMemory() != baseline) {
+            throw new IllegalStateException("Plaintext request pool probe did not restore pinned memory on release");
+        }
+        return new RequestPool(allocator, pool);
     }
 }

@@ -20,6 +20,8 @@ package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -30,13 +32,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.intercept.BrokerInterceptorWithClassLoader;
 import org.apache.pulsar.broker.intercept.BrokerInterceptors;
 import org.apache.pulsar.broker.intercept.CounterBrokerInterceptor;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadata;
 import org.apache.pulsar.common.intercept.InterceptException;
+import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarDecoder;
 import org.testng.annotations.AfterMethod;
@@ -224,5 +229,38 @@ public class PulsarCommandSenderImplTest {
         } finally {
             frame.release();
         }
+    }
+
+    @Test
+    public void perEntryDispatchRetainsOnlyTheOriginalRequestBuffers() {
+        var pool = PulsarByteBufAllocator.createRequestPool();
+        channel.config().setAllocator(pool.allocator());
+        // The command header uses the ordinary allocator. The payload is the retained entry buffer.
+        when(cnx.newMessageAndIntercept(anyLong(), anyLong(), anyLong(), anyInt(), anyInt(), any(), any(),
+                any(), anyLong())).thenCallRealMethod();
+        var sizes = EntryBatchSizes.get(2);
+        List<EntryImpl> entries = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            ByteBuf payload = pool.allocator().directBuffer(16).writeZero(16);
+            entries.add(EntryImpl.create(1, i, payload));
+            payload.release();
+            sizes.setBatchSize(i, 1);
+        }
+        var originalPayloads = entries.stream().map(EntryImpl::getDataBuffer).toList();
+        long pinned = pool.backend().pinnedDirectMemory();
+        var promise = commandSender.sendMessagesToConsumer(1, "topic", null, 0, entries, sizes, null,
+                mock(RedeliveryTracker.class), 0);
+        channel.runPendingTasks();
+        assertThat(promise.isSuccess()).isTrue();
+        assertThat(pool.backend().pinnedDirectMemory()).isEqualTo(pinned);
+        for (int i = 0; i < entries.size(); i++) {
+            ByteBufPair message = channel.readOutbound();
+            try {
+                assertThat(message.getSecond()).isSameAs(originalPayloads.get(i));
+            } finally {
+                message.release();
+            }
+        }
+        assertThat(pool.backend().pinnedDirectMemory()).isZero();
     }
 }

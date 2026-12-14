@@ -522,4 +522,16 @@ public class RangeCache<Key extends Comparable<Key>, Value extends ValueWithKeyV
             return 1;
         }
     }
+
+    /** Removes matching entries through the last key present when this pass starts. */
+    public Pair<Integer, Long> removeMatching(Predicate<Value> condition) {
+        var last = entries.lastEntry();
+        RemovalCounters counters = RemovalCounters.create();
+        if (last != null) {
+            for (var entry : entries.headMap(last.getKey(), true).entrySet()) {
+                removeEntry(entry, counters, condition);
+            }
+        }
+        return handleRemovalResult(counters);
+    }
 }
