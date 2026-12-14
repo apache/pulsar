@@ -3117,10 +3117,6 @@ public class ManagedCursorImpl implements ManagedCursor {
         synchronized (pendingMarkDeleteOps) {
             // use given properties or when missing, use the properties from the previous field value
             MarkDeleteEntry last = pendingMarkDeleteOps.peekLast();
-            if (alignAcknowledgeStatusAfterPersisted != null && isCompactionCursor() && activeReset != null) {
-                // A queued ACK at the seek's horizon owns the replacement compacted-ledger properties.
-                activeReset.inheritCompactionProperties = last == null || last.newPosition.compareTo(newPosition) < 0;
-            }
             Map<String, Long> propertiesToUse =
                     properties != null ? properties : (last != null ? last.properties : getProperties());
             MarkDeleteEntry mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, ctx,
@@ -3129,6 +3125,16 @@ public class ManagedCursorImpl implements ManagedCursor {
             if (mdEntry.resetsCursor && closeRequested) {
                 mdEntry.dispatchFailure(new CursorAlreadyClosedException("Cursor was already closed"));
                 return;
+            }
+            if (mdEntry.resetsCursor && isCompactionCursor() && activeReset != null) {
+                // A failed ledger switch can roll back a queued compaction ACK between choosing the
+                // horizon and taking this lock. Never combine its position with the previous ledger ID.
+                if (newPosition.compareTo(markDeletePosition) != 0) {
+                    mdEntry.dispatchFailure(new ManagedLedgerException("Compaction position changed during reset"));
+                    return;
+                }
+                // A queued ACK at the seek's horizon owns the replacement compacted-ledger properties.
+                activeReset.inheritCompactionProperties = last == null || last.newPosition.compareTo(newPosition) < 0;
             }
             // The state might have changed while we were waiting on the queue mutex
             switch (state) {

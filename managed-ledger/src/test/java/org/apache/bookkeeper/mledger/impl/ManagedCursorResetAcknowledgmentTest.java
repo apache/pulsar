@@ -38,6 +38,7 @@ import org.apache.bookkeeper.client.AsyncCallback.AddCallback;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -468,6 +469,58 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
         // A retry inherits the live horizon. Recover before close can write another checkpoint.
         resetCursor(cursor, committed).get(5, TimeUnit.SECONDS);
         assertRecoveredCompactionCheckpoint(ledger, cursor, committed, properties);
+    }
+
+    @Test(timeOut = 30000)
+    public void compactionResetCannotPersistAHorizonRolledBackBeforeAdmission() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("compaction-reset-after-rollback",
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl original = (ManagedCursorImpl) ledger.openCursor("__compaction");
+        Position committed = ledger.addEntry(new byte[] {0});
+        Position candidate = ledger.addEntry(new byte[] {1});
+        ledger.addEntry(new byte[] {2});
+        Map<String, Long> properties = Map.of("CompactedTopicLedger", 11L);
+        original.markDelete(committed, properties);
+        original.close();
+
+        CompletableFuture<Runnable> resume = new CompletableFuture<>();
+        ManagedCursorImpl cursor = new ManagedCursorImpl(bkc, ledger, original.getName()) {
+            @Override
+            protected void internalAsyncMarkDelete(Position position, Map<String, Long> props,
+                    MarkDeleteCallback callback, Object ctx, Runnable alignment) {
+                if (alignment != null && resume.complete(() ->
+                        super.internalAsyncMarkDelete(position, props, callback, ctx, alignment))) {
+                    return;
+                }
+                super.internalAsyncMarkDelete(position, props, callback, ctx, alignment);
+            }
+        };
+        recoverCursor(cursor);
+        CompletableFuture<Void> releaseSeed = bkc.addEntryResponseGate();
+        try {
+            cursor.startCreatingNewMetadataLedger();
+            await().atMost(5, TimeUnit.SECONDS).until(() -> releaseSeed.getNumberOfDependents() > 0);
+            CompletableFuture<Void> ack = ManagedLedgerUtils.markDelete(cursor, candidate,
+                    Map.of("CompactedTopicLedger", 22L));
+            CompletableFuture<Void> reset = resetCursor(cursor, committed);
+            Runnable admitReset = resume.get(5, TimeUnit.SECONDS);
+            String cursorPath = "/managed-ledgers/" + ledger.getName() + "/" + cursor.getName();
+            metadataStore.failConditional(new MetadataStoreException.BadVersionException("cursor ledger publication"),
+                    (op, path) -> op == OperationType.PUT && path.equals(cursorPath));
+            releaseSeed.complete(null);
+            assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(MetaStoreException.class);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(committed);
+
+            // The reset captured the candidate before the failed publication restored the previous ledger ID.
+            admitReset.run();
+            assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(InvalidCursorPositionException.class);
+            resetCursor(cursor, committed).get(5, TimeUnit.SECONDS);
+            assertRecoveredCompactionCheckpoint(ledger, cursor, committed, properties);
+        } finally {
+            releaseSeed.complete(null);
+            cursor.close();
+        }
     }
 
     private void assertRecoveredCompactionCheckpoint(ManagedLedgerImpl ledger, ManagedCursorImpl writer,
