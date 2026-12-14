@@ -3393,9 +3393,8 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (!isNot307And404Exception(ex)) {
-                log.error("[{}] Failed to validate global namespace ownership "
-                        + "to get backlog size for topic {}", clientAppId(), topicName, ex);
+            if (isNot307And4xxException(ex)) {
+                log.error("[{}] Failed to get backlog size for topic {}", clientAppId(), topicName, ex);
             }
             resumeAsyncResponseExceptionally(asyncResponse, ex);
             return null;
