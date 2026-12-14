@@ -161,7 +161,7 @@ public class ScalableCheckpointConsumerReconcileTest {
 
         CheckpointConsumer<byte[]> consumer = ScalableCheckpointConsumer.createManagedAsync(client,
                 Schema.bytes(), TOPIC.toString(), session, List.of(segment(0)), CheckpointV5.EARLIEST,
-                "test").join();
+                "test", null).join();
         try {
             // The group assigns segment 1 too, then moves segment 0 to another member while
             // segment 1's reader is still attaching.
@@ -193,7 +193,7 @@ public class ScalableCheckpointConsumerReconcileTest {
             return null;
         }).when(watch).setListener(any());
         return ScalableCheckpointConsumer.createUnmanagedAsync(client, Schema.bytes(), watch, initial,
-                CheckpointV5.EARLIEST, "test").join();
+                CheckpointV5.EARLIEST, "test", null).join();
     }
 
     /** Segment 0, or after a split, sealed segment 0 with children 1 and 2. */
