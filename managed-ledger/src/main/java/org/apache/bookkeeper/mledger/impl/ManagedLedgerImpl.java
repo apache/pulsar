@@ -3480,6 +3480,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long firstEntry = opReadEntry.readPosition.getEntryId();
         long lastEntryInLedger;
 
+        // Sample the writer first. A rollover after reading the confirmed tail must not make
+        // that old tail look final and skip entries appended just before rollover.
+        LedgerHandle writer = currentLedger;
         Position lastPosition = lastConfirmedEntry;
 
         if (ledger.getId() == lastPosition.getLedgerId()) {
@@ -3502,7 +3505,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .attr("readEntry", firstEntry)
                     .log("No more messages to read from ledger");
 
-            if (currentLedger == null || ledger.getId() != currentLedger.getId()) {
+            if (writer == null || ledger.getId() != writer.getId()) {
                 // Cursor was placed past the end of one ledger, move it to the
                 // beginning of the next ledger
                 Long nextLedgerId = ledgers.ceilingKey(ledger.getId() + 1);

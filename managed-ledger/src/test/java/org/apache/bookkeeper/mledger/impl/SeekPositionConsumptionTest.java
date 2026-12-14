@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import com.google.common.collect.Range;
@@ -100,6 +101,36 @@ public class SeekPositionConsumptionTest extends MockedBookKeeperTestCase {
         assertThat(ledger.asyncFindSeekPosition(Range.atLeast(resume), REACHED)
                 .get(5, TimeUnit.SECONDS)).isEqualTo(new SeekResult.Matched(target, effectiveRange));
         assertThat(resumeAfter(ledger, last)).isEqualTo(first);
+    }
+
+    @Test
+    public void appendAndRolloverDuringAnEmptyReadMustNotSkipTheResumeEntry() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = open("seek-append-during-read");
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("reader");
+        Position last = ledger.addEntry(new byte[]{90});
+        Position resume = resumeAfter(ledger, last);
+        cursor.seek(resume);
+
+        // Interleave the append and rollover after the read samples the old confirmed position.
+        Thread reader = Thread.currentThread();
+        Position sampled = spy(last);
+        doAnswer(invocation -> {
+            if (Thread.currentThread() == reader && ledger.lastConfirmedEntry == sampled) {
+                ledger.lastConfirmedEntry = last;
+                Position appended = ledger.addEntry(new byte[]{100});
+                assertThat(appended).isEqualTo(resume);
+                roll(ledger, appended);
+            }
+            return last.getEntryId();
+        }).when(sampled).getEntryId();
+        ledger.lastConfirmedEntry = sampled;
+        List<Position> entries = readOne(cursor);
+        Position next = ledger.addEntry(new byte[]{110});
+        assertThat(next.getLedgerId()).isGreaterThan(last.getLedgerId());
+        assertThat(entries.isEmpty() ? readOne(cursor) : entries).containsExactly(resume);
+        assertThat(readOne(cursor)).containsExactly(next);
     }
 
     @Test
