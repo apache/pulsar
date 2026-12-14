@@ -50,7 +50,8 @@ public class Topics extends TopicsBase {
     @ApiOperation(value = "Produce message to a persistent topic.", response = String.class, responseContainer = "List")
     @ApiResponses(value = {
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
-            @ApiResponse(code = 404, message = "tenant/namespace/topic doesn't exit"),
+            @ApiResponse(code = 404,
+                    message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(code = 412, message = "Namespace name is not valid"),
             @ApiResponse(code = 500, message = "Internal server error") })
     public void produceOnPersistentTopic(@Suspended final AsyncResponse asyncResponse,
@@ -78,7 +79,8 @@ public class Topics extends TopicsBase {
             response = String.class, responseContainer = "List")
     @ApiResponses(value = {
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
-            @ApiResponse(code = 404, message = "tenant/namespace/topic doesn't exit"),
+            @ApiResponse(code = 404,
+                    message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(code = 412, message = "Namespace name is not valid"),
             @ApiResponse(code = 500, message = "Internal server error") })
     public void produceOnPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
@@ -108,7 +110,8 @@ public class Topics extends TopicsBase {
             responseContainer = "List")
     @ApiResponses(value = {
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
-            @ApiResponse(code = 404, message = "tenant/namespace/topic doesn't exit"),
+            @ApiResponse(code = 404,
+                    message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(code = 412, message = "Namespace name is not valid"),
             @ApiResponse(code = 500, message = "Internal server error") })
     public void produceOnNonPersistentTopic(@Suspended final AsyncResponse asyncResponse,
@@ -137,7 +140,8 @@ public class Topics extends TopicsBase {
             response = String.class, responseContainer = "List")
     @ApiResponses(value = {
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
-            @ApiResponse(code = 404, message = "tenant/namespace/topic doesn't exit"),
+            @ApiResponse(code = 404,
+                    message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(code = 412, message = "Namespace name is not valid"),
             @ApiResponse(code = 500, message = "Internal server error") })
     public void produceOnNonPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,

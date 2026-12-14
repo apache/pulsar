@@ -1026,4 +1026,45 @@ public class TopicsTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testProduceWithNonexistentSchemaVersion() throws Exception {
+        // The topic has no schema, so schema version 5 was never stored for it.
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/" + testNamespace + "/"
+                + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createProducerMessagesWithSchemaVersion(5));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.NOT_FOUND.getStatusCode());
+        Assert.assertTrue(responseCaptor.getValue().getMessage().contains("Schema version 5 not found"),
+                responseCaptor.getValue().getMessage());
+    }
+
+    @Test
+    public void testProduceToPartitionWithNonexistentSchemaVersion() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/" + testNamespace + "/"
+                + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createProducerMessagesWithSchemaVersion(5));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.NOT_FOUND.getStatusCode());
+        Assert.assertTrue(responseCaptor.getValue().getMessage().contains("Schema version 5 not found"),
+                responseCaptor.getValue().getMessage());
+    }
+
+    private ProducerMessages createProducerMessagesWithSchemaVersion(long schemaVersion) throws Exception {
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setSchemaVersion(schemaVersion);
+        String message = "["
+                + "{\"key\":\"my-key\",\"payload\":\"RestProducer:1\",\"eventTime\":1603045262772,"
+                + "\"sequenceId\":1}]";
+        producerMessages.setMessages(createMessages(message));
+        return producerMessages;
+    }
+
 }
