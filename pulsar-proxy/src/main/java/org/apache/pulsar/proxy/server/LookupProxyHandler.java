@@ -271,8 +271,16 @@ public class LookupProxyHandler {
                     }).handle((result, error) -> {
                         releaseLookupConnection(connectionPool, clientCnx, clientRequestId);
                         if (error != null) {
-                            log.warn("[{}] Failed to look up partition metadata : {}", topicName,
-                                    error.getMessage(), error);
+                            Throwable cause = FutureUtil.unwrapCompletionException(error);
+                            // A missing topic is an expected answer, so its stack trace adds nothing.
+                            if (cause instanceof PulsarClientException.TopicDoesNotExistException
+                                    || cause instanceof PulsarClientException.NotFoundException) {
+                                log.warn("[{}] Failed to look up partition metadata, error={}: {}", topicName,
+                                        cause.getClass().getSimpleName(), cause.getMessage());
+                            } else {
+                                log.warn("[{}] Failed to look up partition metadata : {}", topicName,
+                                        error.getMessage(), error);
+                            }
                             writePartitionMetadataError(error, clientRequestId, ServerError.UnknownError);
                         } else {
                             writeAndFlush(Commands.newPartitionMetadataResponse(result.partitions, clientRequestId));
