@@ -129,7 +129,7 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .exception(ex).log("Failed to create segment topic");
                     }
@@ -182,7 +182,7 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .exception(ex).log("Failed to terminate segment topic");
                     }
@@ -232,7 +232,7 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .attr("subscription", subscription)
                                 .exception(ex).log("Failed to create subscription on segment");
@@ -289,7 +289,7 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .attr("subscription", subscription)
                                 .exception(ex).log("Failed to delete subscription on segment");
@@ -345,7 +345,7 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(sub.getNumberOfEntriesInBacklog(false));
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .exception(ex).log("Failed to get segment subscription backlog");
                     }
@@ -421,7 +421,7 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .attr("subscription", subscription).attr("timestampMs", timestampMs)
                                 .exception(ex).log("Failed to seek segment subscription");
@@ -478,7 +478,7 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .attr("subscription", subscription)
                                 .exception(ex).log("Failed to clear segment subscription backlog");
@@ -530,7 +530,7 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .exception(ex).log("Failed to delete segment topic");
                     }

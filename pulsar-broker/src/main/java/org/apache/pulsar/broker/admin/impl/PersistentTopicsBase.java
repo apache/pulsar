@@ -1220,7 +1220,7 @@ public class PersistentTopicsBase extends AdminResource {
                            }
                        }).exceptionally(ex -> {
                            // If the exception is not redirect exception we need to log it.
-                           if (isNot307And404Exception(ex)) {
+                           if (isNot307And4xxException(ex)) {
                                log.error()
                                        .attr("topic", topicName)
                                        .exception(ex)
@@ -1232,7 +1232,7 @@ public class PersistentTopicsBase extends AdminResource {
            }
        }).exceptionally(ex -> {
            // If the exception is not redirect exception we need to log it.
-           if (isNot307And404Exception(ex)) {
+           if (isNot307And4xxException(ex)) {
                log.error()
                        .attr("topic", topicName)
                        .exception(ex)
@@ -1402,7 +1402,7 @@ public class PersistentTopicsBase extends AdminResource {
                         })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
@@ -1427,7 +1427,7 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("tc", topicName.getPartitionIndex())
                                 .exceptionMessage(ex)
@@ -1525,7 +1525,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1537,7 +1537,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1582,7 +1582,7 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenAccept(topic -> asyncResponse.resume(topic.getSubscriptions().keySet()))
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1683,7 +1683,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1695,7 +1695,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1840,7 +1840,7 @@ public class PersistentTopicsBase extends AdminResource {
             });
         }).thenAccept(asyncResponse::resume).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1894,7 +1894,7 @@ public class PersistentTopicsBase extends AdminResource {
             });
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -2031,7 +2031,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("backlog", topicName)
                                 .attr("subscription", subName)
@@ -2064,7 +2064,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -2096,7 +2096,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -2168,7 +2168,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -2222,7 +2222,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subName)
                                 .attr("topic", topicName)
@@ -2295,7 +2295,7 @@ public class PersistentTopicsBase extends AdminResource {
          }
         ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("skip", numMessages)
                         .attr("messages", topicName)
@@ -2379,7 +2379,7 @@ public class PersistentTopicsBase extends AdminResource {
         }
         ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -2444,7 +2444,7 @@ public class PersistentTopicsBase extends AdminResource {
                         })
                 ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("expireTimeInSeconds", expireTimeInSeconds)
                         .attr("topic", topicName)
@@ -2729,7 +2729,7 @@ public class PersistentTopicsBase extends AdminResource {
 
                         })).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subscriptionName)
                                 .attr("topic", topicName)
@@ -2742,7 +2742,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subscriptionName)
                         .attr("topic", topicName)
@@ -2891,7 +2891,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -2929,7 +2929,7 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subName)
                                 .attr("topic", topicName)
@@ -3020,7 +3020,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -3724,8 +3724,9 @@ public class PersistentTopicsBase extends AdminResource {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Not supported calculate backlog size operation on partitioned-topic");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
-                                        "calculate backlog size is not allowed for partitioned-topic"));
+                                // Fail the chain so it stops here; the handler below answers with the 405.
+                                throw new RestException(Status.METHOD_NOT_ALLOWED,
+                                        "calculate backlog size is not allowed for partitioned-topic");
                             }
                             return CompletableFuture.completedFuture(null);
                         });
@@ -4352,9 +4353,9 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("topic", topicNamePartition)
                                                 .exception(throwable)
                                                 .log("Failed to terminate topic");
-                                        asyncResponse.resume(new RestException(throwable));
+                                    } else {
+                                        messageIds.put(finalI, messageId);
                                     }
-                                    messageIds.put(finalI, messageId);
                                 }));
                     } catch (Exception e) {
                         log.error()
@@ -4366,7 +4367,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }
                 FutureUtil.waitForAll(futures).handle((result, exception) -> {
                     if (exception != null) {
-                        Throwable t = exception.getCause();
+                        Throwable t = FutureUtil.unwrapCompletionException(exception);
                         if (t instanceof NotFoundException) {
                             asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                     getTopicNotFoundErrorMessage(topicName.toString())));
@@ -4375,8 +4376,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     .attr("topic", topicName)
                                     .exception(t)
                                     .log("Failed to terminate topic");
-                            asyncResponse.resume(new RestException(t));
+                            resumeAsyncResponseExceptionally(asyncResponse, t);
                         }
+                        return null;
                     }
                     asyncResponse.resume(messageIds);
                     return null;
@@ -4384,7 +4386,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -4606,7 +4608,7 @@ public class PersistentTopicsBase extends AdminResource {
                     messageId, isExcluded, batchIndex);
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .attr("subscription", subName)
@@ -4787,7 +4789,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4799,7 +4801,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -4833,7 +4835,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 })).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4871,7 +4873,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4891,7 +4893,7 @@ public class PersistentTopicsBase extends AdminResource {
                     asyncResponse.resume(offloadProcessStatus);
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -5216,7 +5218,7 @@ public class PersistentTopicsBase extends AdminResource {
                     });
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -5714,7 +5716,7 @@ public class PersistentTopicsBase extends AdminResource {
                         }
                 ).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -5822,7 +5824,7 @@ public class PersistentTopicsBase extends AdminResource {
         }
 
         resultFuture.exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .attr("subscription", subName)
@@ -5863,7 +5865,7 @@ public class PersistentTopicsBase extends AdminResource {
                 .whenComplete((res, e) -> {
                     if (e != null) {
                         Throwable cause = FutureUtil.unwrapCompletionException(e);
-                        if (isNot307And404Exception(cause)) {
+                        if (isNot307And4xxException(cause)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .attr("subscription", subName)

@@ -78,7 +78,7 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
             return session.start()
                     .thenCompose(initialAssignment -> ScalableCheckpointConsumer.createManagedAsync(
                             client, v5Schema, topic.toString(), session, initialAssignment,
-                            startPosition, name))
+                            startPosition, name, encryptionPolicy))
                     .whenComplete((consumer, ex) -> {
                         if (ex != null) {
                             // See StreamConsumerBuilderV5: a failed subscribe must still send
@@ -93,7 +93,8 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
         DagWatchClient dagWatch = new DagWatchClient(client.v4Client(), topic);
         return dagWatch.start()
                 .thenCompose(initialLayout -> ScalableCheckpointConsumer.createUnmanagedAsync(
-                        client, v5Schema, dagWatch, initialLayout, startPosition, consumerName))
+                        client, v5Schema, dagWatch, initialLayout, startPosition, consumerName,
+                        encryptionPolicy))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 

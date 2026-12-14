@@ -23,6 +23,7 @@ import static jakarta.ws.rs.core.Response.Status.INTERNAL_SERVER_ERROR;
 import static jakarta.ws.rs.core.Response.Status.NOT_FOUND;
 import static org.apache.commons.lang3.StringUtils.EMPTY;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.apache.pulsar.broker.admin.AdminResource.getTopicNotFoundErrorMessage;
 import static org.apache.pulsar.broker.admin.impl.PersistentTopicsBase.unsafeGetPartitionedTopicMetadataAsync;
 import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicWithoutAuthorizationAsync;
 import static org.apache.pulsar.broker.service.ServerCnxThrottleTracker.ThrottleType;
@@ -1721,7 +1722,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             try {
                 if (!topicExistsInfo.isExists()) {
                     recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TopicNotFound);
-                    writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound, "", requestId));
+                    writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound,
+                            getTopicNotFoundErrorMessage(topicName.toString()), requestId));
                 } else if (topicExistsInfo.getTopicType().equals(TopicType.PARTITIONED)) {
                     recordPartitionedMetadataRequestSuccess(startedAtNanos);
                     commandSender.sendPartitionMetadataResponse(topicExistsInfo.getPartitions(), requestId);
@@ -1776,8 +1778,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                             // The topic does not exist and this client may not create it, as when the auto topic
                             // creation settings forbid it.
                             recordPartitionedMetadataRequestFailure(startedAtNanos, ServerError.TopicNotFound);
-                            writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound, "",
-                                    requestId));
+                            writeAndFlush(Commands.newPartitionMetadataResponse(ServerError.TopicNotFound,
+                                    getTopicNotFoundErrorMessage(topicName.toString()), requestId));
                         } else {
                             recordPartitionedMetadataRequestSuccess(startedAtNanos);
                             commandSender.sendPartitionMetadataResponse(metadata.partitions, requestId);
