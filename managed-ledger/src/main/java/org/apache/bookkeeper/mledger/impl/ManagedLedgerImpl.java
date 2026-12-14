@@ -2913,14 +2913,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @Override
     public CompletableFuture<Position> asyncFindPosition(Predicate<Entry> predicate) {
+        Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
+        if (firstLedger == null) {
+            return CompletableFuture.completedFuture(null);
+        }
 
         CompletableFuture<Position> future = new CompletableFuture<>();
-        Long firstLedgerId = ledgers.firstKey();
-        final Position startPosition = firstLedgerId == null ? null : PositionFactory.create(firstLedgerId, 0);
-        if (startPosition == null) {
-            future.complete(null);
-            return future;
-        }
+        final Position startPosition = PositionFactory.create(firstLedger.getKey(), 0);
         AsyncCallbacks.FindEntryCallback findEntryCallback = new AsyncCallbacks.FindEntryCallback() {
             @Override
             public void findEntryComplete(Position position, Object ctx) {
