@@ -24,6 +24,10 @@ import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -136,6 +140,21 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
         testSchemaInfoWithVersionApi(schema, getNamespace() + "/test-" + schema.getSchemaInfo().getType());
     }
 
+    @Test
+    public void testGetSchemaWithNonNumericVersion() throws Exception {
+        String localTopicName = "test-get-schema-non-numeric-version";
+        admin.schemas().createSchema(getNamespace() + "/" + localTopicName,
+                new PostSchemaPayload("STRING", "", PROPS));
+        // The admin client takes the version as a long, so send the request directly
+        String url = getWebServiceUrl() + "/admin/v2/schemas/" + getNamespace() + "/" + localTopicName
+                + "/schema/abc";
+        try (Client client = ClientBuilder.newClient();
+             Response response = client.target(url).request(MediaType.APPLICATION_JSON).get()) {
+            assertEquals(response.getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+            assertTrue(response.readEntity(String.class).contains("Invalid schema version: abc"));
+        }
+    }
+
     private <T> void testSchemaInfoApi(Schema<T> schema,
                                        String topicName) throws Exception {
         SchemaInfo si = schema.getSchemaInfo();
@@ -178,7 +197,8 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
             admin.schemas().createSchema(topicName, foo1SchemaInfo);
             fail("Should have failed");
         } catch (PulsarAdminException.ConflictException e) {
-            assertTrue(e.getMessage().contains("HTTP 409"));
+            assertEquals(e.getStatusCode(), 409);
+            assertTrue(e.getMessage().contains("Error during schema compatibility check"), e.getMessage());
         }
 
         namespace = SharedPulsarCluster.TENANT_NAME + "/testnotfound";

@@ -24,10 +24,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -41,6 +43,7 @@ import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.InternalServerErrorException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
@@ -120,6 +123,7 @@ import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -132,6 +136,7 @@ import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -485,6 +490,52 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         Map<Integer, MessageId> messageIds = new ConcurrentHashMap<>();
         messageIds.put(0, new MessageIdImpl(3, -1, -1));
         verify(response, timeout(5000).times(1)).resume(messageIds);
+    }
+
+    @DataProvider(name = "partitionTerminateErrors")
+    public Object[][] partitionTerminateErrors() {
+        return new Object[][]{
+                {new PulsarAdminException.NotFoundException(
+                        new RuntimeException("Topic not found"), "Topic not found", 404), 404},
+                {new PulsarAdminException.ConflictException(
+                        new RuntimeException("Topic is fenced"), "Topic is fenced", 409), 409},
+        };
+    }
+
+    @Test(dataProvider = "partitionTerminateErrors")
+    public void testTerminatePartitionedTopicWithFailedPartition(PulsarAdminException error, int expectedStatus)
+            throws Exception {
+        String testLocalTopicName = "topic-terminate-failed-partition";
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, testLocalTopicName, 2, true);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+
+        // Terminating partition-0 fails, terminating partition-1 succeeds
+        PulsarAdmin mockAdmin = ownMock(mock(PulsarAdmin.class));
+        Topics mockTopics = ownMock(mock(Topics.class));
+        doReturn(mockTopics).when(mockAdmin).topics();
+        doAnswer(invocation -> {
+            String topic = invocation.getArgument(0);
+            if (topic.endsWith("-partition-0")) {
+                return CompletableFuture.failedFuture(error);
+            }
+            return CompletableFuture.completedFuture(new MessageIdImpl(3, -1, -1));
+        }).when(mockTopics).terminateTopicAsync(anyString());
+        doReturn(mockAdmin).when(pulsar).getAdminClient();
+
+        response = mock(AsyncResponse.class);
+        persistentTopics.terminatePartitionedTopic(response, testTenant, testNamespace, testLocalTopicName, true);
+
+        // The response is resumed once, with the status of the failed partition
+        ArgumentCaptor<Throwable> errorCaptor = ArgumentCaptor.forClass(Throwable.class);
+        verify(response, timeout(5000).atLeastOnce()).resume(errorCaptor.capture());
+        Throwable first = errorCaptor.getAllValues().get(0);
+        assertTrue(first instanceof RestException, "Expected a RestException but got: " + first);
+        assertEquals(((RestException) first).getResponse().getStatus(), expectedStatus);
+        verify(response, after(1000).times(1)).resume(any(Throwable.class));
+        verify(response, never()).resume(any(Object.class));
     }
 
     @Test
@@ -2088,6 +2139,61 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
                                 && event.getMessage().toString()
                                 .contains("Failed to get replicated subscription status")),
                 "A 307 redirect must not be logged at ERROR level");
+    }
+
+    @Test
+    public void testGetStatsDoesNotLogAuthorizationFailureAsError() throws Exception {
+        // A 401 that validateTopicOperationAsync() raises for a role without GET_STATS permission answers the
+        // client: it is not a broker failure. It must not be logged at ERROR level with a stack trace, and the
+        // client must still receive the 401.
+        // The logger is the one inherited from PulsarWebResource, not PersistentTopicsBase: the inherited
+        // field is derived via LOG.with().build(), and slog keeps the parent's name when deriving.
+        @Cleanup
+        TestLogAppender logAppender = TestLogAppender.create(PulsarWebResource.class);
+
+        String topic = "testGetStatsDoesNotLogAuthorizationFailureAsError";
+        String fullTopicName = "persistent://" + testTenant + "/" + testNamespaceLocal + "/" + topic;
+        // The exception PulsarWebResource.validateTopicOperationAsync() raises when authorization denies the
+        // operation to the caller's role.
+        RestException unauthorized = new RestException(Response.Status.UNAUTHORIZED, String.format(
+                "Unauthorized to validateTopicOperation for operation [%s] on topic [%s]",
+                TopicOperation.GET_STATS, fullTopicName));
+        PersistentTopics unauthorizedTopics = new PersistentTopics() {
+            @Override
+            protected String domain() {
+                return TopicDomain.persistent.value();
+            }
+
+            @Override
+            public String clientAppId() {
+                return "test";
+            }
+
+            @Override
+            public CompletableFuture<Void> validateTopicOperationAsync(TopicName topicName,
+                    TopicOperation operation) {
+                return CompletableFuture.failedFuture(unauthorized);
+            }
+        };
+        unauthorizedTopics.setHttpRequest(mock(HttpServletRequest.class));
+
+        logAppender.clearEvents();
+
+        AsyncResponse response = mock(AsyncResponse.class);
+        unauthorizedTopics.getStats(response, testTenant, testNamespaceLocal, topic, false, false, true, false,
+                false, false);
+
+        // The client still receives the 401 ...
+        ArgumentCaptor<WebApplicationException> captor = ArgumentCaptor.forClass(WebApplicationException.class);
+        verify(response, timeout(5000).times(1)).resume(captor.capture());
+        assertEquals(captor.getValue().getResponse().getStatus(),
+                Response.Status.UNAUTHORIZED.getStatusCode());
+
+        // ... and the authorization denial is not reported at ERROR level.
+        assertTrue(logAppender.getEvents().stream()
+                        .noneMatch(event -> event.getLevel() == Level.ERROR
+                                && event.getMessage().toString().contains("Failed to get stats")),
+                "A 401 authorization denial must not be logged at ERROR level");
     }
 
     @Test

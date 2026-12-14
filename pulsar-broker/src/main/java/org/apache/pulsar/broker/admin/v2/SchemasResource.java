@@ -44,6 +44,7 @@ import jakarta.ws.rs.core.Response;
 import org.apache.pulsar.broker.admin.impl.SchemasResourceBase;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.protocol.schema.DeleteSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetAllVersionsSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetSchemaResponse;
@@ -115,6 +116,7 @@ public class SchemasResource extends SchemasResourceBase {
                     content = @Content(schema = @Schema(implementation = GetSchemaResponse.class))),
             @ApiResponse(responseCode = "307",
                     description = "Current broker doesn't serve the namespace of this topic"),
+            @ApiResponse(responseCode = "400", description = "The schema version is not a number"),
             @ApiResponse(responseCode = "401",
                     description = "Client is not authorized or Don't have admin permission"),
             @ApiResponse(responseCode = "403", description = "Client is not authenticated"),
@@ -135,7 +137,7 @@ public class SchemasResource extends SchemasResourceBase {
                 .thenApply(this::convertToSchemaResponse)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    if (shouldPrintErrorLog(ex)) {
+                    if (shouldPrintErrorLog(ex) && !isBadRequest(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("version", version)
@@ -295,12 +297,9 @@ public class SchemasResource extends SchemasResourceBase {
                 .exceptionally(ex -> {
                     Throwable root = FutureUtil.unwrapCompletionException(ex);
                     if (root instanceof IncompatibleSchemaException) {
-                        response.resume(Response
-                                .status(Response.Status.CONFLICT.getStatusCode(), root.getMessage())
-                                .build());
+                        response.resume(new RestException(Response.Status.CONFLICT, root.getMessage()));
                     } else if (root instanceof InvalidSchemaDataException) {
-                        response.resume(Response.status(422, /* Unprocessable Entity */
-                                root.getMessage()).build());
+                        response.resume(new RestException(422 /* Unprocessable Entity */, root.getMessage()));
                     } else {
                         if (shouldPrintErrorLog(ex)) {
                             log.error()

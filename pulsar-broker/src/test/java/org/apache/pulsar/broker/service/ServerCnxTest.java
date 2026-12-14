@@ -136,6 +136,8 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
 import org.apache.pulsar.broker.resources.ClusterResources.ClusterPoliciesResources;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicListener;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
@@ -3412,9 +3414,21 @@ public class ServerCnxTest {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
 
+            // Topic creation ends with a call to the brokerService spy on a broker thread, after the topic future
+            // completes. Wait for it before stubbing the spy, otherwise the two can race and Mockito loses the stub.
+            var topicName = TopicName.get(successTopicName);
+            var statsMapsUpdated = new CompletableFuture<Void>();
+            doAnswer(invocation -> {
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    statsMapsUpdated.complete(null);
+                }
+            }).when(brokerService).invalidateOfflineTopicStatCache(eq(topicName));
             Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+            statsMapsUpdated.get(10, TimeUnit.SECONDS);
             doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(topicName), any());
             var migrationError = new TopicMigratedException("topic already migrated");
             doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
             var clusterPolicies = failMigrationUrlLookup();
@@ -4748,6 +4762,117 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @Test
+    public void testSubscriptionPatternNamespacePolicyOverrides() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        resetChannel();
+        @Cleanup
+        BackGroundExecutor backGroundExecutor = startBackgroundExecutorForEmbeddedChannel(channel);
+        setChannelConnected();
+
+        NamespaceName ns = NamespaceName.get("use/ns-abc");
+        String pattern = "use/ns-abc/topic-.*";
+
+        // 1. Namespace policy disables evaluation
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(ns, disabledPolicies);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(2, 10, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 2);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 2. Namespace policy re-enables evaluation but lowers max length below pattern length
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.enableBrokerSideSubscriptionPatternEvaluation = true;
+            p.subscriptionPatternMaxLength = 10;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 3, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(4, 11, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertEquals(err.getRequestId(), 4);
+            assertEquals(err.getError(), ServerError.NotAllowedError);
+        });
+
+        // 3. Namespace policy raises max length -> filtering and watcher both succeed
+        pulsarTestContext.getPulsarResources().getNamespaceResources().setPolicies(ns, p -> {
+            p.subscriptionPatternMaxLength = 100;
+            return p;
+        });
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 5, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertTrue(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), matchingTopics);
+
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(6, 12, "use/ns-abc", pattern, null)));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandWatchTopicListSuccess.class, success -> {
+            assertEquals(success.getWatcherId(), 12);
+            assertEquals(success.getTopicsList(), matchingTopics);
+        });
+        channel.writeInbound(Commands.serializeWithSize(Commands.newWatchTopicListClose(12, 7)));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        channel.finish();
+    }
+
+    @Test
+    public void testGetTopicsOfNamespaceResolvesPoliciesBeforeFetchingTopics() throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        svcConfig.setSubscriptionPatternMaxLength(50);
+        resetChannel();
+        setChannelConnected();
+
+        NamespaceName ns = NamespaceName.get("use/ns-abc");
+        String pattern = "use/ns-abc/topic-.*";
+        NamespaceResources mockNamespaceResources = ownMock(mock(NamespaceResources.class));
+        PulsarResources mockPulsarResources = ownMock(mock(PulsarResources.class));
+        doReturn(mockNamespaceResources).when(mockPulsarResources).getNamespaceResources();
+        doReturn(pulsarTestContext.getPulsarResources().getTopicResources())
+                .when(mockPulsarResources).getTopicResources();
+        doReturn(mockPulsarResources).when(pulsar).getPulsarResources();
+
+        CompletableFuture<Optional<Policies>> pendingPolicies = new CompletableFuture<>();
+        doReturn(pendingPolicies).when(mockNamespaceResources).getPoliciesAsync(ns);
+
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+
+        // While policy metadata is still pending, topics must not be fetched and no response sent
+        verify(namespaceService, never()).getListOfUserTopicsByProperties(eq(ns), any(), any());
+        assertNull(channel.readOutbound());
+
+        // Completing the policy future triggers topic listing and applies the namespace override
+        Policies disabledPolicies = new Policies();
+        disabledPolicies.enableBrokerSideSubscriptionPatternEvaluation = false;
+        pendingPolicies.complete(Optional.of(disabledPolicies));
+
+        verify(namespaceService).getListOfUserTopicsByProperties(eq(ns), any(), any());
+        CommandGetTopicsOfNamespaceResponse resp = (CommandGetTopicsOfNamespaceResponse) getResponse();
+        assertFalse(resp.isFiltered());
+        assertEquals(resp.getTopicsList(), topics);
+
+        channel.finish();
+    }
+
     @DataProvider
     public Object[][] retryWatchBeforeOldAuthorizationCompletes() {
         return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
@@ -5003,7 +5128,9 @@ public class ServerCnxTest {
                 Commands.newWatchTopicList(1, 3, "use/ns-abc", "use/ns-abc/topic-.*", null)));
         channel.close().sync();
         authorizationResult.complete(true);
-        assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits);
+        // the permit is returned after the namespace policies have been read asynchronously
+        Awaitility.await().untilAsserted(
+                () -> assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits));
         verify(resources, never()).registerPersistentTopicListener(any(TopicListener.class));
     }
 
