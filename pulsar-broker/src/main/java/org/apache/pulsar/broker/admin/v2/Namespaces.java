@@ -114,10 +114,12 @@ public class Namespaces extends NamespacesBase {
         internalGetTenantNamespaces(tenant)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .exceptionMessage(ex)
-                            .log("Failed to get namespaces list for tenant");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .exceptionMessage(ex)
+                                .log("Failed to get namespaces list for tenant");
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -147,7 +149,7 @@ public class Namespaces extends NamespacesBase {
                 .thenApply(topics -> filterSystemTopic(topics, includeSystemTopic))
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    if (!isTopicListLimitRejection(ex)) {
+                    if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -180,7 +182,7 @@ public class Namespaces extends NamespacesBase {
                                 .attr("namespace", namespaceName)
                                 .exceptionMessage(ex)
                                 .log("Failed to get policies for namespace");
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -213,10 +215,12 @@ public class Namespaces extends NamespacesBase {
                     if (root instanceof MetadataStoreException.AlreadyExistsException) {
                         response.resume(new RestException(Response.Status.CONFLICT, "Namespace already exists"));
                     } else {
-                        log.error()
-                                .attr("namespace", namespaceName)
-                                .exception(ex)
-                                .log("Failed to create namespace");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("namespace", namespaceName)
+                                    .exception(ex)
+                                    .log("Failed to create namespace");
+                        }
                         resumeAsyncResponseExceptionally(response, ex);
                     }
                     return null;
@@ -246,7 +250,7 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -275,7 +279,7 @@ public class Namespaces extends NamespacesBase {
         internalDeleteNamespaceBundleAsync(bundleRange, authoritative, force)
                 .thenRun(() -> response.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -306,10 +310,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getAuthorizationService().getPermissionsAsync(namespaceName))
                 .thenAccept(permissions -> response.resume(permissions))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get permissions for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get permissions for namespace");
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -335,11 +341,13 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getAuthorizationService().getSubscriptionPermissionsAsync(namespaceName))
                 .thenAccept(permissions -> response.resume(permissions))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to get permissions on subscription for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to get permissions on subscription for namespace");
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -363,11 +371,13 @@ public class Namespaces extends NamespacesBase {
         internalGrantPermissionOnNamespaceAsync(role, actions)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to set permissions for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to set permissions for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -388,10 +398,12 @@ public class Namespaces extends NamespacesBase {
         internalGrantPermissionOnTopicsAsync(options)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("permissions", options)
-                            .exception(ex)
-                            .log("Failed to grant permissions");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("permissions", options)
+                                .exception(ex)
+                                .log("Failed to grant permissions");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -412,10 +424,12 @@ public class Namespaces extends NamespacesBase {
         internalRevokePermissionOnTopicsAsync(options)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("permissions", options)
-                            .exception(ex)
-                            .log("Failed to revoke permissions");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("permissions", options)
+                                .exception(ex)
+                                .log("Failed to revoke permissions");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -440,12 +454,14 @@ public class Namespaces extends NamespacesBase {
         internalGrantPermissionOnSubscriptionAsync(subscription, roles)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("role", roles)
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to grant permission on subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("role", roles)
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to grant permission on subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -465,12 +481,14 @@ public class Namespaces extends NamespacesBase {
         internalRevokePermissionsOnNamespaceAsync(role)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("role", role)
-                            .attr("namespace", namespace)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to revoke permission on role - namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("role", role)
+                                .attr("namespace", namespace)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to revoke permission on role - namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -491,13 +509,15 @@ public class Namespaces extends NamespacesBase {
         internalRevokePermissionsOnSubscriptionAsync(subscription, role)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("role", role)
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespace)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to revoke permission on subscription for role : - namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("role", role)
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespace)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to revoke permission on subscription for role : - namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -520,10 +540,12 @@ public class Namespaces extends NamespacesBase {
         internalGetNamespaceReplicationClustersAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(e -> {
-                    log.error()
-                            .attr("namespace", namespace)
-                            .exception(e)
-                            .log("Failed to get namespace replication clusters on namespace");
+                    if (isNot307And4xxException(e)) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(e)
+                                .log("Failed to get namespace replication clusters on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, e);
                     return null;
                 });
@@ -550,10 +572,12 @@ public class Namespaces extends NamespacesBase {
         internalSetNamespaceReplicationClusters(clusterIds, compareTopicPartitions)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(e -> {
-                    log.error()
-                            .attr("namespace", namespace)
-                            .exception(e)
-                            .log("Failed to set namespace replication clusters on namespace");
+                    if (isNot307And4xxException(e)) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(e)
+                                .log("Failed to set namespace replication clusters on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, e);
                     return null;
                 });
@@ -575,10 +599,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.message_ttl_in_seconds))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get namespace message TTL for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get namespace message TTL for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -601,10 +627,12 @@ public class Namespaces extends NamespacesBase {
         internalSetNamespaceMessageTTLAsync(messageTTL)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set namespace message TTL for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set namespace message TTL for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -625,10 +653,12 @@ public class Namespaces extends NamespacesBase {
         internalSetNamespaceMessageTTLAsync(null)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove namespace message TTL for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove namespace message TTL for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -651,11 +681,13 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.subscription_expiration_time_minutes))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to get subscription expiration time for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to get subscription expiration time for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -679,11 +711,13 @@ public class Namespaces extends NamespacesBase {
         internalSetSubscriptionExpirationTimeAsync(expirationTime)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to set subscription expiration time for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to set subscription expiration time for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -703,11 +737,13 @@ public class Namespaces extends NamespacesBase {
         internalSetSubscriptionExpirationTimeAsync(null)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to remove subscription expiration time for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to remove subscription expiration time for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -728,10 +764,12 @@ public class Namespaces extends NamespacesBase {
         internalGetDeduplicationAsync()
                 .thenAccept(deduplication -> asyncResponse.resume(deduplication))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespace)
-                            .exception(ex)
-                            .log("Failed to get broker deduplication config for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(ex)
+                                .log("Failed to get broker deduplication config for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -754,10 +792,12 @@ public class Namespaces extends NamespacesBase {
         internalModifyDeduplicationAsync(enableDeduplication)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to modify broker deduplication config for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to modify broker deduplication config for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -777,10 +817,12 @@ public class Namespaces extends NamespacesBase {
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove broker deduplication config for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove broker deduplication config for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -801,10 +843,12 @@ public class Namespaces extends NamespacesBase {
         internalGetAutoTopicCreationAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get autoTopicCreation info for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get autoTopicCreation info for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -838,10 +882,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set autoTopicCreation status on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set autoTopicCreation status on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -870,10 +916,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove autoTopicCreation status on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove autoTopicCreation status on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -900,10 +948,12 @@ public class Namespaces extends NamespacesBase {
         internalGetScalableTopicAutoScalePolicyAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get scalableTopicAutoScalePolicy for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get scalableTopicAutoScalePolicy for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -933,10 +983,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set scalableTopicAutoScalePolicy on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set scalableTopicAutoScalePolicy on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -966,10 +1018,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove scalableTopicAutoScalePolicy on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove scalableTopicAutoScalePolicy on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -1002,10 +1056,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set autoSubscriptionCreation on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set autoSubscriptionCreation on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -1031,10 +1087,12 @@ public class Namespaces extends NamespacesBase {
         internalGetAutoSubscriptionCreationAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get autoSubscriptionCreation for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get autoSubscriptionCreation for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1059,10 +1117,12 @@ public class Namespaces extends NamespacesBase {
                 })
                 .exceptionally(e -> {
                     Throwable ex = FutureUtil.unwrapCompletionException(e);
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set autoSubscriptionCreation on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set autoSubscriptionCreation on namespace");
+                    }
                     if (ex instanceof MetadataStoreException.NotFoundException) {
                         asyncResponse.resume(new RestException(Response.Status.NOT_FOUND, "Namespace does not exist"));
                     } else {
@@ -1091,10 +1151,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.bundles))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get bundle data for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get bundle data for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1134,7 +1196,7 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -1167,7 +1229,7 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .attr("bundleRange", bundleRange)
@@ -1205,7 +1267,7 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .attr("bundleRange", bundleRange)
@@ -1241,7 +1303,7 @@ public class Namespaces extends NamespacesBase {
         internalGetTopicHashPositionsAsync(bundleRange, topics)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespaceName", namespaceName)
                                 .attr("bundle", bundleRange)
@@ -1283,10 +1345,12 @@ public class Namespaces extends NamespacesBase {
         internalRemovePublishRateAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove the publish_max_message_rate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove the publish_max_message_rate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1312,10 +1376,12 @@ public class Namespaces extends NamespacesBase {
         internalGetPublishRateAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get publish rate for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get publish rate for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1335,10 +1401,12 @@ public class Namespaces extends NamespacesBase {
         internalSetTopicDispatchRateAsync(dispatchRate)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update the dispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update the dispatchRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1356,10 +1424,12 @@ public class Namespaces extends NamespacesBase {
         internalDeleteTopicDispatchRateAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete the dispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete the dispatchRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1404,10 +1474,12 @@ public class Namespaces extends NamespacesBase {
         internalSetSubscriptionDispatchRateAsync(dispatchRate)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update the subscription dispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update the subscription dispatchRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1433,10 +1505,12 @@ public class Namespaces extends NamespacesBase {
         internalGetSubscriptionDispatchRateAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get the subscription dispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get the subscription dispatchRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1455,10 +1529,12 @@ public class Namespaces extends NamespacesBase {
         internalDeleteSubscriptionDispatchRateAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete the subscription dispatchRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete the subscription dispatchRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1476,10 +1552,12 @@ public class Namespaces extends NamespacesBase {
         internalDeleteSubscribeRateAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete the subscribeRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete the subscribeRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1499,10 +1577,12 @@ public class Namespaces extends NamespacesBase {
         internalSetSubscribeRateAsync(subscribeRate)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update the subscribeRate for cluster on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update the subscribeRate for cluster on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1522,10 +1602,12 @@ public class Namespaces extends NamespacesBase {
         internalGetSubscribeRateAsync()
                 .thenAccept(subscribeRate -> asyncResponse.resume(subscribeRate))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get subscribe rate for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get subscribe rate for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1649,10 +1731,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.retention_policies))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get retention config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get retention config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1706,10 +1790,12 @@ public class Namespaces extends NamespacesBase {
         internalSetPersistenceAsync(persistence)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to update the persistence for a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to update the persistence for a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1727,10 +1813,12 @@ public class Namespaces extends NamespacesBase {
         internalDeletePersistenceAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete the persistence for a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete the persistence for a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1753,10 +1841,12 @@ public class Namespaces extends NamespacesBase {
         internalSetBookieAffinityGroupAsync(bookieAffinityGroup)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set bookie affinity group for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1779,10 +1869,12 @@ public class Namespaces extends NamespacesBase {
         internalGetBookieAffinityGroupAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get bookie affinity group for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1803,10 +1895,12 @@ public class Namespaces extends NamespacesBase {
         internalDeleteBookieAffinityGroupAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to delete bookie affinity group for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to delete bookie affinity group for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1830,10 +1924,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.persistence))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get persistence configuration for a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get persistence configuration for a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1853,7 +1949,7 @@ public class Namespaces extends NamespacesBase {
         internalClearNamespaceBacklogAsync(authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -1880,11 +1976,13 @@ public class Namespaces extends NamespacesBase {
         internalClearNamespaceBundleBacklogAsync(bundleRange, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to clear backlog on namespace bundle");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to clear backlog on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1905,11 +2003,13 @@ public class Namespaces extends NamespacesBase {
         internalClearNamespaceBacklogForSubscriptionAsync(subscription, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to clear backlog for subscription on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to clear backlog for subscription on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1935,12 +2035,14 @@ public class Namespaces extends NamespacesBase {
                 subscriptionOnly)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to clear backlog for subscription on namespace bundle");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to clear backlog for subscription on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1975,11 +2077,13 @@ public class Namespaces extends NamespacesBase {
         internalUnsubscribeNamespaceAsync(subscription, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to unsubscribe on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to unsubscribe on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2001,12 +2105,14 @@ public class Namespaces extends NamespacesBase {
         internalUnsubscribeNamespaceBundleAsync(subscription, bundleRange, authoritative)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("subscription", subscription)
-                            .attr("namespace", namespaceName)
-                            .attr("bundleRange", bundleRange)
-                            .exception(ex)
-                            .log("Failed to unsubscribe on namespace bundle");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("subscription", subscription)
+                                .attr("namespace", namespaceName)
+                                .attr("bundleRange", bundleRange)
+                                .exception(ex)
+                                .log("Failed to unsubscribe on namespace bundle");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2045,10 +2151,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.subscription_auth_mode))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get subscription auth mode in a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get subscription auth mode in a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2087,10 +2195,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.encryption_required))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get message encryption required status in a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get message encryption required status in a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2113,10 +2223,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.delayed_delivery_policies))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get delayed delivery messages config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get delayed delivery messages config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2168,10 +2280,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.inactive_topic_policies))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get inactive topic policies config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get inactive topic policies config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2224,10 +2338,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.max_producers_per_topic))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxProducersPerTopic config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxProducersPerTopic config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2280,10 +2396,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.deduplicationSnapshotIntervalSeconds))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get deduplicationSnapshotInterval config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get deduplicationSnapshotInterval config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2321,10 +2439,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.max_consumers_per_topic))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxConsumersPerTopic config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxConsumersPerTopic config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2377,11 +2497,13 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(polices -> asyncResponse.resume(polices.max_consumers_per_subscription))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to get maxConsumersPerSubscription config on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to get maxConsumersPerSubscription config on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2436,10 +2558,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.max_unacked_messages_per_consumer))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxUnackedMessagesPerConsumer config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxUnackedMessagesPerConsumer config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2494,10 +2618,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.max_unacked_messages_per_subscription))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxUnackedMessagesPerSubscription config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxUnackedMessagesPerSubscription config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2549,10 +2675,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.max_subscriptions_per_topic))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxSubscriptionsPerTopic config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxSubscriptionsPerTopic config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2607,12 +2735,14 @@ public class Namespaces extends NamespacesBase {
         internalSetNamespaceAntiAffinityGroupAsync(antiAffinityGroup)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .attr("namespace", namespace)
-                            .attr("antiAffinityGroup", antiAffinityGroup)
-                            .exception(ex)
-                            .log("Failed to set namespace anti-affinity group");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .attr("namespace", namespace)
+                                .attr("antiAffinityGroup", antiAffinityGroup)
+                                .exception(ex)
+                                .log("Failed to set namespace anti-affinity group");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2633,11 +2763,13 @@ public class Namespaces extends NamespacesBase {
         internalGetNamespaceAntiAffinityGroupAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .attr("namespace", namespace)
-                            .exception(ex)
-                            .log("Failed to get namespace anti-affinity group");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .attr("namespace", namespace)
+                                .exception(ex)
+                                .log("Failed to get namespace anti-affinity group");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2658,11 +2790,13 @@ public class Namespaces extends NamespacesBase {
         internalRemoveNamespaceAntiAffinityGroupAsync()
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .attr("namespace", namespace)
-                            .exception(ex)
-                            .log("Failed to remove namespace anti-affinity group");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .attr("namespace", namespace)
+                                .exception(ex)
+                                .log("Failed to remove namespace anti-affinity group");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2686,12 +2820,14 @@ public class Namespaces extends NamespacesBase {
         internalGetAntiAffinityNamespacesAsync(cluster, antiAffinityGroup, tenant)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("cluster", cluster)
-                            .attr("tenant", tenant)
-                            .attr("antiAffinityGroup", antiAffinityGroup)
-                            .exception(ex)
-                            .log("Failed to get all namespaces in cluster of given anti-affinity group");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("cluster", cluster)
+                                .attr("tenant", tenant)
+                                .attr("antiAffinityGroup", antiAffinityGroup)
+                                .exception(ex)
+                                .log("Failed to get all namespaces in cluster of given anti-affinity group");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2717,10 +2853,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.compaction_threshold))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get compaction threshold on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get compaction threshold on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2790,10 +2928,12 @@ public class Namespaces extends NamespacesBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get offload threshold on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get offload threshold on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2849,10 +2989,12 @@ public class Namespaces extends NamespacesBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get offload threshold on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get offload threshold on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -2912,10 +3054,12 @@ public class Namespaces extends NamespacesBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get offload deletion lag milliseconds on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get offload deletion lag milliseconds on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3020,10 +3164,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.schema_compatibility_strategy))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("compatibility", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get the strategy of the namespace schema compatibility");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("compatibility", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get the strategy of the namespace schema compatibility");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3071,10 +3217,12 @@ public class Namespaces extends NamespacesBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get the flag of whether allow auto update schema on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get the flag of whether allow auto update schema on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3129,10 +3277,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(subscriptionTypes);
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get the set of whether allow subscription types on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get the set of whether allow subscription types on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3189,10 +3339,12 @@ public class Namespaces extends NamespacesBase {
             .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
             .thenAccept(policies -> asyncResponse.resume(policies.allowed_topic_property_keys_for_metrics))
             .exceptionally(ex -> {
-                log.error()
-                        .attr("namespace", namespaceName)
-                        .exception(ex)
-                        .log("Failed to get allowed topic property keys for metrics for namespace");
+                if (isNot307And4xxException(ex)) {
+                    log.error()
+                            .attr("namespace", namespaceName)
+                            .exception(ex)
+                            .log("Failed to get allowed topic property keys for metrics for namespace");
+                }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
                 return null;
             });
@@ -3216,10 +3368,12 @@ public class Namespaces extends NamespacesBase {
         internalSetAllowedTopicPropertyKeysForMetricsAsync(allowedKeys)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set allowed topic property keys for metrics for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set allowed topic property keys for metrics for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3240,10 +3394,12 @@ public class Namespaces extends NamespacesBase {
         internalSetAllowedTopicPropertyKeysForMetricsAsync(null)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove allowed topic property keys for metrics for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove allowed topic property keys for metrics for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3279,10 +3435,12 @@ public class Namespaces extends NamespacesBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get schema validation enforced flag for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get schema validation enforced flag for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3374,10 +3532,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.offload_policies))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get offload policies on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get offload policies on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3403,10 +3563,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(maxTopicsPerNamespace);
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get maxTopicsPerNamespace config on a namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get maxTopicsPerNamespace config on a namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3556,10 +3718,12 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(policies -> asyncResponse.resume(policies.resource_group_name))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get the resource group attached to the namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get the resource group attached to the namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3670,11 +3834,13 @@ public class Namespaces extends NamespacesBase {
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenAccept(polices -> asyncResponse.resume(polices.entryFilters))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exceptionMessage(ex.getCause())
-                            .exception(ex)
-                            .log("Failed to get entry filters config on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exceptionMessage(ex.getCause())
+                                .exception(ex)
+                                .log("Failed to get entry filters config on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3697,10 +3863,12 @@ public class Namespaces extends NamespacesBase {
         internalSetEntryFiltersPerTopicAsync(entryFilters)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set entry filters for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set entry filters for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3721,10 +3889,12 @@ public class Namespaces extends NamespacesBase {
         internalSetEntryFiltersPerTopicAsync(null)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove entry filters for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove entry filters for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3745,11 +3915,13 @@ public class Namespaces extends NamespacesBase {
         internalEnableMigrationAsync(migrated)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("tenant", tenant)
-                            .attr("namespace", namespace)
-                            .exception(ex)
-                            .log("Failed to update migration");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("tenant", tenant)
+                                .attr("namespace", namespace)
+                                .exception(ex)
+                                .log("Failed to update migration");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3847,10 +4019,12 @@ public class Namespaces extends NamespacesBase {
         internalSetNamespaceAllowedClusters(clusterIds)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(e -> {
-                    log.error()
-                            .attr("namespace", namespace)
-                            .exception(e)
-                            .log("Failed to set namespace allowed clusters on namespace");
+                    if (isNot307And4xxException(e)) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(e)
+                                .log("Failed to set namespace allowed clusters on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, e);
                     return null;
                 });
@@ -3872,10 +4046,12 @@ public class Namespaces extends NamespacesBase {
         internalGetNamespaceAllowedClustersAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(e -> {
-                    log.error()
-                            .attr("namespace", namespace)
-                            .exception(e)
-                            .log("Failed to get namespace allowed clusters on namespace");
+                    if (isNot307And4xxException(e)) {
+                        log.error()
+                                .attr("namespace", namespace)
+                                .exception(e)
+                                .log("Failed to get namespace allowed clusters on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, e);
                     return null;
                 });
@@ -3898,10 +4074,12 @@ public class Namespaces extends NamespacesBase {
         internalGetBrokerSideSubscriptionPatternEvaluationAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get enableBrokerSideSubscriptionPatternEvaluation for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get enableBrokerSideSubscriptionPatternEvaluation for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3933,10 +4111,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set enableBrokerSideSubscriptionPatternEvaluation on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set enableBrokerSideSubscriptionPatternEvaluation on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3962,10 +4142,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove enableBrokerSideSubscriptionPatternEvaluation on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove enableBrokerSideSubscriptionPatternEvaluation on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -3988,10 +4170,12 @@ public class Namespaces extends NamespacesBase {
         internalGetSubscriptionPatternMaxLengthAsync()
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to get subscriptionPatternMaxLength for namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to get subscriptionPatternMaxLength for namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -4022,10 +4206,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to set subscriptionPatternMaxLength on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to set subscriptionPatternMaxLength on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -4051,10 +4237,12 @@ public class Namespaces extends NamespacesBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("namespace", namespaceName)
-                            .exception(ex)
-                            .log("Failed to remove subscriptionPatternMaxLength on namespace");
+                    if (isNot307And4xxException(ex)) {
+                        log.error()
+                                .attr("namespace", namespaceName)
+                                .exception(ex)
+                                .log("Failed to remove subscriptionPatternMaxLength on namespace");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });

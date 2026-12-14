@@ -216,10 +216,12 @@ public class SchemasResource extends SchemasResourceBase {
         getSchemaMetadataAsync(authoritative)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("topic", topicName)
-                            .exception(ex)
-                            .log("Failed to get schema metadata for topic");
+                    if (shouldPrintErrorLog(ex)) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(ex)
+                                .log("Failed to get schema metadata for topic");
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -330,6 +332,7 @@ public class SchemasResource extends SchemasResourceBase {
             @ApiResponse(responseCode = "403", description = "Client is not authenticated"),
             @ApiResponse(responseCode = "404", description = "Tenant or Namespace or Topic doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Failed to find the ownership for the topic"),
+            @ApiResponse(responseCode = "422", description = "Invalid schema data"),
             @ApiResponse(responseCode = "500", description = "Internal Server Error"),
     })
     public void testCompatibility(
@@ -350,13 +353,19 @@ public class SchemasResource extends SchemasResourceBase {
                                 .schemaCompatibilityStrategy(pair.getRight().name()).build())
                         .build()))
                 .exceptionally(ex -> {
-                    if (shouldPrintErrorLog(ex)) {
-                        log.error()
-                                .attr("topic", topicName)
-                                .exception(ex)
-                                .log("Failed to test compatibility for topic");
+                    Throwable root = FutureUtil.unwrapCompletionException(ex);
+                    if (root instanceof InvalidSchemaDataException) {
+                        response.resume(new RestException(422 /* Unprocessable Entity */,
+                                root.getMessage()));
+                    } else {
+                        if (shouldPrintErrorLog(ex)) {
+                            log.error()
+                                    .attr("topic", topicName)
+                                    .exception(ex)
+                                    .log("Failed to test compatibility for topic");
+                        }
+                        resumeAsyncResponseExceptionally(response, ex);
                     }
-                    resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
     }

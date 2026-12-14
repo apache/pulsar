@@ -28,6 +28,10 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -1383,5 +1387,44 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         }
         // The second deleting should succeed.
         admin.topics().delete(tpName);
+    }
+
+    @Test
+    public void testRejectNonNumericPathParams() throws Exception {
+        String topicPath = "public/default/test-topic";
+        Map<String, String> getRequests = Map.of(
+                "transactionInBufferStats/" + topicPath + "/abc/1", "mostSigBits",
+                "transactionInBufferStats/" + topicPath + "/1/abc", "leastSigBits",
+                "transactionInPendingAckStats/" + topicPath + "/sub/abc/1", "mostSigBits",
+                "transactionInPendingAckStats/" + topicPath + "/sub/1/abc", "leastSigBits",
+                "transactionMetadata/abc/1", "mostSigBits",
+                "transactionMetadata/1/abc", "leastSigBits",
+                "slowTransactions/abc", "timeout",
+                "coordinatorInternalStats/abc", "coordinatorId");
+        Map<String, String> postRequests = Map.of(
+                "abortTransaction/abc/1", "mostSigBits",
+                "abortTransaction/1/abc", "leastSigBits");
+        try (HttpClient httpClient = HttpClient.newHttpClient()) {
+            for (Map.Entry<String, String> entry : getRequests.entrySet()) {
+                assertBadRequest(httpClient, transactionsRequest(entry.getKey()).GET().build(), entry.getValue());
+            }
+            for (Map.Entry<String, String> entry : postRequests.entrySet()) {
+                assertBadRequest(httpClient,
+                        transactionsRequest(entry.getKey()).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        entry.getValue());
+            }
+        }
+    }
+
+    private HttpRequest.Builder transactionsRequest(String path) {
+        return HttpRequest.newBuilder(URI.create(pulsar.getWebServiceAddress() + "/admin/v3/transactions/" + path));
+    }
+
+    private static void assertBadRequest(HttpClient httpClient, HttpRequest request, String paramName)
+            throws Exception {
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(response.statusCode(), 400, request.method() + " " + request.uri() + ": " + response.body());
+        assertTrue(response.body().contains("Invalid " + paramName + ": abc"),
+                request.method() + " " + request.uri() + ": " + response.body());
     }
 }
