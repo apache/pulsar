@@ -69,10 +69,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -103,10 +106,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -136,10 +142,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -172,10 +181,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
