@@ -181,6 +181,12 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
                         .log("Skipping TC assignment with unusable leader URL");
             }
         }
+        if (closed) {
+            // close() may have closed and cleared the handlers before this snapshot inserted its own,
+            // which nobody else would close. close() sets closed before it reads the handlers, so
+            // either it sees the handlers inserted above or this check sees closed.
+            closeHandlers();
+        }
         if (!initialSnapshotFuture.isDone()) {
             initialSnapshotFuture.complete(null);
         }
@@ -273,6 +279,10 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
             c.removeTcAssignmentsWatcher(watchId);
             c.ctx().writeAndFlush(Commands.newWatchTcAssignmentsClose(watchId));
         }
+        closeHandlers();
+    }
+
+    private void closeHandlers() {
         handlers.values().forEach(handler -> {
             try {
                 handler.close();

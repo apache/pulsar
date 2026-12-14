@@ -39,13 +39,16 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TransactionMetaStoreHandler;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
@@ -125,6 +128,119 @@ public class WatchTcAssignmentsDiscoveryTest {
                 verify(client, never()).getAnyBrokerProxyConnection();
             }
         } finally {
+            try {
+                discovery.close();
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    /**
+     * Reproduces apache/pulsar#28088: onSnapshot() checks {@code closed} once without any lock and
+     * then creates and starts a handler per coordinator, while close() sets {@code closed}, closes
+     * the handlers it can see and clears the map. A snapshot that passes the check while close()
+     * completes inserts its handler after the map was cleared, so nobody closes it: it stays
+     * active (armed request-timeout timer, reconnect loop) for the life of the client. The test
+     * parks the snapshot thread right after the check — inside the configuration read that
+     * selectLeaderUri() makes before handlers.compute() runs — lets close() complete, then lets
+     * the snapshot finish. After close() has returned, no handler may be left for the coordinator.
+     */
+    @Test
+    public void testCloseDuringInFlightSnapshotLeavesNoHandler() throws Exception {
+        final String snapshotThreadName = "tc-assignments-snapshot-race";
+        PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://service.invalid:6650").build());
+        WatchTcAssignmentsDiscovery discovery = new WatchTcAssignmentsDiscovery(client);
+        CountDownLatch snapshotPastClosedCheck = new CountDownLatch(1);
+        CountDownLatch allowSnapshotToFinish = new CountDownLatch(1);
+        AtomicBoolean parkSnapshotConfigurationCall = new AtomicBoolean(false);
+        try {
+            LookupService lookup = mock(LookupService.class);
+            when(lookup.isBinaryProtoLookupService()).thenReturn(true);
+            when(lookup.resolveHost()).thenReturn(
+                    InetSocketAddress.createUnresolved("service.invalid", 6650));
+            client.setLookup(lookup);
+            ClientCnx control = mock(ClientCnx.class);
+            when(control.isSupportsTcMetadataDiscovery()).thenReturn(true);
+            when(control.isProxied()).thenReturn(false);
+            ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+            Channel controlChannel = mock(Channel.class);
+            when(control.ctx()).thenReturn(context);
+            when(context.writeAndFlush(any())).thenAnswer(invocation -> {
+                ReferenceCountUtil.release(invocation.getArgument(0));
+                return new DefaultChannelPromise(controlChannel, ImmediateEventExecutor.INSTANCE)
+                        .setSuccess();
+            });
+            AtomicReference<ClientCnx.TcAssignmentsWatcherSession> session = new AtomicReference<>();
+            doAnswer(invocation -> {
+                session.set(invocation.getArgument(1));
+                return null;
+            }).when(control).registerTcAssignmentsWatcher(anyLong(), any());
+            doReturn(CompletableFuture.completedFuture(control)).when(client)
+                    .getTcAssignmentsWatchConnection();
+            // The handler's dial to the elected leader stays pending, so handler.start() is
+            // observable and leaves no background connection work behind.
+            doReturn(new CompletableFuture<ClientCnx>()).when(client)
+                    .getConnection(any(InetSocketAddress.class), any(InetSocketAddress.class), anyInt());
+            // selectLeaderUri() reads the client configuration after onSnapshot()'s closed check
+            // and before handlers.compute() creates the handler; parking that read is the hook
+            // between the check and the insertion, without touching production code. Only the
+            // snapshot thread's call parks, so no other caller can consume the one-shot arm.
+            doAnswer(invocation -> {
+                if (parkSnapshotConfigurationCall.get()
+                        && Thread.currentThread().getName().equals(snapshotThreadName)) {
+                    parkSnapshotConfigurationCall.set(false);
+                    snapshotPastClosedCheck.countDown();
+                    allowSnapshotToFinish.await(30, TimeUnit.SECONDS);
+                }
+                return invocation.callRealMethod();
+            }).when(client).getConfiguration();
+
+            discovery.start();
+            ClientCnx.TcAssignmentsWatcherSession watcher = session.get();
+            assertThat(watcher).isNotNull();
+
+            parkSnapshotConfigurationCall.set(true);
+            Thread snapshot = new Thread(() -> watcher.onSnapshot(1, Map.of(0L, new String[] {
+                    "pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"})),
+                    snapshotThreadName);
+            snapshot.setDaemon(true);
+            snapshot.start();
+            // The snapshot passed onSnapshot()'s closed check (close() has not been called yet)
+            // and is now between the check and handlers.compute().
+            boolean parked = snapshotPastClosedCheck.await(10, TimeUnit.SECONDS);
+            assertThat(parked)
+                    .as("the in-flight snapshot must pass onSnapshot()'s closed check").isTrue();
+
+            // close() runs while the snapshot is in flight. A fix that makes close() wait on the
+            // in-flight snapshot simply does not return here; do not gate the resumption on it.
+            CountDownLatch closeReturned = new CountDownLatch(1);
+            Thread closer = new Thread(() -> {
+                discovery.close();
+                closeReturned.countDown();
+            }, "tc-assignments-close-race");
+            closer.setDaemon(true);
+            closer.start();
+            closeReturned.await(5, TimeUnit.SECONDS);
+
+            // The snapshot resumes and finishes creating its handler and inserting it into the
+            // map close() has just cleared.
+            allowSnapshotToFinish.countDown();
+            snapshot.join(TimeUnit.SECONDS.toMillis(10));
+            closer.join(TimeUnit.SECONDS.toMillis(10));
+            assertThat(snapshot.isAlive()).as("snapshot thread finished").isFalse();
+            assertThat(closer.isAlive()).as("close() finished").isFalse();
+
+            // close() has returned: the discovery must not hold a handler for the coordinator. A
+            // handler created by the racing snapshot must have been closed or never created.
+            TransactionMetaStoreHandler remaining = discovery.handlerForCoordinator(0L);
+            assertThat(remaining)
+                    .describedAs("close() racing an in-flight onSnapshot() must not leave a started "
+                            + "TransactionMetaStoreHandler behind for coordinator 0")
+                    .isNull();
+        } finally {
+            allowSnapshotToFinish.countDown();
             try {
                 discovery.close();
             } finally {
