@@ -3722,8 +3722,9 @@ public class PersistentTopicsBase extends AdminResource {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Not supported calculate backlog size operation on partitioned-topic");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
-                                        "calculate backlog size is not allowed for partitioned-topic"));
+                                // Fail the chain so it stops here; the handler below answers with the 405.
+                                throw new RestException(Status.METHOD_NOT_ALLOWED,
+                                        "calculate backlog size is not allowed for partitioned-topic");
                             }
                             return CompletableFuture.completedFuture(null);
                         });
