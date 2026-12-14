@@ -464,7 +464,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic is not owned by this broker!"),
-            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"),
+            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
+                    + " Or mostSigBits is out of range."),
             @ApiResponse(code = 409, message = "Concurrent modification"),
             @ApiResponse(code = 401, message = "This operation requires super-user access")})
     public void abortTransaction(@Suspended final AsyncResponse asyncResponse,
