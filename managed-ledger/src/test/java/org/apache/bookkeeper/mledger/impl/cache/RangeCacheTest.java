@@ -26,6 +26,7 @@ import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -401,5 +402,40 @@ public class RangeCacheTest {
         ReferenceCountedEntry value2 = cache.get(key2);
         // the value should be found
         assertEquals(value2.getData(), "129".getBytes());
+    }
+
+    @Test
+    public void pressureClearStopsAtOriginalKeyWhenTailChanges() {
+        var cache = new RangeCache(createRemovalQueue());
+        EntryImpl first = markedEntry(0);
+        first.onDeallocate(() -> {
+            // Ordinary invalidation removes the endpoint and another publish appends beyond it.
+            cache.removeRange(createPosition(2), createPosition(2), true);
+            EntryImpl appended = markedEntry(3);
+            cache.put(appended.getPosition(), appended);
+        });
+        cache.put(first.getPosition(), first);
+        putToCache(cache, 1, "1");
+        EntryImpl last = markedEntry(2);
+        cache.put(last.getPosition(), last);
+        try {
+            assertEquals(cache.removeSharedPublishEntries().getLeft().intValue(), 1);
+            assertFalse(cache.exists(createPosition(0)));
+            assertTrue(cache.exists(createPosition(1)));
+            assertFalse(cache.exists(createPosition(2)));
+            assertTrue(cache.exists(createPosition(3)));
+            assertEquals(cache.removeSharedPublishEntries().getLeft().intValue(), 1);
+            assertEquals(cache.getSize(), 1L);
+        } finally {
+            cache.clear();
+        }
+    }
+
+    private static EntryImpl markedEntry(int id) {
+        ByteBuf data = Unpooled.buffer(1).writeByte(id);
+        EntryImpl entry = EntryImpl.create(0, id, data);
+        data.release();
+        entry.setSharedPublishCacheEntry(true);
+        return entry;
     }
 }

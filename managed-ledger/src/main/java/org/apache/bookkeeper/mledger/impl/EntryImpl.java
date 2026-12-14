@@ -54,6 +54,9 @@ public final class EntryImpl extends AbstractCASReferenceCounted
     private long ledgerId;
     private long entryId;
     private Position position;
+    @Getter
+    @Setter
+    private boolean sharedPublishCacheEntry;
     ByteBuf data;
     private EntryReadCountHandler readCountHandler;
     private boolean decreaseReadCountOnRelease = true;
@@ -293,6 +296,7 @@ public final class EntryImpl extends AbstractCASReferenceCounted
         }
         data.release();
         data = null;
+        sharedPublishCacheEntry = false;
         ledgerId = -1;
         entryId = -1;
         position = null;

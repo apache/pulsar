@@ -690,4 +690,39 @@ public class RangeEntryCacheImplTest {
             assertThat(extraReadCountHandlers.get(i).getExpectedReadCount()).isEqualTo(1);
         }
     }
+
+    @Test
+    public void shouldClearOnlySharedPublishEntriesAndPreserveRetainedReaders() {
+        when(mockEntryCacheManager.isMarkSharedPublishEntries()).thenReturn(true);
+        for (int i = 0; i < 3; i++) {
+            ByteBuf data = Unpooled.buffer().writeByte(i);
+            EntryImpl source = EntryImpl.create(7, i, data);
+            data.release();
+            try {
+                if (i == 1) {
+                    assertThat(rangeEntryCache.insert(source, false)).isTrue();
+                } else {
+                    when(mockEntryCacheManager.isCopyEntriesInCache()).thenReturn(i == 2);
+                    assertThat(rangeEntryCache.insert(source)).isTrue();
+                }
+            } finally {
+                source.release();
+            }
+        }
+        var cache = rangeEntryCache.getEntries();
+        var retained = cache.get(PositionFactory.create(7, 0));
+        try {
+            rangeEntryCache.clearSharedPublishEntries();
+            rangeEntryCache.clearSharedPublishEntries();
+            assertThat(cache.getSize()).isEqualTo(2);
+            assertThat(cache.exists(PositionFactory.create(7, 0))).isFalse();
+            assertThat(cache.exists(PositionFactory.create(7, 1))).isTrue();
+            assertThat(cache.exists(PositionFactory.create(7, 2))).isTrue();
+            assertThat(retained.getDataBuffer().readByte()).isZero();
+            verify(mockEntryCacheManager).entriesRemoved(1L, 1);
+        } finally {
+            retained.release();
+            rangeEntryCache.clear();
+        }
+    }
 }

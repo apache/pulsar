@@ -30,6 +30,7 @@ import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ReferenceCountedEntry;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
@@ -297,6 +298,24 @@ class RangeCache {
                 break;
             }
             removeEntryWithWriteLock(entry.getKey(), entry.getValue(), counters);
+        }
+        return handleRemovalResult(counters);
+    }
+
+    /** Removes shared publish entries through the last key present when this pass starts. */
+    Pair<Integer, Long> removeSharedPublishEntries() {
+        var last = entries.lastEntry();
+        RangeCacheRemovalCounters counters = RangeCacheRemovalCounters.create();
+        if (last != null) {
+            for (var entry : entries.headMap(last.getKey(), true).entrySet()) {
+                entry.getValue().withWriteLock(wrapper -> {
+                    if (wrapper.key == entry.getKey() && wrapper.value instanceof EntryImpl cached
+                            && cached.isSharedPublishCacheEntry()) {
+                        return removeEntry(wrapper.key, cached, wrapper, counters, false);
+                    }
+                    return false;
+                });
+            }
         }
         return handleRemovalResult(counters);
     }
