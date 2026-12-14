@@ -1732,7 +1732,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected synchronized OrderedScheduler getOffloaderScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderScheduler == null) {
             this.offloaderScheduler = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadMaxThreads())
+                    .numThreads(Objects.requireNonNullElse(offloadPolicies.getManagedLedgerOffloadMaxThreads(),
+                            OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                     .name("offloader").build();
         }
         return this.offloaderScheduler;
