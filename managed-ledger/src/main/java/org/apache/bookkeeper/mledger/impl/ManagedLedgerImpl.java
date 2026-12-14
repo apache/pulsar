@@ -4376,14 +4376,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 deleteLedgerSemaphore.release();
                 cb.deleteComplete(rc, ctx1);
             };
-            deleteLedgerExecutor.execute(() -> {
-                try {
-                    deleteLedgerSemaphore.acquire();
-                    bookKeeper.asyncDeleteLedger(ledgerId, cbWrapper, ctx);
-                } catch (InterruptedException e) {
-                    log.error("[{}] Interrupted while waiting to delete ledger {}", name, ledgerId);
-                }
-            });
+            try {
+                deleteLedgerExecutor.execute(() -> {
+                    try {
+                        deleteLedgerSemaphore.acquire();
+                        bookKeeper.asyncDeleteLedger(ledgerId, cbWrapper, ctx);
+                    } catch (InterruptedException e) {
+                        log.error("[{}] Interrupted while waiting to delete ledger {}", name, ledgerId);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                // The executor has been shut down. The permit was not acquired, so report the failure to the
+                // caller directly instead of leaving it waiting for a callback that would never be invoked.
+                log.warn("[{}] The ledger deletion executor rejected the deletion of the ledger {}", name,
+                        ledgerId, e);
+                cb.deleteComplete(BKException.Code.ClientClosedException, ctx);
+            }
         } else {
             bookKeeper.asyncDeleteLedger(ledgerId, cb, ctx);
         }
