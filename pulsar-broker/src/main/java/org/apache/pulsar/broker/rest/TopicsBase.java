@@ -637,7 +637,8 @@ public class TopicsBase extends PersistentTopicsBase {
                     KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
                     messageMetadata.setPartitionKey(
                             Base64.getEncoder()
-                                    .encodeToString(encodeWithSchema(message.getKey(), kvSchema.getKeySchema())));
+                                    .encodeToString(
+                                            encodeWithSchema("key", message.getKey(), kvSchema.getKeySchema())));
                     messageMetadata.setPartitionKeyB64Encoded(true);
                 } else {
                     messageMetadata.setPartitionKey(message.getKey());
@@ -669,11 +670,11 @@ public class TopicsBase extends PersistentTopicsBase {
                 KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
                         ByteBuffer.wrap(
-                                encodeWithSchema(message.getPayload(), kvSchema.getValueSchema())),
+                                encodeWithSchema("payload", message.getPayload(), kvSchema.getValueSchema())),
                         schema, topicName.toString()));
             } else {
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
-                        ByteBuffer.wrap(encodeWithSchema(message.getPayload(), schema)), schema,
+                        ByteBuffer.wrap(encodeWithSchema("payload", message.getPayload(), schema)), schema,
                         topicName.toString()));
             }
         }
@@ -683,7 +684,7 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Encode message with corresponding schema, do necessary conversion before encoding
     @SuppressWarnings("unchecked")
-    private byte[] encodeWithSchema(String input, Schema<?> schemaParam) {
+    private byte[] encodeWithSchema(String field, String input, Schema<?> schemaParam) {
         Schema<Object> schema = (Schema<Object>) schemaParam;
         try {
             switch (schema.getSchemaInfo().getType()) {
@@ -704,7 +705,7 @@ public class TopicsBase extends PersistentTopicsBase {
                 case BOOLEAN:
                     // Boolean.parseBoolean() turns any other value into false
                     if (!"true".equalsIgnoreCase(input) && !"false".equalsIgnoreCase(input)) {
-                        throw new IllegalArgumentException("Invalid boolean value: " + input);
+                        throw new IllegalArgumentException("Expected true or false");
                     }
                     return schema.encode(Boolean.parseBoolean(input));
                 case BYTES:
@@ -743,11 +744,13 @@ public class TopicsBase extends PersistentTopicsBase {
             }
         } catch (Exception e) {
             log.debug()
+                    .exceptionMessage(e)
                     .attr("value", input)
                     .attr("schema", new String(schema.getSchemaInfo().getSchema()))
                     .log("Fail to encode value with schema for rest produce request");
-            throw new RestException(Status.BAD_REQUEST, "Fail to encode value with "
-                    + schema.getSchemaInfo().getType() + " schema: " + e.getMessage());
+            // The message names the field and the schema only: the cause and the input can be large
+            throw new RestException(Status.BAD_REQUEST, "Invalid message " + field + " for "
+                    + schema.getSchemaInfo().getType() + " schema.");
         }
     }
 

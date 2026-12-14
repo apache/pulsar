@@ -173,19 +173,24 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 .writeValueAsString(Schema.BOOL.getSchemaInfo());
         return new Object[][] {
                 // no value schema: the default STRING schema
-                {null, "[{\"key\":\"my-key\"}]"},
-                {null, "[{\"key\":\"my-key\",\"payload\":null}]"},
-                {int32Schema, "[{\"key\":\"my-key\"}]"},
-                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
+                {null, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {null, "[{\"key\":\"my-key\",\"payload\":null}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
                 // one invalid message rejects the whole request
                 {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"1\"},"
-                        + "{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
-                {booleanSchema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]"},
+                        + "{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
+                // the response does not echo the invalid input
+                {booleanSchema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for BOOLEAN schema."},
         };
     }
 
     @Test(dataProvider = "invalidPayloads")
-    public void testProduceWithInvalidPayload(String valueSchema, String messages) throws Exception {
+    public void testProduceWithInvalidPayload(String valueSchema, String messages, String expectedMessage)
+            throws Exception {
         String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
         admin.topics().createNonPartitionedTopic(topicName);
         AsyncResponse asyncResponse = mock(AsyncResponse.class);
@@ -198,8 +203,30 @@ public class TopicsTest extends SharedPulsarBaseTest {
         verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
         Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
                 Response.Status.BAD_REQUEST.getStatusCode(), responseCaptor.getValue().getMessage());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), expectedMessage);
         PersistentTopic topic = (PersistentTopic) getTopicIfExists(topicName).get().orElseThrow();
         Assert.assertEquals(topic.getNumberOfEntries(), 0);
+    }
+
+    @Test
+    public void testProduceWithInvalidKeyOfKeyValueSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.STRING.getSchemaInfo()));
+        // the key is invalid, the payload is valid
+        producerMessages.setMessages(createMessages("[{\"key\":\"abc\",\"payload\":\"RestProducer:1\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid message key for INT32 schema.");
     }
 
     @Test
