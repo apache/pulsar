@@ -41,6 +41,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -121,9 +122,16 @@ public class SubscriptionSeekTest extends BrokerTestBase {
 
     private static class SeekTestServerCnx extends ServerCnx {
         private volatile CompletableFuture<Void> executeGate = CompletableFuture.completedFuture(null);
+        private volatile CompletableFuture<Optional<Boolean>> livenessGate;
 
         SeekTestServerCnx(PulsarService pulsar, String listenerName) {
             super(pulsar, listenerName);
+        }
+
+        @Override
+        public CompletableFuture<Optional<Boolean>> checkConnectionLiveness() {
+            var gate = livenessGate;
+            return gate == null ? super.checkConnectionLiveness() : gate;
         }
 
         @Override
@@ -1080,6 +1088,74 @@ public class SubscriptionSeekTest extends BrokerTestBase {
             assertThat(subscription.getConsumers()).singleElement().isSameAs(retained);
             standby.acknowledgeAsync(replay).get(10, TimeUnit.SECONDS);
             assertThat(subscription.getCursor().isMessageDeleted(position)).isTrue();
+        }
+    }
+
+    @DataProvider
+    public Object[][] attachDuringReset() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "attachDuringReset", timeOut = 60000)
+    public void testExclusiveConsumerCanAckAfterLivenessCheckSpansSeek(boolean duringReset) throws Exception {
+        String topicName = "persistent://prop/ns-abc/exclusive-liveness-check-during-seek-" + duringReset;
+        try (var first = pulsarClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
+                     .subscriptionType(SubscriptionType.Exclusive).isAckReceiptEnabled(true)
+                     .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).subscribe();
+             var client = PulsarClient.builder().serviceUrl(lookupUrl.toString()).build();
+             var producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(false).create()) {
+            var topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+            var subscription = topic.getSubscription("sub");
+            var connection = (SeekTestServerCnx) subscription.getConsumers().getFirst().cnx();
+            ManagedCursorImpl cursor = (ManagedCursorImpl) subscription.getCursor();
+            cursor.setThrottleMarkDelete(0);
+            MessageIdAdv id = (MessageIdAdv) producer.send("replay");
+            Position position = PositionFactory.create(id.getLedgerId(), id.getEntryId());
+            Message<String> original = first.receive(10, TimeUnit.SECONDS);
+            assertThat(original).isNotNull();
+            first.acknowledgeAsync(original).get(10, TimeUnit.SECONDS);
+            assertThat(subscription.getCursor().isMessageDeleted(position)).isTrue();
+
+            // The replacement starts subscribing before the seek but joins only after the old connection is gone.
+            var liveness = new CompletableFuture<Optional<Boolean>>();
+            connection.livenessGate = liveness;
+            var subscribing = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
+                    .subscriptionType(SubscriptionType.Exclusive).isAckReceiptEnabled(true)
+                    .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).subscribeAsync();
+            try {
+                Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> liveness.getNumberOfDependents() > 0);
+                first.closeAsync().get(5, TimeUnit.SECONDS);
+                if (duringReset) {
+                    var write = pulsarTestContext.getMockBookKeeper().addEntryResponseGate(cursor.getCursorLedger());
+                    try {
+                        var reset = subscription.resetCursor(position);
+                        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> write.getNumberOfDependents() > 0);
+                        liveness.complete(Optional.of(false));
+                        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                                .until(() -> !subscription.getConsumers().isEmpty());
+                        assertThat(subscribing).isNotDone();
+                        write.complete(null);
+                        reset.get(10, TimeUnit.SECONDS);
+                    } finally {
+                        write.complete(null);
+                    }
+                } else {
+                    subscription.resetCursor(position).get(10, TimeUnit.SECONDS);
+                    assertThat(subscribing).isNotDone();
+                }
+                assertThat(cursor.isMessageDeleted(position)).isFalse();
+            } finally {
+                connection.livenessGate = null;
+                liveness.complete(Optional.of(false));
+            }
+
+            try (var replacement = subscribing.get(10, TimeUnit.SECONDS)) {
+                Message<String> replay = replacement.receive(10, TimeUnit.SECONDS);
+                assertThat(replay).isNotNull();
+                assertThat(replay.getMessageId()).isEqualTo(id);
+                replacement.acknowledgeAsync(replay).get(10, TimeUnit.SECONDS);
+                assertThat(subscription.getCursor().isMessageDeleted(position)).isTrue();
+            }
         }
     }
 

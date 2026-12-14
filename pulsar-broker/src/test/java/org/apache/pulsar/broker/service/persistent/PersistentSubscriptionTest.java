@@ -902,6 +902,26 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testResetCompletionKeepsClosedSubscriptionFenced() throws Exception {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false);
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> callback = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            callback.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        AsyncCallbacks.ResetCursorCallback pending = callback.get(5, TimeUnit.SECONDS);
+        persistentSubscription.close(false, Optional.empty()).get(5, TimeUnit.SECONDS);
+        pending.resetComplete(null);
+        reset.get(5, TimeUnit.SECONDS);
+
+        assertThat(persistentSubscription.addConsumer(consumerMock)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionFencedException.class);
+    }
+
+    @Test
     public void testRepeatedResetFailsBusyWhileInProgressThenSucceeds() throws Exception {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         List<Consumer> consumers = new ArrayList<>();

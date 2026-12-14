@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import lombok.Getter;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.common.api.proto.ServerError;
@@ -280,7 +281,7 @@ public class BrokerServiceException extends Exception {
         } else if (t instanceof TopicTerminatedException) {
             return ServerError.TopicTerminatedError;
         } else if (t instanceof ServiceUnitNotReadyException || t instanceof TopicFencedException
-                || t instanceof SubscriptionFencedException) {
+                || t instanceof SubscriptionFencedException || t instanceof CursorResetInProgressException) {
             return ServerError.ServiceNotReady;
         } else if (t instanceof TopicNotFoundException) {
             return ServerError.TopicNotFound;

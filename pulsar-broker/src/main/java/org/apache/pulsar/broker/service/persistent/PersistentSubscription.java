@@ -326,7 +326,16 @@ public class PersistentSubscription extends AbstractSubscription {
                 }
 
                 consumer.setOrdinaryAckGeneration(pendingAckHandle.getOrdinaryAckGeneration());
-                return dispatcher.addConsumer(consumer);
+                CompletableFuture<Void> added = dispatcher.addConsumer(consumer);
+                if (consumer.subType() != SubType.Exclusive || added.isDone()) {
+                    return added;
+                }
+                // An Exclusive replacement can wait for the previous connection's liveness check across
+                // a seek. Bind it to the generation at attachment before returning the subscribe response.
+                return added.thenCompose(ignored -> {
+                    CompletableFuture<Void> reset = inProgressResetCursorFuture;
+                    return reset == null ? CompletableFuture.completedFuture(null) : reset.handle((v, error) -> null);
+                }).thenRun(() -> consumer.setOrdinaryAckGeneration(pendingAckHandle.getOrdinaryAckGeneration()));
             }
         });
     }
@@ -1224,7 +1233,10 @@ public class PersistentSubscription extends AbstractSubscription {
     private void clearCursorResetFence() {
         consumerAckResetCompletion = null;
         inProgressResetCursorFuture = null;
-        IS_FENCED_UPDATER.set(this, FALSE);
+        // A close that started during the reset still owns the subscription fence.
+        if (fenceFuture == null) {
+            IS_FENCED_UPDATER.set(this, FALSE);
+        }
     }
 
     private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,

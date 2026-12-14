@@ -89,6 +89,7 @@ import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
@@ -453,6 +454,8 @@ public class PendingAckPersistentTest extends TransactionTestBase {
             assertThat(receipt).isCompletedExceptionally();
             assertThatThrownBy(() -> receipt.get(5, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(CursorResetInProgressException.class);
+            assertThat(receipt.handle((ignored, error) -> BrokerServiceException.getClientErrorCode(error)).join())
+                    .isEqualTo(ServerError.ServiceNotReady);
             assertThat(reset).isNotDone();
             assertThat(subscription.getPositionInPendingAck(batchPosition)).isNull();
             assertThat(cursor.getBatchPositionAckSet(batchPosition)).isNull();
