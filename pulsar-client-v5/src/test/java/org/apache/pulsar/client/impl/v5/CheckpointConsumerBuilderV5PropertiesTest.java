@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,6 +33,7 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.Timer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -79,6 +81,16 @@ public class CheckpointConsumerBuilderV5PropertiesTest {
     @Test
     public void testPropertiesReachSegmentReadersInConsumerGroup() throws Exception {
         new Harness().createManagedAndAssert();
+    }
+
+    @Test
+    public void testNullPropertyKeyFailsAtTheCall() {
+        CheckpointConsumerBuilderV5<String> builder =
+                new CheckpointConsumerBuilderV5<>(mock(PulsarClientV5.class), Schema.string());
+        assertThatThrownBy(() -> builder.property(null, "value")).isInstanceOf(NullPointerException.class);
+        Map<String, String> withNullKey = new HashMap<>();
+        withNullKey.put(null, "value");
+        assertThatThrownBy(() -> builder.properties(withNullKey)).isInstanceOf(NullPointerException.class);
     }
 
     private static Map<String, String> expectedProperties() {
