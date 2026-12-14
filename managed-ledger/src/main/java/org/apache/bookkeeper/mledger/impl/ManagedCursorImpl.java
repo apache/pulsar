@@ -3832,7 +3832,23 @@ public class ManagedCursorImpl implements ManagedCursor {
                         boolean notOlder = localStat == null || localStat == expectedStat
                                 || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
                                 && localStat.getVersion() <= stat.getVersion());
-                        if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed() && notOlder) {
+                        // A closing cursor waits for an in-flight ledger switch to finish, so install
+                        // the confirmed ledger while Closing only while that switch is still pending:
+                        // the close then writes its final ACK snapshot to the new ledger. When no
+                        // switch is in flight the close has already run (and failed) on its own, so
+                        // the publication must fail and the committed ledger stays retained for a
+                        // later owner instead of reopening the cursor. Only install while Closing
+                        // when the read-back confirms this publication committed: otherwise the
+                        // read-back found a newer checkpoint written by another owner, and
+                        // installing its version would let the close write pass its version check
+                        // and overwrite that checkpoint with this cursor's older ACK snapshot.
+                        boolean switchStillPending;
+                        synchronized (pendingMarkDeleteOps) {
+                            switchStillPending = !ledgerSwitchFuture.isDone();
+                        }
+                        boolean mayInstallLedger = !state.isClosed()
+                                || (state == State.Closing && switchStillPending && committed);
+                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
                             updateCursorLedgerStat(current, stat);
                             if (committed) {
                                 updateIdlePersisted(lastActiveToPersist);
