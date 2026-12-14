@@ -226,7 +226,12 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             return Optional.of(overrideProducerName);
         }).thenApply(name -> {
             for (int i = 1; i < indexList.size(); i++) {
-                createProducer(indexList.get(i), name).producerCreatedFuture().handle((prod, createException) -> {
+                final int partitionIndex = indexList.get(i);
+                final ProducerImpl<T> producer = createProducer(partitionIndex, name);
+                if (closeIfClosedConcurrently(partitionIndex, producer)) {
+                    break;
+                }
+                producer.producerCreatedFuture().handle((prod, createException) -> {
                     afterCreatingProducer.accept(false, createException);
                     return null;
                 });
@@ -245,6 +250,29 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
             return client.newProducerImpl(partitionName, idx,
                     conf, schema, internalProducerInterceptors, new CompletableFuture<>(), overrideProducerName);
         });
+    }
+
+    /**
+     * closeAsync() closes the producers that are in the map when it iterates, so a producer that is added after
+     * that would be left open. Call this after adding a producer: when the partitioned producer is closing or
+     * closed, the producer is removed from the map and closed.
+     *
+     * @return true if the partitioned producer is closing or closed, and the producer was closed
+     */
+    private boolean closeIfClosedConcurrently(int partitionIndex, ProducerImpl<T> producer) {
+        final State currentState = getState();
+        if (currentState != State.Closing && currentState != State.Closed) {
+            return false;
+        }
+        producers.remove(partitionIndex, producer);
+        producer.closeAsync().exceptionally(e -> {
+            log.error()
+                    .attr("partitionIndex", partitionIndex)
+                    .exception(e)
+                    .log("Could not close internal producer");
+            return null;
+        });
+        return true;
     }
 
     @Override
@@ -464,6 +492,20 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                                             idx, schema, internalProducerInterceptors,
                                             Optional.ofNullable(overrideProducerName))).producerCreatedFuture();
                                 }).collect(Collectors.toList());
+
+                        // closeAsync() may have iterated the producers before the new ones were added
+                        final State currentState = getState();
+                        if (currentState == State.Closing || currentState == State.Closed) {
+                            IntStream.range(oldPartitionNumber, currentPartitionNumber).forEach(i -> {
+                                final ProducerImpl<T> producer = producers.get(i);
+                                if (producer != null) {
+                                    closeIfClosedConcurrently(i, producer);
+                                }
+                            });
+                            future.completeExceptionally(
+                                    new PulsarClientException.AlreadyClosedException("Producer already closed"));
+                            return future;
+                        }
 
                         FutureUtil.waitForAll(futureList)
                                 .thenAccept(finalFuture -> {
