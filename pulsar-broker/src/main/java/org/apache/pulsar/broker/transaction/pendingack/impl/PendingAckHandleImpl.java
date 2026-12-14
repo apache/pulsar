@@ -1174,7 +1174,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 return new PositionInPendingAckStats(PositionInPendingAckStats.State.PendingAck);
             } else {
                 int batchSize = transactionAck == null ? ordinaryAck.batchSize() : transactionAck.right;
-                if (batchIndex >= batchSize) {
+                if (batchIndex < 0 || batchIndex >= batchSize) {
                     return new PositionInPendingAckStats(PositionInPendingAckStats.State.InvalidPosition);
                 }
                 BitSetRecyclable bitSetRecyclable = BitSetRecyclable
