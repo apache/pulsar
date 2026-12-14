@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
@@ -244,6 +245,24 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    @Test
+    public void testShadowTruncateSkipsMissingCandidate() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_truncate");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_truncate", source.getName());
+        long missingId = shadow.ledgers.firstKey();
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        offloader.offloadPolicies = spy(offloader.offloadPolicies);
+        shadow.getConfig().setLedgerOffloader(offloader);
+        // Simulate the source open callback removing a ledger after selection, before the candidate refresh.
+        doAnswer(inv -> {
+            shadow.ledgers.remove(missingId);
+            return -1L;
+        }).when(offloader.offloadPolicies).getManagedLedgerOffloadDeletionLagInMillis();
+
+        shadow.asyncTruncate().get(5, TimeUnit.SECONDS);
+        assertEquals(ledgerIds(shadow), Set.of(source.ledgers.lastKey()));
     }
 
     @Test

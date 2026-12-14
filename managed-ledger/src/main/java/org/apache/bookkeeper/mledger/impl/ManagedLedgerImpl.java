@@ -5189,6 +5189,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // A metadata update may have replaced a candidate while we were selecting ledgers.
                 ledgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
                 offloadedLedgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                // A shadow's source ledger open callback may have removed a candidate.
+                ledgersToDelete.removeIf(Objects::isNull);
+                offloadedLedgersToDelete.removeIf(Objects::isNull);
                 advanceCursorsIfNecessary(ledgersToDelete);
                 doDeleteLedgers(ledgersToDelete);
 
