@@ -52,7 +52,9 @@ public class ResourceQuotas extends ResourceQuotasBase {
         getDefaultResourceQuotaAsync()
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to get default resource quota", clientAppId());
+                    if (isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get default resource quota", clientAppId());
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -67,7 +69,9 @@ public class ResourceQuotas extends ResourceQuotasBase {
         setDefaultResourceQuotaAsync(quota)
                 .thenAccept(__ -> response.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to set default resource quota", clientAppId());
+                    if (isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to set default resource quota", clientAppId());
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
         });
@@ -92,8 +96,10 @@ public class ResourceQuotas extends ResourceQuotasBase {
         internalGetNamespaceBundleResourceQuota(bundleRange)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to get namespace resource quota for bundle {}",
-                            clientAppId(), bundleRange, ex);
+                    if (isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get namespace resource quota for bundle {}",
+                                clientAppId(), bundleRange, ex);
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -123,8 +129,10 @@ public class ResourceQuotas extends ResourceQuotasBase {
                     response.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to set namespace resource quota for bundle {}",
-                            clientAppId(), bundleRange, ex);
+                    if (isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to set namespace resource quota for bundle {}",
+                                clientAppId(), bundleRange, ex);
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -153,8 +161,10 @@ public class ResourceQuotas extends ResourceQuotasBase {
                     response.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to remove namespace bundle resource quota {}",
-                            clientAppId(), bundleRange, ex);
+                    if (isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to remove namespace bundle resource quota {}",
+                                clientAppId(), bundleRange, ex);
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
