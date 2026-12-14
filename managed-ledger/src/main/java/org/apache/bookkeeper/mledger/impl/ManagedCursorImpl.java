@@ -278,7 +278,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     // This is used to track if the cursor is registered in the managed ledger's waitingCursors queue
     boolean registeredToWaitingCursors = false;
 
-    private record ResetAckStateSnapshot(Map<Position, BitSet> batchDeletedIndexes) {
+    private record ResetAckStateSnapshot(Map<Position, BitSet> batchDeletedIndexes, long generation) {
     }
 
     class MarkDeleteEntry {
@@ -1957,7 +1957,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             snapshot = new ResetAckStateSnapshot(batchAckSet == null ? Collections.emptyMap()
                     : Collections.singletonMap(
                             PositionFactory.create(newReadPosition.getLedgerId(), newReadPosition.getEntryId()),
-                            batchAckSet));
+                            batchAckSet), resetGeneration);
             activeReset = snapshot;
         }
 
@@ -2034,16 +2034,19 @@ public class ManagedCursorImpl implements ManagedCursor {
                 } finally {
                     lock.writeLock().unlock();
                 }
-                List<MarkDeleteEntry> entriesToFail;
+                List<MarkDeleteEntry> entriesToFail = new ArrayList<>();
                 synchronized (pendingMarkDeleteOps) {
-                    // Drain the queued mark-deletes instead of dropping them. A read can stay pending while the
-                    // reset write is in flight, so an individual ACK that arrived in the meantime is still sitting
-                    // in this queue. Failing it here completes its callback exactly once, which a bare clear() would
-                    // lose. The entries were computed from the pre-reset acknowledgment state the reset replaces,
-                    // so they must not be persisted on top of the reset record.
-                    entriesToFail = drainPendingMarkDeletes();
                     if (activeReset == snapshot) {
+                        // An individual ACK computed after alignment already belongs to the new state.
+                        pendingMarkDeleteOps.removeIf(entry -> {
+                            if (entry.callback instanceof IndividualAck ack && ack.generation() == resetGeneration) {
+                                return false;
+                            }
+                            entriesToFail.add(entry);
+                            return true;
+                        });
                         activeReset = null;
+                        resumePendingMarkDeletesAfterReset();
                     } else {
                         log.error()
                                 .attr("readPosition", newReadPosition)
@@ -2063,10 +2066,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 synchronized (pendingMarkDeleteOps) {
                     if (activeReset == snapshot) {
                         activeReset = null;
-                        // The ACK state is unchanged. Reads and ledger switches flush their own queues.
-                        if (state == State.Open && PENDING_READ_OPS_UPDATER.get(ManagedCursorImpl.this) == 0) {
-                            flushPendingMarkDeletes();
-                        }
+                        resumePendingMarkDeletesAfterReset();
                     } else {
                         log.error()
                                 .attr("readPosition", newReadPosition)
@@ -4283,6 +4283,18 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    // Called under pendingMarkDeleteOps after clearing activeReset.
+    private void resumePendingMarkDeletesAfterReset() {
+        if (pendingMarkDeleteOps.isEmpty()) {
+            return;
+        }
+        if (state == State.NoLedger) {
+            startCreatingNewMetadataLedger();
+        } else if (state == State.Open && PENDING_READ_OPS_UPDATER.get(this) == 0) {
+            flushPendingMarkDeletes();
+        }
+    }
+
     private void flushPendingMarkDeletes() {
         if (!pendingMarkDeleteOps.isEmpty()) {
             internalFlushPendingMarkDeletes();
@@ -4290,6 +4302,11 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void internalFlushPendingMarkDeletes() {
+        // After alignment the queue can contain both generations. Reset completion separates them
+        // before a flush can group a valid ACK with one invalidated by the reset.
+        if (activeReset != null && activeReset.generation() != resetGeneration) {
+            return;
+        }
         // Persist the last entry, unless a cursor reset is queued: the entries queued behind it were computed
         // from the acknowledgment state before the reset, which the reset replaces once it is persisted
         MarkDeleteEntry entryToPersist = pendingMarkDeleteOps.getLast();

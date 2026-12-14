@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
@@ -44,6 +45,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MarkDeleteInvalidatedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.testng.annotations.Test;
 
 /**
@@ -64,6 +67,15 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
      */
     @Test
     public void testIndividualAckQueuedWhileResetInFlightAndReadPendingStillCompletesCallback() throws Exception {
+        checkPendingReadDuringReset(false);
+    }
+
+    @Test
+    public void testReadCompletesBeforeResetPersistence() throws Exception {
+        checkPendingReadDuringReset(true);
+    }
+
+    private void checkPendingReadDuringReset(boolean readFirst) throws Exception {
         CountDownLatch resetMarkDeleteStarted = new CountDownLatch(1);
         CompletableFuture<Void> releaseResetMarkDelete = new CompletableFuture<>();
         AtomicBoolean pauseResetMarkDelete = new AtomicBoolean(false);
@@ -169,27 +181,22 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
         }, ackPosition);
 
         try {
-            // Let the reset write run to completion. Before the fix its completion cleared
-            // pendingMarkDeleteOps and dropped the queued ACK callback, which never fired.
+            if (readFirst) {
+                // Wait for the flush callback before permitting the reset write.
+                releaseDataLedgerRead.complete(null);
+                assertThat(readFuture).succeedsWithin(10, TimeUnit.SECONDS);
+                assertThat(ackFuture).failsWithin(10, TimeUnit.SECONDS)
+                        .withThrowableThat().withCauseInstanceOf(MarkDeleteInvalidatedException.class);
+            }
             releaseResetMarkDelete.complete(null);
             assertThat(resetFuture).succeedsWithin(10, TimeUnit.SECONDS);
-
-            // Release the read so the cursor can settle the queue.
-            releaseDataLedgerRead.complete(null);
-            assertThat(readFuture).succeedsWithin(10, TimeUnit.SECONDS);
-
-            // The ACK callback must complete exactly once.
-            try {
-                ackFuture.get(10, TimeUnit.SECONDS);
-            } catch (java.util.concurrent.ExecutionException executionException) {
-                // A failed callback is acceptable: it must be invoked at all, not silently dropped.
-                // The failure is expected and must be specific: the mark-delete was invalidated by the
-                // reset, the cursor itself is still open.
-                assertThat(executionException.getCause()).isInstanceOf(MarkDeleteInvalidatedException.class);
-            } catch (java.util.concurrent.TimeoutException timeoutException) {
-                fail("individual ACK callback was never invoked after the concurrent reset completed",
-                        timeoutException);
+            if (!readFirst) {
+                releaseDataLedgerRead.complete(null);
+                assertThat(readFuture).succeedsWithin(10, TimeUnit.SECONDS);
+                assertThat(ackFuture).failsWithin(10, TimeUnit.SECONDS)
+                        .withThrowableThat().withCauseInstanceOf(MarkDeleteInvalidatedException.class);
             }
+            assertThat(cursor.getCursorLedgerLastEntry()).isEqualTo(1);
         } finally {
             bkc.setReadHandleInterceptor(null);
             releaseDataLedgerRead.complete(null);
@@ -451,6 +458,15 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
      */
     @Test
     public void testQueuedAckSettlesWhenResetFails() throws Exception {
+        checkQueuedAckAfterResetFailure(false);
+    }
+
+    @Test
+    public void testQueuedAckStartsNewLedgerAfterResetFailure() throws Exception {
+        checkQueuedAckAfterResetFailure(true);
+    }
+
+    private void checkQueuedAckAfterResetFailure(boolean failBothStores) throws Exception {
         CountDownLatch resetMarkDeleteStarted = new CountDownLatch(1);
         CompletableFuture<Void> releaseResetMarkDelete = new CompletableFuture<>();
         AtomicBoolean pauseResetMarkDelete = new AtomicBoolean(false);
@@ -528,11 +544,19 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
             }
         }, ackPosition);
 
-        failResetMarkDelete.set(true);
+        if (failBothStores) {
+            bkc.addEntryFailAfter(0, BKException.Code.NoBookieAvailableException);
+            metadataStore.failConditional(new MetadataStoreException("reset metadata-store write failed"),
+                    (operation, path) -> operation == OperationType.PUT
+                            && path.equals("/managed-ledgers/" + ledger.getName() + "/sub"));
+        } else {
+            failResetMarkDelete.set(true);
+        }
         releaseResetMarkDelete.complete(null);
 
         // The reset must fail.
-        assertThat(resetFuture).isCompletedExceptionally();
+        assertThat(resetFuture).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.InvalidCursorPositionException.class);
         // The original acknowledgment state is still valid, so the ACK should persist normally.
         ackFuture.get(10, TimeUnit.SECONDS);
 
@@ -598,5 +622,53 @@ public class ManagedCursorResetAckRaceTest extends MockedBookKeeperTestCase {
                 .withThrowableThat().withCauseInstanceOf(MarkDeleteInvalidatedException.class);
         assertThat(cursor.getCursorLedgerLastEntry()).isEqualTo(resetEntry);
         assertThat(cursor.getReadPosition()).isEqualTo(positions.get(5));
+    }
+
+    @Test
+    public void testAckAfterResetAlignmentIsPersisted() throws Exception {
+        AtomicReference<Runnable> onAlignment = new AtomicReference<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl pausingFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return new ManagedLedgerImpl(this, bk, store, config, scheduledExecutor, name, ownershipChecker) {
+                    @Override
+                    public void onCursorReadPositionUpdated(ManagedCursorImpl cursor, Position position) {
+                        super.onCursorReadPositionUpdated(cursor, position);
+                        Runnable ack = onAlignment.getAndSet(null);
+                        if (ack != null) {
+                            ack.run();
+                            // A read completion can request a flush before the reset callback runs.
+                            synchronized (cursor.pendingMarkDeleteOps) {
+                                cursor.internalFlushPendingMarkDeletes();
+                            }
+                        }
+                    }
+                };
+            }
+        };
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) pausingFactory.open("ack-after-alignment",
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        List<Position> positions = addEntries(ledger, 10);
+        Position ackPosition = positions.get(8);
+        CompletableFuture<Void> ackFuture = new CompletableFuture<>();
+        onAlignment.set(() -> cursor.asyncDelete(ackPosition, new DeleteCallback() {
+            @Override
+            public void deleteComplete(Object ctx) {
+                ackFuture.complete(null);
+            }
+
+            @Override
+            public void deleteFailed(ManagedLedgerException exception, Object ctx) {
+                ackFuture.completeExceptionally(exception);
+            }
+        }, ackPosition));
+
+        cursor.resetCursor(positions.get(5));
+        assertThat(ackFuture).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(cursor.getCursorLedgerLastEntry()).isEqualTo(2);
+        assertThat(cursor.isMessageDeleted(ackPosition)).isTrue();
     }
 }
