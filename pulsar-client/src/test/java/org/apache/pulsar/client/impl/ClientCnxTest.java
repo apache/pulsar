@@ -362,6 +362,18 @@ public class ClientCnxTest {
     }
 
     @Test
+    public void testIdleCheckWithTcAssignmentsWatcher() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        // idle check should return true initially
+        assertTrue(cnx.idleCheck());
+        cnx.registerTcAssignmentsWatcher(0, mock(ClientCnx.TcAssignmentsWatcherSession.class));
+        // idle check should now return false since the TC-assignments watch keeps the connection busy;
+        // otherwise a connection used only by the watch is closed as idle and the watch has to reopen.
+        assertFalse(cnx.idleCheck());
+    }
+
+    @Test
     public void testScalableTopicSupportRequiresExplicitFeatureFlag() {
         // Older brokers either omit feature flags entirely or advertise only older flags.
         for (int mode = 0; mode < 4; mode++) {
