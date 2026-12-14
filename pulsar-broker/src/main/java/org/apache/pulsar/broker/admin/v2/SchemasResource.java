@@ -107,6 +107,7 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "Get the schema of a topic at a given version", response = GetSchemaResponse.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
+            @ApiResponse(code = 400, message = "The schema version is not a number"),
             @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404,
@@ -126,7 +127,7 @@ public class SchemasResource extends SchemasResourceBase {
                 .thenApply(this::convertToSchemaResponse)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    if (shouldPrintErrorLog(ex)) {
+                    if (shouldPrintErrorLog(ex) && !isBadRequest(ex)) {
                         log.error("[{}] Failed to get schema for topic {} with version {}",
                                 clientAppId(), topicName, version, ex);
                     }

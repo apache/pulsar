@@ -33,6 +33,10 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import javax.ws.rs.client.Client;
+import javax.ws.rs.client.ClientBuilder;
+import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.client.api.DigestType;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
@@ -166,6 +170,23 @@ public class AdminApiSchemaTest extends MockedPulsarServiceBaseTest {
     @Test(dataProvider = "schemas")
     public void testSchemaInfoWithVersionApi(Schema<?> schema) throws Exception {
         testSchemaInfoWithVersionApi(schema, "schematest/test/test-" + schema.getSchemaInfo().getType());
+    }
+
+    @Test
+    public void testGetSchemaWithNonNumericVersion() throws Exception {
+        String localTopicName = "test-get-schema-non-numeric-version";
+        admin.schemas().createSchema("schematest/test/" + localTopicName,
+                new PostSchemaPayload("STRING", "", PROPS));
+        // The admin client takes the version as a long, so send the request directly
+        String url = pulsar.getWebServiceAddress() + "/admin/v2/schemas/schematest/test/" + localTopicName
+                + "/schema/abc";
+        Client client = ClientBuilder.newClient();
+        try (Response response = client.target(url).request(MediaType.APPLICATION_JSON).get()) {
+            assertEquals(response.getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+            assertTrue(response.readEntity(String.class).contains("Invalid schema version: abc"));
+        } finally {
+            client.close();
+        }
     }
 
     private <T> void testSchemaInfoApi(Schema<T> schema,
