@@ -219,10 +219,12 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalGetPermissionsOnTopic().thenAccept(permissions -> asyncResponse.resume(permissions))
                     .exceptionally(ex -> {
-                        log.error()
-                                .attr("topic", topicName)
-                                .exception(ex)
-                                .log("Failed to get permissions for topic");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("topic", topicName)
+                                    .exception(ex)
+                                    .log("Failed to get permissions for topic");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                         return null;
                     });
@@ -385,10 +387,12 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly, properties);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to create partitioned topic");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to create partitioned topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -1083,7 +1087,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                     .attr("topic", topicName)
                                     .exceptionMessage(ex)
                                     .log("Failed to get partitioned metadata topic");
-                        } else {
+                        } else if (isNot307And4xxException(t)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(t)
@@ -1726,7 +1730,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                     .attr("topic", topicName)
                                     .exceptionMessage(cause)
                                     .log("Failed to delete subscription from topic");
-                        } else {
+                        } else if (isNot307And4xxException(cause)) {
                             log.error()
                                     .attr("subscription", subName)
                                     .attr("topic", topicName)
@@ -2058,7 +2062,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error()
                             .attr("topic", topicName)
                             .attr("subscription", encodedSubName)
@@ -5067,7 +5071,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(t)
@@ -5639,7 +5643,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetMessageIDByIndexAsync(index, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("index", index)
