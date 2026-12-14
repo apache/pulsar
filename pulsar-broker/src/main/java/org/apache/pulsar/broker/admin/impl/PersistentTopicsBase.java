@@ -4591,7 +4591,7 @@ public class PersistentTopicsBase extends AdminResource {
                                         .attr("messageId", messageId)
                                         .attr("subscription", subName)
                                         .log("");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED, msg));
+                                throw new RestException(Status.METHOD_NOT_ALLOWED, msg);
                             }
                             return CompletableFuture.completedFuture(null);
                         });
