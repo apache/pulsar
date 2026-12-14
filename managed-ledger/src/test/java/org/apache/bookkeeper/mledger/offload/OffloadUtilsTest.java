@@ -18,9 +18,29 @@
  */
 package org.apache.bookkeeper.mledger.offload;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
+import org.apache.bookkeeper.mledger.LedgerOffloader;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.proto.MLDataFormats;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -50,6 +70,114 @@ public class OffloadUtilsTest {
         Assert.assertEquals(offloadDriverMetadata.getProperties(1).getKey(), "key2");
         Assert.assertEquals(offloadDriverMetadata.getProperties(0).getValue(), "value1");
         Assert.assertEquals(offloadDriverMetadata.getProperties(1).getValue(), "value2");
+    }
+
+    /**
+     * The cleanup deletes the objects one offload attempt stored under its UUID. When the deletion
+     * still fails, the warning that reports the objects left behind must name that UUID, as the
+     * "Cleanup offload" line before it does, so that an operator can find the leftovers.
+     */
+    @Test
+    public void testCleanupFailureWarningCarriesTheOffloadUuid() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        // A runtime failure is not retried by Retries, so the cleanup fails right away
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), any()))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("the storage is unavailable")));
+
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setLedgerOffloader(offloader);
+
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        CleanupLogCapture capture = new CleanupLogCapture();
+        capture.start();
+        context.getConfiguration().getRootLogger().addAppender(capture, Level.INFO, null);
+        context.updateLoggers();
+
+        OrderedScheduler scheduler = OrderedScheduler.newSchedulerBuilder()
+                .numThreads(1).name("offload-cleanup-log").build();
+        try {
+            CompletableFuture<Void> cleanup = OffloadUtils.cleanupOffloaded(
+                    42L, uuid, config, Map.of("bucket", "test-bucket"), "Metastore failure",
+                    "test-managed-ledger", scheduler);
+            // The returned future fails with the deletion failure, but it completes only after
+            // the failure has been logged
+            cleanup.exceptionally(throwable -> null).get(10, TimeUnit.SECONDS);
+
+            Map<String, String> infoAttrs = capture.attrsForMessage("Cleanup offload");
+            Assert.assertNotNull(infoAttrs, "The cleanup must log the 'Cleanup offload' line");
+            Assert.assertEquals(infoAttrs.get("uuid"), uuid.toString(),
+                    "The 'Cleanup offload' line already names the offload UUID");
+
+            Map<String, String> warnAttrs = capture.attrsForMessage("Error cleaning up offload");
+            Assert.assertNotNull(warnAttrs, "The failed cleanup must log the 'Error cleaning up offload' warning");
+            Assert.assertEquals(warnAttrs.get("uuid"), uuid.toString(),
+                    "The warning must name the UUID of the objects that remain in the storage");
+        } finally {
+            context.getConfiguration().getRootLogger().removeAppender(capture.getName());
+            context.updateLoggers();
+            capture.stop();
+            scheduler.shutdownNow();
+        }
+    }
+
+    /**
+     * Captures the log events of the OffloadUtils logger. A log event is a reusable mutable
+     * instance, so append() snapshots its data.
+     */
+    private static class CleanupLogCapture extends AbstractAppender {
+        private static final Pattern CLEANUP_MESSAGE = Pattern.compile(
+                "\\[(.*)\\] Cleanup offload for ledgerId (\\d+) uuid (\\S+) because of the reason .*",
+                Pattern.DOTALL);
+        private static final Pattern CLEANUP_ERROR_MESSAGE = Pattern.compile(
+                "\\[(.*)\\] Error cleaning up offload for (\\d+)(?: uuid ([^,\\s]+))?, \\(cleanup reason: .*\\)",
+                Pattern.DOTALL);
+        private final List<Map<String, String>> contextData = new ArrayList<>();
+        private final List<String> messages = new ArrayList<>();
+
+        CleanupLogCapture() {
+            super("offload-cleanup-log-capture", null, null, false, Property.EMPTY_ARRAY);
+        }
+
+        @Override
+        public synchronized void append(LogEvent event) {
+            if (!OffloadUtils.class.getName().equals(event.getLoggerName())) {
+                return;
+            }
+            Map<String, String> attrs = new HashMap<>();
+            event.getContextData().forEach((k, v) -> attrs.put(k, String.valueOf(v)));
+            contextData.add(attrs);
+            messages.add(toStructured(event.getMessage().getFormattedMessage(), attrs));
+        }
+
+        // This branch logs these lines with positional slf4j messages instead of structured attributes:
+        // read the attributes from the message and record it under the message master logs
+        private static String toStructured(String formatted, Map<String, String> attrs) {
+            Matcher info = CLEANUP_MESSAGE.matcher(formatted);
+            if (info.matches()) {
+                attrs.put("ledgerId", info.group(2));
+                attrs.put("uuid", info.group(3));
+                return "Cleanup offload";
+            }
+            Matcher warn = CLEANUP_ERROR_MESSAGE.matcher(formatted);
+            if (warn.matches()) {
+                attrs.put("ledgerId", warn.group(2));
+                if (warn.group(3) != null) {
+                    attrs.put("uuid", warn.group(3));
+                }
+                return "Error cleaning up offload";
+            }
+            return formatted;
+        }
+
+        synchronized Map<String, String> attrsForMessage(String message) {
+            for (int i = 0; i < messages.size(); i++) {
+                if (messages.get(i).equals(message)) {
+                    return contextData.get(i);
+                }
+            }
+            return null;
+        }
     }
 
 }
