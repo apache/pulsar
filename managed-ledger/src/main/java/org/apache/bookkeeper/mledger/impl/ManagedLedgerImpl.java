@@ -4355,7 +4355,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                         OffloadUtils.cleanupOffloaded(
                                             ledgerId, uuid, config,
                                             driverMetadata,
-                                            "Metastore failure", name, scheduledExecutor);
+                                            "Failed to complete offload metadata: " + e.getClass().getSimpleName(),
+                                            name, scheduledExecutor);
                                     }
                                 });
                     })
