@@ -1225,7 +1225,11 @@ public class SubscriptionSeekTest extends BrokerTestBase {
              var slowClient = PulsarClient.builder().serviceUrl(lookupUrl.toString()).build();
              var slow = slowClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
                      .subscriptionType(SubscriptionType.Failover).consumerName("slow").priorityLevel(3).subscribe();
-             var primary = builder.clone().consumerName("primary").priorityLevel(0).receiverQueueSize(0).subscribe();
+             // Closing a reconnecting primary can close its channel. Keep the standby ACK receipt independent.
+             var primaryClient = PulsarClient.builder().serviceUrl(lookupUrl.toString()).build();
+             var primary = primaryClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName("sub")
+                     .subscriptionType(SubscriptionType.Failover).consumerName("primary").priorityLevel(0)
+                     .receiverQueueSize(0).subscribe();
              var producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(false).create()) {
             var topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
             var subscription = topic.getSubscription("sub");
