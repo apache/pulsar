@@ -620,11 +620,20 @@ public class TopicsBase extends PersistentTopicsBase {
             messageMetadata.setSequenceId(message.getSequenceId());
             messageMetadata.setSchemaVersion(schemaVersion.bytes());
             if (null != message.getReplicationClusters()) {
+                for (String cluster : message.getReplicationClusters()) {
+                    if (cluster == null) {
+                        throw new RestException(Status.BAD_REQUEST, "Replication cluster must not be null");
+                    }
+                }
                 messageMetadata.addAllReplicateTos(message.getReplicationClusters());
             }
 
             if (null != message.getProperties()) {
                 messageMetadata.addAllProperties(message.getProperties().entrySet().stream().map(entry -> {
+                    if (entry.getValue() == null) {
+                        throw new RestException(Status.BAD_REQUEST,
+                                "Value of property '" + entry.getKey() + "' must not be null");
+                    }
                     KeyValue keyValue = new KeyValue();
                     keyValue.setKey(entry.getKey());
                     keyValue.setValue(entry.getValue());
