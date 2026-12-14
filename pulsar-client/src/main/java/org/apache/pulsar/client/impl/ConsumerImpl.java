@@ -27,6 +27,7 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
@@ -63,7 +64,9 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -73,7 +76,9 @@ import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.AccessLevel;
@@ -102,6 +107,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.apache.pulsar.client.impl.metrics.Counter;
@@ -138,6 +144,7 @@ import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
+import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.ExceptionHandler;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
@@ -177,6 +184,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
 
     private final long lookupDeadline;
+    private final long maxMessageUncompressedSize;
 
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerImpl> SUBSCRIBE_DEADLINE_UPDATER = AtomicLongFieldUpdater
@@ -201,6 +209,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     final AtomicReference<SeekStatus> seekStatus;
     private volatile CompletableFuture<Void> seekFuture;
+    // The number of seeks that the broker confirmed. Updated on the connection's thread, which receives the messages in
+    // order with the seek response: each message records the count when it arrives, so a message that arrived before
+    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
+    private final AtomicLong seekCount = new AtomicLong();
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -225,10 +237,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private final DeadLetterPolicy deadLetterPolicy;
 
-    private volatile CompletableFuture<Producer<byte[]>> deadLetterProducer;
+    private volatile ProducerAttempt deadLetterProducer;
     private volatile int deadLetterProducerFailureCount;
-    private volatile CompletableFuture<Producer<byte[]>> retryLetterProducer;
+    private volatile ProducerAttempt retryLetterProducer;
     private volatile int retryLetterProducerFailureCount;
+    private volatile boolean producerCreationClosed;
     private final ReadWriteLock createProducerLock = new ReentrantReadWriteLock();
 
     protected volatile boolean paused;
@@ -307,17 +320,36 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                ConsumerInterceptors<T> interceptors,
                                                boolean createTopicIfDoesNotExist,
                                                long startMessageRollbackDurationInSec) {
+        return newConsumerImpl(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
+                parentConsumerHasListener, subscribeFuture, startMessageId, schema, interceptors,
+                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null);
+    }
+
+    static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
+                                               String topic,
+                                               ConsumerConfigurationData<T> conf,
+                                               ExecutorProvider executorProvider,
+                                               int partitionIndex,
+                                               boolean hasParentConsumer,
+                                               boolean parentConsumerHasListener,
+                                               CompletableFuture<Consumer<T>> subscribeFuture,
+                                               MessageId startMessageId,
+                                               Schema<T> schema,
+                                               ConsumerInterceptors<T> interceptors,
+                                               boolean createTopicIfDoesNotExist,
+                                               long startMessageRollbackDurationInSec,
+                                               String parentConsumerInstanceId) {
         if (conf.getReceiverQueueSize() == 0) {
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
                     startMessageId, schema, interceptors,
-                    createTopicIfDoesNotExist);
+                    createTopicIfDoesNotExist, parentConsumerInstanceId);
         } else {
             return new ConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     parentConsumerHasListener,
                     subscribeFuture, startMessageId,
                     startMessageRollbackDurationInSec /* rollback time in sec to start msgId */,
-                    schema, interceptors, createTopicIfDoesNotExist);
+                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId);
         }
     }
 
@@ -328,8 +360,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            long startMessageRollbackDurationInSec, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors,
                            boolean createTopicIfDoesNotExist) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, parentConsumerHasListener,
+                subscribeFuture, startMessageId, startMessageRollbackDurationInSec, schema, interceptors,
+                createTopicIfDoesNotExist, null);
+    }
+
+    protected ConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                           ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+                           boolean parentConsumerHasListener, CompletableFuture<Consumer<T>> subscribeFuture,
+                           MessageId startMessageId,
+                           long startMessageRollbackDurationInSec, Schema<T> schema,
+                           ConsumerInterceptors<T> interceptors,
+                           boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, conf.getReceiverQueueSize(), executorProvider, subscribeFuture, schema,
-                interceptors);
+                interceptors, parentConsumerInstanceId);
         this.consumerId = client.newConsumerId();
         this.log = LOG.with()
                 .attr("topic", topic)
@@ -364,6 +408,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
+        this.maxMessageUncompressedSize = resolveMaxMessageUncompressedSize(client.getConfiguration(),
+                DirectMemoryUtils.jvmMaxDirectMemory());
         this.partitionIndex = partitionIndex;
         this.hasParentConsumer = hasParentConsumer;
         this.parentConsumerHasListener = parentConsumerHasListener;
@@ -512,39 +558,51 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
-        if (getState() == State.Closing || getState() == State.Closed) {
-            return FutureUtil
-                    .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+        final ClientCnx cnx;
+        final long cnxEpoch;
+        synchronized (this) {
+            if (getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil
+                        .failedFuture(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            }
+            cnx = cnx();
+            if (!isConnected(cnx)) {
+                return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException(
+                        String.format("The client is not connected to the broker when unsubscribing the "
+                                + "subscription %s of the topic %s", subscription, topicName.toString())));
+            }
+            setState(State.Closing);
+            cnxEpoch = connectionHandler.getEpoch();
         }
         final CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
-        if (isConnected()) {
-            setState(State.Closing);
-            long requestId = client.newRequestId();
-            ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
-            ClientCnx cnx = cnx();
-            cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
-                closeConsumerTasks();
-                deregisterFromClientCnx();
-                client.cleanupConsumer(this);
-                log.info("Successfully unsubscribed from topic");
-                setState(State.Closed);
-                unsubscribeFuture.complete(null);
-            }).exceptionally(e -> {
-                log.error().exceptionMessage(e.getCause())
-                        .log("Failed to unsubscribe");
-                setState(State.Ready);
-                unsubscribeFuture.completeExceptionally(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to unsubscribe the subscription %s of topic %s",
-                                        subscription, topicName.toString())));
-                return null;
-            });
-        } else {
+        long requestId = client.newRequestId();
+        ByteBuf unsubscribe = Commands.newUnsubscribe(consumerId, requestId, force);
+        cnx.sendRequestWithId(unsubscribe, requestId).thenRun(() -> {
+            closeConsumerTasks();
+            deregisterFromClientCnx();
+            client.cleanupConsumer(this);
+            log.info("Successfully unsubscribed from topic");
+            setState(State.Closed);
+            closeDeadLetterAndRetryProducers().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
+        }).exceptionally(e -> {
+            log.error().exceptionMessage(e.getCause())
+                    .log("Failed to unsubscribe");
+            synchronized (ConsumerImpl.this) {
+                if (getState() == State.Closing) {
+                    setState(State.Ready);
+                    // This subscription remains usable after a broker rejection. Return credits deferred
+                    // by listener completion or resume(), unless a new connection attempt has replaced it.
+                    if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                        flushAvailablePermitsToBroker(cnx);
+                    }
+                }
+            }
             unsubscribeFuture.completeExceptionally(
-                    new PulsarClientException.NotConnectedException(
-                            String.format("The client is not connected to the broker when unsubscribing the "
-                                    + "subscription %s of the topic %s", subscription, topicName.toString())));
-        }
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to unsubscribe the subscription %s of topic %s",
+                                    subscription, topicName.toString())));
+            return null;
+        });
         return unsubscribeFuture;
     }
 
@@ -905,6 +963,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         MessageId finalMessageId = messageId;
         result.exceptionally(ex -> {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
             log.error().attr("retryLetterTopic", this.deadLetterPolicy.getRetryLetterTopic())
                     .attr("messageid", finalMessageId)
                     .exception(ex)
@@ -1061,7 +1122,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     conf.getReplicateSubscriptionState(),
                     InitialPosition.valueOf(subscriptionInitialPosition.getValue()),
                     startMessageRollbackDuration, si, createTopicIfDoesNotExist, conf.getKeySharedPolicy(),
-                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch());
+                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch(), consumerInstanceId);
 
             cnx.sendRequestWithId(request, requestId).thenRun(() -> {
                 synchronized (ConsumerImpl.this) {
@@ -1331,26 +1392,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public synchronized CompletableFuture<Void> closeAsync() {
+    public CompletableFuture<Void> closeAsync() {
+        return closeAsync(true);
+    }
+
+    // A parent retaining another child with this schema owns its eventual close.
+    synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
-        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);
         closeFutures.add(closeFuture);
-        if (retryLetterProducer != null) {
-            closeFutures.add(retryLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing retryLetterProducer");
-                }
-            }));
-        }
-        if (deadLetterProducer != null) {
-            closeFutures.add(deadLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing deadLetterProducer of consumer");
-                }
-            }));
-        }
-        if (schema != null) {
+        closeFutures.add(closeDeadLetterAndRetryProducers());
+        if (closeSchema && schema != null) {
             closeFutures.add(schema.closeAsync().whenComplete((ignore, ex) -> {
                 if (ex != null) {
                     log.warn().exception(ex).log("Exception ignored in closing schema of consumer");
@@ -1449,7 +1502,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        externalPinnedExecutor.execute(() -> {
+        externalPinnedExecutor.get().execute(() -> {
             if (isActive) {
                 consumerEventListener.becameActive(this, partitionIndex);
             } else {
@@ -1559,12 +1612,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // Enqueue the message so that it can be retrieved when application calls receive()
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
+        final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
             if (!isValidConsumerEpoch(message)) {
                 increaseAvailablePermits(cnx());
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
+            if (interceptMsg instanceof MessageImpl) {
+                ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
+            }
             if (hasNextPendingReceive()) {
                 notifyPendingReceivedCallback(interceptMsg, null);
             } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
@@ -1670,10 +1727,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // uncompress decryptedPayload and release decryptedPayload-ByteBuf
         ByteBuf uncompressedPayload = (isMessageUndecryptable || isChunkedMessage) ? decryptedPayload.retain()
-                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true);
+                : uncompressPayloadIfNeeded(messageId, msgMetadata, decryptedPayload, cnx, true, 1,
+                        ackSet.length > 0 ? BitSet.valueOf(ackSet).cardinality() : numMessages,
+                        redeliveryCount);
         decryptedPayload.release();
         if (uncompressedPayload == null) {
-            // Message was discarded on decompression error
+            // Message was discarded, or skipped and left unacknowledged when it could not be decompressed
             return;
         }
 
@@ -1744,25 +1803,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 try {
                     uncompressedPayload = uncompressPayloadIfNeeded(messageId, msgMetadata, compressedAssembledPayload,
-                            cnx, false);
+                            cnx, false, chunkedMessageIds.length, 1, redeliveryCount);
                 } finally {
                     // The assembled buffer is detached from any ctx, so nothing else can release it: do so here even
-                    // if decompression throws, or it would leak together with the message ids acked below.
+                    // if decompression throws.
                     compressedAssembledPayload.release();
                 }
                 if (uncompressedPayload == null) {
-                    // The ctx is already out of chunkedMessagesMap and the expiry queue, so the earlier chunks'
-                    // message ids can no longer be reached by the expiry sweep. Ack them here, mirroring
-                    // removeChunkMessage's autoAck semantics, so a decompression failure doesn't leave them as a
-                    // permanent ack hole. The last entry is skipped: it's the same (ledgerId, entryId) as the
-                    // `messageId` passed to uncompressPayloadIfNeeded above, which its failure path
-                    // (discardCorruptedMessage) already acked directly.
-                    for (int i = 0; i < chunkedMessageIds.length - 1; i++) {
-                        MessageIdImpl chunkedMessageId = chunkedMessageIds[i];
-                        if (chunkedMessageId != null) {
-                            doAcknowledge(chunkedMessageId, AckType.Individual, Collections.emptyMap(), null);
-                        }
-                    }
+                    // uncompressPayloadIfNeeded left all the chunks unacknowledged, so they stay in the subscription
                     return;
                 }
             }
@@ -2296,8 +2344,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         increaseAvailablePermits(currentCnx, 1);
     }
 
+    /**
+     * Accumulate permit credit without sending FLOW; return the updated balance.
+     */
+    int addAvailablePermits(int delta) {
+        return AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
+    }
+
     protected void increaseAvailablePermits(ClientCnx currentCnx, int delta) {
-        int available = AVAILABLE_PERMITS_UPDATER.addAndGet(this, delta);
+        int available = addAvailablePermits(delta);
         while (available >= getCurrentReceiverQueueSize() / 2 && !paused) {
             if (AVAILABLE_PERMITS_UPDATER.compareAndSet(this, available, 0)) {
                 log.debug().attr("available", available)
@@ -2360,10 +2415,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @Override
-    public void resume() {
+    public synchronized void resume() {
         if (paused) {
             paused = false;
-            flushAvailablePermitsToBroker(cnx());
+            // A new connection can be installed before SUBSCRIBE completes. Its initial permit grant
+            // replaces the old available permits after flushing pending ACKs under this same lock.
+            if (isConnected()) {
+                flushAvailablePermitsToBroker(cnx());
+            }
         }
     }
 
@@ -2494,8 +2553,48 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Returns the max uncompressed size of a message payload: the configured value when it is set, otherwise the
+     * lower of the default limit and 50% of the max direct memory. A value less than or equal to 0 means no limit.
+     */
+    @VisibleForTesting
+    static long resolveMaxMessageUncompressedSize(ClientConfigurationData conf, long maxDirectMemory) {
+        if (conf.getMaxMessageUncompressedSize() != null) {
+            return conf.getMaxMessageUncompressedSize();
+        }
+        return Math.min(Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE, maxDirectMemory / 2);
+    }
+
+    /**
+     * Returns the max uncompressed size of a payload assembled from the given number of chunks. Each chunk may be up
+     * to the larger of maxMessageUncompressedSize and the broker's maxMessageSize: a message the broker accepts is not
+     * rejected because the limit is configured below maxMessageSize. A value less than or equal to 0 means no limit.
+     *
+     * @param maxMessageUncompressedSize the resolved limit, see {@link #resolveMaxMessageUncompressedSize}
+     * @param maxMessageSize the max message size the broker sent when the connection was opened
+     * @param numChunks the number of chunks, 1 for a message that isn't chunked
+     */
+    @VisibleForTesting
+    static long effectiveMaxMessageUncompressedSize(long maxMessageUncompressedSize, int maxMessageSize,
+                                                    int numChunks) {
+        if (maxMessageUncompressedSize <= 0) {
+            return maxMessageUncompressedSize;
+        }
+        long maxChunkUncompressedSize = Math.max(maxMessageUncompressedSize, maxMessageSize);
+        return maxChunkUncompressedSize > Long.MAX_VALUE / numChunks
+                ? Long.MAX_VALUE : maxChunkUncompressedSize * numChunks;
+    }
+
+    /**
+     * @param numChunks the number of chunks the payload was assembled from, 1 for a message that isn't chunked; the
+     *                  max uncompressed size applies to each chunk, see {@link #effectiveMaxMessageUncompressedSize}
+     * @param chargedPermits the permits the broker charged for the message, returned when it is discarded or
+     *                       cannot be decompressed
+     * @param redeliveryCount the redelivery count of the message, logged when it cannot be decompressed
+     */
     private ByteBuf uncompressPayloadIfNeeded(MessageIdData messageId, MessageMetadata msgMetadata, ByteBuf payload,
-            ClientCnx currentCnx, boolean checkMaxMessageSize) {
+            ClientCnx currentCnx, boolean checkMaxMessageSize, int numChunks, int chargedPermits,
+            int redeliveryCount) {
         CompressionType compressionType = msgMetadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = msgMetadata.getUncompressedSize();
@@ -2508,19 +2607,31 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discardCorruptedMessage(messageId, currentCnx, ValidationError.UncompressedSizeCorruption);
             return null;
         }
+        long maxUncompressedSize = effectiveMaxMessageUncompressedSize(this.maxMessageUncompressedSize,
+                getConnectionHandler().getMaxMessageSize(), numChunks);
         try {
-            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+            ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
             return uncompressedPayload;
         } catch (IOException | RuntimeException e) {
-            // A codec reports a corrupt payload either as an IOException or, like ZLib on a decoded size that differs
-            // from the advertised one, as an unchecked exception. Both mean the message cannot be decoded and must be
-            // discarded the same way rather than escaping the IO thread.
-            log.error().attr("compressionType", compressionType)
+            // A codec reports a payload it cannot decode, or an uncompressed size above the limit, as an
+            // IOException, and a payload that the Airlift decompressors reject as an unchecked exception. Either
+            // way the message is not delivered to the application and doesn't escape the IO thread. It is neither
+            // acknowledged nor negatively acknowledged: it stays unacknowledged in the subscription, so it isn't
+            // lost, and it isn't redelivered in a loop. It is delivered again when the consumer reconnects or the
+            // unacknowledged messages are redelivered, so it can be received by a consumer with a higher
+            // maxMessageUncompressedSize, or skipped by an operator.
+            var logEvent = log.error().attr("compressionType", compressionType)
                     .attr("messageId", messageId)
-                    .exceptionMessage(e)
-                    .exception(e)
-                    .log("Failed to decompress message with at");
-            discardCorruptedMessage(messageId, currentCnx, ValidationError.DecompressionError);
+                    .attr("uncompressedSize", uncompressedSize)
+                    .attr("maxMessageUncompressedSize", maxUncompressedSize)
+                    .attr("redeliveryCount", redeliveryCount)
+                    .exceptionMessage(e);
+            if (e instanceof RuntimeException) {
+                logEvent = logEvent.exception(e);
+            }
+            logEvent.log("Failed to decompress message, skipping it and leaving it unacknowledged");
+            increaseAvailablePermits(currentCnx, chargedPermits);
+            stats.incrementNumReceiveFailed();
             return null;
         }
     }
@@ -2823,60 +2934,155 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = deadLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = deadLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
-                                (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
-                        deadLetterProducerSchema.setRequireSchemaValidation(false);
-                        ProducerBuilder<byte[]> builder =
-                                ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
-                                        .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
-                                        .topic(this.deadLetterPolicy.getDeadLetterTopic())
-                                        .producerName(
-                                                String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
-                                                        this.consumerName,
-                                                        RandomStringUtils.insecure().nextAlphanumeric(5)))
-                                        .blockIfQueueFull(false)
-                                        .enableBatching(false)
-                                        .enableChunking(true);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getDeadLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create dead letter producer");
-                                deadLetterProducerFailureCount++;
-                            } else {
-                                deadLetterProducerFailureCount = 0;
-                                stats.setDeadLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, deadLetterProducerFailureCount, () -> "dead letter producer (topic: "
-                            + deadLetterPolicy.getDeadLetterTopic() + ")");
-                    deadLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
-            }
+    private CompletableFuture<Void> closeDeadLetterAndRetryProducers() {
+        ProducerAttempt rltAttempt;
+        ProducerAttempt dlqAttempt;
+        createProducerLock.writeLock().lock();
+        try {
+            producerCreationClosed = true;
+            rltAttempt = retryLetterProducer;
+            dlqAttempt = deadLetterProducer;
+        } finally {
+            createProducerLock.writeLock().unlock();
         }
-        return p;
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
+        if (rltAttempt != null) {
+            closeFutures.add(closeProducerAttempt(rltAttempt, "Exception ignored in closing retryLetterProducer"));
+        }
+        if (dlqAttempt != null) {
+            closeFutures.add(closeProducerAttempt(
+                    dlqAttempt, "Exception ignored in closing deadLetterProducer of consumer"));
+        }
+        return FutureUtil.waitForAll(closeFutures);
     }
 
-    private CompletableFuture<Producer<byte[]>> createProducerWithBackOff(
-            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier, int failureCount,
+    private CompletableFuture<Void> closeProducerAttempt(ProducerAttempt attempt, String errorLogMessage) {
+        attempt.cancelIfQueued();
+        return attempt.future.thenCompose(p -> p.closeAsync()).handle((ignore, ex) -> {
+            if (ex != null) {
+                log.warn().exception(ex).log(errorLogMessage);
+            }
+            return null;
+        });
+    }
+
+    private static final class ProducerAttempt {
+        private static final int QUEUED = 0;
+        private static final int STARTED = 1;
+        private static final int CANCELLED = 2;
+
+        private final CompletableFuture<Producer<byte[]>> rawFuture;
+        private final CompletableFuture<Producer<byte[]>> future;
+        private final AtomicInteger state;
+        private volatile ScheduledFuture<?> scheduledFuture;
+
+        private ProducerAttempt(CompletableFuture<Producer<byte[]>> rawFuture,
+                                BiConsumer<Producer<byte[]>, Throwable> completionAction,
+                                boolean queued) {
+            this.rawFuture = rawFuture;
+            this.state = new AtomicInteger(queued ? QUEUED : STARTED);
+            // The completion action must observe the exposed future: a builder customizer that
+            // throws synchronously fails before createAsync, so an action registered inside the supplier
+            // would never run, the failure count would stay at zero and every retry would run without
+            // backoff. Returning the derived future also guarantees the action has run (the failure count
+            // has been updated) before the failure becomes observable to the next retry.
+            this.future = rawFuture.whenComplete((producer, ex) -> {
+                if (state.get() != CANCELLED) {
+                    completionAction.accept(producer, ex);
+                }
+            });
+        }
+
+        private void setScheduledFuture(ScheduledFuture<?> scheduledFuture) {
+            this.scheduledFuture = scheduledFuture;
+            if (state.get() == CANCELLED && scheduledFuture != null) {
+                scheduledFuture.cancel(false);
+            }
+        }
+
+        private boolean tryStart() {
+            return state.compareAndSet(QUEUED, STARTED);
+        }
+
+        private void cancelIfQueued() {
+            if (state.compareAndSet(QUEUED, CANCELLED)) {
+                ScheduledFuture<?> sf = scheduledFuture;
+                if (sf != null) {
+                    sf.cancel(false);
+                }
+                rawFuture.completeExceptionally(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
+        return initProducerWithBackOff(() -> {
+            AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
+                    (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
+            deadLetterProducerSchema.setRequireSchemaValidation(false);
+            ProducerBuilder<byte[]> builder =
+                    ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
+                            .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
+                            .topic(this.deadLetterPolicy.getDeadLetterTopic())
+                            .producerName(
+                                    String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
+                                            this.consumerName,
+                                            RandomStringUtils.insecure().nextAlphanumeric(5)))
+                            .blockIfQueueFull(false)
+                            .enableBatching(false)
+                            .enableChunking(true);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getDeadLetterTopic(), builder);
+            return builder.createAsync();
+        }, true, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create dead letter producer");
+                deadLetterProducerFailureCount++;
+            } else {
+                deadLetterProducerFailureCount = 0;
+                stats.setDeadLetterProducerStats(producer.getStats());
+            }
+        }, () -> "dead letter producer (topic: " + deadLetterPolicy.getDeadLetterTopic() + ")");
+    }
+
+    private CompletableFuture<Producer<byte[]>> initProducerWithBackOff(
+            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier,
+            boolean isDeadLetter, BiConsumer<Producer<byte[]>, Throwable> completionAction,
             Supplier<String> logDescription) {
-        if (failureCount == 0) {
-            return FutureUtil.supplySafely(producerSupplier);
+        ProducerAttempt attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+        if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+            return attempt.future;
+        }
+        CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
+        int failureCount;
+        boolean queued;
+        createProducerLock.writeLock().lock();
+        try {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+            attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+            if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+                return attempt.future;
+            }
+            failureCount = isDeadLetter ? deadLetterProducerFailureCount : retryLetterProducerFailureCount;
+            queued = failureCount > 0;
+            attempt = new ProducerAttempt(newProducer, completionAction, queued);
+            if (isDeadLetter) {
+                deadLetterProducer = attempt;
+            } else {
+                retryLetterProducer = attempt;
+            }
+        } finally {
+            createProducerLock.writeLock().unlock();
+        }
+        if (!queued) {
+            FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
         } else {
             // calculate backoff time for given failure count
             Backoff backoff = Backoff.builder()
@@ -2886,56 +3092,53 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             for (int i = 0; i < failureCount; i++) {
                 backoffTimeMillis = backoff.next().toMillis();
             }
-            CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
             ScheduledExecutorService executor =
                     (ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor(this);
             log.info().attr("creating", logDescription.get())
                     .attr("backoffTimeMillis", backoffTimeMillis)
                     .log("Creating with backoff time of ms");
-            executor.schedule(() -> FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier)),
-                    backoffTimeMillis, TimeUnit.MILLISECONDS);
-            return newProducer;
+            ProducerAttempt scheduledAttempt = attempt;
+            try {
+                ScheduledFuture<?> retryTask = executor.schedule(() -> {
+                    if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                        scheduledAttempt.cancelIfQueued();
+                        return;
+                    }
+                    if (!scheduledAttempt.tryStart()) {
+                        return;
+                    }
+                    FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
+                }, backoffTimeMillis, TimeUnit.MILLISECONDS);
+                scheduledAttempt.setScheduledFuture(retryTask);
+            } catch (Throwable t) {
+                newProducer.completeExceptionally(t);
+            }
         }
+        return attempt.future;
     }
 
     private CompletableFuture<Producer<byte[]>> initRetryLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = retryLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = retryLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        ProducerBuilder<byte[]> builder = client
-                                .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
-                                .topic(this.deadLetterPolicy.getRetryLetterTopic())
-                                .enableBatching(false)
-                                .enableChunking(true)
-                                .blockIfQueueFull(false);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getRetryLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create retry letter producer");
-                                retryLetterProducerFailureCount++;
-                            } else {
-                                retryLetterProducerFailureCount = 0;
-                                stats.setRetryLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, retryLetterProducerFailureCount, () -> "retry letter producer (topic: "
-                            + deadLetterPolicy.getRetryLetterTopic() + ")");
-                    retryLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
+        return initProducerWithBackOff(() -> {
+            ProducerBuilder<byte[]> builder = client
+                    .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
+                    .topic(this.deadLetterPolicy.getRetryLetterTopic())
+                    .enableBatching(false)
+                    .enableChunking(true)
+                    .blockIfQueueFull(false);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getRetryLetterTopic(), builder);
+            return builder.createAsync();
+        }, false, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create retry letter producer");
+                retryLetterProducerFailureCount++;
+            } else {
+                retryLetterProducerFailureCount = 0;
+                stats.setRetryLetterProducerStats(producer.getStats());
             }
-        }
-        return p;
+        }, () -> "retry letter producer (topic: " + deadLetterPolicy.getRetryLetterTopic() + ")");
     }
 
     @Override
@@ -2959,7 +3162,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     public void seek(Function<String, Object> function) throws PulsarClientException {
         try {
-            seekAsync(function).get();
+            seekByFunction(function).get();
         } catch (Exception e) {
             throw PulsarClientException.unwrap(e);
         }
@@ -2967,28 +3170,39 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> seekAsync(Function<String, Object> function) {
+        return FutureUtil.supplySafely(() -> seekByFunction(function));
+    }
+
+    private CompletableFuture<Void> seekByFunction(Function<String, Object> function) {
         if (function == null) {
             return FutureUtil.failedFuture(new PulsarClientException("Function must be set"));
         }
-        Object seekPosition = function.apply(topic);
+        return seekAsyncAtPosition(function.apply(topic));
+    }
+
+    CompletableFuture<Void> seekAsyncAtPosition(Object seekPosition) {
         if (seekPosition == null) {
             return CompletableFuture.completedFuture(null);
         }
-        if (seekPosition instanceof MessageId) {
-            return seekAsync((MessageId) seekPosition);
-        } else if (seekPosition.getClass().getTypeName()
-                .equals(Long.class.getTypeName())) {
-            return seekAsync((long) seekPosition);
+        if (!isSupportedSeekPosition(seekPosition)) {
+            return FutureUtil.failedFuture(
+                    new PulsarClientException("Only support seek by messageId or timestamp"));
         }
-        return FutureUtil.failedFuture(
-                new PulsarClientException("Only support seek by messageId or timestamp"));
+        if (seekPosition instanceof MessageIdAdv messageId) {
+            return seekAsync(messageId);
+        }
+        return seekAsync(((Long) seekPosition).longValue());
     }
 
-    private CompletableFuture<Void> seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId,
-                                                      Long seekTimestamp, String seekBy) {
-        AtomicLong opTimeoutMs = new AtomicLong(client.getConfiguration().getOperationTimeoutMs());
+    static boolean isSupportedSeekPosition(Object position) {
+        return position instanceof MessageIdAdv || position instanceof Long;
+    }
+
+    private CompletableFuture<Void> startSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
+                                              LongFunction<ByteBuf> encodeCommand) {
+        long opTimeoutMs = client.getConfiguration().getOperationTimeoutMs();
         Backoff backoff = Backoff.builder()
-                .maxBackoff(Duration.ofMillis(opTimeoutMs.get() * 2))
+                .maxBackoff(Duration.ofMillis(opTimeoutMs * 2))
                 .build();
 
         if (!seekStatus.compareAndSet(SeekStatus.NOT_STARTED, SeekStatus.IN_PROGRESS)) {
@@ -2999,74 +3213,106 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Attempting to seek operation that is already in progress, cancelling");
             return FutureUtil.failedFuture(new IllegalStateException(message));
         }
-        seekFuture = new CompletableFuture<>();
-        seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, opTimeoutMs);
-        return seekFuture;
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        seekFuture = future;
+        attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, opTimeoutMs);
+        return future;
     }
 
-    private void seekAsyncInternal(long requestId, ByteBuf seek, MessageId seekId, Long seekTimestamp, String seekBy,
-                                   final Backoff backoff, final AtomicLong remainingTime) {
+    private void attemptSeek(MessageIdAdv seekId, boolean byTimestamp, String seekBy,
+                             LongFunction<ByteBuf> encodeCommand, Backoff backoff, long remainingTime) {
         ClientCnx cnx = cnx();
-        if (isConnected() && cnx != null) {
-            MessageIdAdv originSeekMessageId = seekMessageId;
-            seekMessageId = (MessageIdAdv) seekId;
-            log.info().attr("seekBy", seekBy)
-                    .log("Seeking subscription to");
-
-            final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
-            hasSoughtByTimestamp = (seekTimestamp != null);
-            cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
-                log.info().attr("seekBy", seekBy)
-                        .log("Successfully reset subscription to");
-                acknowledgmentsGroupingTracker.flushAndClean();
-
-                lastDequeuedMessageId = MessageId.earliest;
-
-                clearIncomingMessages();
-                CompletableFuture<Void> future = null;
-                synchronized (this) {
-                    if (!hasParentConsumer && cnx() == null) {
-                        // It's during reconnection, complete the seek future after connection is established
-                        seekStatus.set(SeekStatus.COMPLETED);
-                    } else {
-                        future = seekFuture;
-                        startMessageId = seekMessageId;
-                        seekStatus.set(SeekStatus.NOT_STARTED);
-                    }
-                }
-                if (future != null) {
-                    future.complete(null);
-                }
-            }).exceptionally(e -> {
-                seekMessageId = originSeekMessageId;
-                hasSoughtByTimestamp = originalHasSoughtByTimestamp;
-                log.error().exceptionMessage(e.getCause())
-                        .log("Failed to reset subscription");
-
-                failSeek(
-                        PulsarClientException.wrap(e.getCause(),
-                                String.format("Failed to seek the subscription %s of the topic %s to %s",
-                                        subscription, topicName.toString(), seekBy)));
-                return null;
-            });
-        } else {
-            long nextDelay = Math.min(backoff.next().toMillis(), remainingTime.get());
-            if (nextDelay <= 0) {
-                failSeek(
-                        new PulsarClientException.TimeoutException(
-                                String.format("The subscription %s of the topic %s could not seek "
-                                        + "withing configured timeout", subscription, topicName.toString())));
+        State state = getState();
+        // Disconnect clears the connection before changing the state to Connecting.
+        if (cnx != null && state == State.Ready && cnx == cnx()) {
+            // The retry task holds only the seek position. Allocate the buffer at the point of sending it.
+            final long requestId;
+            final ByteBuf seek;
+            try {
+                requestId = client.newRequestId();
+                seek = encodeCommand.apply(requestId);
+            } catch (Throwable t) {
+                failSeek(t);
                 return;
             }
+            // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
+            state = getState();
+            if (state == State.Ready && cnx == cnx()) {
+                sendSeek(cnx, requestId, seek, seekId, byTimestamp, seekBy);
+                return;
+            }
+            seek.release();
+        }
+        if (state == State.Closing || state == State.Closed) {
+            failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
+            return;
+        }
 
+        long nextDelay = Math.min(backoff.next().toMillis(), remainingTime);
+        if (nextDelay <= 0) {
+            failSeek(new PulsarClientException.TimeoutException(
+                    String.format("The subscription %s of the topic %s could not seek "
+                            + "withing configured timeout", subscription, topicName.toString())));
+            return;
+        }
+        try {
             ((ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor()).schedule(() -> {
                 log.warn().attr("handler", getHandlerName())
                         .attr("nextDelay", nextDelay)
                         .log("Could not get connection while seek -- Will try again in ms");
-                remainingTime.addAndGet(-nextDelay);
-                seekAsyncInternal(requestId, seek, seekId, seekTimestamp, seekBy, backoff, remainingTime);
+                attemptSeek(seekId, byTimestamp, seekBy, encodeCommand, backoff, remainingTime - nextDelay);
             }, nextDelay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            failSeek(new PulsarClientException(
+                    String.format("Seek retry for subscription %s of topic %s was rejected",
+                            subscription, topicName.toString()), e));
         }
+    }
+
+    private void sendSeek(ClientCnx cnx, long requestId, ByteBuf seek, MessageIdAdv seekId,
+                          boolean byTimestamp, String seekBy) {
+        MessageIdAdv originSeekMessageId = seekMessageId;
+        seekMessageId = seekId;
+        log.info().attr("seekBy", seekBy)
+                .log("Seeking subscription to");
+
+        final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
+        hasSoughtByTimestamp = byTimestamp;
+        cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
+            log.info().attr("seekBy", seekBy)
+                    .log("Successfully reset subscription to");
+            acknowledgmentsGroupingTracker.flushAndClean();
+
+            lastDequeuedMessageId = MessageId.earliest;
+
+            seekCount.incrementAndGet();
+            clearIncomingMessages();
+            CompletableFuture<Void> future = null;
+            synchronized (this) {
+                if (!hasParentConsumer && cnx() == null) {
+                    // It's during reconnection, complete the seek future after connection is established
+                    seekStatus.set(SeekStatus.COMPLETED);
+                } else {
+                    future = seekFuture;
+                    startMessageId = seekMessageId;
+                    seekStatus.set(SeekStatus.NOT_STARTED);
+                }
+            }
+            if (future != null) {
+                future.complete(null);
+            }
+        }).exceptionally(e -> {
+            seekMessageId = originSeekMessageId;
+            hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            log.error().exceptionMessage(e.getCause())
+                    .log("Failed to reset subscription");
+
+            failSeek(
+                    PulsarClientException.wrap(e.getCause(),
+                            String.format("Failed to seek the subscription %s of the topic %s to %s",
+                                    subscription, topicName.toString(), seekBy)));
+            return null;
+        });
     }
 
     private void failSeek(Throwable throwable) {
@@ -3076,38 +3322,40 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    long getSeekCount() {
+        return seekCount.get();
+    }
+
     @Override
     public CompletableFuture<Void> seekAsync(long timestamp) {
         String seekBy = String.format("the timestamp %d", timestamp);
-        long requestId = client.newRequestId();
-        return seekAsyncInternal(requestId, Commands.newSeek(consumerId, requestId, timestamp),
-                MessageId.earliest, timestamp, seekBy);
+        return startSeek((MessageIdAdv) MessageId.earliest, true, seekBy,
+                requestId -> Commands.newSeek(consumerId, requestId, timestamp));
     }
 
     @Override
     public CompletableFuture<Void> seekAsync(MessageId messageId) {
         String seekBy = String.format("the message %s", messageId.toString());
-        long requestId = client.newRequestId();
-        final MessageIdAdv msgId = (MessageIdAdv) messageId;
-        final MessageIdAdv firstChunkMsgId = msgId.getFirstChunkMessageId();
-        final ByteBuf seek;
-        if (msgId.getFirstChunkMessageId() != null) {
-            seek = Commands.newSeek(consumerId, requestId, firstChunkMsgId.getLedgerId(),
-                    firstChunkMsgId.getEntryId(), EMPTY_ACK_SET);
-        } else {
-            final long[] ackSetArr;
-            if (MessageIdAdvUtils.isBatch(msgId)) {
-                final BitSetRecyclable ackSet = BitSetRecyclable.create();
-                ackSet.set(0, msgId.getBatchSize());
-                ackSet.clear(0, Math.max(msgId.getBatchIndex(), 0));
+        MessageIdAdv seekId = (MessageIdAdv) messageId;
+        MessageIdAdv firstChunkMsgId = seekId.getFirstChunkMessageId();
+        MessageIdAdv commandMessageId = firstChunkMsgId != null ? firstChunkMsgId : seekId;
+        long ledgerId = commandMessageId.getLedgerId();
+        long entryId = commandMessageId.getEntryId();
+        final long[] ackSetArr;
+        if (firstChunkMsgId == null && MessageIdAdvUtils.isBatch(seekId)) {
+            BitSetRecyclable ackSet = BitSetRecyclable.create();
+            try {
+                ackSet.set(0, seekId.getBatchSize());
+                ackSet.clear(0, Math.max(seekId.getBatchIndex(), 0));
                 ackSetArr = ackSet.toLongArray();
+            } finally {
                 ackSet.recycle();
-            } else {
-                ackSetArr = EMPTY_ACK_SET;
             }
-            seek = Commands.newSeek(consumerId, requestId, msgId.getLedgerId(), msgId.getEntryId(), ackSetArr);
+        } else {
+            ackSetArr = EMPTY_ACK_SET;
         }
-        return seekAsyncInternal(requestId, seek, messageId, null, seekBy);
+        return startSeek(seekId, false, seekBy,
+                requestId -> Commands.newSeek(consumerId, requestId, ledgerId, entryId, ackSetArr));
     }
 
     public boolean hasMessageAvailable() throws PulsarClientException {
@@ -3396,13 +3644,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private int removeExpiredMessagesFromQueue(Set<MessageId> messageIds) {
+        if (!topicName.isPersistent() || incomingMessages.isEmpty()) {
+            return 0;
+        }
+        Set<EntryKey> redeliveredEntries = Sets.newHashSetWithExpectedSize(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            redeliveredEntries.add(EntryKey.of(messageId));
+        }
         int messagesFromQueue = 0;
         Message<T> message;
         while (true) {
-            message = incomingMessages.pollIf(msg -> {
-                MessageId idPolled = NegativeAcksTracker.discardBatchAndPartitionIndex(msg.getMessageId());
-                return messageIds.contains(idPolled);
-            });
+            message = incomingMessages.pollIf(msg -> redeliveredEntries.contains(EntryKey.of(msg.getMessageId())));
             if (message == null) {
                 break;
             }
@@ -3410,6 +3662,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             messagesFromQueue++;
         }
         return messagesFromQueue;
+    }
+
+    private record EntryKey(long ledgerId, long entryId) {
+        static EntryKey of(MessageId messageId) {
+            MessageIdAdv id = (MessageIdAdv) messageId;
+            return new EntryKey(id.getLedgerId(), id.getEntryId());
+        }
     }
 
     @Override
@@ -3795,12 +4054,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @VisibleForTesting
     public Producer<byte[]> getRetryLetterProducer() {
-        return (retryLetterProducer == null || !retryLetterProducer.isDone()) ? null : retryLetterProducer.join();
+        ProducerAttempt attempt = retryLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.join();
     }
 
     @VisibleForTesting
     public Producer<byte[]> getDeadLetterProducer() throws ExecutionException, InterruptedException {
-        return (deadLetterProducer == null || !deadLetterProducer.isDone()) ? null : deadLetterProducer.get();
+        ProducerAttempt attempt = deadLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.get();
     }
 
     private void fail(Throwable throwable) {

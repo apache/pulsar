@@ -464,7 +464,8 @@ public class NamespacesImpl extends BaseResource implements Namespaces {
     @Override
     public CompletableFuture<String> getNamespaceAntiAffinityGroupAsync(String namespace) {
         return asyncGetNamespaceParts(new FutureCallback<String>() {
-        }, namespace, "antiAffinity");
+        }, namespace, "antiAffinity")
+                .thenApply(value -> StringUtils.isEmpty(value) ? null : value);
     }
 
     @Override
@@ -902,7 +903,8 @@ public class NamespacesImpl extends BaseResource implements Namespaces {
     @Override
     public CompletableFuture<String> getReplicationConfigVersionAsync(String namespace) {
         return asyncGetNamespaceParts(new FutureCallback<String>() {
-        }, namespace, "configversion");
+        }, namespace, "configversion")
+                .thenApply(value -> StringUtils.isEmpty(value) ? null : value);
     }
 
     @Override
@@ -1977,7 +1979,8 @@ public class NamespacesImpl extends BaseResource implements Namespaces {
     @Override
     public CompletableFuture<String> getNamespaceResourceGroupAsync(String namespace) {
         return asyncGetNamespaceParts(new FutureCallback<String>() {
-        }, namespace, "resourcegroup");
+        }, namespace, "resourcegroup")
+                .thenApply(value -> StringUtils.isEmpty(value) ? null : value);
     }
 
     @Override
@@ -2003,7 +2006,7 @@ public class NamespacesImpl extends BaseResource implements Namespaces {
 
             @Override
             public void failed(Throwable throwable) {
-                future.completeExceptionally(getApiException(throwable.getCause()));
+                future.completeExceptionally(mapInvocationFailure(throwable));
             }
         });
         return future;
@@ -2165,6 +2168,77 @@ public class NamespacesImpl extends BaseResource implements Namespaces {
         NamespaceName ns = NamespaceName.get(namespace);
         WebTarget path = namespacePath(ns, "allowedClusters");
         return asyncPostRequest(path, Entity.entity(clusterIds, MediaType.APPLICATION_JSON));
+    }
+
+    @Override
+    public Boolean getBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException {
+        return sync(() -> getBrokerSideSubscriptionPatternEvaluationAsync(namespace));
+    }
+
+    @Override
+    public CompletableFuture<Boolean> getBrokerSideSubscriptionPatternEvaluationAsync(String namespace) {
+        return asyncGetNamespaceParts(new FutureCallback<Boolean>() {
+        }, namespace, "enableBrokerSideSubscriptionPatternEvaluation");
+    }
+
+    @Override
+    public void setBrokerSideSubscriptionPatternEvaluation(String namespace, boolean enabled)
+            throws PulsarAdminException {
+        sync(() -> setBrokerSideSubscriptionPatternEvaluationAsync(namespace, enabled));
+    }
+
+    @Override
+    public CompletableFuture<Void> setBrokerSideSubscriptionPatternEvaluationAsync(String namespace, boolean enabled) {
+        NamespaceName ns = NamespaceName.get(namespace);
+        WebTarget path = namespacePath(ns, "enableBrokerSideSubscriptionPatternEvaluation");
+        return asyncPostRequest(path, Entity.entity(enabled, MediaType.APPLICATION_JSON));
+    }
+
+    @Override
+    public void removeBrokerSideSubscriptionPatternEvaluation(String namespace) throws PulsarAdminException {
+        sync(() -> removeBrokerSideSubscriptionPatternEvaluationAsync(namespace));
+    }
+
+    @Override
+    public CompletableFuture<Void> removeBrokerSideSubscriptionPatternEvaluationAsync(String namespace) {
+        NamespaceName ns = NamespaceName.get(namespace);
+        WebTarget path = namespacePath(ns, "enableBrokerSideSubscriptionPatternEvaluation");
+        return asyncDeleteRequest(path);
+    }
+
+    @Override
+    public Integer getSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException {
+        return sync(() -> getSubscriptionPatternMaxLengthAsync(namespace));
+    }
+
+    @Override
+    public CompletableFuture<Integer> getSubscriptionPatternMaxLengthAsync(String namespace) {
+        return asyncGetNamespaceParts(new FutureCallback<Integer>() {
+        }, namespace, "subscriptionPatternMaxLength");
+    }
+
+    @Override
+    public void setSubscriptionPatternMaxLength(String namespace, int maxLength) throws PulsarAdminException {
+        sync(() -> setSubscriptionPatternMaxLengthAsync(namespace, maxLength));
+    }
+
+    @Override
+    public CompletableFuture<Void> setSubscriptionPatternMaxLengthAsync(String namespace, int maxLength) {
+        NamespaceName ns = NamespaceName.get(namespace);
+        WebTarget path = namespacePath(ns, "subscriptionPatternMaxLength");
+        return asyncPostRequest(path, Entity.entity(maxLength, MediaType.APPLICATION_JSON));
+    }
+
+    @Override
+    public void removeSubscriptionPatternMaxLength(String namespace) throws PulsarAdminException {
+        sync(() -> removeSubscriptionPatternMaxLengthAsync(namespace));
+    }
+
+    @Override
+    public CompletableFuture<Void> removeSubscriptionPatternMaxLengthAsync(String namespace) {
+        NamespaceName ns = NamespaceName.get(namespace);
+        WebTarget path = namespacePath(ns, "subscriptionPatternMaxLength");
+        return asyncDeleteRequest(path);
     }
 
 }

@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.bookkeeper.bookie.BookieImpl;
 import org.apache.bookkeeper.client.LedgerMetadataBuilder;
 import org.apache.bookkeeper.client.RackawareEnsemblePlacementPolicy;
@@ -370,6 +371,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
             }
             regManager.close();
         }
+        @Cleanup
         LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
         long unnderReplicateLedgerId = underreplicationManager.pollLedgerToRereplicate();
         assertEquals(unnderReplicateLedgerId, -1);
@@ -444,6 +446,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
              * shows up, and do so while the auditor is still up so that the wait doesn't race auditor
              * shutdown and the periodic check can retry a write that failed.
              */
+            @Cleanup
             LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
             Awaitility.await().untilAsserted(
                     () -> assertEquals(1L, underreplicationManager.pollLedgerToRereplicate()));
@@ -486,6 +489,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
         LedgerManager lm = mFactory.newLedgerManager();
+        @Cleanup
         LedgerUnderreplicationManager underreplicationManager = mFactory.newLedgerUnderreplicationManager();
         int ensembleSize = 4;
         int writeQuorumSize = 3;
@@ -845,6 +849,7 @@ public class AuditorPlacementPolicyCheckTest extends BookKeeperClusterTestCase {
             MutableObject<Auditor> auditorRef) throws MetadataException, CompatibilityException, KeeperException,
             InterruptedException, UnavailableException, UnknownHostException {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
         TestStatsProvider statsProvider = new TestStatsProvider();
         TestStatsLogger statsLogger = statsProvider.getStatsLogger(AUDITOR_SCOPE);

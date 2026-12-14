@@ -145,6 +145,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testEntryLogCorruption() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
         underReplicationManager.disableLedgerReplication();
 
@@ -184,7 +185,6 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
             Thread.sleep(CHECK_INTERVAL * 1000);
         }
         assertEquals("Ledger should be under replicated", ledgerId, underReplicatedLedger);
-        underReplicationManager.close();
     }
 
     /**
@@ -195,6 +195,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     public void testIndexCorruption() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
 
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
 
         LedgerHandle lh = bkc.createLedger(3, 3, DigestType.CRC32, "passwd".getBytes());
@@ -233,7 +234,6 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
             Thread.sleep(CHECK_INTERVAL * 1000);
         }
         assertEquals("Ledger should be under replicated", ledgerToCorrupt, underReplicatedLedger);
-        underReplicationManager.close();
     }
 
     /**
@@ -320,6 +320,9 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
                 .log("Ledgers underreplicated");
         assertTrue("All should be underreplicated",
                 numUnderreplicated <= numLedgers && numUnderreplicated > 0);
+
+        // An auditor waiting for the replication to be enabled would wait 30 seconds to stop
+        underReplicationManager.enableLedgerReplication();
     }
 
     /**
@@ -328,7 +331,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testPeriodicCheckWhenLedgerDeleted() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -377,7 +380,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         // write ledgers into bookkeeper cluster
         try {
             for (AuditorElector e : auditorElectors.values()) {
-                e.shutdown();
+                shutdownAuditorElector(e);
             }
 
             for (int i = 0; i < numberLedgers; ++i) {
@@ -418,7 +421,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testInitialDelayOfCheckAllLedgers() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -433,6 +436,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -513,7 +517,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testInitialDelayOfPlacementPolicyCheck() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -528,6 +532,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -608,7 +613,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testInitialDelayOfReplicasCheck() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         LedgerHandle lh = bkc.createLedger(3, 2, DigestType.CRC32, "passwd".getBytes());
@@ -634,6 +639,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         lh.close();
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -713,7 +719,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testDelayBookieAuditOfCheckAllLedgers() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -728,6 +734,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -769,13 +776,15 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
                 0,
                 underReplicatedLedgerTotalSizeStatsLogger.getSuccessCount());
 
+        // The auditor executor runs its delayed tasks after a shutdown, and would wait 30 seconds for this one
+        auditTask.cancel(false);
         auditor.close();
     }
 
     @Test
     public void testDelayBookieAuditOfPlacementPolicy() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -790,6 +799,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -830,13 +840,15 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         // wrong successCount is > 0, right successCount is = 0
         assertEquals("PLACEMENT_POLICY_CHECK_TIME", 0, placementPolicyCheckTime.getSuccessCount());
 
+        // The auditor executor runs its delayed tasks after a shutdown, and would wait 30 seconds for this one
+        auditTask.cancel(false);
         auditor.close();
     }
 
     @Test
     public void testDelayBookieAuditOfReplicasCheck() throws Exception {
         for (AuditorElector e : auditorElectors.values()) {
-            e.shutdown();
+            shutdownAuditorElector(e);
         }
 
         final int numLedgers = 10;
@@ -851,6 +863,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -892,6 +905,8 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         // wrong successCount is > 0, right successCount is = 0
         assertEquals("REPLICAS_CHECK_TIME", 0, replicasCheckTime.getSuccessCount());
 
+        // The auditor executor runs its delayed tasks after a shutdown, and would wait 30 seconds for this one
+        auditTask.cancel(false);
         auditor.close();
     }
 
@@ -1017,6 +1032,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testFailedWriteRecovery() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
         underReplicationManager.disableLedgerReplication();
 
@@ -1065,7 +1081,9 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         underReplicationManager.close();
 
         // Wait for ensemble to change after replication
-        Thread.sleep(3000);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> bkc.getLedgerManager()
+                .readLedgerMetadata(lh.getId()).get().getValue().getAllEnsembles().values().stream()
+                .noneMatch(ensemble -> ensemble.contains(replacedBookie)));
         for (ReplicationWorker rw : l) {
             rw.shutdown();
         }

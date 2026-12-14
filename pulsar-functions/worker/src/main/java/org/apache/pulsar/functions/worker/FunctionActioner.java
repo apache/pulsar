@@ -82,6 +82,14 @@ import org.apache.pulsar.functions.utils.io.Connector;
 @CustomLog
 public class FunctionActioner {
 
+    // The function package and the transform function package can get the same file name, so each one is
+    // downloaded to its own directory. Older versions download packages into the directory named by the
+    // instance id, where one of these directories could take the path of a package file, so they are kept in
+    // a sibling of that directory.
+    private static final String INSTANCE_DOWNLOAD_DIRECTORY_SUFFIX = "-v2";
+    private static final String PACKAGE_DOWNLOAD_DIRECTORY = "package";
+    private static final String TRANSFORM_FUNCTION_PACKAGE_DOWNLOAD_DIRECTORY = "transform-function-package";
+
     private final WorkerConfig workerConfig;
     private final RuntimeFactory runtimeFactory;
     private final Namespace dlogNamespace;
@@ -129,11 +137,12 @@ public class FunctionActioner {
                 transformFunctionPackageFile = transformFunctionPkgLocation.getPackagePath();
             } else {
                 packageFile = getPackageFile(functionMetaData, functionDetails, instanceId, pkgLocation,
-                        InstanceUtils.calculateSubjectType(functionDetails));
+                        InstanceUtils.calculateSubjectType(functionDetails), PACKAGE_DOWNLOAD_DIRECTORY);
                 if (!isEmpty(transformFunctionPkgLocation.getPackagePath())) {
                     transformFunctionPackageFile =
                             getPackageFile(functionMetaData, functionDetails, instanceId, transformFunctionPkgLocation,
-                                    FunctionDetails.ComponentType.FUNCTION);
+                                    FunctionDetails.ComponentType.FUNCTION,
+                                    TRANSFORM_FUNCTION_PACKAGE_DOWNLOAD_DIRECTORY);
                 }
             }
 
@@ -158,7 +167,7 @@ public class FunctionActioner {
 
     private String getPackageFile(FunctionMetaData functionMetaData, FunctionDetails functionDetails, int instanceId,
                                   PackageLocationMetaData pkgLocation,
-                                  FunctionDetails.ComponentType componentType)
+                                  FunctionDetails.ComponentType componentType, String downloadDirectoryName)
             throws URISyntaxException, IOException, ClassNotFoundException, PulsarAdminException {
         String packagePath = pkgLocation.getPackagePath();
         boolean isPkgUrlProvided = isFunctionPackageUrlSupported(packagePath);
@@ -178,8 +187,8 @@ public class FunctionActioner {
             File pkgFile = getBuiltinArchive(componentType, functionDetailsCopy);
             packageFile = pkgFile.getAbsolutePath();
         } else {
-            File pkgDir = new File(workerConfig.getDownloadDirectory(),
-                    getDownloadPackagePath(functionMetaData, instanceId));
+            File pkgDir = new File(new File(workerConfig.getDownloadDirectory(),
+                    getDownloadPackagePath(functionMetaData, instanceId)), downloadDirectoryName);
             pkgDir.mkdirs();
             File pkgFile = new File(
                     pkgDir,
@@ -406,16 +415,28 @@ public class FunctionActioner {
         }
 
         cleanupFunctionFiles(functionRuntimeInfo);
+    }
+
+    /**
+     * Deletes the subscriptions of a terminated function and its batch source's resources. It retries for up to 10 s
+     * while an instance on another worker still uses a subscription, so it must not run on a thread that processes
+     * assignments.
+     */
+    public void cleanupTerminatedFunction(FunctionDetails details) {
+        String fqfn = FunctionCommon.getFullyQualifiedName(details);
 
         //cleanup subscriptions
         if (details.getSource().isCleanupSubscription()) {
             details.getSource().forEachInputSpecs((topic, consumerSpec) -> {
-                String subscriptionName = isBlank(functionRuntimeInfo.getFunctionInstance()
-                        .getFunctionMetaData().getFunctionDetails().getSource().getSubscriptionName())
-                        ? InstanceUtils.getDefaultSubscriptionName(functionRuntimeInfo
-                        .getFunctionInstance().getFunctionMetaData().getFunctionDetails())
-                        : functionRuntimeInfo.getFunctionInstance().getFunctionMetaData()
-                        .getFunctionDetails().getSource().getSubscriptionName();
+                if (!isInTenant(topic, details.getTenant())) {
+                    // subscriptions on topics of other tenants are left to that tenant to manage
+                    log.debug().attr("function", fqfn).attr("topic", topic)
+                            .log("Skipping subscription cleanup for an input topic outside the function's tenant");
+                    return;
+                }
+                String subscriptionName = isBlank(details.getSource().getSubscriptionName())
+                        ? InstanceUtils.getDefaultSubscriptionName(details)
+                        : details.getSource().getSubscriptionName();
 
                 deleteSubscription(topic, consumerSpec, subscriptionName,
                         details.getClientApi() == FunctionDetails.ClientApi.V5,
@@ -425,6 +446,14 @@ public class FunctionActioner {
 
         // clean up done for batch sources if necessary
         cleanupBatchSource(details);
+    }
+
+    private static boolean isInTenant(String topic, String tenant) {
+        try {
+            return TopicName.get(topic).getTenant().equals(tenant);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private void deleteSubscription(String topic, ConsumerSpec consumerSpec,
@@ -444,6 +473,7 @@ public class FunctionActioner {
                         .build())
                     .run();
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         }
     }
@@ -594,7 +624,7 @@ public class FunctionActioner {
                         functionMetaData.getFunctionDetails().getTenant(),
                         functionMetaData.getFunctionDetails().getNamespace(),
                         functionMetaData.getFunctionDetails().getName(),
-                        Integer.toString(instanceId),
+                        instanceId + INSTANCE_DOWNLOAD_DIRECTORY_SUFFIX,
                 },
                 File.separatorChar);
     }
@@ -767,6 +797,7 @@ public class FunctionActioner {
                     .build())
                   .run();
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
             }
         }

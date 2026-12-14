@@ -18,12 +18,10 @@
  */
 package org.apache.pulsar.broker.stats.prometheus;
 
-import static org.apache.pulsar.common.stats.JvmMetrics.getJvmDirectMemoryUsed;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
-import io.prometheus.client.hotspot.DefaultExports;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.instrumentation.jvm.JvmMetrics;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import org.apache.pulsar.PulsarVersion;
-import org.apache.pulsar.common.util.DirectMemoryUtils;
 
 public class MetricsExports {
     private static boolean initialized = false;
@@ -33,36 +31,24 @@ public class MetricsExports {
 
     public static synchronized void initialize() {
         if (!initialized) {
-            DefaultExports.initialize();
-            register(CollectorRegistry.defaultRegistry);
+            JvmMetrics.builder().register();
+            register(PrometheusRegistry.defaultRegistry);
             initialized = true;
         }
     }
 
-    public static void register(CollectorRegistry registry) {
-        Gauge.build("jvm_memory_direct_bytes_used", "-").create().setChild(new Gauge.Child() {
-            @Override
-            public double get() {
-                return getJvmDirectMemoryUsed();
-            }
-        }).register(registry);
+    public static void register(PrometheusRegistry registry) {
+        NettyDirectMemoryGauges.register(registry);
 
-        Gauge.build("jvm_memory_direct_bytes_max", "-").create().setChild(new Gauge.Child() {
-            @Override
-            public double get() {
-                return DirectMemoryUtils.jvmMaxDirectMemory();
-            }
-        }).register(registry);
-
-        // metric to export pulsar version info
-        Gauge.build("pulsar_version_info", "-")
-                .labelNames("version", "commit").create()
-                .setChild(new Gauge.Child() {
-                    @Override
-                    public double get() {
-                        return 1.0;
-                    }
-                }, PulsarVersion.getVersion(), PulsarVersion.getGitSha())
-                .register(registry);
+        // metric to export pulsar version info. Nothing exports exemplars, so the gauge skips the sampling that
+        // 1.x gauges do by default.
+        Gauge.builder()
+                .name("pulsar_version_info")
+                .help("-")
+                .labelNames("version", "commit")
+                .withoutExemplars()
+                .register(registry)
+                .labelValues(PulsarVersion.getVersion(), PulsarVersion.getGitSha())
+                .set(1);
     }
 }

@@ -54,6 +54,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException.NotAuthorizedExceptio
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ServerSideErrorException;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -110,6 +111,12 @@ public abstract class BaseResource {
     public Builder request(final WebTarget target) throws PulsarAdminException {
         try {
             return requestAsync(target).get();
+        } catch (ExecutionException e) {
+            // requestAsync fails with an IllegalArgumentException only when it rejects the request path
+            if (e.getCause() instanceof IllegalArgumentException invalidPath) {
+                throw new PulsarAdminException(invalidPath);
+            }
+            throw new GettingAuthenticationDataException(e);
         } catch (Exception e) {
             throw new GettingAuthenticationDataException(e);
         }
@@ -119,7 +126,15 @@ public abstract class BaseResource {
     public CompletableFuture<Builder> requestAsync(final WebTarget target) {
         CompletableFuture<Builder> builderFuture = new CompletableFuture<>();
         try {
-            computeAuthHeaders(target.getUri()).whenComplete((authHeaders, ex) -> {
+            URI uri = target.getUri();
+            try {
+                // check the path before the authentication stage, which can send requests to the same URI
+                AsyncHttpConnector.validateRequestPath(uri);
+            } catch (IllegalArgumentException e) {
+                builderFuture.completeExceptionally(e);
+                return builderFuture;
+            }
+            computeAuthHeaders(uri).whenComplete((authHeaders, ex) -> {
                 if (ex != null) {
                     log.warn().attr("uri", target.getUri())
                             .exceptionMessage(ex)
@@ -341,7 +356,7 @@ public abstract class BaseResource {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;
@@ -377,6 +392,17 @@ public abstract class BaseResource {
         } catch (PulsarAdminException cae) {
             callback.failed(cae);
         }
+    }
+
+    static PulsarAdminException mapInvocationFailure(Throwable failure) {
+        // Preserve admin exceptions raised during request preparation, such as GettingAuthenticationDataException.
+        // For HTTP 403, Jersey wraps ForbiddenException in ResponseProcessingException.
+        // Mapping the cause gives callers the expected NotAuthorizedException.
+        if (failure instanceof PulsarAdminException adminException) {
+            return adminException;
+        }
+        Throwable cause = failure.getCause();
+        return getApiException(cause != null ? cause : failure);
     }
 
     public static PulsarAdminException getApiException(Throwable e) {
@@ -510,7 +536,7 @@ public abstract class BaseResource {
 
         @Override
         public void failed(Throwable throwable) {
-            future.completeExceptionally(getApiException(throwable.getCause()));
+            future.completeExceptionally(mapInvocationFailure(throwable));
         }
 
         public CompletableFuture<T> future() {

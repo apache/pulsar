@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.Queues;
 import io.github.merlimat.slog.Logger;
 import io.netty.util.Timeout;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -38,9 +40,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.commons.lang3.RandomStringUtils;
@@ -84,13 +88,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Getter
     protected final ConsumerConfigurationData<T> conf;
     protected final String consumerName;
+    private static final AtomicLong LAST_INSTANCE_TIMESTAMP = new AtomicLong();
+    protected final String consumerInstanceId;
     protected final CompletableFuture<Consumer<T>> subscribeFuture;
     protected final MessageListener<T> listener;
     protected final DecryptFailListener<T> decryptFailListener;
     protected final ConsumerEventListener consumerEventListener;
     protected final ExecutorProvider executorProvider;
     protected final MessageListenerExecutor messageListenerExecutor;
-    protected final ExecutorService externalPinnedExecutor;
+    protected final Supplier<ExecutorService> externalPinnedExecutor;
     protected final ExecutorService internalPinnedExecutor;
     private final ListenerTaskScheduler listenerTaskScheduler;
     protected final UnAckedMessageTracker unAckedMessageTracker;
@@ -136,10 +142,24 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
 
     protected final AtomicBoolean scaleReceiverQueueHint = new AtomicBoolean(false);
 
+    static String newConsumerInstanceId() {
+        // Monotonic within this JVM, including consumers created in the same millisecond or after a clock rollback.
+        long timestamp = LAST_INSTANCE_TIMESTAMP.updateAndGet(previous -> Math.max(previous + 1,
+                System.currentTimeMillis()));
+        return String.format("%016x%s", timestamp, UUID.randomUUID().toString().replace("-", "").substring(0, 20));
+    }
+
     protected ConsumerBase(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
                            int receiverQueueSize, ExecutorProvider executorProvider,
                            CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors) {
+        this(client, topic, conf, receiverQueueSize, executorProvider, subscribeFuture, schema, interceptors, null);
+    }
+
+    protected ConsumerBase(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                           int receiverQueueSize, ExecutorProvider executorProvider,
+                           CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
+                           ConsumerInterceptors<T> interceptors, String parentConsumerInstanceId) {
         super(client, topic);
         this.maxReceiverQueueSize = receiverQueueSize;
         this.subscription = conf.getSubscriptionName();
@@ -147,6 +167,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         this.consumerName =
                 conf.getConsumerName() == null ? RandomStringUtils.insecure().nextAlphanumeric(5)
                         : conf.getConsumerName();
+        if (conf.getSubscriptionType() == SubscriptionType.Failover) {
+            this.consumerInstanceId = parentConsumerInstanceId == null
+                    ? newConsumerInstanceId() : parentConsumerInstanceId;
+        } else {
+            this.consumerInstanceId = null;
+        }
         this.log = LOG.with()
                 .attr("topic", topic)
                 .attr("subscription", subscription)
@@ -164,7 +190,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                    ? this::executeKeySharedMessageListener
                    : this::executeMessageListener)
                 : conf.getMessageListenerExecutor();
-        this.externalPinnedExecutor = executorProvider.getExecutor();
+        this.externalPinnedExecutor = Suppliers.memoize(executorProvider::getExecutor);
         this.internalPinnedExecutor = client.getInternalExecutorService();
         this.listenerTaskScheduler = listener == null
                 ? null : new ListenerTaskScheduler(internalPinnedExecutor, this::drainListener);
@@ -835,6 +861,16 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Override
     public abstract CompletableFuture<Void> closeAsync();
 
+    @Override
+    protected void setState(State newState) {
+        getAndUpdateState(current -> current == State.Closed ? State.Closed : newState);
+    }
+
+    /** Whether the consumer has reached a state it does not leave: closing, closed or failed. */
+    protected boolean isTerminalState() {
+        State state = getState();
+        return state == State.Closing || state == State.Closed || state == State.Failed;
+    }
 
     @Deprecated
     @Override
@@ -1016,14 +1052,19 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         try {
             if (canEnqueueMessage(message)) {
                 INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, messageSize);
+                // Reserve before the message becomes visible: a receive() takes it without incomingQueueLock and
+                // releases its size, which must not run ahead of the reservation and drop the shared usage below
+                // what the queues hold.
+                Optional<MemoryLimitController> memoryLimitController = getMemoryLimitController();
+                memoryLimitController.ifPresent(limiter -> limiter.forceReserveMemory(messageSize));
                 if (incomingMessages.offer(message)) {
                     // After we have enqueued the messages on `incomingMessages` queue, we cannot touch the message
                     // instance anymore, since for pooled messages, this instance was possibly already been released
                     // and recycled.
-                    getMemoryLimitController().ifPresent(limiter -> limiter.forceReserveMemory(messageSize));
                     updateAutoScaleReceiverQueueHint();
                 } else {
                     INCOMING_MESSAGES_SIZE_UPDATER.addAndGet(this, -messageSize);
+                    memoryLimitController.ifPresent(limiter -> limiter.releaseMemory(messageSize));
                 }
             }
         } finally {
@@ -1432,8 +1473,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         ConsumerImpl<?> receivedConsumer = (msg instanceof TopicMessageImpl<?>)
                 ? ((TopicMessageImpl<?>) msg).receivedByconsumer : null;
         ExecutorService executor = receivedConsumer != null && receivedConsumer.externalPinnedExecutor != null
-                ? receivedConsumer.externalPinnedExecutor
-                : externalPinnedExecutor;
+                ? receivedConsumer.externalPinnedExecutor.get()
+                : externalPinnedExecutor.get();
         return executor;
     }
 

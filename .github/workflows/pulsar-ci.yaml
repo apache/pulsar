@@ -25,7 +25,8 @@ on:
       - branch-*
       - pulsar-*
   schedule:
-    # scheduled job with JDK 25
+    # scheduled job with JDK 25 and 1 CPU
+    # if cron expression is changed, make sure to update the expression in test_cpu_count step in preconditions job
     - cron: '0 12 * * *'
     # scheduled job with JDK 21
     # if cron expression is changed, make sure to update the expression in jdk_major_version step in preconditions job
@@ -41,6 +42,11 @@ on:
           - '21'
           - '26'
         default: '25'
+      test_cpu_count:
+        description: 'Number of CPUs that test JVMs see (-XX:ActiveProcessorCount=n) and that the Pulsar containers of integration tests are limited to (docker --cpus=n). Leave empty for no limit.'
+        required: false
+        type: string
+        default: ''
       trace_test_resource_cleanup:
         description: 'Collect thread & heap information before exiting a test JVM. When set to "on", thread dump and heap histogram will be collected. When set to "full", a heap dump will also be collected.'
         required: true
@@ -66,7 +72,7 @@ on:
         default: 'report'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '' }}${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_cpu_count && format('-cpus{0}', github.event.inputs.test_cpu_count) || '' }}
   cancel-in-progress: true
 
 env:
@@ -93,12 +99,13 @@ jobs:
       docs_only: ${{ steps.check_changes.outputs.docs_only }}
       changed_tests: ${{ steps.changes.outputs.tests_files }}
       jdk_major_version: ${{ steps.jdk_major_version.outputs.jdk_major_version }}
+      test_cpu_count: ${{ steps.test_cpu_count.outputs.test_cpu_count }}
       java_non_tests: ${{ steps.changes.outputs.java_non_tests }}
       netty_leak_detection: ${{ steps.netty_leak_detection.outputs.netty_leak_detection }}
     steps:
       - name: Cancel scheduled jobs in forks by default
         if: ${{ github.repository != 'apache/pulsar' && github.event_name == 'schedule' }}
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.actions.cancelWorkflowRun({owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId});
@@ -115,8 +122,27 @@ jobs:
           # use JDK 25 for build unless overridden with workflow_dispatch input
           echo "jdk_major_version=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.jdk_major_version || '25'}}" >> $GITHUB_OUTPUT
 
+      - name: Select the number of CPUs for tests
+        id: test_cpu_count
+        env:
+          INPUT_TEST_CPU_COUNT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_cpu_count || '' }}
+        run: |
+          # use 1 CPU for the scheduled build with cron expression '0 12 * * *' (JDK 25) to catch code that stalls
+          # or deadlocks when there are few CPUs
+          if [[ "${{ github.event_name == 'schedule' && github.event.schedule == '0 12 * * *' && 'true' || 'false' }}" == "true" ]]; then
+            echo "test_cpu_count=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # no limit unless set with workflow_dispatch input
+          test_cpu_count="$(echo "$INPUT_TEST_CPU_COUNT" | xargs)"
+          if [[ -n "$test_cpu_count" && ! "$test_cpu_count" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::test_cpu_count must be a positive integer or empty, was '$test_cpu_count'"
+            exit 1
+          fi
+          echo "test_cpu_count=$test_cpu_count" >> "$GITHUB_OUTPUT"
+
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Check ASF action allowlist
         if: ${{ (github.event.pull_request.base.repo.owner.login || github.repository_owner) == 'apache' }}
@@ -164,7 +190,7 @@ jobs:
     if: ${{ needs.preconditions.outputs.docs_only != 'true' }}
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -212,7 +238,7 @@ jobs:
           -PpublishApiAndSpiOnly=true -Pgroup=myorg.pulsar
 
       - name: Upload Gradle reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ !success() }}
         with:
           name: gradle-reports-build-and-license-check
@@ -220,22 +246,6 @@ jobs:
             **/build/reports/
           retention-days: 7
           if-no-files-found: ignore
-
-      - name: Save build outputs for test jobs
-        run: |
-          # Tar up compiled classes, resources, and distribution archives so test jobs
-          # don't need to recompile. Distribution tarballs are needed for Docker image builds.
-          find . \( -path '*/build/classes/*' -o -path '*/build/generated/*' -o -path '*/build/resources/*' \
-            -o -path '*/build/libs/*' -o -path '*/build/tmp/jar/*' -o -path '*/build/distributions/*' \) -print \
-            | tar cf /tmp/gradle-build-outputs.tar --files-from=-
-
-      - name: Upload build outputs
-        uses: actions/upload-artifact@v7
-        with:
-          name: gradle-build-outputs
-          path: /tmp/gradle-build-outputs.tar
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
-          compression-level: 1
 
       - name: Wait for ssh connection when build fails
         # ssh access is enabled for builds in own forks
@@ -247,6 +257,9 @@ jobs:
 
 
   unit-tests:
+    permissions:
+      contents: read
+      actions: read # Download the test class durations that master's runs uploaded.
     name: CI - Unit - ${{ matrix.name }}
     env:
       JOB_NAME: CI - Unit - ${{ matrix.name }}
@@ -257,6 +270,8 @@ jobs:
       THREAD_LEAK_DETECTOR_DIR: ${{ github.workspace }}/build/thread-leak-dumps
       NETTY_LEAK_DETECTION: "${{ needs.preconditions.outputs.netty_leak_detection }}"
       NETTY_LEAK_DUMP_DIR: ${{ github.workspace }}/build/netty-leak-dumps
+      TEST_CPU_COUNT: ${{ needs.preconditions.outputs.test_cpu_count }}
+      TEST_DURATIONS_DIR: ${{ github.workspace }}/build/test-durations
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout || 60 }}
     needs: ['preconditions', 'build-and-license-check']
@@ -297,7 +312,7 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -325,15 +340,12 @@ jobs:
         with:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
-      - name: Restore build outputs from build job
-        uses: actions/download-artifact@v8
-        with:
-          name: gradle-build-outputs
-
-      - name: Extract build outputs
-        run: |
-          tar xf gradle-build-outputs.tar
-          rm -f -- gradle-build-outputs.tar
+      # the test class durations of the latest successful run of this group on master,
+      # which run_unit_group_gradle.sh uses to balance the group's test shards
+      - name: Download test class durations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./pulsar-build/pulsar_ci_tool.sh download_test_durations ${{ matrix.group }}
 
       - name: Run setup commands
         if: ${{ matrix.setup }}
@@ -343,6 +355,17 @@ jobs:
       - name: Run unit test group '${{ matrix.group }}'
         run: |
           ./pulsar-build/run_unit_group_gradle.sh ${{ matrix.group }}
+
+      # master's runs keep the durations for later runs as an artifact, which, unlike a
+      # cache entry, isn't evicted when the repository's cache is full
+      - name: Upload test class durations
+        if: ${{ success() && github.ref == 'refs/heads/master' && hashFiles(format('build/test-durations/{0}.txt', matrix.group)) != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-durations-${{ matrix.group }}
+          path: build/test-durations/${{ matrix.group }}.txt
+          retention-days: 7
 
       - name: print JVM thread dumps when cancelled
         if: cancelled()
@@ -409,7 +432,7 @@ jobs:
       CI_JDK_MAJOR_VERSION: ${{ needs.preconditions.outputs.jdk_major_version }}
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -438,7 +461,7 @@ jobs:
       CI_JDK_MAJOR_VERSION: ${{ needs.preconditions.outputs.jdk_major_version }}
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -461,18 +484,8 @@ jobs:
         with:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
-      - name: Restore build outputs from build job
-        uses: actions/download-artifact@v8
-        with:
-          name: gradle-build-outputs
-
-      - name: Extract build outputs
-        run: |
-          tar xf gradle-build-outputs.tar
-          rm -f -- gradle-build-outputs.tar
-
       - name: Setup Docker
-        uses: gradle/develocity-actions/setup-docker@f852d93dada312948b1ba533226c28e05d756866 # v2.4
+        uses: gradle/develocity-actions/setup-docker@943a479a212bba581c53489a13a2dfe02973ece0 # v2.7
         with:
           develocity-url: https://develocity.apache.org
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -512,6 +525,7 @@ jobs:
       CI_JDK_MAJOR_VERSION: ${{ needs.preconditions.outputs.jdk_major_version }}
       NETTY_LEAK_DETECTION: "${{ needs.preconditions.outputs.netty_leak_detection }}"
       NETTY_LEAK_DUMP_DIR: ${{ github.workspace }}/build/netty-leak-dumps
+      TEST_CPU_COUNT: ${{ needs.preconditions.outputs.test_cpu_count }}
     strategy:
       fail-fast: false
       matrix:
@@ -567,7 +581,7 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -599,7 +613,7 @@ jobs:
       # which requires a GraalVM JDK. This overrides JAVA_HOME for that matrix entry only.
       - name: Set up GraalVM
         if: ${{ matrix.group == 'NATIVE_IMAGE' }}
-        uses: graalvm/setup-graalvm@0426e2e191540e8514dff98dc52a5f5146a2a276 # v1.6.6
+        uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1.6.10
         with:
           distribution: 'graalvm-community'
           java-version: 25 # always use GraalVM 25.x
@@ -608,16 +622,6 @@ jobs:
         uses: ./.github/actions/setup-gradle
         with:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-
-      - name: Restore build outputs from build job
-        uses: actions/download-artifact@v8
-        with:
-          name: gradle-build-outputs
-
-      - name: Extract build outputs
-        run: |
-          tar xf gradle-build-outputs.tar
-          rm -f -- gradle-build-outputs.tar
 
       - name: Download docker image
         uses: actions/download-artifact@v8
@@ -705,7 +709,7 @@ jobs:
       CI_JDK_MAJOR_VERSION: ${{ needs.preconditions.outputs.jdk_major_version }}
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -728,18 +732,8 @@ jobs:
         with:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
-      - name: Restore build outputs from build job
-        uses: actions/download-artifact@v8
-        with:
-          name: gradle-build-outputs
-
-      - name: Extract build outputs
-        run: |
-          tar xf gradle-build-outputs.tar
-          rm -f -- gradle-build-outputs.tar
-
       - name: Setup Docker
-        uses: gradle/develocity-actions/setup-docker@f852d93dada312948b1ba533226c28e05d756866 # v2.4
+        uses: gradle/develocity-actions/setup-docker@943a479a212bba581c53489a13a2dfe02973ece0 # v2.7
         with:
           develocity-url: https://develocity.apache.org
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -800,6 +794,7 @@ jobs:
       CI_JDK_MAJOR_VERSION: ${{ needs.preconditions.outputs.jdk_major_version }}
       NETTY_LEAK_DETECTION: "${{ needs.preconditions.outputs.netty_leak_detection }}"
       NETTY_LEAK_DUMP_DIR: ${{ github.workspace }}/build/netty-leak-dumps
+      TEST_CPU_COUNT: ${{ needs.preconditions.outputs.test_cpu_count }}
     strategy:
       fail-fast: false
       matrix:
@@ -827,7 +822,7 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -849,16 +844,6 @@ jobs:
         uses: ./.github/actions/setup-gradle
         with:
           develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-
-      - name: Restore build outputs from build job
-        uses: actions/download-artifact@v8
-        with:
-          name: gradle-build-outputs
-
-      - name: Extract build outputs
-        run: |
-          tar xf gradle-build-outputs.tar
-          rm -f -- gradle-build-outputs.tar
 
       - name: Download docker image
         uses: actions/download-artifact@v8
@@ -932,7 +917,8 @@ jobs:
     name: Run CodeQL Analysis
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: ['preconditions', 'unit-tests']
+    # build-mode: none reads the sources only, so the analysis doesn't wait for the build or the tests.
+    needs: ['preconditions']
     # Private repositories need Code Security enabled before opting in.
     if: ${{ (github.event.repository.visibility == 'public' || vars.CI_ENABLE_CODEQL == 'true') && (needs.preconditions.outputs.java_non_tests == 'true' || github.event_name != 'pull_request') && ((github.event_name == 'pull_request' && github.base_ref == 'master') || (github.event_name != 'pull_request' && github.ref_name == 'master')) }}
     permissions:
@@ -944,7 +930,7 @@ jobs:
       CODEQL_LANGUAGE: java-kotlin
     steps:
       - name: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Tune Runner VM
         uses: ./.github/actions/tune-runner-vm
@@ -1034,5 +1020,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts \
-            --jq '.artifacts[] | select(.name == "gradle-build-outputs" or .name == "java-test-image" or .name == "pulsar-test-latest-version-image") | .id' \
+            --jq '.artifacts[] | select(.name == "java-test-image" or .name == "pulsar-test-latest-version-image") | .id' \
             | xargs -I{} gh api -X DELETE repos/${{ github.repository }}/actions/artifacts/{} || true

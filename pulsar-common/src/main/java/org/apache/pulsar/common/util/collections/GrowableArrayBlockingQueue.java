@@ -20,6 +20,7 @@ package org.apache.pulsar.common.util.collections;
 
 import java.util.AbstractQueue;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -215,6 +216,36 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
         }
     }
 
+    /**
+     * Like {@link #take()}, but returns {@code null} on queue termination instead of throwing
+     * a synthetic {@link InterruptedException}. Any {@code InterruptedException} this method
+     * throws is a real thread interrupt whose flag was cleared by the wait, so callers can
+     * restore it unambiguously before translating the exception.
+     */
+    public T takeWithTerminationSignal() throws InterruptedException {
+        headLock.lockInterruptibly();
+
+        try {
+            while (SIZE_UPDATER.get(this) == 0) {
+                if (terminated) {
+                    return null;
+                }
+                isNotEmpty.await();
+            }
+
+            T item = data[headIndex.value];
+            data[headIndex.value] = null;
+            headIndex.value = (headIndex.value + 1) & (data.length - 1);
+            if (SIZE_UPDATER.decrementAndGet(this) > 0) {
+                // There are still entries to consume
+                isNotEmpty.signal();
+            }
+            return item;
+        } finally {
+            headLock.unlock();
+        }
+    }
+
     @Override
     public T poll(long timeout, TimeUnit unit) throws InterruptedException {
         headLock.lockInterruptibly();
@@ -356,6 +387,51 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
         }
 
         SIZE_UPDATER.decrementAndGet(this);
+    }
+
+    /**
+     * Removes the items that match the filter, keeping the order of the other items.
+     *
+     * <p>The filter is called once for each item, with the queue locked. If it throws, the queue is left unchanged.
+     */
+    @Override
+    public boolean removeIf(Predicate<? super T> filter) {
+        Objects.requireNonNull(filter);
+        long stamp = tailLock.writeLock();
+        headLock.lock();
+
+        try {
+            int size = SIZE_UPDATER.get(this);
+            int mask = data.length - 1;
+            BitSet removed = new BitSet(size);
+            for (int i = 0, index = headIndex.value; i < size; i++, index = (index + 1) & mask) {
+                if (filter.test(data[index])) {
+                    removed.set(i);
+                }
+            }
+            if (removed.isEmpty()) {
+                return false;
+            }
+
+            // Move the kept items towards the head, then clear the slots left behind them
+            int writeIndex = headIndex.value;
+            for (int i = 0, index = headIndex.value; i < size; i++, index = (index + 1) & mask) {
+                if (!removed.get(i)) {
+                    data[writeIndex] = data[index];
+                    writeIndex = (writeIndex + 1) & mask;
+                }
+            }
+            int removedCount = removed.cardinality();
+            for (int i = 0, index = writeIndex; i < removedCount; i++, index = (index + 1) & mask) {
+                data[index] = null;
+            }
+            tailIndex.value = writeIndex;
+            SIZE_UPDATER.addAndGet(this, -removedCount);
+            return true;
+        } finally {
+            headLock.unlock();
+            tailLock.unlockWrite(stamp);
+        }
     }
 
     @Override
