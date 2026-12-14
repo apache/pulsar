@@ -328,7 +328,8 @@ public class TransactionMetadataStoreService {
     }
 
     /**
-     * Looks up the coordinator assignment and, if this broker owns it, loads the coordinator's store.
+     * If the coordinator has a transaction log, looks up the coordinator assignment and, when this broker owns it,
+     * loads the coordinator's store.
      *
      * @param tcId the coordinator to recover
      * @param attempt the zero-based recovery attempt
@@ -339,22 +340,29 @@ public class TransactionMetadataStoreService {
         }
         final TopicName assignTopic =
                 SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
-        lookupTransactionCoordinator(assignTopic)
-                .thenCompose(__ -> pulsarService.getNamespaceService().isServiceUnitOwnedAsync(assignTopic))
-                .thenCompose(owned -> {
-                    if (!owned) {
-                        // The lookup may have made another broker the owner. Check again after the assignment
-                        // has settled so that a concurrent lookup cannot leave the coordinator without a store.
-                        if (attempt == 0) {
-                            scheduleTransactionCoordinatorRecovery(tcId, attempt + 1);
-                        }
+        // A coordinator without a transaction log has no transaction to recover. Check this before the lookup so
+        // startup recovery does not send a lookup for every unused coordinator while the load manager is still
+        // initializing.
+        transactionLogExists(tcId)
+                .thenCompose(exists -> {
+                    if (!exists) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    // A coordinator without a transaction log has no transaction to recover. Loading it would
-                    // only open an empty store, so leave it to the first transaction client that needs it.
-                    return transactionLogExists(tcId).thenCompose(exists -> exists
-                            ? handleTcClientConnect(tcId)
-                            : CompletableFuture.completedFuture(null));
+                    return lookupTransactionCoordinator(assignTopic)
+                            .thenCompose(__ -> pulsarService.getNamespaceService()
+                                    .isServiceUnitOwnedAsync(assignTopic))
+                            .thenCompose(owned -> {
+                                if (!owned) {
+                                    // The lookup may have made another broker the owner. Check again after the
+                                    // assignment has settled so that a concurrent lookup cannot leave the
+                                    // coordinator without a store.
+                                    if (attempt == 0) {
+                                        scheduleTransactionCoordinatorRecovery(tcId, attempt + 1);
+                                    }
+                                    return CompletableFuture.completedFuture(null);
+                                }
+                                return handleTcClientConnect(tcId);
+                            });
                 })
                 .exceptionallyCompose(ex -> {
                     if (attempt + 1 < COORDINATOR_RECOVERY_MAX_ATTEMPTS) {
