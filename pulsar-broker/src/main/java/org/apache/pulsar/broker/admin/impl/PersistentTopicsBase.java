@@ -4268,7 +4268,7 @@ public class PersistentTopicsBase extends AdminResource {
                             if (topicMetadata.partitions > 0) {
                                 String msg = "Expire message at position is not supported for partitioned-topic";
                                 log.warn("[{}] {} {}({}) {}", clientAppId(), msg, topicName, messageId, subName);
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED, msg));
+                                throw new RestException(Status.METHOD_NOT_ALLOWED, msg);
                             }
                             return CompletableFuture.completedFuture(null);
                         });
@@ -4289,7 +4289,7 @@ public class PersistentTopicsBase extends AdminResource {
                     messageId, isExcluded, batchIndex);
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error("[{}] Failed to expire messages up to {} on subscription {} to position {}",
                         clientAppId(), topicName, subName, messageId, ex);
             }
