@@ -273,6 +273,37 @@ public class MetadataPendingAckStoreTest {
     }
 
     @Test
+    public void applyIfTerminal_waitsForTheApplyInProgress() throws Exception {
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5)).get();
+        commitHeader(txnId);
+
+        // The handle is still applying the commit, for example when the reconcile started it.
+        CompletableFuture<Void> handleApply = new CompletableFuture<>();
+        doReturn(handleApply).when(handle).commitTxn(any(), any(), anyLong());
+
+        CompletableFuture<Void> first = ackStore.applyIfTerminal(txnId);
+        Awaitility.await().untilAsserted(() ->
+                verify(handle).commitTxn(eq(txnId), eq(Map.of()), eq(0L)));
+        CompletableFuture<Void> second = ackStore.applyIfTerminal(txnId);
+
+        // The second caller waits for the apply in progress instead of re-applying or returning at once.
+        assertThat(second).isNotDone();
+        assertThat(first).isNotDone();
+        verify(handle, times(1)).commitTxn(any(), any(), anyLong());
+
+        handleApply.complete(null);
+        first.get(5, TimeUnit.SECONDS);
+        second.get(5, TimeUnit.SECONDS);
+        verify(handle, times(1)).commitTxn(any(), any(), anyLong());
+    }
+
+    @Test
     public void recovery_rebuildsOpenTxnStateFromAckRecords() throws Exception {
         // Pre-populate: an OPEN txn with two acks on this (seg, sub), and a terminal txn with a
         // lingering ack that the store should drive to cleanup during recovery.
