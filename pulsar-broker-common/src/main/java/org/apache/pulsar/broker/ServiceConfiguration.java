@@ -1677,6 +1677,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean dispatcherDispatchMessagesInSubscriptionThread = false;
 
     @FieldContext(
+            category = CATEGORY_SERVER,
+            minValue = 0,
+            doc = "The maximum duration, in milliseconds, for which replay reads (redeliveries and due delayed"
+                    + " messages) retain priority over normal reads. When this duration elapses while entries are"
+                    + " waiting to be read, the dispatcher yields one scheduling round to a normal read and restarts"
+                    + " the timer. Replays stay queued and get priority again afterwards, so a redelivery storm"
+                    + " cannot starve fresh entries. 0 (default) disables the bound and preserves strict replay"
+                    + " priority. Set a positive value, for example 100, where a redelivery storm can starve fresh"
+                    + " entries.")
+    private int dispatcherMaxReplayPriorityDurationInMillis = 0;
+
+    @FieldContext(
         dynamic = false,
         category = CATEGORY_SERVER,
         doc = "Whether the broker should count filtered entries in dispatch rate limit calculations. When disabled, "
@@ -1977,8 +1989,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " but broker have not send response to client, usually waiting to write to bookies.\n\n"
             + " It's shared across all the topics running in the same broker.\n\n"
             + " Use -1 to disable the memory limitation. Default is 1/2 of direct memory.\n\n")
-    private int maxMessagePublishBufferSizeInMB = Math.max(64,
+    private volatile int maxMessagePublishBufferSizeInMB = Math.max(64,
         (int) (DirectMemoryUtils.jvmMaxDirectMemory() / 2 / (1024 * 1024)));
+
+    public enum RequestFrameMemoryMode {
+        DISABLED, TRACKING, ENABLED
+    }
+
+    @FieldContext(category = CATEGORY_SERVER, doc = "Plaintext request allocator memory accounting. TRACKING "
+            + "samples pinned and reserved bytes. ENABLED also pauses socket reads under global memory pressure "
+            + "when maxMessagePublishBufferSizeInMB is positive and at most 60% of Netty's direct memory limit. "
+            + "Changing mode requires a broker restart.")
+    private RequestFrameMemoryMode inProgressRequestFrameMemoryLimitEnabled = RequestFrameMemoryMode.DISABLED;
 
     @FieldContext(category = CATEGORY_SERVER, doc = "Whether to recover cursors lazily when trying to recover a "
             + "managed ledger backing a persistent topic. It can improve write availability of topics.\n"

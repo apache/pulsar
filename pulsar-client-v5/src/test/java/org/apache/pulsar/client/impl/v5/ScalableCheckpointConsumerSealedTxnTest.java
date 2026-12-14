@@ -634,7 +634,7 @@ public class ScalableCheckpointConsumerSealedTxnTest {
             }).when(watch).setListener(any());
             current = initial;
             consumer = ScalableCheckpointConsumer.createUnmanagedAsync(client, Schema.string(), watch, initial,
-                    start, "held-transaction-tail").join();
+                    start, "held-transaction-tail", null).join();
         }
 
         ControlledReader latest(long segment) {

@@ -43,11 +43,19 @@ import org.apache.commons.lang3.tuple.Pair;
 @SuppressWarnings("checkstyle:javadoctype")
 public class RangeEntryCacheManagerImpl implements EntryCacheManager {
 
+    @Getter
+    @Setter
+    private volatile boolean markSharedPublishEntries;
+
+    public void clearSharedPublishEntries() {
+        caches.values().forEach(RangeEntryCacheImpl::clearSharedPublishEntries);
+    }
+
     private volatile long maxSize;
     private volatile long evictionTriggerThreshold;
     private volatile double cacheEvictionWatermark;
     private final AtomicLong currentSize = new AtomicLong(0);
-    private final ConcurrentMap<String, EntryCache> caches = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, RangeEntryCacheImpl> caches = new ConcurrentHashMap<>();
     private final RangeCacheRemovalQueue rangeCacheRemovalQueue;
     private final RangeEntryCacheManagerEvictionHandler evictionHandler;
 

@@ -1184,7 +1184,7 @@ public abstract class AdminResource extends PulsarWebResource {
         });
     }
 
-    protected static String getTopicNotFoundErrorMessage(String topic) {
+    public static String getTopicNotFoundErrorMessage(String topic) {
         return String.format("Topic %s not found", topic);
     }
 
