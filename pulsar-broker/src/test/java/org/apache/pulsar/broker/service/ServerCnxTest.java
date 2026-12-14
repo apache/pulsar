@@ -3414,9 +3414,21 @@ public class ServerCnxTest {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
 
+            // Topic creation ends with a call to the brokerService spy on a broker thread, after the topic future
+            // completes. Wait for it before stubbing the spy, otherwise the two can race and Mockito loses the stub.
+            var topicName = TopicName.get(successTopicName);
+            var statsMapsUpdated = new CompletableFuture<Void>();
+            doAnswer(invocation -> {
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    statsMapsUpdated.complete(null);
+                }
+            }).when(brokerService).invalidateOfflineTopicStatCache(eq(topicName));
             Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+            statsMapsUpdated.get(10, TimeUnit.SECONDS);
             doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(topicName), any());
             var migrationError = new TopicMigratedException("topic already migrated");
             doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
             var clusterPolicies = failMigrationUrlLookup();
