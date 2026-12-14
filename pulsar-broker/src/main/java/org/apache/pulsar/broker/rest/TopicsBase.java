@@ -153,6 +153,7 @@ public class TopicsBase extends PersistentTopicsBase {
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
+            return;
         }
         String topic = topicName.getPartitionedTopicName();
         try {
@@ -232,6 +233,7 @@ public class TopicsBase extends PersistentTopicsBase {
         if (partitionIndexes.isEmpty()) {
             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                     new BrokerServiceException.TopicNotFoundException("Topic not owned by current broker.")));
+            return;
         }
         try {
             String producerName = null == request.getProducerName() || request.getProducerName().isEmpty()

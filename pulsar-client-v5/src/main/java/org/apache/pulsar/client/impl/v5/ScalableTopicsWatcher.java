@@ -106,6 +106,13 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
     private volatile Listener listener;
     private volatile ClientCnx cnx;
     private volatile boolean closed = false;
+    /**
+     * Makes {@link #close} and the step of an attach or reconnect that publishes {@link #cnx},
+     * registers the watcher and sends the watch request mutually exclusive, so that either that
+     * step sees the close and leaves the connection alone, or {@link #close} sees the connection
+     * and closes the session after the watch request.
+     */
+    private final Object connectionLock = new Object();
 
     /**
      * @param v4Client        the underlying v4 client used to open broker connections
@@ -145,32 +152,34 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
     }
 
     private void attach(ClientCnx newCnx) {
-        if (closed) {
-            return;
-        }
-        this.cnx = newCnx;
-        if (!newCnx.isSupportsScalableTopics()) {
-            initialSnapshotFuture.completeExceptionally(
-                    new PulsarClientException.FeatureNotSupportedException(
-                            "Broker does not support scalable topics",
-                            PulsarClientException.FailedFeatureCheck.SupportsScalableTopics));
-            return;
-        }
-        newCnx.registerScalableTopicsWatcher(watchId, this);
-        // First subscribe: send no hash so the broker emits the initial snapshot
-        // unconditionally. snapshot is what populates initialSnapshotFuture.
-        newCnx.ctx().writeAndFlush(Commands.newWatchScalableTopics(
-                        watchId, namespace.toString(), propertyFilters,
-                        /* currentHash= */ null))
-                .addListener(writeFuture -> {
-                    if (!writeFuture.isSuccess()) {
-                        newCnx.removeScalableTopicsWatcher(watchId);
-                        if (!initialSnapshotFuture.isDone()) {
-                            initialSnapshotFuture.completeExceptionally(
-                                    new PulsarClientException(writeFuture.cause()));
+        synchronized (connectionLock) {
+            if (closed) {
+                return;
+            }
+            this.cnx = newCnx;
+            if (!newCnx.isSupportsScalableTopics()) {
+                initialSnapshotFuture.completeExceptionally(
+                        new PulsarClientException.FeatureNotSupportedException(
+                                "Broker does not support scalable topics",
+                                PulsarClientException.FailedFeatureCheck.SupportsScalableTopics));
+                return;
+            }
+            newCnx.registerScalableTopicsWatcher(watchId, this);
+            // First subscribe: send no hash so the broker emits the initial snapshot
+            // unconditionally. snapshot is what populates initialSnapshotFuture.
+            newCnx.ctx().writeAndFlush(Commands.newWatchScalableTopics(
+                            watchId, namespace.toString(), propertyFilters,
+                            /* currentHash= */ null))
+                    .addListener(writeFuture -> {
+                        if (!writeFuture.isSuccess()) {
+                            newCnx.removeScalableTopicsWatcher(watchId);
+                            if (!initialSnapshotFuture.isDone()) {
+                                initialSnapshotFuture.completeExceptionally(
+                                        new PulsarClientException(writeFuture.cause()));
+                            }
                         }
-                    }
-                });
+                    });
+        }
     }
 
     @Override
@@ -345,33 +354,38 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
                         scheduleReconnect();
                         return;
                     }
-                    this.cnx = newCnx;
-                    newCnx.registerScalableTopicsWatcher(watchId, this);
-                    // Reconnect: send the hash of our current set. If the broker's
-                    // freshly-computed hash matches, it skips emitting a Snapshot —
-                    // the watch is live and our local state is correct. Future
-                    // Diffs flow as usual; if the hash differs the broker sends a
-                    // Snapshot which we apply as a full-state replace.
-                    String hash = currentSetHash();
-                    newCnx.ctx().writeAndFlush(Commands.newWatchScalableTopics(
-                                    watchId, namespace.toString(),
-                                    propertyFilters, hash))
-                            .addListener(writeFuture -> {
-                                if (!writeFuture.isSuccess()) {
-                                    newCnx.removeScalableTopicsWatcher(watchId);
-                                    log.warn().exceptionMessage(writeFuture.cause())
-                                            .log("Watcher reconnect write failed");
-                                    scheduleReconnect();
-                                    return;
-                                }
-                                // Write reached the broker — connection is healthy.
-                                // Reset the backoff so the next disconnect starts
-                                // fresh. Crucial for the hash-skip path: the broker
-                                // emits no Snapshot, so onSnapshot's reset never
-                                // fires; without this, a chain of short blips keeps
-                                // the backoff at its peak forever.
-                                reconnectBackoff.reset();
-                            });
+                    synchronized (connectionLock) {
+                        if (closed) {
+                            return;
+                        }
+                        this.cnx = newCnx;
+                        newCnx.registerScalableTopicsWatcher(watchId, this);
+                        // Reconnect: send the hash of our current set. If the broker's
+                        // freshly-computed hash matches, it skips emitting a Snapshot —
+                        // the watch is live and our local state is correct. Future
+                        // Diffs flow as usual; if the hash differs the broker sends a
+                        // Snapshot which we apply as a full-state replace.
+                        String hash = currentSetHash();
+                        newCnx.ctx().writeAndFlush(Commands.newWatchScalableTopics(
+                                        watchId, namespace.toString(),
+                                        propertyFilters, hash))
+                                .addListener(writeFuture -> {
+                                    if (!writeFuture.isSuccess()) {
+                                        newCnx.removeScalableTopicsWatcher(watchId);
+                                        log.warn().exceptionMessage(writeFuture.cause())
+                                                .log("Watcher reconnect write failed");
+                                        scheduleReconnect();
+                                        return;
+                                    }
+                                    // Write reached the broker — connection is healthy.
+                                    // Reset the backoff so the next disconnect starts
+                                    // fresh. Crucial for the hash-skip path: the broker
+                                    // emits no Snapshot, so onSnapshot's reset never
+                                    // fires; without this, a chain of short blips keeps
+                                    // the backoff at its peak forever.
+                                    reconnectBackoff.reset();
+                                });
+                    }
                 })
                 .exceptionally(ex -> {
                     log.warn().exceptionMessage(ex).log("Watcher reconnect failed");
@@ -408,14 +422,16 @@ final class ScalableTopicsWatcher implements ScalableTopicsWatcherSession, AutoC
 
     @Override
     public void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        ClientCnx c = cnx;
-        if (c != null) {
-            c.removeScalableTopicsWatcher(watchId);
-            c.ctx().writeAndFlush(Commands.newWatchScalableTopicsClose(watchId));
+        synchronized (connectionLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            ClientCnx c = cnx;
+            if (c != null) {
+                c.removeScalableTopicsWatcher(watchId);
+                c.ctx().writeAndFlush(Commands.newWatchScalableTopicsClose(watchId));
+            }
         }
     }
 }

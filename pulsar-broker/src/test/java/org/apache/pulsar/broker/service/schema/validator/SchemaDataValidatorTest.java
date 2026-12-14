@@ -198,6 +198,33 @@ public class SchemaDataValidatorTest {
         SchemaDataValidator.validateSchemaData(SchemaData.fromSchemaInfo(kvSchemaInfo));
     }
 
+    @Test(expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueSchemaWithInvalidEncodingTypeRejected() throws Exception {
+        // A KEY_VALUE schema carrying an unknown kv.encoding.type value must be rejected when it is
+        // registered, because KeyValueSchemaInfo.decodeKeyValueEncodingType() fails on it later
+        // (issue #28073: the validator never reads the parent schema's kv.encoding.type property).
+        SchemaInfo valid = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KeyValue",
+            Schema.STRING.getSchemaInfo(), Schema.BYTES.getSchemaInfo(), KeyValueEncodingType.INLINE);
+        Map<String, String> properties = new HashMap<>(valid.getProperties());
+        properties.put("kv.encoding.type", "FOO");
+        SchemaData data = SchemaData.fromSchemaInfo(SchemaInfoImpl.builder()
+            .name(valid.getName())
+            .type(valid.getType())
+            .schema(valid.getSchema())
+            .properties(properties)
+            .build());
+
+        // Sanity: the same stored schema makes the downstream decode throw, as the issue describes.
+        try {
+            KeyValueSchemaInfo.decodeKeyValueEncodingType(data.toSchemaInfo());
+            Assert.fail("Expected IllegalArgumentException when decoding kv.encoding.type=FOO");
+        } catch (IllegalArgumentException expected) {
+            // the downstream decode fails on the invalid value
+        }
+
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
     @Test(dataProvider = "structSchemas")
     public void testStructValidatorSuccess(SchemaType type) throws Exception {
         Schema<Foo> schema = Schema.AVRO(Foo.class);
