@@ -203,6 +203,45 @@ public class LookupProxyHandlerTest {
     }
 
     @DataProvider
+    public Object[][] partitionMetadataLogErrors() {
+        return new Object[][] {
+                {new PulsarClientException.TopicDoesNotExistException("Topic not found"), false,
+                        "TopicDoesNotExistException"},
+                {new PulsarClientException.NotFoundException("Not found"), false, "NotFoundException"},
+                {new CompletionException(new PulsarClientException.TopicDoesNotExistException("Topic not found")),
+                        false, "TopicDoesNotExistException"},
+                {new ExecutionException(new PulsarClientException.NotFoundException("Not found")), false,
+                        "NotFoundException"},
+                {new PulsarClientException.TimeoutException("Lookup timed out"), true, null},
+                {new CompletionException(new PulsarClientException.TimeoutException("Lookup timed out")), true, null}
+        };
+    }
+
+    @Test(dataProvider = "partitionMetadataLogErrors")
+    public void testPartitionMetadataFailureLogsStackTraceOnlyForUnexpectedErrors(Throwable error,
+                                                                                  boolean stackTraceExpected,
+                                                                                  String expectedErrorType)
+            throws Exception {
+        handler.handlePartitionMetadataResponse(newRequest());
+        connectionFuture.complete(clientCnx);
+        assertForwardedRequest(false);
+        try (TestLogAppender appender = TestLogAppender.create(LookupProxyHandler.class)) {
+            metadataFuture.completeExceptionally(error);
+            await().untilAsserted(() -> assertThat(appender.getEvents())
+                    .filteredOn(event -> event.getMessage().getFormattedMessage()
+                            .contains("Failed to look up partition metadata"))
+                    .as("Failure logs").hasSize(1)
+                    .allSatisfy(event -> {
+                        assertThat(event.getThrown() != null).as("Has stack trace").isEqualTo(stackTraceExpected);
+                        if (!stackTraceExpected) {
+                            assertThat(String.valueOf(event.getContextData().<Object>getValue("error")))
+                                    .as("Error type").isEqualTo(expectedErrorType);
+                        }
+                    }));
+        }
+    }
+
+    @DataProvider
     public Object[][] metadataAutoCreationFlags() {
         return new Object[][] {
                 {false, false}, {false, true}, {true, false}, {true, true}, {null, false}, {null, true}
