@@ -65,8 +65,10 @@ class ImmutableBucket {
     @Setter
     private Map<Long, LongBitmap> delayedIndexBitMap = new Long2ObjectOpenHashMap<>();
 
+    // Volatile: written by the snapshot-create completion callback, read by the tracker's
+    // loadDueSegments to serve segments while the create is still in flight.
     @Setter
-    private List<SnapshotSegment> snapshotSegments;
+    private volatile List<SnapshotSegment> snapshotSegments;
 
     boolean merging = false;
 
@@ -109,6 +111,41 @@ class ImmutableBucket {
 
     boolean isDeleteStarted() {
         return deleteStarted;
+    }
+
+    // Last position of the segment loaded most recently, used to chain the next segment once the
+    // segment has been consumed by delivery. -1 when no loaded segment is resident. Mutated under
+    // the tracker lock, so the fields are not volatile.
+    private long loadedSegmentLastTimestamp = -1;
+    private long loadedSegmentLastLedgerId = -1;
+    private long loadedSegmentLastEntryId = -1;
+
+    void setLoadedSegmentLastIndex(long timestamp, long ledgerId, long entryId) {
+        this.loadedSegmentLastTimestamp = timestamp;
+        this.loadedSegmentLastLedgerId = ledgerId;
+        this.loadedSegmentLastEntryId = entryId;
+    }
+
+    boolean hasLoadedSegmentLastIndex() {
+        return loadedSegmentLastLedgerId >= 0;
+    }
+
+    long getLoadedSegmentLastTimestamp() {
+        return loadedSegmentLastTimestamp;
+    }
+
+    long getLoadedSegmentLastLedgerId() {
+        return loadedSegmentLastLedgerId;
+    }
+
+    long getLoadedSegmentLastEntryId() {
+        return loadedSegmentLastEntryId;
+    }
+
+    void clearLoadedSegmentLastIndex() {
+        this.loadedSegmentLastTimestamp = -1;
+        this.loadedSegmentLastLedgerId = -1;
+        this.loadedSegmentLastEntryId = -1;
     }
 
     ImmutableBucket(BucketContext ctx, long startLedgerId, long endLedgerId) {
@@ -252,93 +289,119 @@ class ImmutableBucket {
     }
 
     CompletableFuture<List<DelayedIndex>> asyncLoadNextBucketSnapshotEntry() {
-        return asyncLoadNextBucketSnapshotEntry(false, null);
-    }
-
-    CompletableFuture<List<DelayedIndex>> asyncRecoverBucketSnapshotEntry(Supplier<Long> cutoffTimeSupplier) {
-        return asyncLoadNextBucketSnapshotEntry(true, cutoffTimeSupplier);
-    }
-
-    private CompletableFuture<List<DelayedIndex>> asyncLoadNextBucketSnapshotEntry(boolean isRecover,
-                                                                                   Supplier<Long> cutoffTimeSupplier) {
         final long bucketId = getAndUpdateBucketId();
-        final CompletableFuture<Integer> loadMetaDataFuture;
-        if (isRecover) {
-            final long cutoffTime = cutoffTimeSupplier.get();
-            // Load Metadata of bucket snapshot
-            final String bucketKey = bucketKey();
-            loadMetaDataFuture = executeWithRetry(() -> ctx.bucketSnapshotStorage().getBucketSnapshotMetadata(bucketId)
-                    .whenComplete((___, ex) -> {
-                        if (ex != null) {
-                            log.warn()
-                                    .attr("dispatcher", ctx.dispatcherName())
-                                    .attr("bucketKey", bucketKey)
-                                    .attr("bucketId", bucketId)
-                                    .exception(ex)
-                                    .log("Failed to get bucket snapshot metadata");
-                        }
-                    }), BucketSnapshotPersistenceException.class, MaxRetryTimes)
-                    .thenApply(snapshotMetadata -> {
-                        int metadataListSize = snapshotMetadata.getMetadataListCount();
-
-                        // Skip all already reach schedule time snapshot segments
-                        int nextSnapshotEntryIndex = 0;
-                        while (nextSnapshotEntryIndex < metadataListSize
-                                && snapshotMetadata.getMetadataAt(nextSnapshotEntryIndex)
-                                        .getMaxScheduleTimestamp() <= cutoffTime) {
-                            nextSnapshotEntryIndex++;
-                        }
-
-                        this.setLastSegmentEntryId(metadataListSize);
-                        this.recoverDelayedIndexBitMapAndNumber(nextSnapshotEntryIndex, snapshotMetadata);
-                        List<Long> firstScheduleTimestamps = new ArrayList<>();
-                        for (int i = 0; i < metadataListSize; i++) {
-                            firstScheduleTimestamps.add(
-                                    snapshotMetadata.getMetadataAt(i).getMinScheduleTimestamp());
-                        }
-                        this.setFirstScheduleTimestamps(firstScheduleTimestamps);
-
-                        return nextSnapshotEntryIndex + 1;
-                    });
-        } else {
-            loadMetaDataFuture = CompletableFuture.completedFuture(currentSegmentEntryId + 1);
+        final int nextSegmentEntryId = currentSegmentEntryId + 1;
+        if (nextSegmentEntryId > lastSegmentEntryId) {
+            return CompletableFuture.completedFuture(null);
         }
 
-        return loadMetaDataFuture.thenCompose(nextSegmentEntryId -> {
-            if (nextSegmentEntryId > lastSegmentEntryId) {
-                return CompletableFuture.completedFuture(null);
-            }
+        return executeWithRetry(
+                () -> ctx.bucketSnapshotStorage().getBucketSnapshotSegment(bucketId, nextSegmentEntryId,
+                        nextSegmentEntryId).whenComplete((___, ex) -> {
+                    if (ex != null) {
+                        log.warn()
+                                .attr("dispatcher", ctx.dispatcherName())
+                                .attr("bucketKey", bucketKey())
+                                .attr("bucketId", bucketId)
+                                .attr("segmentEntryId", nextSegmentEntryId)
+                                .exception(ex)
+                                .log("Failed to get bucket snapshot segment");
+                    }
+                }), BucketSnapshotPersistenceException.class, MaxRetryTimes)
+                .thenCompose(bucketSnapshotSegments -> {
+                    if (CollectionUtils.isEmpty(bucketSnapshotSegments)) {
+                        return CompletableFuture.completedFuture(Collections.emptyList());
+                    }
 
-            return executeWithRetry(
-                    () -> ctx.bucketSnapshotStorage().getBucketSnapshotSegment(bucketId, nextSegmentEntryId,
-                            nextSegmentEntryId).whenComplete((___, ex) -> {
-                        if (ex != null) {
-                            log.warn()
-                                    .attr("dispatcher", ctx.dispatcherName())
-                                    .attr("bucketKey", bucketKey())
-                                    .attr("bucketId", bucketId)
-                                    .attr("segmentEntryId", nextSegmentEntryId)
-                                    .exception(ex)
-                                    .log("Failed to get bucket snapshot segment");
-                        }
-                    }), BucketSnapshotPersistenceException.class, MaxRetryTimes)
-                    .thenCompose(bucketSnapshotSegments -> {
-                        if (CollectionUtils.isEmpty(bucketSnapshotSegments)) {
-                            return CompletableFuture.completedFuture(Collections.emptyList());
-                        }
+                    SnapshotSegment snapshotSegment =
+                            bucketSnapshotSegments.get(0);
+                    // Do not advance currentSegmentEntryId here: the caller must queue the
+                    // indexes and advance the pointer under the tracker lock, or a concurrent
+                    // dispatch round could observe the segment as loaded before its positions
+                    // are deliverable and let later timestamps overtake it.
+                    return CompletableFuture.completedFuture(snapshotSegment.getIndexesList());
+                });
+    }
 
-                        SnapshotSegment snapshotSegment =
-                                bucketSnapshotSegments.get(0);
-                        List<DelayedIndex> indexList = snapshotSegment.getIndexesList();
-                        this.setCurrentSegmentEntryId(nextSegmentEntryId);
-                        if (isRecover) {
-                            return this.asyncUpdateSnapshotLength()
-                                    .thenAccept(this::setSnapshotLength)
-                                    .thenApply(__ -> indexList);
-                        }
-                        return CompletableFuture.completedFuture(indexList);
-                    });
-        });
+    /**
+     * Recovers the bucket from its snapshot metadata only: segments are loaded lazily when they
+     * become due, so recovery must not read any segment entry. Segments already past the cutoff
+     * time are skipped exactly as before — their messages are not tracked and are delivered by
+     * the normal read path.
+     *
+     * @return {@code true} if the bucket still holds segments that are not due yet (the bucket is
+     *         kept and lazily loaded), {@code false} if every segment is already due (the snapshot
+     *         is obsolete and the caller should delete it).
+     */
+    CompletableFuture<Boolean> asyncRecoverBucketSnapshotEntry(Supplier<Long> cutoffTimeSupplier) {
+        final long bucketId = getAndUpdateBucketId();
+        final long cutoffTime = cutoffTimeSupplier.get();
+        final String bucketKey = bucketKey();
+        return executeWithRetry(() -> ctx.bucketSnapshotStorage().getBucketSnapshotMetadata(bucketId)
+                        .whenComplete((___, ex) -> {
+                            if (ex != null) {
+                                log.warn()
+                                        .attr("dispatcher", ctx.dispatcherName())
+                                        .attr("bucketKey", bucketKey)
+                                        .attr("bucketId", bucketId)
+                                        .exception(ex)
+                                        .log("Failed to get bucket snapshot metadata");
+                            }
+                        }), BucketSnapshotPersistenceException.class, MaxRetryTimes)
+                .thenApply(snapshotMetadata -> {
+                    int metadataListSize = snapshotMetadata.getMetadataListCount();
+
+                    // Skip all already reach schedule time snapshot segments
+                    int nextSnapshotEntryIndex = 0;
+                    while (nextSnapshotEntryIndex < metadataListSize
+                            && snapshotMetadata.getMetadataAt(nextSnapshotEntryIndex)
+                                    .getMaxScheduleTimestamp() <= cutoffTime) {
+                        nextSnapshotEntryIndex++;
+                    }
+
+                    this.setLastSegmentEntryId(metadataListSize);
+                    this.recoverDelayedIndexBitMapAndNumber(nextSnapshotEntryIndex, snapshotMetadata);
+                    List<Long> firstScheduleTimestamps = new ArrayList<>();
+                    for (int i = 0; i < metadataListSize; i++) {
+                        firstScheduleTimestamps.add(
+                                snapshotMetadata.getMetadataAt(i).getMinScheduleTimestamp());
+                    }
+                    this.setFirstScheduleTimestamps(firstScheduleTimestamps);
+                    // No segment is resident after recovery; the next lazy load fetches segment
+                    // nextSnapshotEntryIndex + 1, the first one that is not due yet.
+                    this.setCurrentSegmentEntryId(nextSnapshotEntryIndex);
+
+                    return nextSnapshotEntryIndex < metadataListSize;
+                })
+                .thenCompose(hasFutureSegments -> hasFutureSegments
+                        ? this.asyncUpdateSnapshotLength()
+                                .thenAccept(this::setSnapshotLength)
+                                .thenApply(__ -> true)
+                        : CompletableFuture.completedFuture(false));
+    }
+
+    /**
+     * Earliest delivery timestamp of the next unloaded segment, or -1 when every segment has
+     * been loaded. {@code firstScheduleTimestamps} is zero-based while segment ids start at 1,
+     * so index {@code currentSegmentEntryId} describes segment {@code currentSegmentEntryId + 1}.
+     */
+    long getNextUnloadedSegmentTimestamp() {
+        if (currentSegmentEntryId >= lastSegmentEntryId) {
+            return -1;
+        }
+        return firstScheduleTimestamps.get(currentSegmentEntryId);
+    }
+
+    /**
+     * Segments considered loaded for merge eligibility. A lazy bucket (no segment resident yet,
+     * {@code currentSegmentEntryId == 0}) counts as one loaded segment, so a single-segment
+     * bucket stays unmergeable exactly as with eager loading. After recovery with {@code k}
+     * skipped due segments the bucket is eligible one segment earlier than the eager baseline
+     * (the first not-due segment is not pre-loaded); this is safe because merging reads every
+     * segment from storage anyway.
+     */
+    int mergeEligibilityLoadedSegments() {
+        return Math.max(currentSegmentEntryId, 1);
     }
 
     /**

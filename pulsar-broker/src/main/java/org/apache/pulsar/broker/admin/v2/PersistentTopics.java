@@ -138,7 +138,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetListAsync(asyncResponse, Optional.ofNullable(bundle), parseProperties(propertiesStr))
             .thenAccept(topicList -> asyncResponse.resume(filterSystemTopic(topicList, includeSystemTopic)))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                     log.error()
                             .attr("namespace", namespaceName)
                             .exception(ex)
@@ -176,7 +176,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(partitionedTopicList -> asyncResponse.resume(
                         filterSystemTopic(partitionedTopicList, includeSystemTopic)))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                    if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                         log.error()
                                 .attr("namespace", namespaceName)
                                 .exception(ex)
@@ -430,7 +430,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalCreateNonPartitionedTopicAsync(authoritative, properties)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -998,7 +998,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("numPartitions", numPartitions)
@@ -1021,7 +1021,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Tenant does not exist"),
-            @ApiResponse(responseCode = "409", description = "Partitioned topic does not exist"),
+            @ApiResponse(responseCode = "409", description = "Partitioned topic is being deleted"),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
@@ -1128,7 +1128,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetPropertiesAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1151,6 +1151,8 @@ public class PersistentTopics extends PersistentTopicsBase {
         @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
         @ApiResponse(responseCode = "404", description = "Namespace or topic or subscription does not exist"),
         @ApiResponse(responseCode = "405", description = "Method Not Allowed"),
+        @ApiResponse(responseCode = "409",
+                description = "Partitioned topic is being deleted or concurrent modification"),
         @ApiResponse(responseCode = "412",
                 description = "Invalid shadow source or attempt to change the source after topic creation"),
         @ApiResponse(responseCode = "500", description = "Internal server error"),
@@ -1171,7 +1173,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalUpdatePropertiesAsync(authoritative, properties)
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -1193,7 +1195,8 @@ public class PersistentTopics extends PersistentTopicsBase {
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Partitioned topic does not exist"),
-            @ApiResponse(responseCode = "409", description = "Concurrent modification"),
+            @ApiResponse(responseCode = "409",
+                    description = "Concurrent modification or partitioned topic is being deleted"),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
@@ -1211,7 +1214,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalRemovePropertiesAsync(authoritative, key)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error()
                                 .attr("key", key)
                                 .attr("topic", topicName)
@@ -1353,7 +1356,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     } else if (isManagedLedgerNotFoundException(t)) {
                         ex = new RestException(Response.Status.NOT_FOUND,
                                 getTopicNotFoundErrorMessage(topicName.toString()));
-                    } else if (isNot307And404Exception(ex)) {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(t)
@@ -1493,7 +1496,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1536,7 +1539,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetInternalStatsAsync(authoritative, metadata)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -2293,7 +2296,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalPeekNthMessageAsync(decode(encodedSubName), messagePosition, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", decode(encodedSubName))
@@ -2344,7 +2347,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalExamineMessageAsync(initialPosition, messagePosition, authoritative)
             .thenAccept(asyncResponse::resume)
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -2399,7 +2402,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("ledgerId", ledgerId)
                                 .attr("entryId", entryId)
@@ -2453,7 +2456,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("timestamp", timestamp)
                                 .attr("topic", topicName)
@@ -2497,7 +2500,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                 .attr("backlog", namespaceName)
                                 .log("Failed to get topic backlog : Namespace does not exist");
                         ex = new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
-                    } else if (isNot307And404Exception(ex)) {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", encodedTopic)
                                 .exception(ex)
@@ -3885,7 +3888,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalTerminateAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -3996,7 +3999,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalCompactionStatusAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4155,7 +4158,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalTrimTopic(asyncResponse, authoritative).exceptionally(ex -> {
                 // If the exception is not redirect exception we need to log it.
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)

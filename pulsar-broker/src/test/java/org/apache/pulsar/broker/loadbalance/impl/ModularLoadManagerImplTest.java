@@ -162,9 +162,11 @@ public class ModularLoadManagerImplTest {
     // These tests use the first broker only (testLoadSheddingPassesBundleNameAndCompletesAttempt starts pulsar3 as
     // the second one), so the setup doesn't start the second broker for them.
     private static final Set<String> TESTS_WITHOUT_SECONDARY_BROKER = Set.of(
+            "testBrokerNotificationRefreshWaitsForReady",
             "testBundleDataAggregationDoesNotDeleteAfterLeadershipLoss",
             "testBundleDataDefaultValue",
             "testBundleDataWriteStopsWhenLeadershipChangesBeforeMetadataWrite",
+            "testFirstAssignmentBeforeRegistrationNotification",
             "testLoadSheddingPassesBundleNameAndCompletesAttempt",
             "testNamespaceIsolationPoliciesForPrimaryAndSecondaryBrokers",
             "testNeedBrokerDataUpdate",
@@ -1201,6 +1203,44 @@ public class ModularLoadManagerImplTest {
 
         currentData.setNumBundles(100);
         assert (!needUpdate.get());
+    }
+
+    public static class LoadManagerWithoutNotifications extends ModularLoadManagerImpl {
+        @Override
+        public void handleDataNotification(Notification notification) {
+            // Exercise startup before the registration notification refreshes the load data.
+        }
+    }
+
+    @Test
+    public void testFirstAssignmentBeforeRegistrationNotification() throws Exception {
+        pulsar1.close();
+        pulsar1 = null;
+
+        NamespaceBundle bundle = makeBundle("first-assignment");
+        pulsar3.getConfiguration().setLoadManagerClassName(LoadManagerWithoutNotifications.class.getName());
+        pulsar3.start();
+
+        LoadManager loadManager = pulsar3.getLoadManager().get();
+        assertEquals(loadManager.getAvailableBrokers(), Set.of(pulsar3.getBrokerId()));
+        assertEquals(loadManager.getLeastLoaded(bundle).map(ResourceUnit::getResourceId),
+                Optional.of(pulsar3.getBrokerId()));
+    }
+
+    @Test
+    public void testBrokerNotificationRefreshWaitsForReady() throws Exception {
+        ModularLoadManagerImpl manager = spy(primaryLoadManager);
+        manager.pulsar = pulsar3;
+        doNothing().when(manager).updateAll();
+
+        manager.handleDataNotification(new Notification(NotificationType.Created,
+                LoadManager.LOADBALANCE_BROKERS_ROOT + "/" + primaryBrokerId));
+        // Wait for any refresh submitted before readiness.
+        manager.getUpdateExecutor().submit(() -> { }).get(10, TimeUnit.SECONDS);
+        verify(manager, Mockito.never()).updateAll();
+
+        pulsar3.start();
+        verify(manager, Mockito.timeout(10_000)).updateAll();
     }
 
     /**
