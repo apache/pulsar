@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.schema.validator;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
@@ -28,6 +29,8 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry.SchemaAndMetadata;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
@@ -159,4 +162,37 @@ public class SchemaRegistryServiceWithSchemaDataValidatorTest {
             .putSchemaIfAbsent(eq(schemaId), same(schemaData), eq(strategy));
     }
 
+    @Test
+    public void testGetSchemaVersionBySchemaDataWithGoodSchemaData() {
+        List<SchemaAndMetadata> schemaAndMetadataList = Collections.emptyList();
+        CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
+        when(underlyingService.getSchemaVersionBySchemaData(any(), any(SchemaData.class)))
+            .thenReturn(future);
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.BOOLEAN)
+            .data(new byte[0])
+            .build();
+        assertSame(future, service.getSchemaVersionBySchemaData(schemaAndMetadataList, schemaData));
+        verify(underlyingService, times(1))
+            .getSchemaVersionBySchemaData(same(schemaAndMetadataList), same(schemaData));
+    }
+
+    @Test
+    public void testGetSchemaVersionBySchemaDataWithBadSchemaData() {
+        List<SchemaAndMetadata> schemaAndMetadataList = Collections.emptyList();
+        when(underlyingService.getSchemaVersionBySchemaData(any(), any(SchemaData.class)))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.AVRO)
+            .data("this is not an avro schema".getBytes(UTF_8))
+            .build();
+        try {
+            service.getSchemaVersionBySchemaData(schemaAndMetadataList, schemaData).get();
+            fail("Should fail getSchemaVersionBySchemaData");
+        } catch (Exception e) {
+            assertTrue(e.getCause() instanceof InvalidSchemaDataException);
+        }
+        verify(underlyingService, times(0))
+            .getSchemaVersionBySchemaData(any(), any(SchemaData.class));
+    }
 }
