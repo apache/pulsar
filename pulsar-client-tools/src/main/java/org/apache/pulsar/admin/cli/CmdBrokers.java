@@ -20,6 +20,7 @@ package org.apache.pulsar.admin.cli;
 
 import java.util.function.Supplier;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
@@ -174,6 +175,7 @@ public class CmdBrokers extends CmdBase {
 
     public CmdBrokers(Supplier<PulsarAdmin> admin) {
         super("brokers", admin);
+        addCommand("start-publish-trace", new StartPublishTrace());
         addCommand("list", new List());
         addCommand("leader-broker", new LeaderBroker());
         addCommand("namespaces", new Namespaces());
@@ -187,5 +189,17 @@ public class CmdBrokers extends CmdBase {
         addCommand("backlog-quota-check", new BacklogQuotaCheckCmd());
         addCommand("version", new PulsarVersion());
         addCommand("shutdown", new ShutDownBrokerGracefully());
+    }
+
+    @Command(description = "Temporarily trace successful publish receipts")
+    private class StartPublishTrace extends PublishTraceCommand {
+        @Option(names = "--broker", required = true, description = "Advertised broker ID")
+        String target;
+
+        @Override
+        void run() throws Exception {
+            var request = new PublishTraceRequest(target, rate, threshold, periodSeconds());
+            display(sync(() -> getAdmin().brokers().startPublishTraceAsync(request)), request, "brokers");
+        }
     }
 }

@@ -202,6 +202,8 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
@@ -2677,6 +2679,10 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {
                                                 final var latency = context.getSnapshot();
+                                                PublishTraceRule atLoad = brokerTraceRule;
+                                                if (atLoad != null) {
+                                                    persistentTopic.applyBrokerTraceOnce(atLoad);
+                                                }
                                                 if (!topicFuture.complete(Optional.of(persistentTopic))) {
                                                     // Check create persistent topic timeout.
                                                     if (topicFuture.isCompletedExceptionally()) {
@@ -2707,6 +2713,10 @@ public class BrokerService implements Closeable {
                                                         });
                                                     });
                                                 } else {
+                                                    PublishTraceRule latest = brokerTraceRule;
+                                                    if (latest != atLoad && latest != null) {
+                                                        persistentTopic.applyBrokerTraceOnce(latest);
+                                                    }
                                                     addTopicToStatsMaps(topicName, persistentTopic);
                                                 }
                                             })
@@ -3270,6 +3280,47 @@ public class BrokerService implements Closeable {
             Optional<Topic> topic = extractTopic(t);
             topic.ifPresent(consumer::accept);
         });
+    }
+
+    private final Map<TopicName, CompletableFuture<Void>> publishTraceStarts = new HashMap<>();
+    private final Object brokerTraceLock = new Object();
+    private volatile PublishTraceRule brokerTraceRule;
+
+    public CompletableFuture<PublishTraceResponse> serializePublishTraceStart(
+            TopicName name, Supplier<CompletableFuture<PublishTraceResponse>> action) {
+        var done = new CompletableFuture<Void>();
+        CompletableFuture<Void> previous;
+        synchronized (publishTraceStarts) {
+            previous = publishTraceStarts.put(name, done);
+        }
+        var ready = previous == null ? CompletableFuture.<Void>completedFuture(null) : previous;
+        return ready.thenComposeAsync(__ -> action.get(), executor()).whenComplete((result, error) -> {
+            synchronized (publishTraceStarts) {
+                publishTraceStarts.remove(name, done);
+            }
+            done.complete(null);
+        });
+    }
+
+    public Result startBrokerPublishTrace(String target, PublishTraceRule request) {
+        synchronized (brokerTraceLock) {
+            PublishTraceRule current = brokerTraceRule;
+            if (current != null && current.active(System.currentTimeMillis()) != null) {
+                return current.matches(request) ? current.result(target, "retained")
+                        : Result.failed(target, "A broker rule with different parameters is active", true);
+            }
+            brokerTraceRule = request;
+            forEachPersistentTopic(topic -> topic.applyBrokerTraceOnce(request));
+            pulsar.getExecutor().schedule(() -> {
+                synchronized (brokerTraceLock) {
+                    if (brokerTraceRule == request) {
+                        brokerTraceRule = null;
+                    }
+                }
+                forEachPersistentTopic(PersistentTopic::activePublishTraceRule);
+            }, Math.max(0, request.expiresAt() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            return request.result(target, "started");
+        }
     }
 
     public void forEachPersistentTopic(Consumer<PersistentTopic> consumer) {

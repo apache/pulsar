@@ -81,6 +81,7 @@ import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
@@ -101,6 +102,7 @@ public class CmdTopics extends CmdBase {
         super("topics", admin);
         partitionedLookup = new PartitionedLookup();
         deleteCmd = new DeleteCmd();
+        addCommand("start-publish-trace", new StartPublishTrace());
         addCommand("list", new ListCmd());
         addCommand("list-partitioned-topics", new PartitionedTopicListCmd());
         addCommand("permissions", new Permissions());
@@ -3121,6 +3123,18 @@ public class CmdTopics extends CmdBase {
         void run() throws Exception {
             String topic = validateTopicName(topicName);
             System.out.println(getAdmin().topics().getMessageIdByIndex(topic, index));
+        }
+    }
+
+    @Command(description = "Temporarily trace successful publish receipts")
+    private class StartPublishTrace extends PublishTraceCommand {
+        @Parameters(index = "0", description = "Full persistent topic, partition or segment name")
+        String target;
+
+        @Override
+        void run() throws Exception {
+            var request = new PublishTraceRequest(target, rate, threshold, periodSeconds());
+            display(sync(() -> getAdmin().topics().startPublishTraceAsync(request)), request, "topics");
         }
     }
 }

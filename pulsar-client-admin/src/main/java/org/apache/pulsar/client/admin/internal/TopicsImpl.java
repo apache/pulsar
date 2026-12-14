@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.Gson;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -94,6 +95,8 @@ import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -102,10 +105,36 @@ import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.DateFormatter;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 
 @SuppressWarnings("deprecation")
 @CustomLog
 public class TopicsImpl extends BaseResource implements Topics {
+    private final WebTarget publishTrace;
+
+    /** Check the local broker client's authenticated fan-out identity before dispatching any requests. */
+    public CompletableFuture<Boolean> checkPublishTraceFanoutAsync() {
+        return requestAsync(publishTrace.path("internal/access")).thenCompose(builder -> {
+            var callback = new FutureCallback<Boolean>() { };
+            builder.async().get(callback);
+            return callback.future();
+        });
+    }
+
+    public CompletableFuture<PublishTraceResponse> startLogicalPublishTraceAsync(PublishTraceRequest request,
+                                                                                long expiresAt) {
+        ObjectNode body = ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(request);
+        body.put("expires_at_epoch_ms", expiresAt);
+        return asyncPostRequest(publishTrace.path("internal/topics"), Entity.json(body),
+                new FutureCallback<PublishTraceResponse>() { });
+    }
+
+    @Override
+    public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return asyncPostRequest(publishTrace.path("topics"), Entity.json(request),
+                new FutureCallback<PublishTraceResponse>() { });
+    }
+
     private final WebTarget adminV2Topics;
     // CHECKSTYLE.OFF: MemberName
     private static final String BATCH_HEADER = "X-Pulsar-num-batch-message";
@@ -147,6 +176,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
     public TopicsImpl(WebTarget web, Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
+        publishTrace = web.path("/admin/v2/publish-trace");
         adminV2Topics = web.path("/admin/v2");
     }
 

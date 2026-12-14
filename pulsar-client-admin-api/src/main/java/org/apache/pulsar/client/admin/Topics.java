@@ -46,6 +46,8 @@ import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -55,6 +57,11 @@ import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
  * Admin interface for Topics management.
  */
 public interface Topics {
+
+    /** Start temporary publish tracing on the requested target. */
+    default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));
+    }
 
     enum QueryParam {
         Bundle("bundle");

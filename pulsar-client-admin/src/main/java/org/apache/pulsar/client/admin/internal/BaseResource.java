@@ -283,6 +283,16 @@ public abstract class BaseResource {
         }
     }
 
+    protected <T, R> CompletableFuture<R> asyncPostRequest(WebTarget target, Entity<T> entity,
+                                                           FutureCallback<R> callback) {
+        return requestAsync(target).exceptionallyCompose(error ->
+                CompletableFuture.failedFuture(new GettingAuthenticationDataException(error)))
+                .thenCompose(builder -> {
+                    builder.async().post(entity, callback);
+                    return callback.future();
+                });
+    }
+
     public <T> CompletableFuture<Void> asyncPostRequest(final WebTarget target, Entity<T> entity) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {

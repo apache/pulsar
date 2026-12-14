@@ -68,6 +68,7 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfo;
@@ -1505,6 +1506,25 @@ public class TopicAuthZTest extends AuthZTest {
         } else {
             caller.topics().createPartitionedTopic(topic, partitions, properties);
         }
+    }
+
+    @Test
+    public void shadowIsUnsupportedAndItsSourceCanBeTraced() throws Exception {
+        String source = "persistent://public/default/" + UUID.randomUUID();
+        String shadow = source + "-shadow";
+        superUserAdmin.topics().createNonPartitionedTopic(source);
+        superUserAdmin.topics().createShadowTopic(shadow, source);
+        getPulsarService().getBrokerService().getOrCreateTopic(shadow).get();
+        var failed = superUserAdmin.topics().startPublishTraceAsync(
+                new PublishTraceRequest(shadow, 1, 0, 60)).get();
+        assertThat(failed.results()).singleElement().satisfies(row -> {
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.reason()).contains("Shadow");
+            assertThat(row.retryable()).isFalse();
+        });
+        getPulsarService().getBrokerService().getOrCreateTopic(source).get();
+        assertThat(superUserAdmin.topics().startPublishTraceAsync(new PublishTraceRequest(source, 1, 0, 60)).get()
+                .results().get(0).status()).isEqualTo("started");
     }
 
     @Test
