@@ -434,6 +434,14 @@ public class PersistentTopicsBase extends AdminResource {
                    .log("Successfully created non-partitioned topic"));
     }
 
+    private static void validatePartitionCountIncrease(int currentPartitions, int requestedPartitions) {
+        if (requestedPartitions < currentPartitions) {
+            throw new RestException(422,
+                    String.format("Desired partitions %s can't be less than the current partitions %s.",
+                            requestedPartitions, currentPartitions));
+        }
+    }
+
     /**
      * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to
      * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
@@ -453,11 +461,7 @@ public class PersistentTopicsBase extends AdminResource {
                     throw new RestException(Status.CONFLICT /* Unprocessable entity*/,
                             String.format("Topic %s is not the partitioned topic.", topicName));
                 }
-                if (expectPartitions < currentMetadataPartitions) {
-                    throw new RestException(422 /* Unprocessable entity*/,
-                            String.format("Desired partitions %s can't be less than the current partitions %s.",
-                                    expectPartitions, currentMetadataPartitions));
-                }
+                validatePartitionCountIncrease(currentMetadataPartitions, expectPartitions);
                 int brokerMaximumPartitionsPerTopic = pulsarService.getConfiguration()
                         .getMaxNumPartitionsPerPartitionedTopic();
                 if (brokerMaximumPartitionsPerTopic > 0 && expectPartitions > brokerMaximumPartitionsPerTopic) {
@@ -510,8 +514,10 @@ public class PersistentTopicsBase extends AdminResource {
                             ? CompletableFuture.completedFuture(null)
                             // update current cluster topic metadata
                             : namespaceResources().getPartitionedTopicResources()
-                            .updatePartitionedTopicAsync(topicName, m ->
-                                    new PartitionedTopicMetadata(expectPartitions, m.properties));
+                            .updatePartitionedTopicAsync(topicName, m -> {
+                                validatePartitionCountIncrease(m.partitions, expectPartitions);
+                                return new PartitionedTopicMetadata(expectPartitions, m.properties);
+                            });
                 return updateMetadataFuture
                     // create missing partitions
                     .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
