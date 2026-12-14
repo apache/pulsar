@@ -129,7 +129,7 @@ public class Transactions extends TransactionsBase {
                     Long.parseLong(leastSigBits))
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
@@ -172,7 +172,7 @@ public class Transactions extends TransactionsBase {
                     Long.parseLong(leastSigBits), subName)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
@@ -215,7 +215,7 @@ public class Transactions extends TransactionsBase {
             internalGetTransactionBufferStats(authoritative, lowWaterMarks, segmentStats)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
@@ -257,7 +257,7 @@ public class Transactions extends TransactionsBase {
             internalGetPendingAckStats(authoritative, subName, lowWaterMarks)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
@@ -371,7 +371,7 @@ public class Transactions extends TransactionsBase {
             internalGetPendingAckInternalStats(authoritative, subName, metadata)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
@@ -427,7 +427,7 @@ public class Transactions extends TransactionsBase {
             internalGetTransactionBufferInternalStats(authoritative, metadata)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
-                        if (isNot307And404Exception(ex)) {
+                        if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(ex)
