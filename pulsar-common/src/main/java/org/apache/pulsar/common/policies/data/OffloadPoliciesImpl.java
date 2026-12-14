@@ -459,6 +459,9 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             if (allConfigValuesAreNull) {
                 return null;
             } else {
+                if (offloadPolicies.managedLedgerOffloadReadThreads == null) {
+                    offloadPolicies.managedLedgerOffloadReadThreads = DEFAULT_OFFLOAD_READ_THREADS;
+                }
                 return offloadPolicies;
             }
         } catch (Exception e) {

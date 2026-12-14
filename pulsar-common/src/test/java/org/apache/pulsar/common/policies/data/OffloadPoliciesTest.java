@@ -404,6 +404,13 @@ public class OffloadPoliciesTest {
         offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
         Assert.assertNotNull(offloadPolicies);
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(8));
+
+        // When no level sets it, the merged (applied) policy reports the default that the broker will use.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(null);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, new Properties());
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(),
+                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS));
     }
 
     @Test
