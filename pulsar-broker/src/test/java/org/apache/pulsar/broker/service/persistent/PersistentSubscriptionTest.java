@@ -401,9 +401,35 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
-    public void testIndividualAckDuringFailedTimestampLookup() throws Exception {
-        doThrow(new IllegalStateException("ledger lookup failed")).when(ledgerMock).getLedgersInfo();
-        assertThat(persistentSubscription.resetCursor(123L)).isCompletedExceptionally();
+    public void testExclusiveAttachmentDoesNotWaitForTimestampLookup() throws Exception {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        CompletableFuture<Void> attached = new CompletableFuture<>();
+        doReturn(attached).when(testDispatcher).addConsumer(consumerMock);
+        doReturn(CommandSubscribe.SubType.Exclusive).when(consumerMock).subType();
+        persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+            @Override
+            protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                return testDispatcher;
+            }
+        };
+        CompletableFuture<Runnable> failLookup = delayTimestampLookup();
+
+        CompletableFuture<Void> subscribing = persistentSubscription.addConsumer(consumerMock);
+        verify(testDispatcher).addConsumer(consumerMock);
+        CompletableFuture<Void> seek = persistentSubscription.resetCursor(123L);
+        Runnable fail = failLookup.get(5, TimeUnit.SECONDS);
+        try {
+            // A successful lookup will disconnect the active consumer. Finish its in-flight subscribe first.
+            attached.complete(null);
+            assertThat(seek).isNotDone();
+            assertThat(subscribing).isCompleted();
+        } finally {
+            fail.run();
+        }
+    }
+
+    private CompletableFuture<Runnable> delayTimestampLookup() {
         doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
         CompletableFuture<Runnable> failLookup = new CompletableFuture<>();
         doAnswer(invocation -> {
@@ -413,6 +439,14 @@ public class PersistentSubscriptionTest {
                     Optional.empty(), context));
             return null;
         }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+        return failLookup;
+    }
+
+    @Test
+    public void testIndividualAckDuringFailedTimestampLookup() throws Exception {
+        doThrow(new IllegalStateException("ledger lookup failed")).when(ledgerMock).getLedgersInfo();
+        assertThat(persistentSubscription.resetCursor(123L)).isCompletedExceptionally();
+        CompletableFuture<Runnable> failLookup = delayTimestampLookup();
         doAnswer(invocation -> {
             AsyncCallbacks.DeleteCallback callback = invocation.getArgument(1);
             callback.deleteComplete(invocation.getArgument(2));

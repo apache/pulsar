@@ -333,8 +333,9 @@ public class PersistentSubscription extends AbstractSubscription {
                 // An Exclusive replacement can wait for the previous connection's liveness check across
                 // a seek. Bind it to the generation at attachment before returning the subscribe response.
                 return added.thenCompose(ignored -> {
-                    CompletableFuture<Void> reset = inProgressResetCursorFuture;
-                    return reset == null ? CompletableFuture.completedFuture(null) : reset.handle((v, error) -> null);
+                    // During timestamp lookup this consumer can still receive and ACK before disconnection.
+                    CompletionStage<Void> reset = consumerAckResetCompletion;
+                    return reset == null ? CompletableFuture.completedFuture(null) : reset;
                 }).thenRun(() -> consumer.setOrdinaryAckGeneration(pendingAckHandle.getOrdinaryAckGeneration()));
             }
         });
