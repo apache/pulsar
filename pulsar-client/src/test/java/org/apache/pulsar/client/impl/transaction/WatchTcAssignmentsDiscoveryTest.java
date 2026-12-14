@@ -30,19 +30,28 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import com.google.common.collect.ForwardingConcurrentMap;
+import com.google.common.collect.ForwardingIterator;
+import com.google.common.collect.ForwardingSet;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.ClientCnx;
@@ -246,6 +255,187 @@ public class WatchTcAssignmentsDiscoveryTest {
             } finally {
                 client.close();
             }
+        }
+    }
+
+    /**
+     * close() must not drop a handler it did not close. A snapshot that passed onSnapshot()'s
+     * closed check inserts its handler after close() has swept the map and before close() is done
+     * with it; the snapshot's own re-check of {@code closed} then runs after close() has returned.
+     * The map parks the snapshot just before its insert and just after it, and parks close() when
+     * its sweep of the map is over, so the handler is inserted between the two and the snapshot
+     * re-checks last. The handler must end up closed.
+     */
+    @Test
+    public void testHandlerInsertedWhileCloseSweepsIsClosed() throws Exception {
+        final String snapshotThreadName = "tc-assignments-snapshot-sweep-race";
+        final String closeThreadName = "tc-assignments-close-sweep-race";
+        PulsarClientImpl client = spy((PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://service.invalid:6650").build());
+        WatchTcAssignmentsDiscovery discovery = new WatchTcAssignmentsDiscovery(client);
+        CountDownLatch snapshotBeforeInsert = new CountDownLatch(1);
+        CountDownLatch releaseInsert = new CountDownLatch(1);
+        CountDownLatch snapshotAfterInsert = new CountDownLatch(1);
+        CountDownLatch releaseRecheck = new CountDownLatch(1);
+        CountDownLatch closeSweepOver = new CountDownLatch(1);
+        CountDownLatch releaseCloseSweep = new CountDownLatch(1);
+        AtomicBoolean closeParked = new AtomicBoolean(false);
+        AtomicReference<TransactionMetaStoreHandler> inserted = new AtomicReference<>();
+        Runnable parkCloseAtEndOfSweep = () -> {
+            if (Thread.currentThread().getName().equals(closeThreadName)
+                    && closeParked.compareAndSet(false, true)) {
+                closeSweepOver.countDown();
+                await(releaseCloseSweep);
+            }
+        };
+        ConcurrentMap<Long, TransactionMetaStoreHandler> map = new ForwardingConcurrentMap<>() {
+            private final ConcurrentMap<Long, TransactionMetaStoreHandler> delegate =
+                    new ConcurrentHashMap<>();
+
+            @Override
+            protected ConcurrentMap<Long, TransactionMetaStoreHandler> delegate() {
+                return delegate;
+            }
+
+            @Override
+            public TransactionMetaStoreHandler compute(Long key, BiFunction<? super Long,
+                    ? super TransactionMetaStoreHandler, ? extends TransactionMetaStoreHandler> function) {
+                boolean snapshot = Thread.currentThread().getName().equals(snapshotThreadName);
+                if (snapshot) {
+                    snapshotBeforeInsert.countDown();
+                    await(releaseInsert);
+                }
+                TransactionMetaStoreHandler result = delegate.compute(key, function);
+                if (snapshot) {
+                    inserted.set(result);
+                    snapshotAfterInsert.countDown();
+                    await(releaseRecheck);
+                }
+                return result;
+            }
+
+            // close() sweeps either by iterating the keys or, in the earlier implementation, by
+            // clearing the map; both mark the end of what it can see.
+            @Override
+            public Set<Long> keySet() {
+                return new ForwardingSet<>() {
+                    @Override
+                    protected Set<Long> delegate() {
+                        return delegate.keySet();
+                    }
+
+                    @Override
+                    public Iterator<Long> iterator() {
+                        return new ForwardingIterator<>() {
+                            private final Iterator<Long> keys = delegate.keySet().iterator();
+
+                            @Override
+                            protected Iterator<Long> delegate() {
+                                return keys;
+                            }
+
+                            @Override
+                            public boolean hasNext() {
+                                boolean hasNext = keys.hasNext();
+                                if (!hasNext) {
+                                    parkCloseAtEndOfSweep.run();
+                                }
+                                return hasNext;
+                            }
+                        };
+                    }
+                };
+            }
+
+            @Override
+            public void clear() {
+                parkCloseAtEndOfSweep.run();
+                delegate.clear();
+            }
+        };
+        try {
+            Field handlersField = WatchTcAssignmentsDiscovery.class.getDeclaredField("handlers");
+            handlersField.setAccessible(true);
+            handlersField.set(discovery, map);
+
+            LookupService lookup = mock(LookupService.class);
+            when(lookup.isBinaryProtoLookupService()).thenReturn(true);
+            when(lookup.resolveHost()).thenReturn(
+                    InetSocketAddress.createUnresolved("service.invalid", 6650));
+            client.setLookup(lookup);
+            ClientCnx control = mock(ClientCnx.class);
+            when(control.isSupportsTcMetadataDiscovery()).thenReturn(true);
+            when(control.isProxied()).thenReturn(false);
+            ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+            Channel controlChannel = mock(Channel.class);
+            when(control.ctx()).thenReturn(context);
+            when(context.writeAndFlush(any())).thenAnswer(invocation -> {
+                ReferenceCountUtil.release(invocation.getArgument(0));
+                return new DefaultChannelPromise(controlChannel, ImmediateEventExecutor.INSTANCE)
+                        .setSuccess();
+            });
+            AtomicReference<ClientCnx.TcAssignmentsWatcherSession> session = new AtomicReference<>();
+            doAnswer(invocation -> {
+                session.set(invocation.getArgument(1));
+                return null;
+            }).when(control).registerTcAssignmentsWatcher(anyLong(), any());
+            doReturn(CompletableFuture.completedFuture(control)).when(client)
+                    .getTcAssignmentsWatchConnection();
+            // The handler's dial to the elected leader stays pending, so no connection work is left behind.
+            doReturn(new CompletableFuture<ClientCnx>()).when(client)
+                    .getConnection(any(InetSocketAddress.class), any(InetSocketAddress.class), anyInt());
+
+            discovery.start();
+            ClientCnx.TcAssignmentsWatcherSession watcher = session.get();
+            assertThat(watcher).isNotNull();
+
+            Thread snapshot = new Thread(() -> watcher.onSnapshot(1, Map.of(0L, new String[] {
+                    "pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"})),
+                    snapshotThreadName);
+            snapshot.setDaemon(true);
+            snapshot.start();
+            // The snapshot passed onSnapshot()'s closed check and is about to insert its handler.
+            assertThat(snapshotBeforeInsert.await(10, TimeUnit.SECONDS)).isTrue();
+
+            Thread closer = new Thread(discovery::close, closeThreadName);
+            closer.setDaemon(true);
+            closer.start();
+            // close() swept the still empty map and has not returned yet.
+            assertThat(closeSweepOver.await(10, TimeUnit.SECONDS)).isTrue();
+
+            releaseInsert.countDown();
+            assertThat(snapshotAfterInsert.await(10, TimeUnit.SECONDS)).isTrue();
+            releaseCloseSweep.countDown();
+            closer.join(TimeUnit.SECONDS.toMillis(10));
+            assertThat(closer.isAlive()).as("close() finished").isFalse();
+
+            releaseRecheck.countDown();
+            snapshot.join(TimeUnit.SECONDS.toMillis(10));
+            assertThat(snapshot.isAlive()).as("snapshot thread finished").isFalse();
+
+            TransactionMetaStoreHandler handler = inserted.get();
+            assertThat(handler).isNotNull();
+            assertThat(String.valueOf(handler.getConnectHandleState()))
+                    .describedAs("a handler inserted while close() was sweeping must be closed")
+                    .isEqualTo("Closed");
+            assertThat(discovery.handlerForCoordinator(0L)).isNull();
+        } finally {
+            releaseInsert.countDown();
+            releaseRecheck.countDown();
+            releaseCloseSweep.countDown();
+            try {
+                discovery.close();
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

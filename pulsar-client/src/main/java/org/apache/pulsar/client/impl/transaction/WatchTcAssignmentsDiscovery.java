@@ -182,9 +182,9 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
             }
         }
         if (closed) {
-            // close() may have closed and cleared the handlers before this snapshot inserted its own,
-            // which nobody else would close. close() sets closed before it reads the handlers, so
-            // either it sees the handlers inserted above or this check sees closed.
+            // close() may have swept the handlers before this snapshot inserted its own, which nobody
+            // else would close. close() sets closed before it sweeps, and a sweep closes every handler
+            // it removes, so either close() sees a handler inserted above or this check sees closed.
             closeHandlers();
         }
         if (!initialSnapshotFuture.isDone()) {
@@ -283,13 +283,18 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     }
 
     private void closeHandlers() {
-        handlers.values().forEach(handler -> {
+        // Whoever removes a handler from the map closes it. A handler inserted by a concurrent
+        // snapshot is therefore never dropped unclosed, which clear() would do.
+        for (Long tcId : handlers.keySet()) {
+            TransactionMetaStoreHandler handler = handlers.remove(tcId);
+            if (handler == null) {
+                continue;
+            }
             try {
                 handler.close();
             } catch (Exception e) {
                 log.warn().exception(e).log("Close transaction meta store handler error");
             }
-        });
-        handlers.clear();
+        }
     }
 }
