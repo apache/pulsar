@@ -216,10 +216,12 @@ public class SchemasResource extends SchemasResourceBase {
         getSchemaMetadataAsync(authoritative)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error()
-                            .attr("topic", topicName)
-                            .exception(ex)
-                            .log("Failed to get schema metadata for topic");
+                    if (shouldPrintErrorLog(ex)) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(ex)
+                                .log("Failed to get schema metadata for topic");
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
