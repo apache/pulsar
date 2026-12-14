@@ -44,6 +44,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
@@ -64,6 +65,7 @@ import org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobStoreProv
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration;
 import org.apache.pulsar.common.naming.TopicName;
 import org.jclouds.blobstore.BlobStore;
+import org.jclouds.blobstore.domain.MultipartPart;
 import org.jclouds.blobstore.options.CopyOptions;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
@@ -327,6 +329,29 @@ public class BlobStoreManagedLedgerOffloaderTest extends BlobStoreManagedLedgerO
             Assert.assertFalse(blobStore.blobExists(BUCKET,
                     DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)));
         }
+    }
+
+    @Test
+    public void testOffloadFailsWhenDataObjectMissesAPart() throws Exception {
+        @Cleanup
+        ReadHandle readHandle = buildReadHandle(DEFAULT_BLOCK_SIZE, 2);
+        UUID uuid = UUID.randomUUID();
+
+        BlobStore blobStoreDroppingLastPart = mock(BlobStore.class, delegatesTo(blobStore));
+        Mockito.doAnswer(invocation -> {
+            List<MultipartPart> parts = invocation.getArgument(1);
+            return blobStore.completeMultipartUpload(invocation.getArgument(0), parts.subList(0, parts.size() - 1));
+        }).when(blobStoreDroppingLastPart).completeMultipartUpload(any(), any());
+
+        @Cleanup
+        BlobStoreManagedLedgerOffloader offloader = getOffloader(blobStoreDroppingLastPart);
+        assertThatThrownBy(() -> offloader.offload(readHandle, uuid, new HashMap<>()).get(60, TimeUnit.SECONDS))
+                .as("offload of a data object that is shorter than the uploaded parts")
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(blobStore.blobExists(BUCKET, DataBlockUtils.indexBlockOffloadKey(readHandle.getId(), uuid)))
+                .as("index object of the failed offload exists")
+                .isFalse();
     }
 
     @Test
