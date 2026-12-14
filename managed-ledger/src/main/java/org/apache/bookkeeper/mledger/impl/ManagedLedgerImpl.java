@@ -5745,12 +5745,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                             // update is failed or not. Because we have a retry on the connection loss,
                                             // it is possible to get a BadVersion or other exception after retrying.
                                             // So we don't clean up the data if it has metadata operation exception.
-                                            log.error().attr("ledgerId", ledgerId).exception(exception)
+                                            log.error().attr("ledgerId", ledgerId).attr("uuid", uuid)
+                                                    .exception(exception)
                                                     .log("Failed to update offloaded metadata,"
                                                             + " the offloaded data will not be cleaned up");
                                             return;
                                         } else {
-                                            log.error().attr("ledgerId", ledgerId).exception(exception)
+                                            log.error().attr("ledgerId", ledgerId).attr("uuid", uuid)
+                                                    .exception(exception)
                                                     .log("Failed to offload data,"
                                                             + " clean up the offloaded data");
                                         }
@@ -5766,6 +5768,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         if (exception != null) {
                             lastOffloadFailureTimestamp = System.currentTimeMillis();
                             log.warn().attr("ledgerId", ledgerId)
+                                    .attr("uuid", uuid)
                                     .attr("timestamp", lastOffloadFailureTimestamp)
                                     .exception(exception).log("Exception occurred during offload");
                             Position newFirstUnoffloaded = PositionFactory.create(ledgerId, 0);
