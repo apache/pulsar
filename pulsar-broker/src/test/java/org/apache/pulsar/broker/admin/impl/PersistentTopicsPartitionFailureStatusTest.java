@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.web.RestException;
@@ -63,6 +64,23 @@ public class PersistentTopicsPartitionFailureStatusTest {
 
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(409);
+    }
+
+    @Test
+    public void testGetSubscriptionsKeepsTimeoutMessageOfPartition() throws Exception {
+        PartitionedTopics topics = new PartitionedTopics(2);
+        topics.requestSubscriptions();
+
+        // a call that fails before an HTTP response arrives has no httpError
+        PulsarAdminException timeout =
+                new PulsarAdminException(new TimeoutException("partition request timed out"));
+        topics.subscriptions.get(1).complete(Collections.emptyList());
+        topics.subscriptions.get(0).completeExceptionally(timeout);
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(500);
+        assertThat(error.getResponse().getEntity()).isInstanceOfSatisfying(ErrorData.class,
+                data -> assertThat(data.reason).contains("partition request timed out"));
     }
 
     @Test
