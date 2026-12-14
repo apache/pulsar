@@ -299,6 +299,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             };
 
     private final AtomicLong pendingWriteOps = new AtomicLong(0);
+    private final AtomicReference<DeduplicationWriteBatch> deduplicationWrites =
+            new AtomicReference<>(new DeduplicationWriteBatch());
+    // A new cursor can request a snapshot while a retired batch from the previous cursor is still draining.
+    private CompletableFuture<Void> retiredDeduplicationWrites = CompletableFuture.completedFuture(null);
+    // An append may have succeeded despite a failure result. Recovery on a fresh topic can resolve it.
+    private volatile boolean deduplicationRecoveryRequired;
+    private final AtomicBoolean deduplicationRecoveryScheduled = new AtomicBoolean();
     private volatile double lastUpdatedAvgPublishRateInMsg = 0;
     private volatile double lastUpdatedAvgPublishRateInByte = 0;
 
@@ -697,43 +704,65 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void publishMessage(ByteBuf headersAndPayload, PublishContext publishContext) {
+        DeduplicationWriteBatch batch = admitPublish(headersAndPayload, publishContext);
+        if (batch == null) {
+            return;
+        }
+        // The transaction buffer can be holding back transactional messages published before this one.
+        try {
+            int numberOfMessages = (int) publishContext.getNumberOfMessages();
+            transactionBuffer.addEntryInPublishOrder(ledger, headersAndPayload, numberOfMessages, batch,
+                    publishContext);
+        } catch (RuntimeException error) {
+            batch.addFailed(ManagedLedgerException.getManagedLedgerException(error), publishContext);
+        }
+    }
+
+    private DeduplicationWriteBatch admitPublish(ByteBuf headersAndPayload, PublishContext publishContext) {
         pendingWriteOps.incrementAndGet();
         if (isFenced) {
-            publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
-            return;
+            completePublishWithoutPosition(publishContext, new TopicFencedException("fenced"));
+            return null;
         }
         if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
-            publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
-            return;
+            completePublishWithoutPosition(publishContext, new NotAllowedException("Exceed maximum message size"));
+            return null;
         }
         if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
-            publishContext.completed(
-                    new NotAllowedException(
-                            String.format("Exceeds max allowed delivery delay of %s milliseconds",
-                                    getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
-            return;
+            completePublishWithoutPosition(publishContext, new NotAllowedException(String.format(
+                    "Exceeds max allowed delivery delay of %s milliseconds", getDelayedDeliveryMaxDelayInMillis())));
+            return null;
         }
 
-        MessageDeduplication.MessageDupStatus status =
-                messageDeduplication.isDuplicate(publishContext, headersAndPayload);
-        switch (status) {
-            case NotDup:
-                asyncAddEntry(headersAndPayload, publishContext);
-                break;
-            case Dup:
-                // Immediately acknowledge duplicated message
-                publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
-                break;
-            default:
-                publishContext.completed(
-                        new MessageDeduplication.MessageDupUnknownException(
-                                topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
+        // Register before the duplicate check so that reopening deduplication can drain publishers that saw
+        // the previous state before replay, including writes that have not reached the transaction buffer yet.
+        DeduplicationWriteBatch batch = beginDeduplicationWrite();
+        MessageDeduplication.MessageDupStatus status;
+        try {
+            status = messageDeduplication.isDuplicate(publishContext, headersAndPayload);
+        } catch (RuntimeException error) {
+            batch.writeCompleted();
+            completePublishWithoutPosition(publishContext, error);
+            return null;
+        }
+        if (status == MessageDeduplication.MessageDupStatus.NotDup) {
+            return batch;
+        }
+        batch.writeCompleted();
+        if (status == MessageDeduplication.MessageDupStatus.Dup) {
+            completePublishWithoutPosition(publishContext, null);
+        } else {
+            completePublishWithoutPosition(publishContext,
+                    new MessageDeduplication.MessageDupUnknownException(topic, publishContext.getProducerName()));
+        }
+        return null;
+    }
 
+    private void completePublishWithoutPosition(PublishContext publishContext, Exception error) {
+        try {
+            publishContext.completed(error, -1, -1);
+        } finally {
+            decrementPendingWriteOpsAndCheck();
         }
     }
 
@@ -758,11 +787,79 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
     }
 
-    private void asyncAddEntry(ByteBuf headersAndPayload, PublishContext publishContext) {
-        // The transaction buffer can be holding back transactional messages published before this one: it adds the
-        // entry after theirs.
-        transactionBuffer.addEntryInPublishOrder(ledger, headersAndPayload,
-            (int) publishContext.getNumberOfMessages(), this, publishContext);
+    private DeduplicationWriteBatch beginDeduplicationWrite() {
+        DeduplicationWriteBatch batch;
+        do {
+            batch = deduplicationWrites.get();
+        } while (!batch.tryAddWrite());
+        return batch;
+    }
+
+    /** Waits for writes admitted before this call to finish updating deduplication state. */
+    public CompletableFuture<Boolean> sealDeduplicationWrites() {
+        if (deduplicationRecoveryRequired) {
+            return CompletableFuture.completedFuture(false);
+        }
+        synchronized (deduplicationWrites) {
+            DeduplicationWriteBatch retired = deduplicationWrites.getAndSet(new DeduplicationWriteBatch());
+            retiredDeduplicationWrites = CompletableFuture.allOf(retiredDeduplicationWrites, retired.seal());
+            return retiredDeduplicationWrites.thenApply(__ -> !deduplicationRecoveryRequired);
+        }
+    }
+
+    // The high bit seals admission while the remaining bits count outstanding writes. Reuse the callback so each
+    // ordinary write can keep passing its original context through to the managed ledger.
+    private final class DeduplicationWriteBatch implements AddEntryCallback {
+        private static final int SEALED = Integer.MIN_VALUE;
+
+        private final AtomicInteger pending = new AtomicInteger();
+        private final CompletableFuture<Void> drained = new CompletableFuture<>();
+
+        boolean tryAddWrite() {
+            int count = pending.get();
+            while (count >= 0) {
+                if (pending.compareAndSet(count, count + 1)) {
+                    return true;
+                }
+                count = pending.get();
+            }
+            return false;
+        }
+
+        CompletableFuture<Void> seal() {
+            if (pending.getAndUpdate(count -> count | SEALED) == 0) {
+                drained.complete(null);
+            }
+            return drained;
+        }
+
+        void writeCompleted() {
+            if (pending.decrementAndGet() == SEALED) {
+                drained.complete(null);
+            }
+        }
+
+        @Override
+        public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+            try {
+                PersistentTopic.this.addComplete(position, entryData, ctx);
+            } catch (RuntimeException error) {
+                log.warn().exception(error).log("Publish completion callback failed");
+            } finally {
+                writeCompleted();
+            }
+        }
+
+        @Override
+        public void addFailed(ManagedLedgerException exception, Object ctx) {
+            try {
+                PersistentTopic.this.addFailed(exception, ctx);
+            } catch (RuntimeException error) {
+                log.warn().exception(error).log("Publish failure callback failed");
+            } finally {
+                writeCompleted();
+            }
+        }
     }
 
     public void asyncReadEntry(Position position, AsyncCallbacks.ReadEntryCallback callback, Object ctx) {
@@ -786,6 +883,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         if (pending == 0 && isFenced && !isClosingOrDeleting) {
             synchronized (this) {
                 if (isFenced && !isClosingOrDeleting) {
+                    if (deduplicationRecoveryRequired) {
+                        scheduleDeduplicationRecovery();
+                        return;
+                    }
                     messageDeduplication.resetHighestSequenceIdPushed();
                     log.info("Un-fencing topic...");
                     // signal to managed ledger that we are ready to resume by creating a new ledger
@@ -795,6 +896,34 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
 
             }
+        }
+    }
+
+    private void scheduleDeduplicationRecovery() {
+        if (transferring || !deduplicationRecoveryScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            // Close outside the topic monitor and the managed ledger callback.
+            brokerService.executor().execute(() -> {
+                if (isFenced && !isClosingOrDeleting && !transferring) {
+                    FutureUtil.supplySafely(() -> close(true)).whenComplete((__, error) -> {
+                        deduplicationRecoveryScheduled.set(false);
+                        if (error != null) {
+                            log.warn().exception(error).log("Could not close topic for deduplication recovery");
+                        }
+                    });
+                } else {
+                    deduplicationRecoveryScheduled.set(false);
+                    // A concurrent close or delete could have rolled back while the task was scheduled.
+                    if (isFenced && !isClosingOrDeleting && !transferring && pendingWriteOps.get() == 0) {
+                        scheduleDeduplicationRecovery();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            deduplicationRecoveryScheduled.set(false);
+            log.debug().exceptionMessage(error).log("Could not schedule deduplication recovery");
         }
     }
 
@@ -829,20 +958,29 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         PublishContext publishContext = (PublishContext) ctx;
         Position position = pos;
 
-        // Message has been successfully persisted
-        observeReplicationBacklog(position);
-        messageDeduplication.recordMessagePersisted(publishContext, position);
-
-        // in order to sync the max position when cursor read entries
-        transactionBuffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(),
-                publishContext.isMarkerMessage());
-        publishContext.setMetadataFromEntryData(entryData);
-        publishContext.completed(null, position.getLedgerId(), position.getEntryId());
-        decrementPendingWriteOpsAndCheck();
+        try {
+            observeReplicationBacklog(position);
+            messageDeduplication.recordMessagePersisted(publishContext, position);
+            // Sync the maximum position that cursor reads can reach.
+            transactionBuffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(),
+                    publishContext.isMarkerMessage());
+            publishContext.setMetadataFromEntryData(entryData);
+        } catch (RuntimeException error) {
+            addFailed(ManagedLedgerException.getManagedLedgerException(error), publishContext);
+            return;
+        }
+        try {
+            publishContext.completed(null, position.getLedgerId(), position.getEntryId());
+        } finally {
+            decrementPendingWriteOpsAndCheck();
+        }
     }
 
     @Override
     public synchronized void addFailed(ManagedLedgerException exception, Object ctx) {
+        if (isDeduplicationEnabled() || messageDeduplication.isEnabled() || messageDeduplication.isRecovering()) {
+            deduplicationRecoveryRequired = true;
+        }
         /* If the topic is being transferred(in the Releasing bundle state),
          we don't want to forcefully close topic here.
          Instead, we will rely on the service unit state channel's bundle(topic) transfer protocol.
@@ -853,8 +991,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             log.debug()
                     .exception(exception)
                     .log("Failed to persist msg in store while transferring");
-            callback.completed(new TopicClosedException(exception), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            completePublishWithoutPosition(callback, new TopicClosedException(exception));
             return;
         }
 
@@ -873,14 +1010,30 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     log.warn().exception(e).log("Failed to stop serving the bundle that another broker took over");
                 }
             }
-            // If the managed ledger has been fenced, we cannot continue using it. We need to close and reopen
-            close();
-            callback.completed(new TopicFencedException(exception.getMessage()), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            // If the managed ledger has been fenced, we cannot continue using it.
+            if (deduplicationRecoveryRequired) {
+                fence();
+            } else {
+                close();
+            }
+            completePublishWithoutPosition(callback, new TopicFencedException(exception.getMessage()));
         } else {
-            // fence topic when failed to write a message to BK
+            // An ambiguous append requires a fresh managed ledger and replay before accepting more writes.
             fence();
-            // close all producers
+            BrokerServiceException publishError;
+            if (exception instanceof ManagedLedgerAlreadyClosedException) {
+                log.debug().exceptionMessage(exception).log("Failed to persist msg in store");
+                publishError = new TopicClosedException(exception);
+            } else {
+                log.warn().exceptionMessage(exception).log("Failed to persist msg in store");
+                publishError = exception instanceof ManagedLedgerTerminatedException && !isMigrated()
+                        ? new TopicTerminatedException(exception) : new PersistenceException(exception);
+            }
+            if (deduplicationRecoveryRequired) {
+                completePublishWithoutPosition(callback, publishError);
+                return;
+            }
+            // The existing in-place recovery path only disconnects producers.
             CompletableFuture<Void> disconnectProducersFuture;
             if (producers.size() > 0) {
                 // send migration url metadata to producers before disconnecting them
@@ -908,27 +1061,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return null;
             });
 
-            if (exception instanceof ManagedLedgerAlreadyClosedException) {
-                log.debug()
-                        .exceptionMessage(exception)
-                        .log("Failed to persist msg in store");
-
-                callback.completed(new TopicClosedException(exception), -1, -1);
-                return;
-
-            } else {
-                log.warn()
-                        .exceptionMessage(exception)
-                        .log("Failed to persist msg in store");
-            }
-
-            if (exception instanceof ManagedLedgerTerminatedException && !isMigrated()) {
-                // Signal the producer that this topic is no longer available
-                callback.completed(new TopicTerminatedException(exception), -1, -1);
-            } else {
-                // Use generic persistence exception
-                callback.completed(new PersistenceException(exception), -1, -1);
-            }
+            callback.completed(publishError, -1, -1);
         }
     }
 
@@ -2054,6 +2187,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
         /** Maybe there is a in-progress half closing task. see the section 2-b-1 of {@link CloseFutures}. **/
         CompletableFuture<Void> inProgressTransferCloseTask = null;
+        CloseFutures closing;
         try {
             if (managedLedgerDeleted) {
                 return retryDeleteCleanup();
@@ -2076,11 +2210,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             fenceTopicToCloseOrDelete();
             if (closeType == CloseTypes.transferring) {
                 transferring = true;
-                this.closeFutures = new CloseFutures(new CompletableFuture<>(), null, null);
+                closing = new CloseFutures(new CompletableFuture<>(), null, null);
             } else {
-                this.closeFutures = new CloseFutures(
+                closing = new CloseFutures(
                         new CompletableFuture<>(), new CompletableFuture<>(), new CompletableFuture<>());
             }
+            this.closeFutures = closing;
         } finally {
             lock.writeLock().unlock();
         }
@@ -2184,13 +2319,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         switch (closeType) {
             case transferring -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
+                FutureUtil.completeAfterAll(closing.transferring, closeFuture);
                 break;
             }
             case notWaitDisconnectClients -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
-                FutureUtil.completeAfter(closeFutures.notWaitDisconnectClients, closeFuture);
-                FutureUtil.completeAfterAll(closeFutures.waitDisconnectClients,
+                FutureUtil.completeAfterAll(closing.transferring, closeFuture);
+                FutureUtil.completeAfter(closing.notWaitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(closing.waitDisconnectClients,
                         closeFuture.thenCompose(ignore -> disconnectClientsToCache.get().exceptionally(ex -> {
                             // Since the managed ledger has been closed, eat the error of clients disconnection.
                             log.error()
@@ -2202,9 +2337,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 break;
             }
             case waitDisconnectClients -> {
-                FutureUtil.completeAfterAll(closeFutures.transferring, closeFuture);
-                FutureUtil.completeAfter(closeFutures.notWaitDisconnectClients, closeFuture);
-                FutureUtil.completeAfterAll(closeFutures.waitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(closing.transferring, closeFuture);
+                FutureUtil.completeAfter(closing.notWaitDisconnectClients, closeFuture);
+                FutureUtil.completeAfterAll(closing.waitDisconnectClients, closeFuture);
             }
         }
 
@@ -2260,6 +2395,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     closeFuture.complete(null);
                 })
                 .exceptionally(ex -> {
+                    if (deduplicationRecoveryRequired
+                            && brokerService.getTopicReference(topic).orElse(null) == this) {
+                        try {
+                            brokerService.executor().schedule(() -> disposeTopic(closeFuture), 1, SECONDS);
+                            log.debug().exception(ex).log("Retrying cache removal for deduplication recovery");
+                            return null;
+                        } catch (RejectedExecutionException error) {
+                            ex.addSuppressed(error);
+                        }
+                    }
                     closeFuture.completeExceptionally(ex);
                     return null;
                 });
@@ -5511,7 +5656,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .attr("timeout", timeout)
                         .attr("get", pendingWriteOps.get())
                         .log("Topic remained fenced for seconds, so close it (pendingWriteOps:)");
-                close();
+                close(deduplicationRecoveryRequired);
             }
         }
     }
@@ -5522,6 +5667,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private void unfenceTopicToResume() {
+        if (deduplicationRecoveryRequired) {
+            isClosingOrDeleting = false;
+            if (pendingWriteOps.get() == 0) {
+                scheduleDeduplicationRecovery();
+            }
+            return;
+        }
         isFenced = false;
         isClosingOrDeleting = false;
         subscriptions.values().forEach(sub -> sub.resumeAfterFence());
@@ -5547,86 +5699,55 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void publishTxnMessage(TxnID txnID, ByteBuf headersAndPayload, PublishContext publishContext) {
-        pendingWriteOps.incrementAndGet();
-
-        if (isFenced) {
-            publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+        DeduplicationWriteBatch batch = admitPublish(headersAndPayload, publishContext);
+        if (batch == null) {
             return;
         }
-        if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
-            publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
-            return;
-        }
-        if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
-            publishContext.completed(
-                    new NotAllowedException(
-                            String.format("Exceeds max allowed delivery delay of %s milliseconds",
-                                    getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
-            return;
-        }
-
-        MessageDeduplication.MessageDupStatus status =
-                messageDeduplication.isDuplicate(publishContext, headersAndPayload);
-        switch (status) {
-            case NotDup:
-                // Handle success and failure in a single stage so that an exception thrown while handling the
-                // success can't complete the (recycled) publish context a second time as a failure.
-                transactionBuffer.appendBufferToTxn(txnID, publishContext.getSequenceId(), headersAndPayload)
-                        .handle((position, throwable) -> {
-                            if (throwable != null) {
-                                throwable = FutureUtil.unwrapCompletionException(throwable);
-                                if (throwable instanceof NotAllowedException) {
-                                    publishContext.completed((NotAllowedException) throwable, -1, -1);
-                                    decrementPendingWriteOpsAndCheck();
-                                } else {
-                                    addFailed(ManagedLedgerException.getManagedLedgerException(throwable),
-                                            publishContext);
-                                }
-                                return null;
-                            }
-                            // Message has been successfully persisted
-                            observeReplicationBacklog(position);
-                            try {
-                                messageDeduplication.recordMessagePersisted(publishContext,
-                                        position);
-                                publishContext.setProperty("txn_id", txnID.toString());
-                            } catch (Throwable t) {
-                                // The publish context hasn't been completed yet, so it can still be failed once
-                                addFailed(ManagedLedgerException.getManagedLedgerException(t), publishContext);
-                                return null;
-                            }
-                            try {
-                                publishContext.completed(null, position.getLedgerId(),
-                                        position.getEntryId());
-                            } finally {
-                                decrementPendingWriteOpsAndCheck();
-                            }
-                            return null;
-                        })
-                        .exceptionally(throwable -> {
-                            // Only reached when the handler above throws; the publish context is not completed again.
-                            log.warn().attr("txnId", txnID)
-                                    .exception(throwable)
-                                    .log("Failed to handle the result of appending a transactional message");
-                            return null;
-                        });
-                break;
-            case Dup:
-                // Immediately acknowledge duplicated message
-                publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
-                break;
-            default:
-                publishContext.completed(new MessageDeduplication.MessageDupUnknownException(
-                        topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
-
-        }
-
+        // Handle success and failure in one stage to avoid completing a recycled context twice.
+        FutureUtil.supplySafely(() -> transactionBuffer
+                .appendBufferToTxn(txnID, publishContext.getSequenceId(), headersAndPayload))
+                .handle((position, throwable) -> {
+                    try {
+                        completeTransactionalPublish(txnID, publishContext, position, throwable);
+                    } finally {
+                        batch.writeCompleted();
+                    }
+                    return null;
+                }).exceptionally(throwable -> {
+                    log.warn().attr("txnId", txnID).exception(throwable)
+                            .log("Failed to handle the result of appending a transactional message");
+                    return null;
+                });
     }
+
+    private void completeTransactionalPublish(TxnID txnID, PublishContext publishContext, Position position,
+                                              Throwable error) {
+        if (error != null) {
+            Throwable cause = FutureUtil.unwrapCompletionException(error);
+            if (cause instanceof NotAllowedException notAllowed) {
+                completePublishWithoutPosition(publishContext, notAllowed);
+            } else {
+                addFailed(ManagedLedgerException.getManagedLedgerException(cause), publishContext);
+            }
+            return;
+        }
+
+        try {
+            observeReplicationBacklog(position);
+            messageDeduplication.recordMessagePersisted(publishContext, position);
+            publishContext.setProperty("txn_id", txnID.toString());
+        } catch (Throwable throwable) {
+            // The publish context is still owned by this callback.
+            addFailed(ManagedLedgerException.getManagedLedgerException(throwable), publishContext);
+            return;
+        }
+        try {
+            publishContext.completed(null, position.getLedgerId(), position.getEntryId());
+        } finally {
+            decrementPendingWriteOpsAndCheck();
+        }
+    }
+
 
     @Override
     public CompletableFuture<Void> endTxn(TxnID txnID, int txnAction, long lowWaterMark) {

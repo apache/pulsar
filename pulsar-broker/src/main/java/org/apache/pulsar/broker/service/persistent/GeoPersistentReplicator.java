@@ -57,6 +57,10 @@ public class GeoPersistentReplicator extends PersistentReplicator {
      */
     @Override
     protected String getProducerName() {
+        return getGeoProducerName(replicatorPrefix, localCluster, remoteCluster);
+    }
+
+    static String getGeoProducerName(String replicatorPrefix, String localCluster, String remoteCluster) {
         return getReplicatorName(replicatorPrefix, localCluster) + REPL_PRODUCER_NAME_DELIMITER + remoteCluster;
     }
 

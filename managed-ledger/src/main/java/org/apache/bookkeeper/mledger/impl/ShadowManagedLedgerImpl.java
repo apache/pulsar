@@ -236,7 +236,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         if (currentLedger == null) {
             return;
         }
-        lastConfirmedEntry = PositionFactory.create(currentLedger.getId(), currentLedger.getLastAddConfirmed());
+        long lastAddConfirmed = currentLedger.getLastAddConfirmed();
+        // Opening an existing source ledger exposes its entries without a shadow add callback.
+        currentLedgerEntries = Math.max(currentLedgerEntries, lastAddConfirmed + 1);
+        lastConfirmedEntry = PositionFactory.create(currentLedger.getId(), lastAddConfirmed);
         // bypass empty ledgers, find last ledger with Message if possible.
         while (lastConfirmedEntry.getEntryId() == -1) {
             Map.Entry<Long, LedgerInfo> formerLedger = ledgers.lowerEntry(lastConfirmedEntry.getLedgerId());
@@ -272,13 +275,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 .log("Add entry into shadow ledger");
         pendingAddEntries.add(addOperation);
         if (position.getLedgerId() <= currentLedger.getId()) {
-            // Write into lastLedger
-            if (position.getLedgerId() == currentLedger.getId()) {
-                addOperation.setLedger(currentLedger);
-            }
-            currentLedgerEntries = position.getEntryId();
-            currentLedgerSize += addOperation.data.readableBytes();
-            addOperation.initiateShadowWrite();
+            initiateShadowWrite(addOperation, position);
         } // for addOperation with ledgerId > currentLedger, will be processed in `updateLedgersIdsComplete`
         lastAddEntryTimeMs = System.currentTimeMillis();
     }
@@ -436,18 +433,36 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         for (OpAddEntry op : pendingAddEntries) {
             Position position = (Position) op.getCtx();
             if (position.getLedgerId() <= currentLedger.getId()) {
-                if (position.getLedgerId() == currentLedger.getId()) {
-                    op.setLedger(currentLedger);
-                } else {
-                    op.setLedger(null);
-                }
-                currentLedgerEntries = position.getEntryId();
-                currentLedgerSize += op.data.readableBytes();
-                op.initiateShadowWrite();
+                initiateShadowWrite(op, position);
             } else {
                 break;
             }
         }
+    }
+
+    private void initiateShadowWrite(OpAddEntry op, Position position) {
+        if (position.getLedgerId() == currentLedger.getId()) {
+            op.setLedger(currentLedger);
+            // Source positions are zero-based; retries and older-ledger notifications cannot reduce this count.
+            currentLedgerEntries = Math.max(currentLedgerEntries, position.getEntryId() + 1);
+        } else {
+            op.setLedger(null);
+        }
+        currentLedgerSize += op.data.readableBytes();
+        op.initiateShadowWrite();
+    }
+
+    @Override
+    void updateLastPositionAndCounter(Position addedEntry) {
+        // Source entries can already be visible when older notifications arrive, including retried markers.
+        Position currentPosition = getLastConfirmedEntry();
+        super.updateLastPositionAndCounter(addedEntry.compareTo(currentPosition) > 0 ? addedEntry : currentPosition);
+    }
+
+    @Override
+    public boolean checkInactiveLedgerAndRollOver() {
+        // Only the source managed ledger can roll over the shared ledger.
+        return false;
     }
 
     @Override

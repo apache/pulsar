@@ -35,6 +35,7 @@ import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -73,6 +74,7 @@ public class BrokerMessageDeduplicationTest {
         managedLedger = mock(ManagedLedger.class);
         topic = mock(PersistentTopic.class);
         doReturn(true).when(topic).isDeduplicationEnabled();
+        doReturn(CompletableFuture.completedFuture(true)).when(topic).sealDeduplicationWrites();
         deduplication = spy(new MessageDeduplication(pulsarService, topic, managedLedger));
         doReturn(true).when(deduplication).isEnabled();
     }

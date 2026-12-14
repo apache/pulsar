@@ -33,12 +33,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.StreamSupport;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -61,9 +65,10 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-/** Exercises the real topic, managed ledger and producer deduplication around a pre-ledger failure. */
+/** Exercises deduplication with real transactions and controlled persistence callbacks. */
 @Test(groups = "broker")
 public class MetadataTransactionBufferDedupFailureTest extends SharedPulsarBaseTest {
     private static final String PRODUCER = "ordered-producer";
@@ -179,8 +184,146 @@ public class MetadataTransactionBufferDedupFailureTest extends SharedPulsarBaseT
         }
     }
 
+    @DataProvider
+    public Object[][] transactionBuffers() {
+        return new Object[][] {
+                {false, false}, {true, false},
+                {false, true}, {true, true}
+        };
+    }
+
+    @Test(dataProvider = "transactionBuffers", timeOut = 60_000)
+    public void countSnapshotWaitsForEarlierTransactionButNotForNewWrites(
+            boolean useMetadataBuffer, boolean newerCompletesWhileSnapshotPending) throws Exception {
+        String name = newTopicName();
+        admin.namespaces().setDeduplicationStatus(getNamespace(), true);
+        TxnID txn = new TxnID(3, 2);
+        TransactionBufferProvider originalProvider = getPulsar().getTransactionBufferProvider();
+        int originalEntriesInterval = getConfig().getBrokerDeduplicationEntriesInterval();
+        Integer originalSnapshotInterval = getConfig().getBrokerDeduplicationSnapshotIntervalSeconds();
+        double originalMarkDeleteRate = getConfig().getManagedLedgerDefaultMarkDeleteRateLimit();
+        getConfig().setBrokerDeduplicationEntriesInterval(1);
+        getConfig().setBrokerDeduplicationSnapshotIntervalSeconds(0);
+        getConfig().setManagedLedgerDefaultMarkDeleteRateLimit(0);
+        PublishGate earlier = new PublishGate();
+        PublishGate newer = new PublishGate();
+        List<ByteBuf> buffers = new ArrayList<>();
+        try (MetadataStore metadata = MetadataStoreFactory.create("memory:dedup-checkpoint-" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().fsyncEnable(false).build())) {
+            TxnMetadataStore store = new TxnMetadataStore(metadata);
+            if (useMetadataBuffer) {
+                store.createHeader(TxnIds.toKey(txn),
+                        new TxnHeader(TxnState.OPEN, Duration.ofMinutes(1), Instant.now(), null, null))
+                        .get(10, TimeUnit.SECONDS);
+            }
+            getPulsar().setTransactionBufferProvider(origin -> {
+                if (!origin.getName().equals(name)) {
+                    return originalProvider.newTransactionBuffer(origin);
+                }
+                PersistentTopic topic = (PersistentTopic) origin;
+                if (useMetadataBuffer) {
+                    return new MetadataTransactionBuffer(topic, store) {
+                        @Override
+                        public CompletableFuture<Position> appendBufferToTxn(
+                                TxnID txnId, long sequence, ByteBuf data) {
+                            return (sequence == 7 ? earlier : newer)
+                                    .hold(super.appendBufferToTxn(txnId, sequence, data));
+                        }
+                    };
+                }
+                return new TopicTransactionBuffer(topic) {
+                    @Override
+                    public CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequence, ByteBuf data) {
+                        return (sequence == 7 ? earlier : newer)
+                                .hold(super.appendBufferToTxn(txnId, sequence, data));
+                    }
+                };
+            });
+            try {
+                PersistentTopic topic = (PersistentTopic) getTopic(name, true)
+                        .get(10, TimeUnit.SECONDS).orElseThrow();
+                topic.getTransactionBuffer().checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+                topic.checkDeduplicationStatus().get(10, TimeUnit.SECONDS);
+                assertThat(topic.getMessageDeduplication().isEnabled()).isTrue();
+                ManagedCursor cursor = StreamSupport.stream(topic.getManagedLedger().getCursors().spliterator(), false)
+                        .filter(c -> PersistentTopic.DEDUPLICATION_CURSOR_NAME.equals(c.getName()))
+                        .findFirst().orElseThrow();
+                Position initialCheckpoint = cursor.getPersistentMarkDeletedPosition();
+
+                Send earlySend = publish(topic, txn, "earlier", 7, "earlier transaction", buffers);
+                Position earlyPosition = earlier.persisted().get(10, TimeUnit.SECONDS);
+                assertThat(earlySend.result()).isNotDone();
+                Publication middle = publish(topic, null, "middle", 8, "ordinary publish", buffers).await();
+                assertThat(middle.failure()).isNull();
+                assertThat(middle.position()).isGreaterThan(earlyPosition);
+                assertThat(cursor.getMarkDeletedPosition()).isLessThan(earlyPosition);
+                assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(initialCheckpoint);
+
+                // Keep a real append waiting in the new cohort while the earlier snapshot completes.
+                Send newSend = publish(topic, txn, "newer", 9, "newer transaction", buffers);
+                Position newPosition = newer.persisted().get(10, TimeUnit.SECONDS);
+                assertThat(newPosition).isGreaterThan(middle.position());
+                if (newerCompletesWhileSnapshotPending) {
+                    // Its count-triggered request must be retained while the earlier checkpoint is still blocked.
+                    newer.release().complete(null);
+                    assertThat(newSend.await().position()).isEqualTo(newPosition);
+                    assertThat(cursor.getMarkDeletedPosition()).isLessThan(earlyPosition);
+                }
+                earlier.release().complete(null);
+                assertThat(earlySend.await().position()).isEqualTo(earlyPosition);
+                if (!newerCompletesWhileSnapshotPending) {
+                    Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(middle.position());
+                        assertThat(cursor.getProperties()).containsAllEntriesOf(Map.of("earlier", 7L, "middle", 8L));
+                        assertThat(cursor.getProperties()).doesNotContainKey("newer");
+                    });
+                    assertThat(newSend.result()).isNotDone();
+                    newer.release().complete(null);
+                    assertThat(newSend.await().position()).isEqualTo(newPosition);
+                }
+                // Both cuts must progress without another publish or a periodic trigger.
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                    assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(newPosition);
+                    assertThat(cursor.getProperties())
+                            .containsAllEntriesOf(Map.of("earlier", 7L, "middle", 8L, "newer", 9L));
+                });
+            } finally {
+                earlier.release().complete(null);
+                newer.release().complete(null);
+                getPulsar().setTransactionBufferProvider(originalProvider);
+                Topic remaining = getTopicReference(name).orElse(null);
+                if (remaining != null) {
+                    remaining.close(true).get(10, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            getConfig().setBrokerDeduplicationEntriesInterval(originalEntriesInterval);
+            getConfig().setBrokerDeduplicationSnapshotIntervalSeconds(originalSnapshotInterval);
+            getConfig().setManagedLedgerDefaultMarkDeleteRateLimit(originalMarkDeleteRate);
+            buffers.forEach(ByteBuf::release);
+        }
+    }
+
+    private record PublishGate(CompletableFuture<Position> persisted, CompletableFuture<Void> release) {
+        PublishGate() {
+            this(new CompletableFuture<>(), new CompletableFuture<>());
+        }
+
+        CompletableFuture<Position> hold(CompletableFuture<Position> append) {
+            return append.thenCompose(position -> {
+                persisted.complete(position);
+                return release.thenApply(__ -> position);
+            });
+        }
+    }
+
     private Send publish(PersistentTopic topic, TxnID txn, long sequence, String value, List<ByteBuf> buffers) {
-        MessageMetadata message = new MessageMetadata().setProducerName(PRODUCER).setSequenceId(sequence)
+        return publish(topic, txn, PRODUCER, sequence, value, buffers);
+    }
+
+    private Send publish(PersistentTopic topic, TxnID txn, String producer, long sequence, String value,
+                         List<ByteBuf> buffers) {
+        MessageMetadata message = new MessageMetadata().setProducerName(producer).setSequenceId(sequence)
                 .setPublishTime(System.currentTimeMillis());
         if (txn != null) {
             message.setTxnidMostBits(txn.getMostSigBits()).setTxnidLeastBits(txn.getLeastSigBits());
@@ -194,7 +337,7 @@ public class MetadataTransactionBufferDedupFailureTest extends SharedPulsarBaseT
         }
         buffers.add(data);
         Topic.PublishContext context = mock(Topic.PublishContext.class);
-        when(context.getProducerName()).thenReturn(PRODUCER);
+        when(context.getProducerName()).thenReturn(producer);
         when(context.getSequenceId()).thenReturn(sequence);
         when(context.getHighestSequenceId()).thenReturn(sequence);
         when(context.getNumberOfMessages()).thenReturn(1L);
