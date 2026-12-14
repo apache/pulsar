@@ -641,7 +641,7 @@ public abstract class AdminResource extends PulsarWebResource {
                     if (AdminResource.isConflictException(ex)) {
                         log.info("[{}] Failed to create partitioned topic {}: {}", clientAppId(), topicName,
                                 ex.getMessage());
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);

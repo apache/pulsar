@@ -349,7 +349,9 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenAccept(unused -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, realCause);
+                    if (isNot307And4xxException(realCause)) {
+                        log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, realCause);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, realCause);
                     return null;
                 });
@@ -385,7 +387,10 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 ).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error("[{}] Failed to revoke permissions for topic {}", clientAppId(), topicName, realCause);
+                    if (isNot307And4xxException(realCause)) {
+                        log.error("[{}] Failed to revoke permissions for topic {}", clientAppId(), topicName,
+                                realCause);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, realCause);
                     return null;
                 });
@@ -614,8 +619,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected void internalCreateMissedPartitions(AsyncResponse asyncResponse) {
         Consumer<Throwable> errorHandler = ex -> {
-            // If the exception is not redirect exception we need to log it.
-            if (!isRedirectException(ex)) {
+            // Redirects and client errors (e.g. 401, 403) are answers to the caller, not broker failures.
+            if (isNot307And4xxException(ex)) {
                 log.error("[{}] Failed to create partitions for topic {}",
                         clientAppId(), topicName);
             }
@@ -642,7 +647,7 @@ public class PersistentTopicsBase extends AdminResource {
                             .thenAccept(v -> {
                                 asyncResponse.resume(Response.noContent().build());
                             }).exceptionally(e -> {
-                                if (!isConflictException(e)) {
+                                if (isNot307And4xxException(e)) {
                                     log.error("[{}] Failed to create partitions for topic {}", clientAppId(),
                                             topicName);
                                 }

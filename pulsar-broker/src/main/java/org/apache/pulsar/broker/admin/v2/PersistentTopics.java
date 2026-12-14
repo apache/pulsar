@@ -196,7 +196,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalGetPermissionsOnTopic().thenAccept(permissions -> asyncResponse.resume(permissions))
                     .exceptionally(ex -> {
-                        log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, ex);
+                        if (isNot307And4xxException(ex)) {
+                            log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, ex);
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                         return null;
                     });
@@ -313,7 +315,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly);
         } catch (Exception e) {
-            log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -955,7 +959,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                         if (AdminResource.isNotFoundException(t)) {
                             log.info("[{}] Failed to get partitioned metadata topic {}: {}",
                                     clientAppId(), topicName, ex.getMessage());
-                        } else {
+                        } else if (isNot307And4xxException(t)) {
                             log.error("[{}] Failed to get partitioned metadata topic {}",
                                     clientAppId(), topicName, t);
                         }
@@ -1519,7 +1523,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                 log.debug("[{}] Failed to delete subscription {} from topic {}: {}", clientAppId(),
                                         subName, topicName, cause.getMessage());
                             }
-                        } else {
+                        } else if (isNot307And4xxException(cause)) {
                             log.error("[{}] Failed to delete subscription {} from topic {}", clientAppId(), subName,
                                     topicName, cause);
                         }
@@ -1828,7 +1832,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error("[{}][{}] Failed to reset cursor on subscription {} to time {}",
                         clientAppId(), topicName, encodedSubName, timestamp, t);
                 }
@@ -4675,7 +4679,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error("[{}] Failed to truncate topic {}", clientAppId(), topicName, t);
                 }
                 if (t instanceof PulsarAdminException.NotFoundException) {
@@ -5224,7 +5228,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetMessageIDByIndexAsync(index, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get message id by index for topic {}, index {}",
                                 clientAppId(), topicName, index, ex);
                     }
