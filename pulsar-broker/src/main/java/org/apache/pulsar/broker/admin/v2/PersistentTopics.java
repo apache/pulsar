@@ -838,24 +838,27 @@ public class PersistentTopics extends PersistentTopicsBase {
     }
 
     /**
-     * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to be
-     * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
-     * number of partitions requires deletion of topic which is not supported.
+     * Updates the partition count of an existing partitioned topic. Repeating the current count creates missing
+     * partitions and copies missing durable subscriptions from partition 0.
      */
     @POST
     @Path("/{tenant}/{namespace}/{topic}/partitions")
-    @ApiOperation(value = "Increment partitions of an existing partitioned topic.",
-            notes = "It increments partitions of existing partitioned-topic")
+    @ApiOperation(value = "Update the partition count of an existing partitioned topic.",
+            notes = "A larger count expands the topic. The current count repairs missing partitions and"
+                    + " copies missing durable subscriptions from partition 0.")
     @ApiResponses(value = {
             @ApiResponse(code = 204, message = "Update topic partition successful."),
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
             @ApiResponse(code = 401, message = "Unauthenticated"),
             @ApiResponse(code = 403, message = "Forbidden/Unauthorized"),
             @ApiResponse(code = 404, message = "Topic does not exist"),
-            @ApiResponse(code = 422, message = "The number of partitions should be more than 0 and"
-                    + " less than or equal to maxNumPartitionsPerPartitionedTopic"
-                    + " and number of new partitions must be greater than existing number of partitions"),
+            @ApiResponse(code = 409, message = "The topic is unpartitioned, validation observes a"
+                    + " deletion marker, unexpected partitions exist with force disabled, a repair observes a"
+                    + " lower count, or rechecking a deletion marker detects a conflicting count change."),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
+            @ApiResponse(code = 422, message = "The requested count must be at least the current count"
+                    + " and within the maxNumPartitionsPerPartitionedTopic limit when enabled. A replicated update"
+                    + " requires the local cluster to be in the replication cluster list."),
             @ApiResponse(code = 500, message = "Internal server error")
     })
     public void updatePartitionedTopic(
