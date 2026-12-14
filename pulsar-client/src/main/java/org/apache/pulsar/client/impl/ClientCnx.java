@@ -23,13 +23,13 @@ import static com.google.common.base.Preconditions.checkState;
 import static org.apache.pulsar.client.impl.TransactionMetaStoreHandler.getExceptionByServerError;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.Queues;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.unix.Errors.NativeIoException;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Promise;
 import io.opentelemetry.api.common.Attributes;
 import java.net.InetSocketAddress;
@@ -37,6 +37,7 @@ import java.net.SocketAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -45,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -55,7 +57,6 @@ import javax.net.ssl.SSLException;
 import lombok.AccessLevel;
 import lombok.Getter;
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.PulsarVersion;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
@@ -148,8 +149,10 @@ public class ClientCnx extends PulsarHandler {
     // getTopics, getLastMessageId). This set tracks which requestIds belong to lookup requests,
     // so that removePendingRequest can release the lookup semaphore correctly.
     private final Set<Long> pendingLookupRequestIds = ConcurrentHashMap.newKeySet();
-    // LookupRequests that waiting in client side.
-    private final Queue<Pair<Long, Pair<ByteBuf, TimedCompletableFuture<LookupDataResult>>>> waitingLookupRequests;
+    // Under lookupLock a submission either gets an active permit or joins the FIFO, and a completion
+    // either passes its permit to the FIFO head or returns it. Disconnect detaches the FIFO and closes admission.
+    private final Object lookupLock = new Object();
+    private Queue<WaitingLookup> waitingLookupRequests = new ArrayDeque<>(1);
 
     @VisibleForTesting
     final ConcurrentLongHashMap<ProducerImpl<?>> producers =
@@ -181,7 +184,7 @@ public class ClientCnx extends PulsarHandler {
     @VisibleForTesting
     @Getter(AccessLevel.PACKAGE)
     private final Semaphore pendingLookupRequestSemaphore;
-    private final Semaphore maxLookupRequestSemaphore;
+    private final int maxWaitingLookupRequests;
     private final EventLoopGroup eventLoopGroup;
 
     private static final AtomicIntegerFieldUpdater<ClientCnx> NUMBER_OF_REJECTED_REQUESTS_UPDATER =
@@ -236,6 +239,30 @@ public class ClientCnx extends PulsarHandler {
     private final Counter connectionsOpenedCounter;
     private final Counter connectionsClosedCounter;
 
+    private static final class WaitingLookup {
+        private final long requestId;
+        private final ByteBuf request;
+        private final TimedCompletableFuture<LookupDataResult> future;
+
+        WaitingLookup(long requestId, ByteBuf request, TimedCompletableFuture<LookupDataResult> future) {
+            this.requestId = requestId;
+            this.request = request;
+            this.future = future;
+        }
+
+        long requestId() {
+            return requestId;
+        }
+
+        ByteBuf request() {
+            return request;
+        }
+
+        TimedCompletableFuture<LookupDataResult> future() {
+            return future;
+        }
+    }
+
     private static class RequestTime {
         private final long creationTimeNanos;
         final long requestId;
@@ -281,9 +308,7 @@ public class ClientCnx extends PulsarHandler {
         super(conf.getKeepAliveIntervalSeconds(), TimeUnit.SECONDS);
         checkArgument(conf.getMaxLookupRequest() > conf.getConcurrentLookupRequest());
         this.pendingLookupRequestSemaphore = new Semaphore(conf.getConcurrentLookupRequest(), false);
-        this.maxLookupRequestSemaphore =
-                new Semaphore(conf.getMaxLookupRequest() - conf.getConcurrentLookupRequest(), false);
-        this.waitingLookupRequests = Queues.newConcurrentLinkedQueue();
+        this.maxWaitingLookupRequests = conf.getMaxLookupRequest() - conf.getConcurrentLookupRequest();
         this.authentication = conf.getAuthentication();
         this.eventLoopGroup = eventLoopGroup;
         this.maxNumberOfRejectedRequestPerConnection = conf.getMaxNumberOfRejectedRequestPerConnection();
@@ -352,17 +377,24 @@ public class ClientCnx extends PulsarHandler {
         connectionsClosedCounter.increment();
         lastDisconnectedTimestamp = System.currentTimeMillis();
         log.info("{} Disconnected", ctx.channel());
+        Queue<WaitingLookup> waiting;
+        synchronized (lookupLock) {
+            waiting = waitingLookupRequests;
+            waitingLookupRequests = null;
+        }
         if (!connectionFuture.isDone()) {
             connectionFuture.completeExceptionally(new ConnectException("Connection already closed"));
         }
 
         ConnectException e = new ConnectException(
                 "Disconnected from server at " + ctx.channel().remoteAddress());
-
-        // Fail out all waiting lookup requests first, and clear the queue so that
-        // releasePermitAndDriveWaitingQueue won't dispatch requests on a dead connection.
-        waitingLookupRequests.forEach(pair -> pair.getRight().getRight().completeExceptionally(e));
-        waitingLookupRequests.clear();
+        if (waiting != null) {
+            WaitingLookup lookup;
+            while ((lookup = waiting.poll()) != null) {
+                ReferenceCountUtil.release(lookup.request());
+                lookup.future().completeExceptionally(e);
+            }
+        }
         // Fail out all the pending ops
         pendingRequests.forEach((key, future) -> {
             if (removePendingRequest(key, future) && !future.isDone()) {
@@ -806,44 +838,67 @@ public class ClientCnx extends PulsarHandler {
         }
     }
 
-    // caller of this method needs to be protected under pendingLookupRequestSemaphore
-    private void addPendingLookupRequests(long requestId, TimedCompletableFuture<LookupDataResult> future) {
+    // Called under lookupLock so disconnect can find every admitted or promoted request.
+    private void registerPendingLookup(long requestId, TimedCompletableFuture<LookupDataResult> future) {
         pendingLookupRequestIds.add(requestId);
         pendingRequests.put(requestId, future);
-        requestTimeoutQueue.add(new RequestTime(requestId, RequestType.Lookup));
     }
 
-    /**
-     * Release the lookup semaphore permit and drive the waiting queue.
-     * This is the single centralized primitive for permit release/transfer.
-     */
+    @VisibleForTesting
+    void releaseLookupPermit() {
+        pendingLookupRequestSemaphore.release();
+    }
+
     private void releasePermitAndDriveWaitingQueue() {
-        Pair<Long, Pair<ByteBuf, TimedCompletableFuture<LookupDataResult>>> firstOneWaiting =
-                waitingLookupRequests.poll();
-        if (firstOneWaiting != null) {
-            maxLookupRequestSemaphore.release();
-            // schedule a new lookup in.
-            eventLoopGroup.execute(() -> {
-                long newId = firstOneWaiting.getLeft();
-                TimedCompletableFuture<LookupDataResult> newFuture = firstOneWaiting.getRight().getRight();
-                addPendingLookupRequests(newId, newFuture);
-                ctx.writeAndFlush(firstOneWaiting.getRight().getLeft()).addListener(writeFuture -> {
-                    if (!writeFuture.isSuccess()) {
-                        log.warn("{} Failed to send request {} to broker: {}", ctx.channel(), newId,
-                                writeFuture.cause().getMessage());
-                        if (removePendingRequest(newId, newFuture)) {
-                            newFuture.completeExceptionally(writeFuture.cause());
-                        }
-                    }
-                });
-            });
-        } else {
-            pendingLookupRequestSemaphore.release();
+        while (true) {
+            WaitingLookup next;
+            synchronized (lookupLock) {
+                next = waitingLookupRequests == null ? null : waitingLookupRequests.poll();
+                if (next == null) {
+                    releaseLookupPermit();
+                    return;
+                }
+                // Transfer the active permit and publish the waiter before disconnect can scan pendingRequests.
+                registerPendingLookup(next.requestId(), next.future());
+            }
+
+            try {
+                // Let the current response finish first since a broker error may close the channel.
+                // Once accepted, the task owns the unsent buffer even if disconnect completes the future.
+                ctx.executor().execute(() -> writeLookup(next.request(), next.requestId(), next.future()));
+                return;
+            } catch (RejectedExecutionException e) {
+                ReferenceCountUtil.release(next.request());
+                if (!pendingRequests.remove(next.requestId(), next.future())) {
+                    return; // Another completion owns the permit.
+                }
+                pendingLookupRequestIds.remove(next.requestId());
+                next.future().completeExceptionally(e);
+                // Still own the permit. Try the next waiter without recursing on a stopped executor.
+            }
         }
     }
 
+    private void writeLookup(ByteBuf request, long requestId, TimedCompletableFuture<LookupDataResult> future) {
+        if (pendingRequests.get(requestId) != future) {
+            // Disconnect removed the request before its write ran. Netty never received the buffer.
+            ReferenceCountUtil.release(request);
+            return;
+        }
+        requestTimeoutQueue.add(new RequestTime(requestId, RequestType.Lookup));
+        ctx.writeAndFlush(request).addListener(writeFuture -> {
+            if (!writeFuture.isSuccess()) {
+                log.warn("{} Failed to send request {} to broker: {}", ctx.channel(), requestId,
+                        writeFuture.cause().getMessage());
+                if (removePendingRequest(requestId, future)) {
+                    future.completeExceptionally(writeFuture.cause());
+                }
+            }
+        });
+    }
+
     /**
-     * Unified cleanup primitive for all pending requests.
+     * Claim a pending request on response, timeout, write failure, or disconnect.
      * Uses pendingRequests.remove(requestId, expectedFuture) as the single CAS contention point.
      * Only the thread that successfully removes the entry from pendingRequests owns the cleanup
      * responsibility (including permit release for lookup requests).
@@ -858,9 +913,8 @@ public class ClientCnx extends PulsarHandler {
             return false;
         }
         // Won the CAS. If it's a lookup request, release the permit and drive waiting queue.
-        if (pendingLookupRequestIds.contains(requestId)) {
+        if (pendingLookupRequestIds.remove(requestId)) {
             releasePermitAndDriveWaitingQueue();
-            pendingLookupRequestIds.remove(requestId);
         }
         return true;
     }
@@ -1007,34 +1061,32 @@ public class ClientCnx extends PulsarHandler {
     public CompletableFuture<LookupDataResult> newLookup(ByteBuf request, long requestId) {
         TimedCompletableFuture<LookupDataResult> future = new TimedCompletableFuture<>();
 
-        if (pendingLookupRequestSemaphore.tryAcquire()) {
-            addPendingLookupRequests(requestId, future);
-            ctx.writeAndFlush(request).addListener(writeFuture -> {
-                if (!writeFuture.isSuccess()) {
-                    log.warn("{} Failed to send request {} to broker: {}", ctx.channel(), requestId,
-                        writeFuture.cause().getMessage());
-                    if (removePendingRequest(requestId, future)) {
-                        future.completeExceptionally(writeFuture.cause());
-                    }
-                }
-            });
-        } else {
-            if (log.isDebugEnabled()) {
-                log.debug("{} Failed to add lookup-request into pending queue", requestId);
+        boolean closed;
+        boolean send;
+        synchronized (lookupLock) {
+            closed = waitingLookupRequests == null;
+            send = !closed && pendingLookupRequestSemaphore.tryAcquire();
+            if (send) {
+                registerPendingLookup(requestId, future);
+            } else if (!closed && waitingLookupRequests.size() < maxWaitingLookupRequests) {
+                waitingLookupRequests.add(new WaitingLookup(requestId, request, future));
+                return future;
             }
+        }
 
-            if (maxLookupRequestSemaphore.tryAcquire()) {
-                waitingLookupRequests.add(Pair.of(requestId, Pair.of(request, future)));
+        if (send) {
+            writeLookup(request, requestId, future);
+        } else {
+            ReferenceCountUtil.release(request);
+            if (closed) {
+                future.completeExceptionally(new ConnectException("Disconnected from server at " + remoteAddress));
             } else {
-                request.release();
                 if (log.isDebugEnabled()) {
                     log.debug("{} Failed to add lookup-request into waiting queue", requestId);
                 }
                 future.completeExceptionally(new PulsarClientException.TooManyRequestsException(String.format(
-                    "Requests number out of config: There are {%s} lookup requests outstanding and {%s} requests"
-                            + " pending.",
-                    pendingLookupRequestSemaphore.getQueueLength(),
-                    waitingLookupRequests.size())));
+                        "Requests number out of config: There are {%s} lookup requests outstanding and {%s} requests"
+                                + " pending.", pendingLookupRequestIds.size(), maxWaitingLookupRequests)));
             }
         }
         return future;
@@ -1574,11 +1626,10 @@ public class ClientCnx extends PulsarHandler {
      * @return true if the connection is eligible.
      */
     public boolean idleCheck() {
-        if (pendingRequests != null && !pendingRequests.isEmpty()) {
-            return false;
-        }
-        if (waitingLookupRequests != null  && !waitingLookupRequests.isEmpty()) {
-            return false;
+        synchronized (lookupLock) {
+            if (!pendingRequests.isEmpty() || (waitingLookupRequests != null && !waitingLookupRequests.isEmpty())) {
+                return false;
+            }
         }
         if (!consumers.isEmpty()) {
             return false;
