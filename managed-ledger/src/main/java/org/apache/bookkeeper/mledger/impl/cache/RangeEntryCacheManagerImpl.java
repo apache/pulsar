@@ -48,7 +48,10 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     private volatile long evictionTriggerThreshold;
     private volatile double cacheEvictionWatermark;
     private final AtomicLong currentSize = new AtomicLong(0);
-    private final ConcurrentMap<String, EntryCache> caches = new ConcurrentHashMap();
+    @Getter
+    @Setter
+    private volatile boolean markSharedPublishEntries;
+    private final ConcurrentMap<String, RangeEntryCacheImpl> caches = new ConcurrentHashMap<>();
     private final RangeCacheRemovalQueue rangeCacheRemovalQueue;
     private final RangeEntryCacheManagerEvictionHandler evictionHandler;
 
@@ -292,4 +295,8 @@ public class RangeEntryCacheManagerImpl implements EntryCacheManager {
     }
 
     private static final Logger log = LoggerFactory.getLogger(RangeEntryCacheManagerImpl.class);
+
+    public void clearSharedPublishEntries() {
+        caches.values().forEach(RangeEntryCacheImpl::clearSharedPublishEntries);
+    }
 }
