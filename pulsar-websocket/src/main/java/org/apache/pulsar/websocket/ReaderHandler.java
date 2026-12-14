@@ -67,7 +67,7 @@ public class ReaderHandler extends AbstractWebSocketHandler {
     private String subscription = "";
     private Reader<byte[]> reader;
 
-    private final int maxPendingMessages;
+    private int maxPendingMessages;
     private final AtomicInteger pendingMessages = new AtomicInteger();
 
     private final LongAdder numMsgsDelivered;
@@ -79,9 +79,6 @@ public class ReaderHandler extends AbstractWebSocketHandler {
     public ReaderHandler(WebSocketService service, HttpServletRequest request, JettyServerUpgradeResponse response) {
         super(service, request, response);
 
-        final int receiverQueueSize = getReceiverQueueSize();
-
-        this.maxPendingMessages = (receiverQueueSize == 0) ? 1 : receiverQueueSize;
         this.numMsgsDelivered = new LongAdder();
         this.numBytesDelivered = new LongAdder();
 
@@ -90,6 +87,9 @@ public class ReaderHandler extends AbstractWebSocketHandler {
         }
 
         try {
+            // Parse inside the try so that a malformed value is answered with 400
+            final int receiverQueueSize = getReceiverQueueSize();
+            this.maxPendingMessages = (receiverQueueSize == 0) ? 1 : receiverQueueSize;
             ReaderBuilder<byte[]> builder = service.getPulsarClient().newReader()
                     .topic(topic.toString())
                     .startMessageId(getMessageId())
