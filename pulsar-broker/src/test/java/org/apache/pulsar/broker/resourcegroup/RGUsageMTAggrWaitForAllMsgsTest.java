@@ -56,7 +56,7 @@ import org.testng.annotations.Test;
 // After sending/receiving all the messages, traffic usage statistics, and Prometheus-metrics
 // are verified on the RGs.
 @CustomLog
-@Test(groups = "flaky")
+@Test(groups = "broker")
 public class RGUsageMTAggrWaitForAllMsgsTest extends SharedPulsarBaseTest {
     @org.testng.annotations.BeforeClass(alwaysRun = true)
     public void setupRG() throws Exception {

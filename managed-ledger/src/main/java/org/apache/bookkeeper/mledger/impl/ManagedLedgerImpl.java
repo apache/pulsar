@@ -2939,8 +2939,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void findEntryFailed(ManagedLedgerException exception, Optional<Position> failedReadPosition,
                                         Object ctx) {
-                log.warn().attr("predicate", predicate).log("Unable to find position for predicate");
-                future.complete(null);
+                // Propagate the storage failure: completing with null would make callers
+                // report a read error as "not found" (or fail with a NullPointerException).
+                log.warn().attr("predicate", predicate)
+                        .attr("failedReadPosition", failedReadPosition.orElse(null))
+                        .exception(exception)
+                        .log("Unable to find position for predicate");
+                future.completeExceptionally(exception);
             }
         };
         long max = getNumberOfEntries() - 1;
@@ -5752,7 +5757,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                         OffloadUtils.cleanupOffloaded(
                                             ledgerId, uuid, config,
                                             driverMetadata,
-                                            "Metastore failure", name, scheduledExecutor);
+                                            "Failed to complete offload metadata: " + e.getClass().getSimpleName(),
+                                            name, scheduledExecutor);
                                     }
                                 });
                     })
@@ -5888,6 +5894,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                            UUID oldUuid = new UUID(oldInfo.getOffloadContext().getUidMsb(),
                                                                    oldInfo.getOffloadContext().getUidLsb());
                                            log.info().attr("ledgerId", ledgerId)
+                                                   .attr("oldUuid", oldUuid)
                                                    .attr("uuid", uuid)
                                                    .log("Found previous offload attempt, cleaning up");
                                            OffloadUtils.cleanupOffloaded(
