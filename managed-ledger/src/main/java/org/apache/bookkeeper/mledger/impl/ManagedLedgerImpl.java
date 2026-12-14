@@ -4416,33 +4416,24 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void tryTransformLedgerInfo(long ledgerId, LedgerInfoTransformation transformation,
             CompletableFuture<Void> finalPromise) {
+        final CompletableFuture<Void> unlockingPromise;
         synchronized (this) {
             if (!metadataMutex.tryLock()) {
-                // retry in 100 milliseconds
-                scheduledExecutor.schedule(
-                        () -> tryTransformLedgerInfo(ledgerId, transformation, finalPromise), 100,
-                        TimeUnit.MILLISECONDS);
-            } else { // lock acquired
-                CompletableFuture<Void> unlockingPromise = new CompletableFuture<>();
-                unlockingPromise.whenComplete((res, ex) -> {
-                    metadataMutex.unlock();
-                    if (ex != null) {
-                        finalPromise.completeExceptionally(ex);
-                    } else {
-                        finalPromise.complete(res);
+                unlockingPromise = null;
+            } else {
+                unlockingPromise = new CompletableFuture<>();
+                try {
+                    LedgerInfo oldInfo = ledgers.get(ledgerId);
+                    if (oldInfo == null) {
+                        throw new OffloadConflict(
+                                "Ledger " + ledgerId + " no longer exists in ManagedLedger, likely trimmed");
                     }
-                });
-
-                LedgerInfo oldInfo = ledgers.get(ledgerId);
-                if (oldInfo == null) {
-                    unlockingPromise.completeExceptionally(new OffloadConflict(
-                            "Ledger " + ledgerId + " no longer exists in ManagedLedger, likely trimmed"));
-                } else {
+                    LedgerInfo newInfo = transformation.transform(oldInfo);
+                    final HashMap<Long, LedgerInfo> newLedgers = new HashMap<>(ledgers);
+                    newLedgers.put(ledgerId, newInfo);
+                    ManagedLedgerInfo info = buildManagedLedgerInfo(newLedgers);
                     try {
-                        LedgerInfo newInfo = transformation.transform(oldInfo);
-                        final HashMap<Long, LedgerInfo> newLedgers = new HashMap<>(ledgers);
-                        newLedgers.put(ledgerId, newInfo);
-                        store.asyncUpdateLedgerIds(name, buildManagedLedgerInfo(newLedgers), ledgersStat,
+                        store.asyncUpdateLedgerIds(name, info, ledgersStat,
                                 new MetaStoreCallback<>() {
                                     @Override
                                     public void operationComplete(Void result, Stat stat) {
@@ -4467,16 +4458,44 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
                                     @Override
                                     public void operationFailed(MetaStoreException e) {
-                                        handleBadVersion(e);
-                                        unlockingPromise.completeExceptionally(e);
+                                        try {
+                                            handleBadVersion(e);
+                                        } finally {
+                                            unlockingPromise.completeExceptionally(e);
+                                        }
                                     }
                                 });
-                    } catch (ManagedLedgerException mle) {
-                        unlockingPromise.completeExceptionally(mle);
+                    } catch (Throwable t) {
+                        // The write may already have been submitted. Offload must keep the data in that case.
+                        unlockingPromise.completeExceptionally(t instanceof MetaStoreException
+                                ? t : new MetaStoreException(t));
                     }
+                } catch (Throwable t) {
+                    unlockingPromise.completeExceptionally(t);
                 }
             }
         }
+        if (unlockingPromise == null) {
+            try {
+                scheduledExecutor.schedule(
+                        () -> tryTransformLedgerInfo(ledgerId, transformation, finalPromise), 100,
+                        TimeUnit.MILLISECONDS);
+            } catch (Throwable t) {
+                finalPromise.completeExceptionally(t);
+            }
+            return;
+        }
+
+        // Register outside the monitor: a synchronous failure or an inline store callback may have
+        // already completed the update. Completing finalPromise can run the caller's callbacks inline.
+        unlockingPromise.whenComplete((res, ex) -> {
+            metadataMutex.unlock();
+            if (ex != null) {
+                finalPromise.completeExceptionally(ex);
+            } else {
+                finalPromise.complete(res);
+            }
+        });
     }
 
     private CompletableFuture<Void> prepareLedgerInfoForOffloaded(long ledgerId, UUID uuid, String offloadDriverName,
