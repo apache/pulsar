@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.v3;
 
+import static javax.ws.rs.core.Response.Status.BAD_REQUEST;
 import static javax.ws.rs.core.Response.Status.METHOD_NOT_ALLOWED;
 import static javax.ws.rs.core.Response.Status.NOT_FOUND;
 import static javax.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE;
@@ -101,7 +102,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic is not owned by this broker!"),
-            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"),
+            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(code = 409, message = "Concurrent modification")})
     public void getTransactionInBufferStats(@Suspended final AsyncResponse asyncResponse,
                                             @QueryParam("authoritative")
@@ -114,8 +116,8 @@ public class Transactions extends TransactionsBase {
         try {
             checkTransactionCoordinatorEnabled();
             validateTopicName(tenant, namespace, encodedTopic);
-            internalGetTransactionInBufferStats(authoritative, Long.parseLong(mostSigBits),
-                    Long.parseLong(leastSigBits))
+            internalGetTransactionInBufferStats(authoritative, parseLongPathParam("mostSigBits", mostSigBits),
+                    parseLongPathParam("leastSigBits", leastSigBits))
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
                         if (isNot307And404Exception(ex)) {
@@ -138,7 +140,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic is not owned by this broker!"),
-            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"),
+            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(code = 409, message = "Concurrent modification")})
     public void getTransactionInPendingAckStats(@Suspended final AsyncResponse asyncResponse,
                                                 @QueryParam("authoritative")
@@ -152,8 +155,8 @@ public class Transactions extends TransactionsBase {
         try {
             checkTransactionCoordinatorEnabled();
             validateTopicName(tenant, namespace, encodedTopic);
-            internalGetTransactionInPendingAckStats(authoritative, Long.parseLong(mostSigBits),
-                    Long.parseLong(leastSigBits), subName)
+            internalGetTransactionInPendingAckStats(authoritative, parseLongPathParam("mostSigBits", mostSigBits),
+                    parseLongPathParam("leastSigBits", leastSigBits), subName)
                     .thenAccept(asyncResponse::resume)
                     .exceptionally(ex -> {
                         if (isNot307And404Exception(ex)) {
@@ -251,7 +254,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic is not owned by this broker!"),
-            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"),
+            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(code = 409, message = "Concurrent modification")})
     public void getTransactionMetadata(@Suspended final AsyncResponse asyncResponse,
                                        @QueryParam("authoritative")
@@ -259,8 +263,8 @@ public class Transactions extends TransactionsBase {
                                        @PathParam("mostSigBits") String mostSigBits,
                                        @PathParam("leastSigBits") String leastSigBits) {
         checkTransactionCoordinatorEnabled();
-        internalGetTransactionMetadata(asyncResponse, authoritative, Integer.parseInt(mostSigBits),
-                Long.parseLong(leastSigBits));
+        internalGetTransactionMetadata(asyncResponse, authoritative, parseIntPathParam("mostSigBits", mostSigBits),
+                parseLongPathParam("leastSigBits", leastSigBits));
     }
 
     @GET
@@ -272,7 +276,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic don't owner by this broker!"),
-            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"),
+            @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
+                    + " Or a numeric path parameter is not a valid number."),
             @ApiResponse(code = 409, message = "Concurrent modification")})
     public void getSlowTransactions(@Suspended final AsyncResponse asyncResponse,
                                     @QueryParam("authoritative")
@@ -280,7 +285,8 @@ public class Transactions extends TransactionsBase {
                                     @PathParam("timeout") String timeout,
                                     @QueryParam("coordinatorId") Integer coordinatorId) {
         checkTransactionCoordinatorEnabled();
-        internalGetSlowTransactions(asyncResponse, authoritative, Long.parseLong(timeout), coordinatorId);
+        internalGetSlowTransactions(asyncResponse, authoritative, parseLongPathParam("timeout", timeout),
+                coordinatorId);
     }
 
     @GET
@@ -290,6 +296,7 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(code = 503, message = "This Broker is not "
                     + "configured with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 404, message = "Transaction coordinator not found"),
+            @ApiResponse(code = 400, message = "coordinatorId is not a valid number"),
             @ApiResponse(code = 405, message = "Broker don't use MLTransactionMetadataStore!"),
             @ApiResponse(code = 409, message = "Concurrent modification")})
     public void getCoordinatorInternalStats(@Suspended final AsyncResponse asyncResponse,
@@ -298,7 +305,8 @@ public class Transactions extends TransactionsBase {
                                             @PathParam("coordinatorId") String coordinatorId,
                                             @QueryParam("metadata") @DefaultValue("false") boolean metadata) {
         checkTransactionCoordinatorEnabled();
-        internalGetCoordinatorInternalStats(asyncResponse, authoritative, metadata, Integer.parseInt(coordinatorId));
+        internalGetCoordinatorInternalStats(asyncResponse, authoritative, metadata,
+                parseIntPathParam("coordinatorId", coordinatorId));
     }
 
     @GET
@@ -465,7 +473,7 @@ public class Transactions extends TransactionsBase {
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(code = 307, message = "Topic is not owned by this broker!"),
             @ApiResponse(code = 400, message = "Topic is not a persistent topic!"
-                    + " Or mostSigBits is out of range."),
+                    + " Or a numeric path parameter is not a valid number or mostSigBits is out of range."),
             @ApiResponse(code = 409, message = "Concurrent modification"),
             @ApiResponse(code = 401, message = "This operation requires super-user access")})
     public void abortTransaction(@Suspended final AsyncResponse asyncResponse,
@@ -475,7 +483,8 @@ public class Transactions extends TransactionsBase {
                                  @PathParam("leastSigBits") String leastSigBits) {
         try {
             checkTransactionCoordinatorEnabled();
-            internalAbortTransaction(authoritative, Long.parseLong(mostSigBits), Long.parseLong(leastSigBits))
+            internalAbortTransaction(authoritative, parseLongPathParam("mostSigBits", mostSigBits),
+                    parseLongPathParam("leastSigBits", leastSigBits))
                     .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                     .exceptionally(ex -> {
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -483,6 +492,22 @@ public class Transactions extends TransactionsBase {
                     });
         } catch (Exception e) {
             resumeAsyncResponseExceptionally(asyncResponse, e);
+        }
+    }
+
+    private static long parseLongPathParam(String name, String value) {
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new RestException(BAD_REQUEST, "Invalid " + name + ": " + value);
+        }
+    }
+
+    private static int parseIntPathParam(String name, String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new RestException(BAD_REQUEST, "Invalid " + name + ": " + value);
         }
     }
 }
