@@ -35,6 +35,7 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -418,6 +419,27 @@ public class OffloadPoliciesTest {
         Assert.assertNotNull(offloadPolicies);
         // the broker-level value must not be shadowed by the default stored in a fresh policy
         Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
+    }
+
+    @Test
+    public void testRoleSessionNameOfLegacyStoredPolicy() throws Exception {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // A policy stored before the default was removed carries the previous default as if it was configured.
+        // It cannot be told apart from an explicit value, so it keeps taking precedence over the broker value.
+        OffloadPoliciesImpl legacyPolicies = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"s3ManagedLedgerOffloadRoleSessionName\":\"pulsar-s3-offload\"}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(OffloadPoliciesImpl.mergeConfiguration(null, legacyPolicies, brokerProperties)
+                .getS3ManagedLedgerOffloadRoleSessionName(), "pulsar-s3-offload");
+
+        // A policy stored without the field, or re-stored after the default was removed, defers to the broker.
+        OffloadPoliciesImpl policiesWithoutSessionName = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"managedLedgerOffloadThresholdInBytes\":0}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(
+                OffloadPoliciesImpl.mergeConfiguration(null, policiesWithoutSessionName, brokerProperties)
+                        .getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
     }
 
     @Test
