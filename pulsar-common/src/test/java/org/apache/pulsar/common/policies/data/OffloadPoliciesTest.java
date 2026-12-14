@@ -383,6 +383,26 @@ public class OffloadPoliciesTest {
     }
 
     @Test
+    public void testRoleSessionNameFromBrokerConfigNotShadowedByStoredPolicy() {
+        // broker.conf sets the STS role session name
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRole", "my-role");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // a stored policy that never set the session name, for example the policy created by
+        // `pulsar-admin namespaces set-offload-threshold`, which stores a new OffloadPoliciesImpl()
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        // the broker-level value must not be shadowed by the default stored in a fresh policy
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
+    }
+
+    @Test
     public void brokerExtraConfigMergeTest() {
         final String bucketPrefix = "o-123/c-456";
         Properties brokerProperties = new Properties();

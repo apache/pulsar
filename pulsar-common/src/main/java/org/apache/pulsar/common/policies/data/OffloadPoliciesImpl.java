@@ -161,7 +161,7 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String s3ManagedLedgerOffloadRole = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private String s3ManagedLedgerOffloadRoleSessionName = "pulsar-s3-offload";
+    private String s3ManagedLedgerOffloadRoleSessionName = null;
 
     // gcs config, set by service configuration or cli
     @Configuration

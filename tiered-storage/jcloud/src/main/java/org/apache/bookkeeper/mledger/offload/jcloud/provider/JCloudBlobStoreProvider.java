@@ -18,6 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.offload.jcloud.provider;
 
+import static org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.DEFAULT_S3_ROLE_SESSION_NAME;
 import static org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.GCS_ACCOUNT_KEY_FILE_FIELD;
 import static org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.S3_ID_FIELD;
 import static org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.S3_ROLE_FIELD;
@@ -351,10 +352,12 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                 } else if (Strings.isNullOrEmpty(config.getConfigProperty(S3_ROLE_FIELD))) {
                     authChain = DefaultAWSCredentialsProviderChain.getInstance();
                 } else {
+                    String roleSessionName = config.getConfigProperty(S3_ROLE_SESSION_NAME_FIELD);
                     authChain =
                             new STSAssumeRoleSessionCredentialsProvider.Builder(
                                     config.getConfigProperty(S3_ROLE_FIELD),
-                                    config.getConfigProperty(S3_ROLE_SESSION_NAME_FIELD)
+                                    Strings.isNullOrEmpty(roleSessionName)
+                                            ? DEFAULT_S3_ROLE_SESSION_NAME : roleSessionName
                             ).build();
                 }
 
