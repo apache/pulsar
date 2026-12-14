@@ -601,7 +601,8 @@ public abstract class PulsarWebResource {
                             nsBundles.validateBundle(nsBundle);
                             return nsBundle;
                         } catch (IllegalArgumentException e) {
-                            log.error()
+                            // A client error answered with 412, so it is not logged at ERROR.
+                            log.debug()
                                     .attr("namespace", fqnn.toString())
                                     .attr("bundleRange", bundleRange)
                                     .exceptionMessage(e)
@@ -617,7 +618,8 @@ public abstract class PulsarWebResource {
                         }
                     });
         } catch (IllegalArgumentException e) {
-            log.error()
+            // A client error answered with 412, so it is not logged at ERROR.
+            log.debug()
                     .attr("namespace", fqnn.toString())
                     .attr("bundleRange", bundleRange)
                     .exceptionMessage(e)
