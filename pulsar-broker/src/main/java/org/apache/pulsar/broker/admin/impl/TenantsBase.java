@@ -41,6 +41,7 @@ import javax.ws.rs.container.Suspended;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.resources.TenantResources.TenantHasActiveNamespacesException;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
@@ -72,7 +73,9 @@ public class TenantsBase extends PulsarWebResource {
                     deepCopy.sort(null);
                     asyncResponse.resume(deepCopy);
                 }).exceptionally(ex -> {
-                    log.error("[{}] Failed to get tenants list", clientAppId, ex);
+                    if (AdminResource.isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get tenants list", clientAppId, ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -96,7 +99,9 @@ public class TenantsBase extends PulsarWebResource {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to get tenant admin {}", clientAppId, ex);
+                    if (AdminResource.isNot307And4xxException(ex)) {
+                        log.error("[{}] Failed to get tenant admin {}", clientAppId, ex);
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -155,7 +160,9 @@ public class TenantsBase extends PulsarWebResource {
                         // Another request created the tenant after the existence check of this request
                         asyncResponse.resume(new RestException(Status.CONFLICT, "Tenant already exist"));
                     } else {
-                        log.error("[{}] Failed to create tenant {}", clientAppId, tenant, ex);
+                        if (AdminResource.isNot307And4xxException(ex)) {
+                            log.error("[{}] Failed to create tenant {}", clientAppId, tenant, ex);
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                     }
                     return null;
@@ -229,7 +236,9 @@ public class TenantsBase extends PulsarWebResource {
                     } else {
                         // Anything else is unexpected, including an IllegalStateException raised by the metadata
                         // store when it rejects a write during a migration, even if the tenant has no namespaces.
-                        log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                        if (AdminResource.isNot307And4xxException(cause)) {
+                            log.error("[{}] Failed to delete tenant {}", clientAppId, tenant, cause);
+                        }
                     }
                     if (cause instanceof IllegalStateException) {
                         asyncResponse.resume(new RestException(Status.CONFLICT, cause));
