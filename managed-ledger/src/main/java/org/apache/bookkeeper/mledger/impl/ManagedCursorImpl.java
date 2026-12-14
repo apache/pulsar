@@ -5053,8 +5053,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (PENDING_READ_OPS_UPDATER.decrementAndGet(this) == 0) {
             synchronized (pendingMarkDeleteOps) {
                 if (state == State.Open && !closeRequested) {
-                    // Flush the pending writes only if the state is open.
                     flushPendingMarkDeletes();
+                } else if (state == State.NoLedger && !closeRequested && !pendingMarkDeleteOps.isEmpty()) {
+                    // An earlier write lost the ledger while this read held up the queue. A queued reset
+                    // prevents new ACKs from triggering the ledger switch, so start it here.
+                    startCreatingNewMetadataLedger();
                 } else if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) != 0) {
                     log.info()
                             .log("Read operation completed and cursor was closed,"

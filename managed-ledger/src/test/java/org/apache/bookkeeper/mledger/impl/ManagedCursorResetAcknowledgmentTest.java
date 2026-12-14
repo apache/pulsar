@@ -147,6 +147,49 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
     }
 
     @Test(timeOut = 30000)
+    public void queuedResetMakesProgressAfterEarlierWriteLosesCursorLedger() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("queued-reset-after-write-failure",
+                defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        cursor.setInactive();
+        Position first = ledger.addEntry(new byte[] {0});
+        Position seek = ledger.addEntry(new byte[] {1});
+        Position acknowledged = ledger.addEntry(new byte[] {2});
+        ledger.addEntry(new byte[] {3});
+        cursor.markDelete(first);
+
+        CompletableFuture<Void> failWrite = bkc.addEntryWriteGate(cursor.getCursorLedger());
+        CompletableFuture<Void> readStarted = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            readStarted.complete(null);
+            return releaseRead.thenApply(ignored -> entries);
+        });
+        try {
+            CompletableFuture<Void> ack = ManagedLedgerUtils.markDelete(cursor, acknowledged, Map.of());
+            CompletableFuture<Void> read = ManagedLedgerUtils.readEntries(cursor, 1, PositionFactory.LATEST)
+                    .thenAccept(entries -> entries.forEach(Entry::release));
+            readStarted.get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> reset = resetCursor(cursor, seek);
+            ledger.getExecutor().submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(reset).isNotDone();
+
+            // The earlier ACK falls back to the metadata store while the reset waits for the read.
+            failWrite.completeExceptionally(BKException.create(BKException.Code.WriteException));
+            ack.get(5, TimeUnit.SECONDS);
+            assertThat(cursor.getState()).isEqualTo("NoLedger");
+            releaseRead.complete(null);
+            read.get(5, TimeUnit.SECONDS);
+            reset.get(5, TimeUnit.SECONDS);
+            assertRecoveredPosition(ledger, cursor.getName(), first, seek);
+        } finally {
+            failWrite.complete(null);
+            releaseRead.complete(null);
+            bkc.setReadHandleInterceptor(null);
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void backwardResetPreservesExplicitEmptyBatchMaskOnRecovery() throws Exception {
         ManagedLedgerConfig config = defaultConfig();
         config.setDeletionAtBatchIndexLevelEnabled(true);
