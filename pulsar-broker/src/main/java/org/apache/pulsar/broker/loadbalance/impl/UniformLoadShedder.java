@@ -32,6 +32,7 @@ import org.apache.pulsar.broker.loadbalance.LoadSheddingStrategy;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
+import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
 
 /**
@@ -145,6 +146,10 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 String bundle = e.getKey();
                                 TimeAverageMessageData shortTermData = e.getValue().getShortTermData();
                                 double msgRate = shortTermData.getMsgRateIn() + shortTermData.getMsgRateOut();
+                                NamespaceBundleStats latestStats = getLatestStats(overloadedBrokerData, bundle);
+                                if (latestStats != null) {
+                                    msgRate = Math.max(msgRate, latestStats.msgRateIn + latestStats.msgRateOut);
+                                }
                                 return Pair.of(bundle, msgRate);
                             }).filter(e -> !recentlyUnloadedBundles.containsKey(e.getLeft()))
                             .sorted((e1, e2) -> Double.compare(e2.getRight(), e1.getRight())).forEach((e) -> {
@@ -184,6 +189,11 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 TimeAverageMessageData shortTermData = e.getValue().getShortTermData();
                                 double msgThroughput = shortTermData.getMsgThroughputIn()
                                         + shortTermData.getMsgThroughputOut();
+                                NamespaceBundleStats latestStats = getLatestStats(overloadedBrokerData, bundle);
+                                if (latestStats != null) {
+                                    msgThroughput = Math.max(msgThroughput,
+                                            latestStats.msgThroughputIn + latestStats.msgThroughputOut);
+                                }
                                 return Pair.of(bundle, msgThroughput);
                             }).filter(e -> !recentlyUnloadedBundles.containsKey(e.getLeft()))
                             .sorted((e1, e2) -> Double.compare(e2.getRight(), e1.getRight())).forEach((e) -> {
@@ -206,5 +216,15 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
         }
 
         return selectedBundlesCache;
+    }
+
+    /**
+     * The unload budget is computed from the owner's latest per-bundle report, while the short-term average of a
+     * bundle can lag behind it (for example after a leader change). Returns the latest report of the bundle, or
+     * null if the owner did not report it.
+     */
+    private static NamespaceBundleStats getLatestStats(LocalBrokerData ownerData, String bundle) {
+        Map<String, NamespaceBundleStats> lastStats = ownerData.getLastStats();
+        return lastStats != null ? lastStats.get(bundle) : null;
     }
 }
