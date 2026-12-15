@@ -22,6 +22,7 @@ package org.apache.pulsar.broker.service.persistent;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -29,6 +30,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.Codec;
 
@@ -58,12 +60,13 @@ public class ShadowReplicator extends PersistentReplicator {
     protected boolean replicateEntries(List<Entry> entries, InFlightTask inFlightTask) {
         boolean atLeastOneMessageSentForReplication = false;
 
-        try {
-            // This flag is set to true when we skip at least one local message,
-            // in order to skip remaining local messages.
-            boolean skipRemainingMessages = false;
-            for (int i = 0; i < entries.size(); i++) {
-                Entry entry = entries.get(i);
+        // This flag is set to true when we skip at least one local message,
+        // in order to skip remaining local messages.
+        boolean skipRemainingMessages = false;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            boolean handedToProducer = false;
+            try {
                 // Skip the messages since the replicator need to fetch the schema info to replicate the schema to the
                 // remote cluster. Rewind the cursor first and continue the message read after fetched the schema.
                 if (skipRemainingMessages) {
@@ -125,15 +128,28 @@ public class ShadowReplicator extends PersistentReplicator {
                 msg.getMessageBuilder().addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION)
                         .setValue(String.format("%s:%s", entry.getLedgerId(), entry.getEntryId()));
 
+                ProducerImpl producer = Objects.requireNonNull(this.producer);
                 headersAndPayload.retain();
 
+                // From here on, the send callback gives back the permit and releases the entry. It can do so
+                // before sendAsync returns.
+                handedToProducer = true;
                 // Increment pending messages for messages produced locally
                 producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
                 atLeastOneMessageSentForReplication = true;
+            } catch (Throwable e) {
+                log.error("[{}] Unexpected exception in replication task for shadow topic: {}",
+                        replicatorId, e.getMessage(), e);
+                skipRemainingMessages = true;
+                // Pause the reads and discard a read in progress. Otherwise that read would move the read position past
+                // the unsent entries again after the rewind.
+                beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Failed_Publishing);
+                doRewindCursorAndDelayReadRetry();
+                if (!handedToProducer) {
+                    inFlightTask.incCompletedEntries();
+                    entry.release();
+                }
             }
-        } catch (Exception e) {
-            log.error("[{}] Unexpected exception in replication task for shadow topic: {}",
-                    replicatorId, e.getMessage(), e);
         }
         return atLeastOneMessageSentForReplication;
     }

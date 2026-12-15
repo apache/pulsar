@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.persistent;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Entry;
@@ -30,6 +31,7 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.schema.SchemaInfo;
@@ -93,12 +95,13 @@ public class GeoPersistentReplicator extends PersistentReplicator {
         boolean isEnableReplicatedSubscriptions =
                 brokerService.pulsar().getConfiguration().isEnableReplicatedSubscriptions();
 
-        try {
-            // This flag is set to true when we skip at least one local message,
-            // in order to skip remaining local messages.
-            boolean skipRemainingMessages = false;
-            for (int i = 0; i < entries.size(); i++) {
-                Entry entry = entries.get(i);
+        // This flag is set to true when we skip at least one local message,
+        // in order to skip remaining local messages.
+        boolean skipRemainingMessages = false;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            boolean handedToProducer = false;
+            try {
                 // Skip the messages since the replicator need to fetch the schema info to replicate the schema to the
                 // remote cluster. Rewind the cursor first and continue the message read after fetched the schema.
                 if (skipRemainingMessages) {
@@ -194,8 +197,6 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                 dispatchRateLimiter.ifPresent(rateLimiter -> rateLimiter.consumeDispatchQuota(1, entry.getLength()));
                 msg.setReplicatedFrom(localCluster);
 
-                headersAndPayload.retain();
-
                 CompletableFuture<SchemaInfo> schemaFuture = getSchemaInfo(msg);
                 if (!schemaFuture.isDone() || schemaFuture.isCompletedExceptionally()) {
                     /**
@@ -210,7 +211,6 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Fetching_Schema);
                     inFlightTask.incCompletedEntries();
                     entry.release();
-                    headersAndPayload.release();
                     msg.recycle();
                     // Mark the replicator is fetching the schema for now and rewind the cursor
                     // and trigger the next read after complete the schema fetching.
@@ -240,7 +240,12 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] Publishing {}:{}", replicatorId, entry.getLedgerId(), entry.getEntryId());
                     }
+                    ProducerImpl producer = Objects.requireNonNull(this.producer);
                     recordSendStarted();
+                    headersAndPayload.retain();
+                    // From here on, the send callback gives back the permit and releases the entry. It can do so
+                    // before sendAsync returns.
+                    handedToProducer = true;
                     try {
                         producer.sendAsync(msg, ProducerSendCallback.create(this, entry, msg, inFlightTask));
                     } catch (Throwable error) {
@@ -249,9 +254,18 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     }
                     atLeastOneMessageSentForReplication = true;
                 }
+            } catch (Throwable e) {
+                log.error("[{}] Unexpected exception in replication task: {}", replicatorId, e.getMessage(), e);
+                skipRemainingMessages = true;
+                // Pause the reads and discard a read in progress. Otherwise that read would move the read position past
+                // the unsent entries again after the rewind.
+                beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Failed_Publishing);
+                doRewindCursorAndDelayReadRetry();
+                if (!handedToProducer) {
+                    inFlightTask.incCompletedEntries();
+                    entry.release();
+                }
             }
-        } catch (Exception e) {
-            log.error("[{}] Unexpected exception in replication task: {}", replicatorId, e.getMessage(), e);
         }
         return atLeastOneMessageSentForReplication;
     }
