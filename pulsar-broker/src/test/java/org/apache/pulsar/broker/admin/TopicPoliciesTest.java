@@ -2500,6 +2500,83 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testGetMaxConsumersAppliedUsesGlobalTopicLayerWhenNoLocalPolicy() throws Exception {
+        // create topic and load it up.
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        Producer<?> producer = pulsarClient.newProducer().topic(topic).create();
+        PersistentTopic persistentTopic =
+                (PersistentTopic) pulsar.getBrokerService().getTopics().get(topic).get().get();
+
+        // Set a namespace-level policy so the wrong fallback value is distinguishable.
+        admin.namespaces().setMaxConsumersPerTopic(myNamespace, 7);
+        Awaitility.await().untilAsserted(() -> assertNotNull(admin.namespaces()
+                .getMaxConsumersPerTopic(myNamespace)));
+
+        // Set only a global topic policy, no local topic policy.
+        admin.topicPolicies(true).setMaxConsumers(topic, 3);
+
+        // The broker enforces the global topic value (local topic > global topic > namespace > broker).
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                persistentTopic.getHierarchyTopicPolicies().getMaxConsumerPerTopic().get(), 3));
+
+        // The applied=true read (isGlobal defaults to false) must report the enforced value,
+        // not the namespace fallback: the global topic layer must be consulted.
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 3));
+
+        // cleanup.
+        producer.close();
+        admin.topicPolicies(true).removeMaxConsumers(topic);
+        admin.namespaces().removeMaxConsumersPerTopic(myNamespace);
+        admin.topics().delete(topic, false);
+    }
+
+    @Test
+    public void testAppliedReadsResolveLocalTopicLayerBeforeGlobalTopicLayer() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.namespaces().setMaxConsumersPerTopic(myNamespace, 7);
+        admin.namespaces().setRetention(myNamespace, new RetentionPolicies(70, 700));
+
+        // Set a global and a local topic policy: the local one is enforced, and is what applied=true reports
+        // whichever layer isGlobal selects.
+        admin.topicPolicies(true).setMaxConsumers(topic, 3);
+        admin.topicPolicies().setMaxConsumers(topic, 5);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 5);
+            assertEquals(admin.topicPolicies(true).getMaxConsumers(topic, true).intValue(), 5);
+        });
+        // Without applied, isGlobal still selects the one layer.
+        assertEquals(admin.topicPolicies().getMaxConsumers(topic).intValue(), 5);
+        assertEquals(admin.topicPolicies(true).getMaxConsumers(topic).intValue(), 3);
+
+        // Removing the local topic policy exposes the global one, from both views.
+        admin.topicPolicies().removeMaxConsumers(topic);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 3);
+            assertEquals(admin.topicPolicies(true).getMaxConsumers(topic, true).intValue(), 3);
+        });
+
+        // A policy with a more involved applied read: only a global topic policy is set.
+        admin.topicPolicies(true).setRetention(topic, new RetentionPolicies(10, 100));
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(admin.topicPolicies().getRetention(topic, true), new RetentionPolicies(10, 100)));
+
+        // Removing the global topic policy falls back to the namespace.
+        admin.topicPolicies(true).removeMaxConsumers(topic);
+        admin.topicPolicies(true).removeRetention(topic);
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(admin.topicPolicies().getMaxConsumers(topic, true).intValue(), 7);
+            assertEquals(admin.topicPolicies().getRetention(topic, true), new RetentionPolicies(70, 700));
+        });
+
+        admin.namespaces().removeMaxConsumersPerTopic(myNamespace);
+        admin.namespaces().removeRetention(myNamespace);
+        admin.topics().delete(topic, false);
+    }
+
+    @Test
     public void testSetMaxConsumers() throws Exception {
         admin.namespaces().setMaxConsumersPerTopic(myNamespace, 1);
         Awaitility.await()
