@@ -229,6 +229,8 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 final int partitionIndex = indexList.get(i);
                 final ProducerImpl<T> producer = createProducer(partitionIndex, name);
                 if (closeIfClosedConcurrently(partitionIndex, producer)) {
+                    producerCreatedFuture().completeExceptionally(
+                            new PulsarClientException.AlreadyClosedException("Producer already closed"));
                     break;
                 }
                 producer.producerCreatedFuture().handle((prod, createException) -> {
@@ -255,7 +257,8 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     /**
      * closeAsync() closes the producers that are in the map when it iterates, so a producer that is added after
      * that would be left open. Call this after adding a producer: when the partitioned producer is closing or
-     * closed, the producer is removed from the map and closed.
+     * closed, the producer is closed. It stays in the map: closeAsync() sizes its counter with the map size, so
+     * removing it could leave the future returned by closeAsync() pending, and closing a producer twice is harmless.
      *
      * @return true if the partitioned producer is closing or closed, and the producer was closed
      */
@@ -264,7 +267,6 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         if (currentState != State.Closing && currentState != State.Closed) {
             return false;
         }
-        producers.remove(partitionIndex, producer);
         producer.closeAsync().exceptionally(e -> {
             log.error()
                     .attr("partitionIndex", partitionIndex)

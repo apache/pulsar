@@ -51,6 +51,7 @@ import lombok.Cleanup;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageRouter;
 import org.apache.pulsar.client.api.MessageRoutingMode;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TopicMetadata;
@@ -449,8 +450,9 @@ public class PartitionedProducerImplTest {
         ProducerConfigurationData conf = new ProducerConfigurationData();
         conf.setMessageRoutingMode(MessageRoutingMode.RoundRobinPartition);
         conf.setProducerName("test-partitioned-producer-name");
+        CompletableFuture<Producer<byte[]>> created = new CompletableFuture<>();
         PartitionedProducerImpl<byte[]> producer = new PartitionedProducerImpl<>(
-                client, TOPIC_NAME, conf, 2, new CompletableFuture<>(), Schema.BYTES, null);
+                client, TOPIC_NAME, conf, 2, created, Schema.BYTES, null);
 
         assertEquals(producer.getProducers().size(), 1,
                 "only the first partition producer exists while its creation is pending");
@@ -464,6 +466,10 @@ public class PartitionedProducerImplTest {
         ProducerImpl<byte[]> first = producer.getProducers().get(0);
         first.producerCreatedFuture().complete(first);
 
+        // The late producer is closed and stays in the map, like every other closed partition producer: closeAsync()
+        // sizes its counter with the map size, so removing it could leave the close future pending.
+        assertEquals(producer.getProducers().size(), 2);
+        assertTrue(created.isCompletedExceptionally(), "the creation future must not be left pending");
         for (ProducerImpl<byte[]> partitionProducer : producer.getProducers()) {
             assertEquals(partitionProducer.getState(), HandlerState.State.Closed,
                     "the producer of " + partitionProducer.getTopic()
@@ -497,6 +503,7 @@ public class PartitionedProducerImplTest {
                 topicName.getPartition(2).toString()));
 
         assertTrue(updateFuture.isCompletedExceptionally());
+        assertEquals(producer.getProducers().size(), 2, "the new producer stays in the map, closed");
         for (ProducerImpl<byte[]> partitionProducer : producer.getProducers()) {
             assertEquals(partitionProducer.getState(), HandlerState.State.Closed,
                     "the producer of " + partitionProducer.getTopic()
