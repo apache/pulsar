@@ -115,7 +115,6 @@ public class TransactionMetadataStoreService {
     private volatile Supplier<CompletableFuture<PartitionedTopicMetadata>> bundleCoordinatorMetadataLoader;
 
     private static final long COORDINATOR_RECOVERY_RETRY_DELAY_MS = 2000L;
-    private static final int COORDINATOR_RECOVERY_MAX_ATTEMPTS = 5;
 
     public TransactionMetadataStoreService(TransactionMetadataStoreProvider transactionMetadataStoreProvider,
                                            PulsarService pulsarService, TransactionBufferClient tbClient,
@@ -196,17 +195,34 @@ public class TransactionMetadataStoreService {
 
     private void recoverTransactionCoordinatorsInBundle(NamespaceBundle bundle, int attempt) {
         fetchCoordinatorMetadata(true)
-                .thenAccept(metadata -> forEachCoordinator(metadata, bundle,
-                        tcId -> recoverTransactionCoordinator(tcId, 0)))
+                .thenAccept(metadata -> {
+                    log.debug().attr("bundle", bundle).attr("partitions", metadata.partitions)
+                            .log("Recovering transaction coordinators in namespace bundle");
+                    forEachCoordinator(metadata, bundle, tcId -> recoverTransactionCoordinator(tcId, 0));
+                })
                 .exceptionallyCompose(ex -> {
-                    if (attempt + 1 >= COORDINATOR_RECOVERY_MAX_ATTEMPTS) {
-                        log.warn().attr("bundle", bundle).exception(ex)
-                                .log("Failed to list transaction coordinators in namespace bundle");
+                    if (!pulsarService.isRunning()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    // Retry only while this broker still serves the bundle that triggered the recovery.
+                    if (attempt == 0) {
+                        log.warn().attr("bundle", bundle).exception(ex)
+                                .log("Failed to list transaction coordinators in namespace bundle, retrying");
+                    } else {
+                        log.debug().attr("bundle", bundle).attr("attempt", attempt).exception(ex)
+                                .log("Failed to list transaction coordinators in namespace bundle, retrying");
+                    }
+                    // Retry while this broker still serves the bundle that triggered the recovery. If ownership
+                    // cannot be checked because the metadata store is failing, keep retrying (fail-open): each
+                    // coordinator recovery re-checks ownership before loading a store.
                     return pulsarService.getNamespaceService().isNamespaceBundleOwned(bundle)
-                            .handle((owned, ownershipError) -> ownershipError != null || owned)
+                            .handle((owned, ownershipError) -> {
+                                if (ownershipError != null) {
+                                    log.debug().attr("bundle", bundle).exception(ownershipError)
+                                            .log("Failed to check transaction coordinator ownership, retrying");
+                                    return true;
+                                }
+                                return owned;
+                            })
                             .thenCompose(owned -> {
                                 if (!owned) {
                                     log.debug().attr("bundle", bundle)
@@ -267,17 +283,29 @@ public class TransactionMetadataStoreService {
     }
 
     private void recoverAssignedTransactionCoordinators(int attempt) {
+        if (!pulsarService.isRunning()) {
+            return;
+        }
         fetchCoordinatorMetadata(false)
                 .thenAccept(metadata -> {
+                    log.debug().attr("partitions", metadata.partitions).attr("attempt", attempt)
+                            .log("Recovering transaction coordinators from startup scan");
                     for (int i = 0; i < metadata.partitions; i++) {
                         recoverTransactionCoordinator(TransactionCoordinatorID.get(i), 0);
                     }
                 })
                 .exceptionallyCompose(ex -> {
-                    if (attempt + 1 >= COORDINATOR_RECOVERY_MAX_ATTEMPTS) {
-                        log.warn().exception(ex).log("Failed to recover transaction coordinators");
+                    if (!pulsarService.isRunning()) {
                         return CompletableFuture.completedFuture(null);
                     }
+                    if (attempt == 0) {
+                        log.warn().exception(ex).log("Failed to list transaction coordinators, retrying");
+                    } else {
+                        log.debug().attr("attempt", attempt).exception(ex)
+                                .log("Failed to list transaction coordinators, retrying");
+                    }
+                    // Keep retrying while the broker is running: an already ready broker does not receive another
+                    // startup event, and loading a coordinator that is already present is idempotent.
                     scheduleCoordinatorEnumerationRetry(
                             () -> recoverAssignedTransactionCoordinators(attempt + 1));
                     return CompletableFuture.completedFuture(null);
@@ -346,13 +374,17 @@ public class TransactionMetadataStoreService {
         transactionLogExists(tcId)
                 .thenCompose(exists -> {
                     if (!exists) {
+                        log.debug().attr("tcId", tcId).log("Skipping coordinator recovery without a transaction log");
                         return CompletableFuture.completedFuture(null);
                     }
+                    log.debug().attr("tcId", tcId).log("Recovering coordinator with an existing transaction log");
                     return lookupTransactionCoordinator(assignTopic)
                             .thenCompose(__ -> pulsarService.getNamespaceService()
                                     .isServiceUnitOwnedAsync(assignTopic))
                             .thenCompose(owned -> {
                                 if (!owned) {
+                                    log.debug().attr("tcId", tcId).attr("attempt", attempt)
+                                            .log("Coordinator assignment is not owned by this broker");
                                     // The lookup may have made another broker the owner. Check again after the
                                     // assignment has settled so that a concurrent lookup cannot leave the
                                     // coordinator without a store.
@@ -361,18 +393,17 @@ public class TransactionMetadataStoreService {
                                     }
                                     return CompletableFuture.completedFuture(null);
                                 }
-                                return handleTcClientConnect(tcId);
+                                return handleTcClientConnect(tcId).thenRun(() ->
+                                        log.debug().attr("tcId", tcId).log("Recovered transaction coordinator"));
                             });
                 })
                 .exceptionallyCompose(ex -> {
-                    if (attempt + 1 < COORDINATOR_RECOVERY_MAX_ATTEMPTS) {
-                        log.debug().attr("tcId", tcId).attr("attempt", attempt).exception(ex)
-                                .log("Failed to recover transaction coordinator, retrying");
-                        scheduleTransactionCoordinatorRecovery(tcId, attempt + 1);
-                    } else {
-                        log.warn().attr("tcId", tcId).exception(ex)
-                                .log("Failed to recover transaction coordinator");
+                    if (!pulsarService.isRunning()) {
+                        return CompletableFuture.completedFuture(null);
                     }
+                    log.debug().attr("tcId", tcId).attr("attempt", attempt).exception(ex)
+                            .log("Failed to recover transaction coordinator, retrying");
+                    scheduleTransactionCoordinatorRecovery(tcId, attempt + 1);
                     return CompletableFuture.completedFuture(null);
                 });
     }
@@ -388,9 +419,13 @@ public class TransactionMetadataStoreService {
 
     private CompletableFuture<LookupTopicResult> lookupTransactionCoordinator(TopicName assignTopic) {
         try {
-            return ((PulsarClientImpl) pulsarService.getClient()).getLookup().getBroker(assignTopic);
-        } catch (PulsarServerException e) {
-            return FutureUtil.failedFuture(e);
+            if (pulsarService.getClient() instanceof PulsarClientImpl client) {
+                return client.getLookup().getBroker(assignTopic);
+            }
+            return FutureUtil.failedFuture(new IllegalStateException(
+                    "Transaction coordinator lookup requires a PulsarClientImpl"));
+        } catch (Throwable t) {
+            return FutureUtil.failedFuture(t);
         }
     }
 

@@ -254,6 +254,37 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
     }
 
     @Test
+    public void testStartupRecoveryKeepsRetryingCoordinatorListRead() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        pulsarClient.close();
+        pulsarClient = null;
+
+        source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+
+        final AtomicInteger failures = new AtomicInteger();
+        source.getTransactionMetadataStoreService().setCoordinatorMetadataLoader(() -> {
+            if (failures.incrementAndGet() <= 6) {
+                return FutureUtil.failedFuture(new RuntimeException("injected coordinator list failure"));
+            }
+            return source.getBrokerService().fetchPartitionedTopicMetadataAsync(
+                    SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN);
+        });
+
+        source.getTransactionMetadataStoreService().recoverAssignedTransactionCoordinators();
+
+        Awaitility.await().atMost(40, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(failures.get()).isGreaterThanOrEqualTo(7);
+            assertThat(source.getTransactionMetadataStoreService().getStores()).containsKey(tcId);
+        });
+    }
+
+    @Test
     public void testBundleTakeoverRetriesCoordinatorListRead() throws Exception {
         pulsarClient = buildClient();
         checkTransactionCoordinatorNum(16);
@@ -431,6 +462,51 @@ public class TransactionMetaStoreAssignmentTest extends TransactionTestBase {
                 // the failed unload may already have closed the topic
             }
         }
+    }
+
+    @Test
+    public void testBundleUnloadIsBoundedWhenCoordinatorOpenStalls() throws Exception {
+        pulsarClient = buildClient();
+        checkTransactionCoordinatorNum(16);
+
+        final TransactionCoordinatorID tcId = TransactionCoordinatorID.get(0);
+        final PulsarService source = pulsarServiceList.stream()
+                .filter(broker -> broker.getTransactionMetadataStoreService().getStores().containsKey(tcId))
+                .findFirst().orElseThrow();
+        final var assignTopic = SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition((int) tcId.getId());
+        final NamespaceBundle bundle = source.getNamespaceService().getBundle(assignTopic);
+        final OwnedBundle originalOwnership =
+                source.getNamespaceService().getOwnershipCache().getOwnedBundle(bundle);
+        Assert.assertNotNull(originalOwnership);
+
+        final CompletableFuture<Void> openReached = new CompletableFuture<>();
+        final CompletableFuture<Void> resumeOpen = new CompletableFuture<>();
+        source.getTransactionMetadataStoreService().setLoadBeforeOpenHook(id -> {
+            if (id.equals(tcId)) {
+                openReached.complete(null);
+                return resumeOpen;
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+        try {
+            pulsarClient.close();
+            pulsarClient = null;
+            source.getTransactionMetadataStoreService().removeTransactionMetadataStore(tcId).get();
+            source.getTransactionMetadataStoreService().handleTcClientConnect(tcId);
+            openReached.get(10, TimeUnit.SECONDS);
+
+            final CompletableFuture<Void> unloadFuture = source.getNamespaceService()
+                    .unloadNamespaceBundle(bundle, 5, TimeUnit.SECONDS, false);
+            unloadFuture.get(15, TimeUnit.SECONDS);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(source.getNamespaceService().getOwnershipCache().getOwnedBundle(bundle))
+                            .isNotSameAs(originalOwnership));
+        } finally {
+            resumeOpen.complete(null);
+            source.getTransactionMetadataStoreService().setLoadBeforeOpenHook(null);
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(source.getTransactionMetadataStoreService().getStores()).doesNotContainKey(tcId));
     }
 
     @Test

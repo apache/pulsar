@@ -3407,12 +3407,24 @@ public class BrokerService implements Closeable {
         ScheduledFuture<?> taskTimeout = executor().schedule(() -> {
             if (!future.isDone()) {
                 log.warn().attr("serviceUnit", serviceUnit).log("Unloading of has timed out");
-                // Complete the topic unload with no error. The coordinator unload is still awaited below.
+                // Complete the topic unload with no error.
                 future.complete(0);
+            }
+            if (!coordinatorUnload.isDone()) {
+                log.warn().attr("serviceUnit", serviceUnit)
+                        .log("Unloading of transaction coordinators has timed out");
+                coordinatorUnload.complete(null);
             }
         }, timeout, unit);
 
-        future.whenComplete((r, ex) -> taskTimeout.cancel(true));
+        Runnable cancelTimeoutIfDone = () -> {
+            if (future.isDone() && coordinatorUnload.isDone()) {
+                taskTimeout.cancel(true);
+            }
+        };
+        future.whenComplete((r, ex) -> cancelTimeoutIfDone.run());
+        coordinatorUnload.whenComplete((r, ex) -> cancelTimeoutIfDone.run());
+
         CompletableFuture<Integer> result = new CompletableFuture<>();
         future.whenComplete((count, topicError) ->
                 coordinatorUnload.whenComplete((v, coordinatorError) -> {
