@@ -118,6 +118,11 @@ public class ModularLoadManagerWrapper implements LoadManager {
         loadManager.writeBundleDataOnZooKeeper();
     }
 
+    @Override
+    public CompletableFuture<Void> writeResourceQuotasToZooKeeperAsync() {
+        return loadManager.writeBundleDataOnZooKeeperAsync();
+    }
+
     public ModularLoadManager getLoadManager() {
         return loadManager;
     }

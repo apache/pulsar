@@ -120,6 +120,18 @@ public interface ModularLoadManager {
     void writeBundleDataOnZooKeeper();
 
     /**
+     * Periodic version of {@link #writeBundleDataOnZooKeeper()}. The default preserves synchronous implementations.
+     */
+    default CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
+        try {
+            writeBundleDataOnZooKeeper();
+            return CompletableFuture.completedFuture(null);
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /**
      * Get available broker list in cluster.
      *
      * @return

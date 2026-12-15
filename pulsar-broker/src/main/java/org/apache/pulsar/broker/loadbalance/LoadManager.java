@@ -118,6 +118,18 @@ public interface LoadManager {
     void writeResourceQuotasToZooKeeper() throws Exception;
 
     /**
+     * Periodic version of {@link #writeResourceQuotasToZooKeeper()}. The default preserves synchronous implementations.
+     */
+    default CompletableFuture<Void> writeResourceQuotasToZooKeeperAsync() {
+        try {
+            writeResourceQuotasToZooKeeper();
+            return CompletableFuture.completedFuture(null);
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /**
      * Generate load balancing stats metrics.
      */
     List<Metrics> getLoadBalancingMetrics();

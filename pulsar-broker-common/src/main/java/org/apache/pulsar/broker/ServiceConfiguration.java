@@ -3525,6 +3525,18 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Interval to flush dynamic resource quota to ZooKeeper"
     )
     private int loadBalancerResourceQuotaUpdateIntervalMinutes = 15;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        doc = "Maximum number of bundle and broker time-average metadata writes per batch on the "
+                + "ModularLoadManagerImpl leader. Zero submits the whole round at once."
+    )
+    private int loadBalancerLoadDataWriteBatchSize = 32;
+    @FieldContext(
+        category = CATEGORY_LOAD_BALANCER,
+        doc = "Delay in milliseconds between completion of one load data write batch and the next batch "
+                + "on the ModularLoadManagerImpl leader. Zero disables the delay."
+    )
+    private long loadBalancerLoadDataWriteBatchDelayMillis = 100;
     @Deprecated
     @FieldContext(
         category = CATEGORY_LOAD_BALANCER,

@@ -35,7 +35,11 @@ public class LoadResourceQuotaUpdaterTask implements Runnable {
     @Override
     public void run() {
         try {
-            this.loadManager.get().writeResourceQuotasToZooKeeper();
+            loadManager.get().writeResourceQuotasToZooKeeperAsync().whenComplete((ignored, error) -> {
+                if (error != null) {
+                    log.warn().exception(error).log("Failed to persist load data");
+                }
+            });
         } catch (Exception e) {
             log.warn().exception(e).log("Error write resource quota");
         }
