@@ -854,9 +854,27 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         messageIds.stream()
                 .collect(Collectors.groupingBy(
                         msgId -> ((TopicMessageIdImpl) msgId).getOwnerTopic(), Collectors.toSet()))
-                .forEach((topicName, messageIds1) ->
-                        consumers.get(topicName).redeliverUnacknowledgedMessages(messageIds1));
+                .forEach((topicName, messageIds1) -> {
+                    ConsumerImpl<T> consumer = consumers.get(topicName);
+                    consumer.redeliverUnacknowledgedMessages(expandChunkedMessageIds(consumer, messageIds1));
+                });
         resumeReceivingFromPausedConsumersIfNeeded();
+    }
+
+    // The ids of this consumer are TopicMessageIdImpl wrappers that carry the position of the last chunk of a chunked
+    // message. Only the partition consumer that assembled the message knows the positions of all its chunks, and the
+    // broker has to redeliver every chunk for the message to be reassembled.
+    private static Set<MessageId> expandChunkedMessageIds(ConsumerImpl<?> consumer, Set<MessageId> messageIds) {
+        Set<MessageId> expanded = new HashSet<>(messageIds.size());
+        for (MessageId messageId : messageIds) {
+            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.get((MessageIdAdv) messageId);
+            if (chunkMsgIds != null && chunkMsgIds.length > 0) {
+                Collections.addAll(expanded, chunkMsgIds);
+            } else {
+                expanded.add(messageId);
+            }
+        }
+        return expanded;
     }
 
     @Override
