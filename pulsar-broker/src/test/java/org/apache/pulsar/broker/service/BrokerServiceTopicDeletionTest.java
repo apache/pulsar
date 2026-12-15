@@ -271,6 +271,7 @@ public class BrokerServiceTopicDeletionTest {
         });
         try (InitializingTopicFixture fixture = new InitializingTopicFixture(initialization)) {
             fixture.setup();
+            fixture.acquireOwnership(name);
             BrokerService realBroker = fixture.service().getBrokerService();
             CompletableFuture<Optional<Topic>> loading = realBroker.getTopic(name, true);
             PersistentTopic original = initializationStarted.get(10, TimeUnit.SECONDS);
@@ -323,6 +324,7 @@ public class BrokerServiceTopicDeletionTest {
         // Closing the fixture releases the held close before the broker shutdown waits for it.
         try (InitializingTopicFixture fixture = new InitializingTopicFixture(subscriptionClose)) {
             fixture.setup();
+            fixture.acquireOwnership(name);
             BrokerService realBroker = fixture.service().getBrokerService();
             PersistentTopic topic = (PersistentTopic) realBroker.getTopic(name, true)
                     .get(10, TimeUnit.SECONDS).orElseThrow();
