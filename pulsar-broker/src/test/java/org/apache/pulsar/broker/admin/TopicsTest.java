@@ -350,6 +350,37 @@ public class TopicsTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testProduceToTopicWithEmptyBodyIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // An empty body with Content-Type: application/json makes the JAX-RS JSON provider hand the
+        // resource method a null ProducerMessages. The request must be answered with 400, not with a
+        // 500 carrying the NullPointerException from dereferencing the null request.
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, null);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithEmptyBodyIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // Same as testProduceToTopicWithEmptyBodyIsRejectedWithBadRequest, for the single-partition
+        // endpoint: a null request must be answered with 400, not with the NPE-driven 500.
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                0, false, null);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
     public void testProduceWithDeduplicationEnabled() throws Exception {
         String namespace = testTenant + "/" + testNamespace;
         String topicName = "persistent://" + namespace + "/" + testTopicName;

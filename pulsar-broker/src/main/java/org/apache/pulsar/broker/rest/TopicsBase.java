@@ -114,6 +114,10 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Publish message to a topic, can be partitioned or non-partitioned
     protected void publishMessages(AsyncResponse asyncResponse, ProducerMessages request, boolean authoritative) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         String topic = topicName.getPartitionedTopicName();
         try {
             if (restProducerContext().isTopicOwned(topic)
@@ -154,6 +158,10 @@ public class TopicsBase extends PersistentTopicsBase {
     // Publish message to single partition of a partitioned topic.
     protected void publishMessagesToPartition(AsyncResponse asyncResponse, ProducerMessages request,
                                                      boolean authoritative, int partition) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
