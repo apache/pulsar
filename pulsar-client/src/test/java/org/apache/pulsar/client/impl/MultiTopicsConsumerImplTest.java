@@ -37,6 +37,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
@@ -81,6 +82,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
@@ -559,6 +561,106 @@ public class MultiTopicsConsumerImplTest {
         assertTrue(future.isCompletedExceptionally());
         CompletionException ex = expectThrows(CompletionException.class, future::join);
         assertTrue(ex.getCause() instanceof IllegalArgumentException);
+    }
+
+    // unsubscribeAsync() closes the child consumers in one pass over consumers.values(), but a
+    // topic subscription that is already in flight inserts its child consumer afterwards and nothing re-checks
+    // the state. The child is created and subscribed on the broker, but never unsubscribed or closed, and a
+    // later close() returns immediately because the parent is already Closed. The same race is reachable from
+    // PatternMultiTopicsConsumerImpl, whose topic recheck calls subscribeAsync() for every new topic.
+    @Test(timeOut = 30_000)
+    public void testUnsubscribeDoesNotLeaveChildOfInFlightSubscribeOpen() throws Exception {
+        String topic = "persistent://public/default/late-subscribe";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        CompletableFuture<PartitionedTopicMetadata> pendingMetadata = new CompletableFuture<>();
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean())).thenReturn(pendingMetadata);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        try {
+            // A subscription to a new topic is in flight: its metadata lookup has not completed yet
+            CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, true);
+            // The application unsubscribes the consumer while the subscription is in flight
+            CompletableFuture<Void> unsubscribe = impl.unsubscribeAsync(false);
+            // The metadata lookup completes after the unsubscribe pass has visited consumers.values(): the
+            // in-flight subscription inserts its child into a consumer that is Closing or Closed
+            pendingMetadata.complete(new PartitionedTopicMetadata());
+
+            // Wait for both operations to complete, whatever the race handling does with them
+            settleIgnoringResult(subscribe);
+            settleIgnoringResult(unsubscribe);
+
+            // The late child must get the same treatment as the children the pass saw: it must be closed or
+            // unsubscribed, or never created. It must not be left Ready and open.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                ConsumerImpl<byte[]> child = impl.consumers.get(topic);
+                assertThat(child == null || child.getState() != HandlerState.State.Ready)
+                        .as("child consumers inserted after the unsubscribe pass must not be left open")
+                        .isTrue();
+            });
+        } finally {
+            // Best-effort cleanup, so that a failing run does not leak child consumers
+            for (ConsumerImpl<byte[]> child : impl.getConsumers()) {
+                try {
+                    child.closeAsync().get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    // The unsubscribe arrives after the subscription has passed its state check and is only waiting for the lookup
+    // of the existing partitions: the children it inserts afterwards must be released by the unsubscribe.
+    @Test(timeOut = 30_000)
+    public void testUnsubscribeWaitsForChildrenOfInFlightSubscribe() throws Exception {
+        String topic = "persistent://public/default/late-partitions";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        CompletableFuture<GetTopicsResult> pendingPartitions = new CompletableFuture<>();
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any())).thenReturn(pendingPartitions);
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        try {
+            CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+            CompletableFuture<Void> unsubscribe = impl.unsubscribeAsync(false);
+            assertFalse(unsubscribe.isDone(), "unsubscribe must wait for the in-flight subscription to publish");
+
+            pendingPartitions.complete(new GetTopicsResult(
+                    List.of(topic + "-partition-0", topic + "-partition-1"), null, false, true));
+
+            settleIgnoringResult(subscribe);
+            settleIgnoringResult(unsubscribe);
+
+            assertEquals(impl.getState(), HandlerState.State.Closed);
+            assertThat(impl.getConsumers())
+                    .as("children published by the in-flight subscription must not be left open")
+                    .allSatisfy(child -> assertNotEquals(child.getState(), HandlerState.State.Ready));
+        } finally {
+            for (ConsumerImpl<byte[]> child : impl.getConsumers()) {
+                try {
+                    child.closeAsync().get(5, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    // A fix may complete either normally or exceptionally; the test asserts the fate of the child, not of the
+    // future, so a failed result is not a test failure here.
+    private static void settleIgnoringResult(CompletableFuture<?> future) throws Exception {
+        try {
+            future.get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException ignored) {
+        }
     }
 
     @Test

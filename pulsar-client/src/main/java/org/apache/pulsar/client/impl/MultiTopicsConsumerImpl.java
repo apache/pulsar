@@ -1286,6 +1286,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     .attr("metadataPartitions", numPartitions)
                     .log("Subscribe to topic metadata.partitions");
 
+        // The children are published below. Register the publication so that unsubscribe and close wait for it
+        // and then release the children, instead of missing the ones that are inserted after they read the map.
+        CompletableFuture<Void> publication = registerChildPublication();
+        if (publication == null) {
+            subscribeResult.completeExceptionally(
+                    new PulsarClientException.AlreadyClosedException("Topics Consumer was already closed"));
+            return;
+        }
+
         CompletableFuture<Boolean> subscribedToPartitions;
         if (numPartitions != PartitionedTopicMetadata.NON_PARTITIONED) {
             // Below condition is true if subscribeAsync() has been invoked second time with same
@@ -1296,6 +1305,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 String errorMessage = String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
                     + "Topic is already being subscribed for in other thread.", topic, topicName);
                 log.warn(errorMessage);
+                completeChildPublication(publication);
                 subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
                 return;
             }
@@ -1318,21 +1328,27 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 if (error != null) {
                     // No children were created, so child cleanup cannot release this reservation.
                     allTopicPartitionsNumber.addAndGet(-numPartitions);
+                    completeChildPublication(publication);
                 }
             }).thenCompose(partitions -> {
-                // Metadata can include partitions that have not been created yet. Only actual
-                // children can release their reservations during failed-subscription cleanup.
-                allTopicPartitionsNumber.addAndGet(partitions.size() - numPartitions);
-                if (partitions.isEmpty()) {
-                    partitionedTopics.remove(topicName, numPartitions);
-                    return CompletableFuture.completedFuture(false);
-                }
                 List<CompletableFuture<Consumer<T>>> subscribeList = new ArrayList<>();
-                for (int partitionIndex : partitions) {
-                    String partitionName = TopicName.get(topicName).getPartition(partitionIndex).toString();
-                    subscribeList.add(addNewConsumerIfNotExists(partitionName,
-                            () -> createInternalConsumer(configurationData, partitionName, partitionIndex,
-                                    new CompletableFuture<>(), createIfDoesNotExist, schema)));
+                try {
+                    // Metadata can include partitions that have not been created yet. Only actual
+                    // children can release their reservations during failed-subscription cleanup.
+                    allTopicPartitionsNumber.addAndGet(partitions.size() - numPartitions);
+                    if (partitions.isEmpty()) {
+                        partitionedTopics.remove(topicName, numPartitions);
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    for (int partitionIndex : partitions) {
+                        String partitionName = TopicName.get(topicName).getPartition(partitionIndex).toString();
+                        subscribeList.add(addNewConsumerIfNotExists(partitionName,
+                                () -> createInternalConsumer(configurationData, partitionName, partitionIndex,
+                                        new CompletableFuture<>(), createIfDoesNotExist, schema)));
+                    }
+                } finally {
+                    // All the children are in the map now (or none will be), what is left is their own subscribe.
+                    completeChildPublication(publication);
                 }
                 return FutureUtil.waitForAll(subscribeList).thenApply(__ -> true);
             });
@@ -1342,20 +1358,25 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             CompletableFuture<Consumer<T>> subscribeFuture = new CompletableFuture<>();
             subscribedToPartitions = subscribeFuture.thenApply(__ -> false);
 
-            ConsumerImpl<T> consumer = consumers.compute(topicName, (key, existingValue) -> {
-                if (existingValue != null) {
-                    String errorMessage =
-                            String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
-                            + "Topic is already being subscribed for in other thread.", topic, topicName);
-                    log.warn(errorMessage);
-                    subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
-                    return existingValue;
-                } else {
-                    ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
-                            -1, subscribeFuture, createIfDoesNotExist, schema);
-                    return newConsumer;
-                }
-            });
+            ConsumerImpl<T> consumer;
+            try {
+                consumer = consumers.compute(topicName, (key, existingValue) -> {
+                    if (existingValue != null) {
+                        String errorMessage =
+                                String.format("[%s] Failed to subscribe for topic [%s] in topics consumer. "
+                                + "Topic is already being subscribed for in other thread.", topic, topicName);
+                        log.warn(errorMessage);
+                        subscribeResult.completeExceptionally(new PulsarClientException(errorMessage));
+                        return existingValue;
+                    } else {
+                        ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
+                                -1, subscribeFuture, createIfDoesNotExist, schema);
+                        return newConsumer;
+                    }
+                });
+            } finally {
+                completeChildPublication(publication);
+            }
             synchronizeConsumerPauseState(consumer);
         }
 
@@ -1683,6 +1704,31 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                             + " if new partitions are added");
             return null;
         });
+    }
+
+    /**
+     * Registers the publication of the children of a topic subscribe, which {@link #beginClosing} waits for.
+     *
+     * @return the publication, to be completed with {@link #completeChildPublication} once the children are in
+     *         {@link #consumers}, or null if the consumer is already closing or closed
+     */
+    @Nullable
+    private CompletableFuture<Void> registerChildPublication() {
+        synchronized (partitionPublications) {
+            if (getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
+            CompletableFuture<Void> publication = new CompletableFuture<>();
+            partitionPublications.add(publication);
+            return publication;
+        }
+    }
+
+    private void completeChildPublication(CompletableFuture<Void> publication) {
+        synchronized (partitionPublications) {
+            partitionPublications.remove(publication);
+        }
+        publication.complete(null);
     }
 
     private CompletableFuture<Consumer<T>> subscribePartitionDuringUpdate(
