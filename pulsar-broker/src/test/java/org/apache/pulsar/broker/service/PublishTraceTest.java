@@ -234,6 +234,7 @@ public class PublishTraceTest extends ProducerConsumerBase {
     }
 
     private PersistentTopic loadPersistentTopic(String name) throws Exception {
+        admin.lookups().lookupTopic(name);
         return (PersistentTopic) pulsar.getBrokerService().getTopic(name, true)
                 .get(10, TimeUnit.SECONDS).orElseThrow();
     }

@@ -632,6 +632,7 @@ public class BrokerServiceAutoTopicCreationTest extends BrokerTestBase{
         Assert.assertThrows(PulsarClientException.NotFoundException.class,
                 () -> pulsarClient.newProducer().topic(topic).create());
         admin.topics().createPartitionedTopic(topic, 1);
+        admin.lookups().lookupTopic(topicP0);
         PersistentTopic persistentTopic =
                 (PersistentTopic) pulsar.getBrokerService().getTopic(topicP0, false).join().get();
         // Enable topic GC.

@@ -247,6 +247,7 @@ public class MissingCompactedLedgerTest extends MockedPulsarServiceBaseTest {
     }
 
     private PersistentTopic topic(String topic) throws Exception {
+        admin.lookups().lookupTopic(topic);
         return (PersistentTopic) getPulsar().getBrokerService().getTopic(topic, true)
                 .get(10, TimeUnit.SECONDS).orElseThrow();
     }

@@ -265,6 +265,7 @@ public class BrokerServiceTopicDeletionTest {
         });
         try (InitializingTopicFixture fixture = new InitializingTopicFixture(initialization)) {
             fixture.setup();
+            fixture.acquireOwnership(name);
             BrokerService realBroker = fixture.service().getBrokerService();
             CompletableFuture<Optional<Topic>> loading = realBroker.getTopic(name, true);
             PersistentTopic original = initializationStarted.get(10, TimeUnit.SECONDS);
