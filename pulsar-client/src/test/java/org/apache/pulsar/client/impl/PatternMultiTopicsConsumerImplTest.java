@@ -323,6 +323,102 @@ public class PatternMultiTopicsConsumerImplTest {
     }
 
     @Test
+    public void testUnsubscribeStopsRecheckTimerTopicListWatcherAndUpdateQueue() throws Exception {
+        timer.stop();
+        timer = mock(Timer.class);
+        when(clientMock.timer()).thenReturn(timer);
+        doAnswer(invocation -> {
+            TimerTask task = invocation.getArgument(0);
+            if (!(task instanceof PatternMultiTopicsConsumerImpl)) {
+                return mock(Timeout.class);
+            }
+            Timeout timeout = mock(Timeout.class);
+            AtomicBoolean cancelled = new AtomicBoolean();
+            when(timeout.task()).thenReturn(task);
+            when(timeout.isCancelled()).thenAnswer(ignored -> cancelled.get());
+            when(timeout.cancel()).thenAnswer(ignored -> cancelled.compareAndSet(false, true));
+            return timeout;
+        }).when(timer).newTimeout(any(), anyLong(), any());
+
+        TopicsPattern pattern =
+                TopicsPatternFactory.create("persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK);
+        String topic1 = "persistent://tenant/namespace/topic1";
+        String topic2 = "persistent://tenant/namespace/topic2";
+        CopyOnWriteArrayList<String> topics = new CopyOnWriteArrayList<>();
+        topics.add(topic1);
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.setAutoUpdatePartitions(false);
+        conf.setPatternAutoDiscoveryPeriod(7);
+        doAnswer(invocation -> {
+            List<String> snapshot = new ArrayList<>(topics);
+            return CompletableFuture.completedFuture(new CommandWatchTopicListSuccess()
+                    .setRequestId(invocation.getArgument(0)).setWatcherId(invocation.getArgument(1))
+                    .setTopicsHash(TopicList.calculateHash(snapshot)).addAllTopics(snapshot));
+        }).when(cnx).newWatchTopicList(anyLong(), anyLong(), any(), any(), any());
+        doReturn(true).when(cnx).isSupportsTopicWatchers();
+        doReturn(CompletableFuture.completedFuture(new CommandSuccess()))
+                .when(cnx).newWatchTopicListClose(any(), anyLong());
+        AtomicInteger lookupRequests = new AtomicInteger();
+        LookupService lookup = clientMock.getLookup();
+        doAnswer(invocation -> {
+            lookupRequests.incrementAndGet();
+            List<String> snapshot = new ArrayList<>(topics);
+            return CompletableFuture.completedFuture(
+                    new GetTopicsResult(snapshot, TopicList.calculateHash(snapshot), true, true));
+        }).when(lookup).getTopicsUnderNamespace(any(), any(), any(), any(), any());
+
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern);
+        try {
+            assertThat(consumer.subscribeFuture).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(consumer.getWatcherFuture()).succeedsWithin(Duration.ofSeconds(5));
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(consumer.getPartitions()).containsExactly(topic1));
+            TopicListWatcher watcher = consumer.getTopicListWatcher();
+            assertThat(watcher).isNotNull();
+            assertThat(watcher.getState()).isEqualTo(HandlerState.State.Ready);
+            Timeout recheckTimeout = consumer.getRecheckPatternTimeout();
+            assertThat(recheckTimeout).isNotNull();
+
+            // Unsubscribe the pattern consumer while discovery machinery is running.
+            consumer.unsubscribeAsync(true).get(5, TimeUnit.SECONDS);
+            assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+
+            // The periodic recheck timer must be stopped, as closeAsync() stops it.
+            assertThat(recheckTimeout.isCancelled())
+                    .as("unsubscribe() must cancel the periodic recheck timer like closeAsync() does")
+                    .isTrue();
+            assertThat(consumer.getRecheckPatternTimeout())
+                    .as("unsubscribe() must clear the recheck timer like closeAsync() does")
+                    .isNull();
+
+            // The topic list watcher must be closed, as closeAsync() closes it.
+            Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(watcher.getState())
+                            .as("unsubscribe() must close the topic list watcher like closeAsync() does")
+                            .isEqualTo(HandlerState.State.Closed));
+
+            // The update queue must be stopped too: neither a recheck task that fires anyway nor a
+            // watcher topic-change push may trigger discovery after unsubscribe.
+            int lookupRequestsBefore = lookupRequests.get();
+            topics.add(topic2);
+            recheckTimeout.task().run(recheckTimeout);
+            CommandWatchTopicUpdate update = new CommandWatchTopicUpdate();
+            update.setWatcherId(watcher.getWatcherId());
+            update.addNewTopic(topic2);
+            update.setTopicsHash(TopicList.calculateHash(new ArrayList<>(topics)));
+            watcher.handleCommandWatchTopicUpdate(update);
+            assertThat(lookupRequests.get())
+                    .as("no recheck lookup may run after unsubscribe()")
+                    .isEqualTo(lookupRequestsBefore);
+            assertThat(consumer.getPartitions())
+                    .as("no new child consumer may be subscribed after unsubscribe()")
+                    .doesNotContain(topic2);
+        } finally {
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     public void testPatternSubscribeWithoutWatcher() throws Exception {
         TopicsPattern topicsPattern =
                 TopicsPatternFactory.create("persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK);
