@@ -40,6 +40,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Sets;
@@ -652,6 +653,48 @@ public class MultiTopicsConsumerImplTest {
                 }
             }
         }
+    }
+
+    // The publication a topic subscribe registers must be completed on every path. If it is not, beginClosing() waits
+    // for it forever and close() never completes.
+    @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeFailedToLookupExistingPartitions() throws Exception {
+        String topic = "persistent://public/default/failed-partitions-lookup";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarClientException("lookup failed")));
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+        assertThrows(ExecutionException.class, () -> subscribe.get(10, TimeUnit.SECONDS));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeToNonPartitionedTopic() throws Exception {
+        String topic = "persistent://public/default/non-partitioned";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        settleIgnoringResult(impl.subscribeAsync(topic, true));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
     }
 
     // A fix may complete either normally or exceptionally; the test asserts the fate of the child, not of the
