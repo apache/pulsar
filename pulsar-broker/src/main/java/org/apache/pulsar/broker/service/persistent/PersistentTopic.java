@@ -262,8 +262,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private volatile boolean migrationSubsCreated = false;
     // Whether a cluster migration has started on this topic. It is set before the ledger stops accepting writes,
     // which asyncMigrate() does before it stores the migration marker, so a terminated ledger is not final while
-    // this is true.
+    // this is true. Changed under migrationStartLock only, so that it is never cleared as an attempt starts.
     private volatile boolean migrationStarted = false;
+    // Whether an asyncMigrate() attempt is still running. Guarded by migrationStartLock.
+    private boolean migrationRunning = false;
+    private final Object migrationStartLock = new Object();
 
     // topic has every published chunked message since topic is loaded
     public boolean msgChunkPublished;
@@ -889,9 +892,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             if (producers.size() > 0) {
                 // send migration url metadata to producers before disconnecting them
                 CompletableFuture<Void> sendMigrationUrlFuture;
-                if (shouldProducerMigrate()) {
-                    // The ledger is terminated before the migration marker is stored, so isMigrated() is still
-                    // false while the migration is in progress
+                if (isMigrated() && shouldProducerMigrate()) {
                     sendMigrationUrlFuture = getMigratedClusterUrlAsync().thenAccept(clusterUrl ->
                             producers.forEach((__, producer) -> producer.topicMigrated(clusterUrl)));
                 } else {
@@ -3886,6 +3887,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         return getMigratedClusterUrlAsync().thenCompose(clusterUrl -> {
             if (!clusterUrl.isPresent()) {
+                clearAbandonedMigrationStart();
                 return CompletableFuture.<Void>completedFuture(null);
             }
 
@@ -4046,8 +4048,31 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      * marker is stored and the producer can be redirected.
      */
     private CompletableFuture<Position> migrateLedger() {
-        migrationStarted = true;
-        return ledger.asyncMigrate();
+        synchronized (migrationStartLock) {
+            migrationStarted = true;
+            migrationRunning = true;
+        }
+        CompletableFuture<Position> migrated = ledger.asyncMigrate();
+        migrated.whenComplete((position, error) -> {
+            synchronized (migrationStartLock) {
+                migrationRunning = false;
+            }
+        });
+        return migrated;
+    }
+
+    /**
+     * An attempt that stopped the ledger but failed to store the marker leaves the start recorded, so producers keep
+     * retrying while the migration is still on and every later check retries the marker. Once the migration is
+     * disabled nothing completes it and the termination is final again. An attempt that is still running keeps the
+     * start: its marker can still land.
+     */
+    private void clearAbandonedMigrationStart() {
+        synchronized (migrationStartLock) {
+            if (migrationStarted && !migrationRunning && !isMigrated()) {
+                migrationStarted = false;
+            }
+        }
     }
 
     public boolean shouldProducerMigrate() {

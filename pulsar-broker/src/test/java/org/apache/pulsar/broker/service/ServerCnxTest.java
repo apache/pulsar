@@ -3419,9 +3419,7 @@ public class ServerCnxTest {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
 
-            Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
-            doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            Topic topic = spiedTopicBehindStubbedLookup();
             var migrationError = new TopicMigratedException("topic already migrated");
             doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
             var clusterPolicies = failMigrationUrlLookup();
@@ -3451,9 +3449,7 @@ public class ServerCnxTest {
             serverCnx.cancelKeepAliveTask();
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
-            Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
-            doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            Topic topic = spiedTopicBehindStubbedLookup();
             doReturn(CompletableFuture.failedFuture(new TopicMigratedException("Topic was already migrated")))
                     .when(topic).addProducer(any(), any());
             doReturn(true).when(topic).shouldProducerMigrate();
@@ -3485,9 +3481,7 @@ public class ServerCnxTest {
         try {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
-            Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
-            doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
-                    .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+            Topic topic = spiedTopicBehindStubbedLookup();
             var terminatedError = new TopicTerminatedException("Topic was already terminated");
             doReturn(CompletableFuture.failedFuture(terminatedError)).when(topic).addProducer(any(), any());
 
@@ -3505,6 +3499,21 @@ public class ServerCnxTest {
         } finally {
             channel.finishAndReleaseAll();
         }
+    }
+
+    /**
+     * The lookup is stubbed before the topic loads: the open-ledger callback calls invalidateOfflineTopicStatCache()
+     * on the brokerService spy from a worker thread, and a doReturn().when(brokerService) that overlaps it can bind the
+     * pending answer to that call instead. getOrCreateTopic() goes through getTopic(), not getTopicCreatingIfAllowed(),
+     * so the stub does not affect the load.
+     */
+    private Topic spiedTopicBehindStubbedLookup() throws Exception {
+        var topicRef = new AtomicReference<Topic>();
+        doAnswer(__ -> CompletableFuture.completedFuture(Optional.of(topicRef.get())))
+                .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+        Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+        topicRef.set(topic);
+        return topic;
     }
 
     private ClusterPoliciesResources migrationUrlLookup() {

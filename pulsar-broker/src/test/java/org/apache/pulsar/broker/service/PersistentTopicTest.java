@@ -486,7 +486,43 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
     }
 
-    private void migrationUrlLookup() {
+    /**
+     * A migration attempt that stops the ledger but fails to store the marker keeps the start, so producers keep
+     * retrying while the migration is still on. Once the migration is disabled the next check clears it, but not
+     * while an attempt is still running: its marker can still land.
+     */
+    @Test
+    public void testDisabledMigrationClearsTheStartOfAFailedAttempt() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        var clusterPolicies = migrationUrlLookup();
+        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(false).when(ledgerMock).isMigrated();
+        CompletableFuture<Position> attempt = new CompletableFuture<>();
+        doReturn(attempt).when(ledgerMock).asyncMigrate();
+        Producer producer = new Producer(topic, serverCnx, 1 /* producer id */, "prod-name", "appid1", false, null,
+                SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
+
+        topic.checkClusterMigration();
+        Awaitility.await().untilAsserted(() -> verify(ledgerMock).asyncMigrate());
+
+        // The migration is disabled while the marker write is still pending: the start stays
+        when(clusterPolicies.getClusterPoliciesAsync(anyString()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        topic.checkClusterMigration();
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+
+        // The marker write fails: with the migration disabled nothing retries it, so the termination is final
+        attempt.completeExceptionally(new ManagedLedgerException("Migration marker was not stored"));
+        topic.checkClusterMigration();
+        Awaitility.await().untilAsserted(() -> assertFalse(((AbstractTopic) topic).isMigrationStarted()));
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.TopicTerminatedException.class);
+    }
+
+    private ClusterPoliciesResources migrationUrlLookup() {
         var clusterResources = mock(ClusterResources.class);
         var clusterPolicies = mock(ClusterPoliciesResources.class);
         var localPolicies = mock(LocalPoliciesResources.class);
@@ -501,6 +537,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
         when(localPolicies.getLocalPoliciesAsync(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        return clusterPolicies;
     }
 
     @Test
