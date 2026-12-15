@@ -20,11 +20,14 @@ package org.apache.pulsar.functions.instance.state;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.common.concurrent.FutureUtils.result;
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.util.ReferenceCountUtil;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.bookkeeper.api.kv.Table;
 import org.apache.bookkeeper.api.kv.options.Options;
 import org.apache.pulsar.functions.api.StateStoreContext;
@@ -38,19 +41,43 @@ import org.apache.pulsar.functions.utils.FunctionCommon;
  */
 public class BKStateStoreImpl implements DefaultStateStore {
 
+    /**
+     * How long a blocking state call waits for the table service. It is longer than the table client's own
+     * retry backoff (up to 60 retries, less than 2 minutes in total, see {@link BKStateStoreProviderImpl}),
+     * so normally it only fires for a request that is stuck, for example one sent on a connection to a bookie
+     * that went away without closing it. The table client sets no deadline on its requests.
+     */
+    static final long DEFAULT_OPERATION_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(3);
+
     private final String tenant;
     private final String namespace;
     private final String name;
     private final String fqsn;
     private final Table<ByteBuf, ByteBuf> table;
+    private final long operationTimeoutMs;
 
     public BKStateStoreImpl(String tenant, String namespace, String name,
                             Table<ByteBuf, ByteBuf> table) {
+        this(tenant, namespace, name, table, DEFAULT_OPERATION_TIMEOUT_MS);
+    }
+
+    @VisibleForTesting
+    BKStateStoreImpl(String tenant, String namespace, String name,
+                     Table<ByteBuf, ByteBuf> table, long operationTimeoutMs) {
         this.tenant = tenant;
         this.namespace = namespace;
         this.name = name;
         this.table = table;
         this.fqsn = FunctionCommon.getFullyQualifiedName(tenant, namespace, name);
+        this.operationTimeoutMs = operationTimeoutMs;
+    }
+
+    private <T> T waitForResult(CompletableFuture<T> future) throws Exception {
+        try {
+            return result(future, operationTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new TimeoutException("No response from the state storage within " + operationTimeoutMs + " ms");
+        }
     }
 
     @Override
@@ -93,7 +120,7 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public void incrCounter(String key, long amount) {
         try {
-            result(incrCounterAsync(key, amount));
+            waitForResult(incrCounterAsync(key, amount));
         } catch (Exception e) {
             throw new RuntimeException("Failed to increment key '" + key + "' by amount '" + amount + "'", e);
         }
@@ -107,9 +134,9 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public long getCounter(String key) {
         try {
-            return result(getCounterAsync(key));
+            return waitForResult(getCounterAsync(key));
         } catch (Exception e) {
-            throw new RuntimeException("Failed to retrieve counter from key '" + key + "'");
+            throw new RuntimeException("Failed to retrieve counter from key '" + key + "'", e);
         }
     }
 
@@ -134,9 +161,9 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public void put(String key, ByteBuffer value) {
         try {
-            result(putAsync(key, value));
+            waitForResult(putAsync(key, value));
         } catch (Exception e) {
-            throw new RuntimeException("Failed to update the state value for key '" + key + "'");
+            throw new RuntimeException("Failed to update the state value for key '" + key + "'", e);
         }
     }
 
@@ -151,9 +178,9 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public void delete(String key) {
         try {
-            result(deleteAsync(key));
+            waitForResult(deleteAsync(key));
         } catch (Exception e) {
-            throw new RuntimeException("Failed to delete the state value for key '" + key + "'");
+            throw new RuntimeException("Failed to delete the state value for key '" + key + "'", e);
         }
     }
 
@@ -186,7 +213,7 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public ByteBuffer get(String key) {
         try {
-            return result(getAsync(key));
+            return waitForResult(getAsync(key));
         } catch (Exception e) {
             throw new RuntimeException("Failed to retrieve the state value for key '" + key + "'", e);
         }
@@ -195,7 +222,7 @@ public class BKStateStoreImpl implements DefaultStateStore {
     @Override
     public StateValue getStateValue(String key) {
         try {
-            return result(getStateValueAsync(key));
+            return waitForResult(getStateValueAsync(key));
         } catch (Exception e) {
             throw new RuntimeException("Failed to retrieve the state value for key '" + key + "'", e);
         }

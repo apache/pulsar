@@ -301,7 +301,13 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                     .thenCompose(consumer -> consumer != null ? consumer.closeAsync()
                             : CompletableFuture.completedFuture(null)));
         }
-        var dlqFuture = dlqProducerFuture;
+        // Read under dlqProducerLock: a forward that is creating the DLQ producer holds the lock
+        // until it has assigned the field, and any later forward sees closed == true and does
+        // not create one, so no DLQ producer can appear after this read.
+        CompletableFuture<Producer<byte[]>> dlqFuture;
+        synchronized (dlqProducerLock) {
+            dlqFuture = dlqProducerFuture;
+        }
         if (dlqFuture != null) {
             futures.add(dlqFuture
                     .handle((p, ex) -> p)
@@ -581,9 +587,13 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             return existing;
         }
         synchronized (dlqProducerLock) {
-            // A failed creation is not cached: the next forward (the redelivery of the message
-            // whose forward failed) creates the producer again.
             if (dlqProducerFuture == null || dlqProducerFuture.isCompletedExceptionally()) {
+                if (closed) {
+                    // closeAsync() has already read the field; a producer created now would never be closed.
+                    return CompletableFuture.failedFuture(new AlreadyClosedException("Consumer is closed"));
+                }
+                // A failed creation is not cached: the next forward (the redelivery of the message
+                // whose forward failed) creates the producer again.
                 dlqProducerFuture = client.newProducer(Schema.bytes())
                         .topic(dlqTopic)
                         // Forwarding runs on the client's own threads, which must not block on the

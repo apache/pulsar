@@ -26,18 +26,21 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.expectThrows;
 import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertTrue;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
 import org.apache.bookkeeper.api.kv.Table;
 import org.apache.bookkeeper.api.kv.options.Options;
 import org.apache.bookkeeper.api.kv.result.DeleteResult;
 import org.apache.bookkeeper.api.kv.result.KeyValue;
 import org.apache.bookkeeper.common.concurrent.FutureUtils;
 import org.apache.pulsar.functions.api.state.StateValue;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -162,6 +165,29 @@ public class BKStateStoreImplTest {
         assertTrue(stateValueResult != null);
         assertEquals(stateValueResult.get(), null);
 
+    }
+
+    @Test(timeOut = 30000)
+    public void testBlockingCallsFailWhenTableNeverResponds() {
+        BKStateStoreImpl store = new BKStateStoreImpl(TENANT, NS, NAME, mockTable, 100);
+        when(mockTable.increment(any(ByteBuf.class), anyLong())).thenReturn(new CompletableFuture<>());
+        when(mockTable.getNumber(any(ByteBuf.class))).thenReturn(new CompletableFuture<>());
+        when(mockTable.put(any(ByteBuf.class), any(ByteBuf.class))).thenReturn(new CompletableFuture<>());
+        when(mockTable.delete(any(ByteBuf.class), eq(Options.delete()))).thenReturn(new CompletableFuture<>());
+        when(mockTable.get(any(ByteBuf.class))).thenReturn(new CompletableFuture<>());
+        when(mockTable.getKv(any(ByteBuf.class))).thenReturn(new CompletableFuture<>());
+
+        assertTimedOut(() -> store.incrCounter("test-key", 10L));
+        assertTimedOut(() -> store.getCounter("test-key"));
+        assertTimedOut(() -> store.put("test-key", ByteBuffer.wrap("test-value".getBytes(UTF_8))));
+        assertTimedOut(() -> store.delete("test-key"));
+        assertTimedOut(() -> store.get("test-key"));
+        assertTimedOut(() -> store.getStateValue("test-key"));
+    }
+
+    private static void assertTimedOut(ThrowingRunnable call) {
+        RuntimeException e = expectThrows(RuntimeException.class, call);
+        assertEquals(TimeoutException.class, e.getCause().getClass());
     }
 
 }
