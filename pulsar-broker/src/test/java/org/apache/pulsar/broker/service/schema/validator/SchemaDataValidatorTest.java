@@ -162,6 +162,54 @@ public class SchemaDataValidatorTest {
         SchemaDataValidator.validateSchemaData(data);
     }
 
+    @DataProvider(name = "invalidKeyValueSubSchemaProperties")
+    public static Object[][] invalidKeyValueSubSchemaProperties() {
+        return new Object[][] {
+            { "key.schema.type", "FOO" },
+            { "value.schema.type", "FOO" },
+            { "key.schema.properties", "not-json{" },
+            { "value.schema.properties", "[\"not\", \"an\", \"object\"]" },
+        };
+    }
+
+    @Test
+    public void testKeyValueValidatorSuccess() throws Exception {
+        SchemaData data = keyValueSchemaData("key.schema.type", SchemaType.STRING.name());
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test(dataProvider = "invalidKeyValueSubSchemaProperties", expectedExceptions = InvalidSchemaDataException.class)
+    public void testKeyValueValidatorInvalidSubSchemaProperties(String property, String value) throws Exception {
+        SchemaData data = keyValueSchemaData(property, value);
+        SchemaDataValidator.validateSchemaData(data);
+    }
+
+    @Test
+    public void testKeyValueValidatorInvalidSubSchemaWithoutExceptionMessage() {
+        // an empty nested KEY_VALUE sub-schema fails to decode with an exception that has no message
+        SchemaData data = keyValueSchemaData("key.schema.type", SchemaType.KEY_VALUE.name());
+        try {
+            SchemaDataValidator.validateSchemaData(data);
+            Assert.fail("validateSchemaData should reject the invalid KEY_VALUE sub-schema");
+        } catch (InvalidSchemaDataException e) {
+            Assert.assertEquals(e.getMessage(), "Invalid KEY_VALUE schema");
+            Assert.assertNotNull(e.getCause());
+        }
+    }
+
+    private static SchemaData keyValueSchemaData(String property, String value) {
+        SchemaInfo keyValueSchemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo(
+            "KeyValue", Schema.STRING.getSchemaInfo(), Schema.STRING.getSchemaInfo(),
+            KeyValueEncodingType.INLINE);
+        Map<String, String> properties = new HashMap<>(keyValueSchemaInfo.getProperties());
+        properties.put(property, value);
+        return SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(keyValueSchemaInfo.getSchema())
+            .props(properties)
+            .build();
+    }
+
     @Test
     public void testJsonSchemaTypeWithJsonSchemaData() throws Exception {
         ObjectMapper mapper = ObjectMapperFactory.getMapper().getObjectMapper();

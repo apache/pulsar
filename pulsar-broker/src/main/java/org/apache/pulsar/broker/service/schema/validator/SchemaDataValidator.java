@@ -98,8 +98,16 @@ public interface SchemaDataValidator {
                     throw new InvalidSchemaDataException(
                         "Invalid kv.encoding.type of KEY_VALUE schema: " + e.getMessage(), e);
                 }
-                KeyValue<SchemaData, SchemaData> kvSchema =
-                    KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                KeyValue<SchemaData, SchemaData> kvSchema;
+                try {
+                    kvSchema = KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                } catch (RuntimeException e) {
+                    // e.g. an unknown sub-schema type or sub-schema properties that are not a JSON object
+                    // some decode failures (e.g. BufferUnderflowException) carry no message
+                    throw new InvalidSchemaDataException(
+                        e.getMessage() != null ? "Invalid KEY_VALUE schema: " + e.getMessage()
+                            : "Invalid KEY_VALUE schema", e);
+                }
                 validateSchemaData(kvSchema.getKey(), allowLegacyJacksonFormat);
                 validateSchemaData(kvSchema.getValue(), allowLegacyJacksonFormat);
                 break;

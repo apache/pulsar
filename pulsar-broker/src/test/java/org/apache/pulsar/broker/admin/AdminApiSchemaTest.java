@@ -403,6 +403,25 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testInvalidKeyValueSubSchemaPropertiesReturns422() {
+        String topicName = "persistent://" + getNamespace() + "/test-invalid-key-value-sub-schema-properties";
+        List<Map<String, String>> invalidProperties = List.of(
+                Map.of("key.schema.type", "FOO"),
+                Map.of("key.schema.type", "STRING", "key.schema.properties", "not-json{"));
+        for (Map<String, String> properties : invalidProperties) {
+            PostSchemaPayload payload = new PostSchemaPayload("KEY_VALUE", "{\"key\":\"\",\"value\":\"\"}",
+                    properties);
+            try {
+                admin.schemas().createSchema(topicName, payload);
+                fail("createSchema should fail for " + properties);
+            } catch (PulsarAdminException e) {
+                assertEquals(e.getStatusCode(), 422, e.getMessage());
+                assertTrue(e.getMessage().contains("Invalid KEY_VALUE schema"), e.getMessage());
+            }
+        }
+    }
+
+    @Test
     public void testMissingSchemaReturns400() throws Exception {
         String topicName = "persistent://" + getNamespace() + "/test-missing-schema";
         // an empty schema stays valid, types without a definition such as STRING send it
