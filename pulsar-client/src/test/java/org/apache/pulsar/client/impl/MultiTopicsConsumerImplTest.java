@@ -681,6 +681,29 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 30_000)
+    public void testCloseCompletesAfterSubscribeThrewWhileLookingUpExistingPartitions() throws Exception {
+        String topic = "persistent://public/default/throwing-partitions-lookup";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setAutoUpdatePartitions(false);
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        when(clientMock.getPartitionedTopicMetadata(any(), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(2)));
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getTopicsUnderNamespace(any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("lookup threw"));
+        when(clientMock.getLookup()).thenReturn(lookup);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<byte[]>(
+                clientMock, conf, executorProvider, new CompletableFuture<>(), Schema.BYTES, null, true);
+
+        CompletableFuture<Void> subscribe = impl.subscribeAsync(topic, false);
+        assertThrows(ExecutionException.class, () -> subscribe.get(10, TimeUnit.SECONDS));
+
+        impl.closeAsync().get(10, TimeUnit.SECONDS);
+        assertEquals(impl.getState(), HandlerState.State.Closed);
+    }
+
+    @Test(timeOut = 30_000)
     public void testCloseCompletesAfterSubscribeToNonPartitionedTopic() throws Exception {
         String topic = "persistent://public/default/non-partitioned";
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
