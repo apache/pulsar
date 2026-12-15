@@ -45,6 +45,7 @@ import org.apache.pulsar.common.intercept.AppendIndexMetadataInterceptor;
 import org.apache.pulsar.common.intercept.BrokerEntryMetadataInterceptor;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class SeekPositionIndexTest extends MockedBookKeeperTestCase {
@@ -87,28 +88,39 @@ public class SeekPositionIndexTest extends MockedBookKeeperTestCase {
         assertThat(beyond.seekPosition()).contains(third.getNext());
     }
 
-    @Test
-    public void missingIndexLetsTheCallerScanTheRemainingRange() throws Exception {
-        @Cleanup
-        ManagedLedger ledger = open("seek-missing-index");
-        var indexes = new AppendIndexMetadataInterceptor();
-        ledger.addEntry(batch(3, indexes));
-        Position missing = ledger.addEntry(batch(1));
-        Position candidate = ledger.addEntry(batch(2, indexes));
-        assertThat(candidate.getLedgerId()).isNotEqualTo(missing.getLedgerId());
-        long target = 3;
+    @DataProvider
+    public Object[][] secondEntryIndexes() {
+        return new Object[][] {{20}, {25}};
+    }
 
-        Throwable error = ledger.asyncFindSeekPosition(Range.all(),
-                        entry -> lastIndex(entry).orElseThrow(MissingIndexException::new) >= target)
-                .handle((result, failure) -> failure).get(5, TimeUnit.SECONDS);
+    @Test(dataProvider = "secondEntryIndexes")
+    public void missingIndexLetsTheCallerScanTheRemainingRange(int secondIndex) throws Exception {
+        @Cleanup
+        ManagedLedger ledger = open("seek-missing-index-" + secondIndex);
+        var indexes = new AppendIndexMetadataInterceptor();
+        // PIP-509 searches for 25 in [10, 20 or 25, missing, 40]. Message indexes start at zero.
+        Position first = ledger.addEntry(batch(11, indexes));
+        Position second = ledger.addEntry(batch(secondIndex - 10, indexes));
+        Position missing = ledger.addEntry(batch(1));
+        Position fourth = ledger.addEntry(batch(40 - secondIndex, indexes));
+        assertThat(second.getLedgerId()).isNotEqualTo(missing.getLedgerId());
+        long target = 25;
+
+        List<Position> probes = new ArrayList<>();
+        Throwable error = ledger.asyncFindSeekPosition(Range.all(), entry -> {
+            probes.add(entry.getPosition());
+            return lastIndex(entry).orElseThrow(MissingIndexException::new) >= target;
+        }).handle((result, failure) -> failure).get(5, TimeUnit.SECONDS);
         Throwable cause = FutureUtil.unwrapCompletionException(error);
         assertThat(cause).isInstanceOf(FindPositionException.class);
         FindPositionException failure = (FindPositionException) cause;
         assertThat(failure.getStage()).isEqualTo(Stage.EVALUATE);
         assertThat(failure.getCause()).isInstanceOf(MissingIndexException.class);
         assertThat(failure.getFailedAt()).isEqualTo(missing);
+        // The unexamined second entry and the known match at the fourth are both still candidates.
+        assertThat(probes).containsExactlyInAnyOrder(first, fourth, missing);
         Range<Position> remaining = failure.getRemaining();
-        assertThat(remaining).isEqualTo(Range.closed(missing, candidate));
+        assertThat(remaining).isEqualTo(Range.closed(second, fourth));
 
         // Only the caller decides that entries without an index can be skipped during a linear scan.
         @Cleanup
@@ -131,8 +143,13 @@ public class SeekPositionIndexTest extends MockedBookKeeperTestCase {
                 entries.forEach(Entry::release);
             }
         }
-        assertThat(scanned).containsExactly(missing, candidate);
-        assertThat(match).isEqualTo(candidate);
+        if (secondIndex == target) {
+            assertThat(scanned).containsExactly(second);
+            assertThat(match).isEqualTo(second);
+        } else {
+            assertThat(scanned).containsExactly(second, missing, fourth);
+            assertThat(match).isEqualTo(fourth);
+        }
     }
 
     private static OptionalLong lastIndex(Entry entry) {

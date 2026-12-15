@@ -927,8 +927,15 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
         ledger.close();
     }
 
-    @Test
-    public void testFindSeekPositionCallerRetriesClosedOffloadHandleOnce() throws Exception {
+    @DataProvider
+    public Object[][] closedOffloadHandles() {
+        return new Object[][] {{false, 1}, {true, 1}, {true, 2}};
+    }
+
+    @Test(dataProvider = "closedOffloadHandles")
+    public void testFindSeekPositionRetriesClosedOffloadHandles(boolean cacheEnabled, int closedHandles)
+            throws Exception {
+        factory.getEntryCacheManager().updateCacheSizeAndThreshold(cacheEnabled ? 1024 * 1024 : 0);
         AtomicLong secondLedger = new AtomicLong(-1);
         AtomicInteger attempts = new AtomicInteger();
         OffloadReadHandleClosedException closed = new OffloadReadHandleClosedException();
@@ -936,8 +943,10 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
             @Override
             public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
                                                                Map<String, String> offloadDriverMetadata) {
-                if (ledgerId == secondLedger.get() && attempts.incrementAndGet() == 1) {
-                    return CompletableFuture.failedFuture(closed);
+                if (ledgerId == secondLedger.get() && attempts.incrementAndGet() <= closedHandles) {
+                    ReadHandle expired = spy(offloads.get(uuid));
+                    doReturn(CompletableFuture.failedFuture(closed)).when(expired).readAsync(anyLong(), anyLong());
+                    return CompletableFuture.completedFuture(expired);
                 }
                 return super.readOffloaded(ledgerId, uuid, offloadDriverMetadata);
             }
@@ -952,6 +961,8 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
             if (cause instanceof FindPositionException failure
                     && failure.getStage() == FindPositionException.Stage.READ
                     && failure.getCause() instanceof OffloadReadHandleClosedException) {
+                // The cache can reopen the handle once before the caller sees a failed probe.
+                assertThat(attempts.get()).isEqualTo(cacheEnabled ? 2 : 1);
                 assertThat(failure.getCause()).isSameAs(closed);
                 assertThat(failure.getFailedAt().getLedgerId()).isEqualTo(secondLedger.get());
                 assertThat(failure.getRemaining().contains(failure.getFailedAt())).isTrue();
@@ -960,10 +971,17 @@ public class OffloadPrefixReadTest extends MockedBookKeeperTestCase {
             }
             return CompletableFuture.failedFuture(error);
         }).get(5, TimeUnit.SECONDS);
-        assertThat(retryRange.get()).isNotNull();
-        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(attempts.get()).isEqualTo(closedHandles + 1);
+        Range<Position> expectedRange;
+        if (cacheEnabled && closedHandles == 1) {
+            assertThat(retryRange.get()).isNull();
+            expectedRange = Range.closed(ledger.getFirstPosition().getNext(), ledger.getLastConfirmedEntry());
+        } else {
+            assertThat(retryRange.get()).isNotNull();
+            expectedRange = retryRange.get();
+        }
         assertThat(result).isEqualTo(new SeekResult.Matched(PositionFactory.create(secondLedger.get(), 50),
-                retryRange.get()));
+                expectedRange));
     }
 
     @Test
