@@ -328,6 +328,34 @@ public interface ScalableTopics {
     CompletableFuture<ScalableTopicStats> getStatsAsync(String topic);
 
     /**
+     * Start offloading closed ledgers for every segment in a snapshot of the topic layout.
+     * Includes the last ledger of a terminated segment. A failure does not roll back other segments.
+     * Use {@link #offloadStatus} to check completion.
+     */
+    void triggerOffload(String topic) throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #triggerOffload}. */
+    CompletableFuture<Void> triggerOffloadAsync(String topic);
+
+    /** Start offloading closed ledgers for one segment. */
+    void triggerSegmentOffload(String topic, long segmentId) throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #triggerSegmentOffload}. */
+    CompletableFuture<Void> triggerSegmentOffloadAsync(String topic, long segmentId);
+
+    /** Get the latest offload status keyed by segment ID for all segments in the current layout. */
+    Map<Long, OffloadProcessStatus> offloadStatus(String topic) throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #offloadStatus}. */
+    CompletableFuture<Map<Long, OffloadProcessStatus>> offloadStatusAsync(String topic);
+
+    /** Get the latest offload status for one segment. */
+    OffloadProcessStatus segmentOffloadStatus(String topic, long segmentId) throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #segmentOffloadStatus}. */
+    CompletableFuture<OffloadProcessStatus> segmentOffloadStatusAsync(String topic, long segmentId);
+
+    /**
      * Get the stats of a single segment of a scalable topic: the {@link SegmentTopicStats} of
      * the topic backing the segment, as served by its owning broker.
      *

@@ -281,4 +281,17 @@ public class ScalableTopicsAuthZTest extends AuthZTest {
         assertNotAuthorized(() -> tenantManagerAdmin.scalableTopics().deleteSegment(segment, true));
         assertAuthorized(() -> superUserAdmin.scalableTopics().deleteSegment(segment, true));
     }
+
+    @Test
+    public void testOffloadAuthZ() throws Exception {
+        String topic = randomTopic();
+        superUserAdmin.scalableTopics().createScalableTopic(topic, 1);
+        @Cleanup PulsarAdmin nobody = nobodyAdmin();
+        assertNotAuthorized(() -> nobody.scalableTopics().triggerOffload(topic));
+        assertNotAuthorized(() -> nobody.scalableTopics().offloadStatus(topic));
+        assertNotAuthorized(() -> nobody.scalableTopics().triggerSegmentOffload(topic, 0));
+        assertNotAuthorized(() -> nobody.scalableTopics().segmentOffloadStatus(topic, 0));
+        assertAuthorized(() -> tenantManagerAdmin.scalableTopics().triggerOffload(topic));
+        assertAuthorized(() -> tenantManagerAdmin.scalableTopics().offloadStatus(topic));
+    }
 }
