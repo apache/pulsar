@@ -580,15 +580,37 @@ public abstract class PulsarWebResource {
         }
     }
 
+    /**
+     * Parses a bundle range of the form {@code <lower>_<upper>} without looking at the bundles of any namespace.
+     *
+     * @throws IllegalArgumentException if the range is not made of exactly two valid boundaries
+     */
+    protected static Range<Long> parseBundleRange(String bundleRange) {
+        checkArgument(bundleRange.contains("_"), "Invalid bundle range: " + bundleRange);
+        // limit -1 keeps trailing empty strings, so a range without an upper boundary is not silently shortened
+        String[] boundaries = bundleRange.split("_", -1);
+        checkArgument(boundaries.length == 2, "Invalid bundle range: " + bundleRange);
+        Long lowerEndpoint = Long.decode(boundaries[0]);
+        Long upperEndpoint = Long.decode(boundaries[1]);
+        return Range.range(lowerEndpoint, BoundType.CLOSED, upperEndpoint,
+                (upperEndpoint.equals(NamespaceBundles.FULL_UPPER_BOUND)) ? BoundType.CLOSED : BoundType.OPEN);
+    }
+
+    /**
+     * Fails with 412 Precondition Failed if the bundle range is malformed. Does not check that the bundle exists.
+     */
+    protected static void validateBundleRangeFormat(String bundleRange) {
+        try {
+            parseBundleRange(bundleRange);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
     protected CompletableFuture<NamespaceBundle> validateNamespaceBundleRangeAsync(NamespaceName fqnn,
             String bundleRange) {
         try {
-            checkArgument(bundleRange.contains("_"), "Invalid bundle range: " + bundleRange);
-            String[] boundaries = bundleRange.split("_");
-            Long lowerEndpoint = Long.decode(boundaries[0]);
-            Long upperEndpoint = Long.decode(boundaries[1]);
-            Range<Long> hashRange = Range.range(lowerEndpoint, BoundType.CLOSED, upperEndpoint,
-                    (upperEndpoint.equals(NamespaceBundles.FULL_UPPER_BOUND)) ? BoundType.CLOSED : BoundType.OPEN);
+            Range<Long> hashRange = parseBundleRange(bundleRange);
             NamespaceBundle nsBundle = pulsar().getNamespaceService().getNamespaceBundleFactory().getBundle(fqnn,
                     hashRange);
             return pulsar().getNamespaceService().getNamespaceBundleFactory().getBundlesAsync(fqnn)
