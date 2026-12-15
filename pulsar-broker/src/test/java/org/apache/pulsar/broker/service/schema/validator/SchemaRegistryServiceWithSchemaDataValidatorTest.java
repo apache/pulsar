@@ -163,6 +163,25 @@ public class SchemaRegistryServiceWithSchemaDataValidatorTest {
     }
 
     @Test
+    public void testPutSchemaIfAbsentWithBadKeyValueSchemaData() {
+        String schemaId = "test-schema-id";
+        SchemaCompatibilityStrategy strategy = SchemaCompatibilityStrategy.FULL;
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(new byte[0])
+            .build();
+        CompletableFuture<SchemaVersion> result = service.putSchemaIfAbsent(schemaId, schemaData, strategy);
+        try {
+            result.get();
+            fail("Should fail putSchemaIfAbsent");
+        } catch (Exception e) {
+            assertTrue(e.getCause() instanceof InvalidSchemaDataException);
+        }
+        verify(underlyingService, times(0))
+            .putSchemaIfAbsent(any(), any(SchemaData.class), any(SchemaCompatibilityStrategy.class));
+    }
+
+    @Test
     public void testGetSchemaVersionBySchemaDataWithGoodSchemaData() {
         List<SchemaAndMetadata> schemaAndMetadataList = Collections.emptyList();
         CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
