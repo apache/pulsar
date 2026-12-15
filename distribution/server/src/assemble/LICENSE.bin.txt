@@ -314,13 +314,13 @@ The Apache Software License, Version 2.0
     - io.netty-netty-transport-native-epoll-4.2.22.Final-linux-aarch_64.jar
     - io.netty-netty-transport-native-epoll-4.2.22.Final-linux-x86_64.jar
     - io.netty-netty-transport-native-unix-common-4.2.22.Final.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-linux-aarch_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-linux-x86_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-osx-aarch_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-osx-x86_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-windows-x86_64.jar
-    - io.netty-netty-tcnative-classes-2.0.86.Final.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-linux-aarch_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-linux-x86_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-osx-aarch_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-osx-x86_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-windows-x86_64.jar
+    - io.netty-netty-tcnative-classes-2.0.87.Final.jar
     - io.netty-netty-transport-classes-io_uring-4.2.22.Final.jar
     - io.netty-netty-transport-native-io_uring-4.2.22.Final-linux-x86_64.jar
     - io.netty-netty-transport-native-io_uring-4.2.22.Final-linux-aarch_64.jar
