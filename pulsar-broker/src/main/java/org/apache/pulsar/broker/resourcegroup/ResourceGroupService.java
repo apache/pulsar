@@ -177,6 +177,7 @@ public class ResourceGroupService implements AutoCloseable{
 
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
+        rg.removeRemoteUsageMetrics();
     }
 
     /**
