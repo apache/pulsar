@@ -342,6 +342,16 @@ public class ResourceGroup {
         return retval;
     }
 
+    // A live broker reports at least every MaxUsageReportSuppressRounds intervals, plus one round of slack
+    // (see ResourceQuotaCalculatorImpl#needToReportLocalUsage); doubling tolerates delayed delivery.
+    private static final long USAGE_EXPIRY_MULTIPLIER = 2L;
+
+    @VisibleForTesting
+    long usageEntryMaxAgeMs() {
+        return USAGE_EXPIRY_MULTIPLIER * (ResourceGroupService.MaxUsageReportSuppressRounds + 1)
+                * this.rgs.getPulsar().getConfig().getResourceUsageTransportPublishIntervalInSecs() * 1000;
+    }
+
     protected BytesAndMessagesCount getGlobalUsageStats(ResourceGroupMonitoringClass monClass)
                                                                                         throws PulsarAdminException {
         this.checkMonitoringClass(monClass);
@@ -350,6 +360,13 @@ public class ResourceGroup {
         monEntity.usageFromOtherBrokersLock.lock();
         BytesAndMessagesCount retStats = new BytesAndMessagesCount();
         try {
+            // Drop reports from brokers that stopped reporting (e.g., crashed or restarted with a new id).
+            // Keep this broker's own entry: it refreshes at least every MaxUsageReportSuppressRounds + 1 intervals,
+            // so it only goes stale if reporting is broken, and evicting it would push quota to the 1-byte floor.
+            final String myBrokerId = this.rgs.getPulsar().getBrokerServiceUrl();
+            final long cutoff = System.currentTimeMillis() - usageEntryMaxAgeMs();
+            monEntity.usageFromOtherBrokers.entrySet().removeIf(e -> !e.getKey().equals(myBrokerId)
+                    && e.getValue().lastResourceUsageReadTimeMSecsSinceEpoch < cutoff);
             monEntity.usageFromOtherBrokers.forEach((broker, brokerUsage) -> {
                 retStats.bytes += brokerUsage.usedValues.bytes;
                 retStats.messages += brokerUsage.usedValues.messages;

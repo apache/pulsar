@@ -304,6 +304,55 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
                 "SchedulersRunning flag should be false after close().");
     }
 
+    // Entries from other brokers older than the expiry cutoff must be ignored and evicted; this broker's own entry
+    // and fresh entries must be kept.
+    @Test
+    public void testGlobalUsageStatsExpiresStaleBrokerEntries() throws Exception {
+        final String rgName = "testStaleUsageRG";
+        // Built directly: resourceGroupGet() returns a copy without a usage consumer.
+        ResourceGroup rg = new ResourceGroup(rgs, rgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+
+        final String ownId = pulsar.getBrokerServiceUrl();
+        final String freshId = "pulsar://fresh-broker:6650";
+        final String staleId = "pulsar://stale-broker:6650";
+        final ResourceGroupMonitoringClass monClass = ResourceGroupMonitoringClass.Publish;
+
+        long[] bytes = {1, 10, 100};
+        String[] ids = {ownId, freshId, staleId};
+        for (int i = 0; i < ids.length; i++) {
+            ResourceUsage usage = new ResourceUsage();
+            usage.setPublish().setBytesPerPeriod(bytes[i]).setMessagesPerPeriod(bytes[i]);
+            rg.ruConsumer.acceptResourceUsage(ids[i], usage);
+        }
+
+        PerMonitoringClassFields fields = rg.getMonitoredEntity(monClass);
+        long tooOld = System.currentTimeMillis() - rg.usageEntryMaxAgeMs() - 10_000;
+        fields.usageFromOtherBrokers.get(staleId).lastResourceUsageReadTimeMSecsSinceEpoch = tooOld;
+        // The broker's own entry is never expired, however old.
+        fields.usageFromOtherBrokers.get(ownId).lastResourceUsageReadTimeMSecsSinceEpoch = tooOld;
+
+        BytesAndMessagesCount global = rg.getGlobalUsageStats(monClass);
+        Assert.assertEquals(global.bytes, 11);
+        Assert.assertEquals(global.messages, 11);
+        Assert.assertFalse(fields.usageFromOtherBrokers.containsKey(staleId));
+        Assert.assertTrue(fields.usageFromOtherBrokers.containsKey(freshId));
+        Assert.assertTrue(fields.usageFromOtherBrokers.containsKey(ownId));
+
+        // Idempotence: a second call returns the same total.
+        BytesAndMessagesCount secondGlobal = rg.getGlobalUsageStats(monClass);
+        Assert.assertEquals(secondGlobal.bytes, 11);
+        Assert.assertEquals(secondGlobal.messages, 11);
+
+        // Revival: a broker whose entry was evicted is counted again once it reports.
+        ResourceUsage revivedUsage = new ResourceUsage();
+        revivedUsage.setPublish().setBytesPerPeriod(50).setMessagesPerPeriod(50);
+        rg.ruConsumer.acceptResourceUsage(staleId, revivedUsage);
+        BytesAndMessagesCount revivedGlobal = rg.getGlobalUsageStats(monClass);
+        Assert.assertEquals(revivedGlobal.bytes, 61);
+        Assert.assertEquals(revivedGlobal.messages, 61);
+        Assert.assertTrue(fields.usageFromOtherBrokers.containsKey(staleId));
+    }
+
     private ResourceGroupService rgs;
     int numAnonymousQuotaCalculations;
 
