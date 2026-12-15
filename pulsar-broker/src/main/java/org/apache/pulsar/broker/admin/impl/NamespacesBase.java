@@ -1559,6 +1559,8 @@ public abstract class NamespacesBase extends AdminResource {
                 // ensure backward compatibility: strip the possible http:// or https:// prefix
                 destinationBrokerParam.replaceFirst("http[s]?://", "");
         return validateSuperUserAccessAsync()
+                // the range is parsed by getBundle below, which does not map a malformed range to 412
+                .thenAccept(__ -> validateBundleRangeFormat(bundleRange))
                 .thenCompose(__ -> setNamespaceBundleAffinityAsync(bundleRange, destinationBroker))
                 .thenAccept(__ -> {
                     checkNotNull(bundleRange, "BundleRange should not be null");
