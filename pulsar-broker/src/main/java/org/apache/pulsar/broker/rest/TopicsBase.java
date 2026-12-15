@@ -114,7 +114,15 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Publish message to a topic, can be partitioned or non-partitioned
     protected void publishMessages(AsyncResponse asyncResponse, ProducerMessages request, boolean authoritative) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         String topic = topicName.getPartitionedTopicName();
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
+            return;
+        }
         try {
             if (restProducerContext().isTopicOwned(topic)
                     || !findOwnerBrokerForTopic(topicName, authoritative, asyncResponse)) {
@@ -154,9 +162,17 @@ public class TopicsBase extends PersistentTopicsBase {
     // Publish message to single partition of a partitioned topic.
     protected void publishMessagesToPartition(AsyncResponse asyncResponse, ProducerMessages request,
                                                      boolean authoritative, int partition) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
+            return;
+        }
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
             return;
         }
         String topic = topicName.getPartitionedTopicName();
@@ -620,11 +636,20 @@ public class TopicsBase extends PersistentTopicsBase {
             messageMetadata.setSequenceId(message.getSequenceId());
             messageMetadata.setSchemaVersion(schemaVersion.bytes());
             if (null != message.getReplicationClusters()) {
+                for (String cluster : message.getReplicationClusters()) {
+                    if (cluster == null) {
+                        throw new RestException(Status.BAD_REQUEST, "Replication cluster must not be null");
+                    }
+                }
                 messageMetadata.addAllReplicateTos(message.getReplicationClusters());
             }
 
             if (null != message.getProperties()) {
                 messageMetadata.addAllProperties(message.getProperties().entrySet().stream().map(entry -> {
+                    if (entry.getValue() == null) {
+                        throw new RestException(Status.BAD_REQUEST,
+                                "Value of property '" + entry.getKey() + "' must not be null");
+                    }
                     KeyValue keyValue = new KeyValue();
                     keyValue.setKey(entry.getKey());
                     keyValue.setValue(entry.getValue());

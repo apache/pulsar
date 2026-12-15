@@ -219,10 +219,12 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalGetPermissionsOnTopic().thenAccept(permissions -> asyncResponse.resume(permissions))
                     .exceptionally(ex -> {
-                        log.error()
-                                .attr("topic", topicName)
-                                .exception(ex)
-                                .log("Failed to get permissions for topic");
+                        if (isNot307And4xxException(ex)) {
+                            log.error()
+                                    .attr("topic", topicName)
+                                    .exception(ex)
+                                    .log("Failed to get permissions for topic");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                         return null;
                     });
@@ -385,10 +387,12 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly, properties);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to create partitioned topic");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to create partitioned topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -947,14 +951,14 @@ public class PersistentTopics extends PersistentTopicsBase {
     }
 
     /**
-     * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to be
-     * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
-     * number of partitions requires deletion of topic which is not supported.
+     * Updates the partition count of an existing partitioned topic. Repeating the current count creates missing
+     * partitions and copies missing durable subscriptions from partition 0.
      */
     @POST
     @Path("/{tenant}/{namespace}/{topic}/partitions")
-    @Operation(summary = "Increment partitions of an existing partitioned topic.",
-            description = "It increments the partitions of an existing partitioned topic.")
+    @Operation(summary = "Update the partition count of an existing partitioned topic.",
+            description = "A larger count expands the topic. The current count repairs missing partitions and"
+                    + " copies missing durable subscriptions from partition 0.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Update topic partition successful."),
             @ApiResponse(responseCode = "307",
@@ -962,10 +966,13 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "401", description = "Unauthenticated"),
             @ApiResponse(responseCode = "403", description = "Forbidden/Unauthorized"),
             @ApiResponse(responseCode = "404", description = "Topic does not exist"),
-            @ApiResponse(responseCode = "422", description = "The number of partitions should be more than 0 and"
-                    + " less than or equal to maxNumPartitionsPerPartitionedTopic"
-                    + " and number of new partitions must be greater than existing number of partitions"),
+            @ApiResponse(responseCode = "409", description = "The topic is unpartitioned, validation observes a"
+                    + " deletion marker, unexpected partitions exist with force disabled, a repair observes a"
+                    + " lower count, or rechecking a deletion marker detects a conflicting count change."),
             @ApiResponse(responseCode = "412", description = "Partitioned topic name is invalid"),
+            @ApiResponse(responseCode = "422", description = "The requested count must be at least the current count"
+                    + " and within the maxNumPartitionsPerPartitionedTopic limit when enabled. A replicated update"
+                    + " requires the local cluster to be in the replication cluster list."),
             @ApiResponse(responseCode = "500", description = "Internal server error")
     })
     public void updatePartitionedTopic(
@@ -1083,7 +1090,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                     .attr("topic", topicName)
                                     .exceptionMessage(ex)
                                     .log("Failed to get partitioned metadata topic");
-                        } else {
+                        } else if (isNot307And4xxException(t)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .exception(t)
@@ -1726,7 +1733,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                                     .attr("topic", topicName)
                                     .exceptionMessage(cause)
                                     .log("Failed to delete subscription from topic");
-                        } else {
+                        } else if (isNot307And4xxException(cause)) {
                             log.error()
                                     .attr("subscription", subName)
                                     .attr("topic", topicName)
@@ -2058,7 +2065,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error()
                             .attr("topic", topicName)
                             .attr("subscription", encodedSubName)
@@ -5067,7 +5074,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(t)
@@ -5639,7 +5646,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetMessageIDByIndexAsync(index, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("index", index)

@@ -134,6 +134,7 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsyncWithoutAuth())
                 .thenCompose(schemaCompatibilityStrategy -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
                     byte[] data;
                     if (SchemaType.KEY_VALUE.name().equals(payload.getType())) {
                         data = convertKeyValueSchemaData(payload.getSchema().getBytes(StandardCharsets.UTF_8));
@@ -158,6 +159,7 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsync())
                 .thenCompose(strategy -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
@@ -179,6 +181,7 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
                     final SchemaType schemaType = SchemaType.valueOf(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
@@ -254,6 +257,16 @@ public class SchemasResourceBase extends AdminResource {
     private CompletableFuture<Void> validateDestinationAndAdminOperationAsync(boolean authoritative) {
         return validateTopicOwnershipAsync(topicName, authoritative)
                 .thenCompose(__ -> validateAdminAccessForTenantAsync(topicName.getTenant()));
+    }
+
+    /**
+     * A payload without the "schema" field is the client's error and is answered with 400. An empty schema stays
+     * valid: types without a definition, such as STRING, send one.
+     */
+    private static void checkSchemaPresent(PostSchemaPayload payload) {
+        if (payload.getSchema() == null) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Schema is required");
+        }
     }
 
     private CompletableFuture<Void> validateSchemaCompatibilityAccessAsync() {
