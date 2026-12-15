@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -113,6 +114,7 @@ import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.common.util.BoundedScheduledExecutorService;
+import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.conf.ClientConfiguration;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -4658,6 +4660,53 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         } finally {
             ledger.metadataMutex.unlock();
             ledger.currentLedger = null;
+        }
+    }
+
+    @Test
+    public void testCacheInvalidationRejectionDoesNotAbortTrim() throws Exception {
+        // The BookKeeper worker rejects the cache invalidation task that doDeleteLedgers submits. The ledger is
+        // already removed from memory, so the trim must still update the metadata and delete the ledger.
+        OrderedExecutor workerPool = OrderedExecutor.newBuilder().numThreads(1).name("rejecting-bk").build();
+        BookKeeper bookKeeper = spy(bkc);
+        doReturn(workerPool).when(bookKeeper).getMainWorkerPool();
+        ManagedLedgerFactoryImpl rejectingFactory = new ManagedLedgerFactoryImpl(metadataStore, bookKeeper);
+        try {
+            LedgerHandle trimmedLedger = bkc.createLedger(DigestType.MAC, new byte[0]);
+            long trimmedLedgerId = trimmedLedger.getId();
+            trimmedLedger.close();
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) rejectingFactory.open("cache-invalidation-rejection",
+                    initManagedLedgerConfig(defaultConfig()));
+            // The older ledger is eligible for trimming, the current ledger is kept.
+            ledger.ledgers.put(trimmedLedgerId, new LedgerInfo().setLedgerId(trimmedLedgerId));
+            ledger.entryCache.insert(EntryImpl.create(trimmedLedgerId, 0, "entry".getBytes(Encoding)));
+            assertThat(ledger.entryCache.getSize()).isGreaterThan(0);
+            workerPool.shutdown();
+
+            // Run the trim inline so the rejection lands on the cache invalidation submission of doDeleteLedgers
+            // instead of on the submission of the trim task itself.
+            CompletableFuture<Void> trimPromise = new CompletableFuture<>();
+            ledger.internalTrimLedgers(true, trimPromise);
+            trimPromise.get(5, TimeUnit.SECONDS);
+
+            // The cache is invalidated inline.
+            assertThat(ledger.entryCache.getSize()).isEqualTo(0);
+            // The ledger is deleted from BookKeeper after the metadata update and the mutexes are released.
+            assertThat(ledger.ledgers).doesNotContainKey(trimmedLedgerId);
+            Awaitility.await().untilAsserted(() -> assertThatThrownBy(
+                    () -> bkc.openLedger(trimmedLedgerId, DigestType.MAC, new byte[0]))
+                    .isInstanceOf(BKException.BKNoSuchLedgerExistsException.class));
+            assertThat(ledger.trimmerMutex.tryLock()).isTrue();
+            ledger.trimmerMutex.unlock();
+            assertThat(ledger.metadataMutex.tryLock()).isTrue();
+            ledger.metadataMutex.unlock();
+        } finally {
+            workerPool.shutdownNow();
+            try {
+                rejectingFactory.shutdownAsync().get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // The ledger cannot close on its shut down executor.
+            }
         }
     }
 

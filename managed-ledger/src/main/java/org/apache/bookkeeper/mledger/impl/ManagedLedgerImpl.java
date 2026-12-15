@@ -3928,9 +3928,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -ls.getEntries());
             TOTAL_SIZE_UPDATER.addAndGet(this, -ls.getSize());
 
-            executor.execute(() -> {
+            try {
+                executor.execute(() -> {
+                    entryCache.invalidateAllEntries(ls.getLedgerId());
+                });
+            } catch (RejectedExecutionException e) {
+                // The ledger is already removed from memory: the trim must still submit the metadata update that
+                // releases the mutexes and deletes the ledger, so invalidate the cache on this thread instead.
+                log.warn("[{}] Cache invalidation of ledger {} rejected by the executor, invalidating inline", name,
+                        ls.getLedgerId(), e);
                 entryCache.invalidateAllEntries(ls.getLedgerId());
-            });
+            }
         }
     }
 
