@@ -165,7 +165,7 @@ jakarta-activation = "2.1.4"
 # Jakarta Activation 2.x reference implementation (the com.sun.activation:jakarta.activation impl was not
 # republished past 2.0.x; Eclipse Angus is the EE10 impl of jakarta.activation-api 2.1.x)
 angus-activation = "2.0.3"
-jakarta-xml-bind = "4.0.5"
+jakarta-xml-bind = "4.0.6"
 jakarta-validation = "3.0.2"
 # Pulsar's web tier runs a single Jetty environment (ee10 / jakarta.servlet 6.0). javax-servlet is
 # retained only as the compile/runtime API of the legacy javax.servlet handlers that the
