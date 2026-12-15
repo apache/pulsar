@@ -619,8 +619,11 @@ public abstract class PulsarWebResource {
                             nsBundles.validateBundle(nsBundle);
                             return nsBundle;
                         } catch (IllegalArgumentException e) {
-                            log.error("Invalid bundle range, namespace={}, bundleRange={}",
-                                            fqnn.toString(), bundleRange, e);
+                            // A client error answered with 412, so it is not logged at ERROR.
+                            if (log.isDebugEnabled()) {
+                                log.debug("Invalid bundle range, namespace={}, bundleRange={}",
+                                        fqnn.toString(), bundleRange, e);
+                            }
                             throw new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage());
                         } catch (Exception e) {
                             log.error("Failed to validate namespace bundle, namespace={}, bundleRange={}",
@@ -629,8 +632,11 @@ public abstract class PulsarWebResource {
                         }
                     });
         } catch (IllegalArgumentException e) {
-            log.error("[{}] Invalid bundle range {}/{}, {}", clientAppId(), fqnn.toString(),
-                    bundleRange, e.getMessage());
+            // A client error answered with 412, so it is not logged at ERROR.
+            if (log.isDebugEnabled()) {
+                log.debug("[{}] Invalid bundle range {}/{}, {}", clientAppId(), fqnn.toString(),
+                        bundleRange, e.getMessage());
+            }
             return CompletableFuture.failedFuture(
                     new RestException(Response.Status.PRECONDITION_FAILED, e.getMessage()));
         } catch (Exception e) {
