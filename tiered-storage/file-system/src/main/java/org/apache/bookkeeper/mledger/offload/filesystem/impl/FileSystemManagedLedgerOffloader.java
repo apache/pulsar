@@ -26,6 +26,7 @@ import io.netty.util.Recycler;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -109,7 +110,8 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         this.scheduler = scheduler;
         this.fileSystem = FileSystem.get(configuration);
         this.assignmentScheduler = OrderedScheduler.newSchedulerBuilder()
-                .numThreads(conf.getManagedLedgerOffloadMaxThreads())
+                .numThreads(Objects.requireNonNullElse(conf.getManagedLedgerOffloadMaxThreads(),
+                        OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                 .name("offload-assignment").build();
         this.offloaderStats = offloaderStats;
     }
@@ -131,7 +133,8 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         this.scheduler = scheduler;
         this.fileSystem = FileSystem.get(configuration);
         this.assignmentScheduler = OrderedScheduler.newSchedulerBuilder()
-                .numThreads(conf.getManagedLedgerOffloadMaxThreads())
+                .numThreads(Objects.requireNonNullElse(conf.getManagedLedgerOffloadMaxThreads(),
+                        OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                 .name("offload-assignment").build();
         this.offloaderStats = offloaderStats;
     }
@@ -152,7 +155,9 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         CompletableFuture<Void> promise = new CompletableFuture<>();
         scheduler.chooseThread(readHandle.getId()).execute(
                 new LedgerReader(readHandle, uuid, extraMetadata, promise, storageBasePath, configuration,
-                        assignmentScheduler, offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
+                        assignmentScheduler,
+                        Objects.requireNonNullElse(offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
+                                OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_PREFETCH_ROUNDS),
                         this.offloaderStats));
         return promise;
     }

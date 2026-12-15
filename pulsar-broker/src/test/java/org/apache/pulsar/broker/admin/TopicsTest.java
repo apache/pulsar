@@ -165,6 +165,127 @@ public class TopicsTest extends SharedPulsarBaseTest {
         }
     }
 
+    @Test
+    public void testProduceWithNonNumericEventTime() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createMessagesWithNonNumericEventTime());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid eventTime: abc");
+    }
+
+    @Test
+    public void testProduceToPartitionWithNonNumericEventTime() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createMessagesWithNonNumericEventTime());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid eventTime: abc");
+    }
+
+    @Test
+    public void testProduceToTopicWithoutMessagesIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // A valid JSON body without a messages list, e.g. "{}", deserializes to a request whose
+        // messages are null.
+        ProducerMessages producerMessages = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readValue("{}", ProducerMessages.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        RestException response = responseCaptor.getValue();
+        Assert.assertEquals(response.getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(),
+                "A request body without messages must be rejected with 400, but got "
+                        + response.getResponse().getStatus() + ": " + response.getMessage());
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithoutMessagesIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // A valid JSON body without a messages list, e.g. "{}", deserializes to a request whose
+        // messages are null.
+        ProducerMessages producerMessages = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readValue("{}", ProducerMessages.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        RestException response = responseCaptor.getValue();
+        Assert.assertEquals(response.getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(),
+                "A request body without messages must be rejected with 400, but got "
+                        + response.getResponse().getStatus() + ": " + response.getMessage());
+    }
+
+    private static ProducerMessages createMessagesWithNonNumericEventTime() throws JsonProcessingException {
+        Schema<String> schema = StringSchema.utf8();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("["
+                + "{\"key\":\"my-key\",\"payload\":\"RestProducer:1\",\"eventTime\":\"abc\",\"sequenceId\":1}]"));
+        return producerMessages;
+    }
+
+    @Test
+    public void testProduceWithNullPropertyValue() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createStringMessages(
+                        "{\"payload\":\"RestProducer:1\",\"properties\":{\"k\":null},\"sequenceId\":1}"));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Value of property 'k' must not be null");
+    }
+
+    @Test
+    public void testProduceWithNullReplicationCluster() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createStringMessages(
+                        "{\"payload\":\"RestProducer:1\",\"replicationClusters\":[null],\"sequenceId\":1}"));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Replication cluster must not be null");
+    }
+
+    private static ProducerMessages createStringMessages(String message) throws JsonProcessingException {
+        Schema<String> schema = StringSchema.utf8();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[" + message + "]"));
+        return producerMessages;
+    }
+
     static List<ProducerMessage> createMessages(String message) throws JsonProcessingException {
         return ObjectMapperFactory.getMapper().reader()
                 .forType(new TypeReference<List<ProducerMessage>>() {
@@ -307,6 +428,37 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 "The rejected request must not publish any message to the partition " + partitionTopic
                         + " (second resume seen: " + secondResume
                         + (secondResume ? ", status " + successCaptor.getValue().getStatus() : "") + ")");
+    }
+
+    @Test
+    public void testProduceToTopicWithEmptyBodyIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // An empty body with Content-Type: application/json makes the JAX-RS JSON provider hand the
+        // resource method a null ProducerMessages. The request must be answered with 400, not with a
+        // 500 carrying the NullPointerException from dereferencing the null request.
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, null);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithEmptyBodyIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // Same as testProduceToTopicWithEmptyBodyIsRejectedWithBadRequest, for the single-partition
+        // endpoint: a null request must be answered with 400, not with the NPE-driven 500.
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                0, false, null);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
     }
 
     @Test
@@ -987,6 +1139,47 @@ public class TopicsTest extends SharedPulsarBaseTest {
             Assert.assertTrue(response.getMessagePublishResults().get(index).getErrorMsg()
                     .contains("Cannot create producer on topic with backlog quota exceeded"));
         }
+    }
+
+    @Test
+    public void testProduceWithNonexistentSchemaVersion() throws Exception {
+        // The topic has no schema, so schema version 5 was never stored for it.
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/" + testNamespace + "/"
+                + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createProducerMessagesWithSchemaVersion(5));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.NOT_FOUND.getStatusCode());
+        Assert.assertTrue(responseCaptor.getValue().getMessage().contains("Schema version 5 not found"),
+                responseCaptor.getValue().getMessage());
+    }
+
+    @Test
+    public void testProduceToPartitionWithNonexistentSchemaVersion() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/" + testNamespace + "/"
+                + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createProducerMessagesWithSchemaVersion(5));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.NOT_FOUND.getStatusCode());
+        Assert.assertTrue(responseCaptor.getValue().getMessage().contains("Schema version 5 not found"),
+                responseCaptor.getValue().getMessage());
+    }
+
+    private ProducerMessages createProducerMessagesWithSchemaVersion(long schemaVersion) throws Exception {
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setSchemaVersion(schemaVersion);
+        String message = "["
+                + "{\"key\":\"my-key\",\"payload\":\"RestProducer:1\",\"eventTime\":1603045262772,"
+                + "\"sequenceId\":1}]";
+        producerMessages.setMessages(createMessages(message));
+        return producerMessages;
     }
 
 }
