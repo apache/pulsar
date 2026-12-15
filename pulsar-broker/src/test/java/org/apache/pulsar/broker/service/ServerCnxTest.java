@@ -34,6 +34,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -81,6 +82,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -101,6 +103,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.UpdatePropertiesCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -2778,6 +2781,75 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @Test
+    public void testCloseNotificationsNotScheduledWithoutInterceptor() throws Exception {
+        assertNull(brokerService.getInterceptor());
+        resetChannel();
+        ServerCnx cnx = spy(serverCnx);
+
+        cnx.scheduleNotifyProducerClosed(mock(Producer.class));
+        cnx.scheduleNotifyConsumerClosed(mock(Consumer.class));
+
+        verify(cnx, never()).execute(any());
+    }
+
+    @Test
+    public void testScheduledCloseNotificationsRunInlineWhenEventLoopRejects() {
+        TransportCnx cnx = mock(TransportCnx.class, CALLS_REAL_METHODS);
+        doThrow(new RejectedExecutionException("event loop shut down")).when(cnx).execute(any());
+        Producer producer = mock(Producer.class);
+        Consumer consumer = mock(Consumer.class);
+
+        cnx.scheduleNotifyProducerClosed(producer);
+        cnx.scheduleNotifyConsumerClosed(consumer);
+
+        verify(cnx).notifyProducerClosed(producer);
+        verify(cnx).notifyConsumerClosed(consumer);
+    }
+
+    @Test(timeOut = 30000)
+    public void testExclusiveProducerDisconnectedDuringEpochWriteReleasesOwnership() throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        // Pause the topic epoch write so the connection closes while exclusive admission is in flight
+        CompletableFuture<Runnable> epochWrite = new CompletableFuture<>();
+        doAnswer(invocationOnMock -> {
+            UpdatePropertiesCallback callback = invocationOnMock.getArgument(2);
+            Object ctx = invocationOnMock.getArgument(3);
+            epochWrite.complete(() -> callback.updatePropertiesComplete(Collections.emptyMap(), ctx));
+            return null;
+        }).when(ledgerMock).asyncSetProperty(anyString(), anyString(), any(UpdatePropertiesCallback.class), any());
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "exclusive-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Exclusive, Optional.empty(), false));
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(epochWrite.isDone());
+        });
+
+        PersistentTopic topicRef = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        channel.close().get();
+
+        // Admission completes after the disconnect; its completion path must remove the producer
+        epochWrite.get().run();
+        Awaitility.await().untilAsserted(() -> {
+            channel.runPendingTasks();
+            assertTrue(topicRef.getProducers().isEmpty());
+        });
+
+        // Exclusive ownership was released: a new producer can join
+        resetChannel();
+        setChannelConnected();
+        channel.writeInbound(Commands.newProducer(successTopicName, 2 /* producer id */, 2 /* request id */,
+                "shared-producer", false, Collections.emptyMap(), null, 0, false,
+                ProducerAccessMode.Shared, Optional.empty(), false));
+        assertEquals(getResponse().getClass(), CommandProducerSuccess.class);
+
+        channel.finish();
+    }
+
     @Test(timeOut = 30000)
     public void testCreateProducerTimeout() throws Exception {
         resetChannel();
@@ -3257,6 +3329,50 @@ public class ServerCnxTest {
         assertTrue(serverCnx.toString().startsWith("[channel: null]"), serverCnx.toString());
     }
 
+    @DataProvider(name = "consumerMetadataBudgets")
+    public Object[][] consumerMetadataBudgets() {
+        int instanceIdLength = Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH;
+        return new Object[][]{
+                {SubType.Failover, 1024, instanceIdLength, true},
+                {SubType.Failover, 1025, instanceIdLength, false},
+                {SubType.Failover, 0, instanceIdLength + 1, false},
+                {SubType.Failover, 1024, -1, true},
+                {SubType.Exclusive, 1024, instanceIdLength, true},
+                {SubType.Shared, 1024, instanceIdLength, true},
+                {SubType.Key_Shared, 1024, instanceIdLength, true},
+                {SubType.Shared, 0, instanceIdLength + 1, false}
+        };
+    }
+
+    @Test(dataProvider = "consumerMetadataBudgets", timeOut = 30000)
+    public void testConsumerMetadataBudget(SubType subType, int applicationSize, int instanceIdLength,
+                                          boolean accepted) throws Exception {
+        resetChannel();
+        setChannelConnected();
+        svcConfig.setAuthenticationEnabled(false);
+        svcConfig.setAuthorizationEnabled(false);
+        svcConfig.setMaxConsumerMetadataSize(1024);
+        Map<String, String> metadata = new HashMap<>();
+        if (applicationSize > 0) {
+            metadata.put("k", "x".repeat(applicationSize - 1));
+        }
+        String instanceId = instanceIdLength >= 0 ? "i".repeat(instanceIdLength) : null;
+        try {
+            channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, 1, 1, subType, 0,
+                    "test", true, null, metadata, false, false, InitialPosition.Latest, 0, null, true,
+                    null, Map.of(), Commands.DEFAULT_CONSUMER_EPOCH, false, instanceId));
+            Object response = getResponse();
+            if (accepted) {
+                assertThat(response).isInstanceOf(CommandSuccess.class);
+            } else {
+                assertThat(response).isInstanceOfSatisfying(CommandError.class,
+                        error -> assertThat(error.getError()).isEqualTo(ServerError.MetadataError));
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testSubscribeCommand() throws Exception {
         final String failSubName = "failSub";
@@ -3419,7 +3535,21 @@ public class ServerCnxTest {
             channel.writeInbound(Commands.newConnect("none", "", null));
             assertThat(getResponse()).isInstanceOf(CommandConnected.class);
 
-            Topic topic = spiedTopicBehindStubbedLookup();
+            // Topic creation ends with a call to the brokerService spy on a broker thread, after the topic future
+            // completes. Wait for it before stubbing the spy, otherwise the two can race and Mockito loses the stub.
+            var topicName = TopicName.get(successTopicName);
+            var statsMapsUpdated = new CompletableFuture<Void>();
+            doAnswer(invocation -> {
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    statsMapsUpdated.complete(null);
+                }
+            }).when(brokerService).invalidateOfflineTopicStatCache(eq(topicName));
+            Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+            statsMapsUpdated.get(10, TimeUnit.SECONDS);
+            doReturn(CompletableFuture.completedFuture(Optional.of(topic)))
+                    .when(brokerService).getTopicCreatingIfAllowed(eq(topicName), any());
             var migrationError = new TopicMigratedException("topic already migrated");
             doReturn(CompletableFuture.failedFuture(migrationError)).when(topic).addProducer(any(), any());
             var clusterPolicies = failMigrationUrlLookup();
@@ -5212,7 +5342,9 @@ public class ServerCnxTest {
                 Commands.newWatchTopicList(1, 3, "use/ns-abc", "use/ns-abc/topic-.*", null)));
         channel.close().sync();
         authorizationResult.complete(true);
-        assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits);
+        // the permit is returned after the namespace policies have been read asynchronously
+        Awaitility.await().untilAsserted(
+                () -> assertThat(brokerService.getLookupRequestSemaphore().availablePermits()).isEqualTo(permits));
         verify(resources, never()).registerPersistentTopicListener(any(TopicListener.class));
     }
 

@@ -48,6 +48,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -251,7 +252,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(LocalIoHandler.newFactory());
         doReturn(eventLoopGroup.next()).when(channel).eventLoop();
         doReturn(channel).when(ctx).channel();
-        doReturn(ctx).when(serverCnx).ctx();
+        stubServerCnxEventLoop(serverCnx);
         doReturn(CompletableFuture.completedFuture(Optional.of(true))).when(serverCnx).checkConnectionLiveness();
 
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
@@ -541,6 +542,35 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testMarkerPublishDoesNotDriveNonMarkerCounterNegativeWhenContextIsRecycled() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A replicated marker's pooled publish context can be recycled and re-obtained for a non-marker message
+        // once completed() runs, so the decrement must use the marker flag captured at publish time.
+        final AtomicBoolean marker = new AtomicBoolean(true);
+        Topic.PublishContext publishContext = new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                marker.set(false);
+            }
+
+            @Override
+            public boolean isMarkerMessage() {
+                return marker.get();
+            }
+        };
+        ByteBuf payload = Unpooled.wrappedBuffer("content".getBytes());
+        try {
+            topic.publishMessage(payload, publishContext);
+        } finally {
+            payload.release();
+        }
+
+        assertEquals(topic.getPendingWriteOps().get(), 0L);
+        assertEquals(topic.getPendingNonMarkerWriteOps().get(), 0L);
+    }
+
+    @Test
     public void testPublishTxnMessageCompletesPublishContextOnce() throws Exception {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
@@ -790,6 +820,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         topic.getProducers().values().forEach(producer -> Assert.assertEquals(producer.getEpoch(), 3));
     }
 
+    private void stubServerCnxEventLoop(ServerCnx cnx) {
+        doReturn(ctx).when(cnx).ctx();
+    }
+
     private Producer getMockedProducerWithSpecificAddress(Topic topic, long producerId, InetAddress address) {
         final String producerNameBase = "producer";
         final String role = "appid1";
@@ -800,6 +834,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Producer(topic, cnx, producerId, producerNameBase + producerId, role, false, null,
                 SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
@@ -1194,6 +1229,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testConsumerCloseSchedulesCloseNotificationWhenRemoveFails() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
+        Consumer consumer = new Consumer(sub, SubType.Exclusive, topic.getName(), 1 /* consumer id */, 0,
+                "Cons1"/* consumer name */,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false /* read compacted */, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
+        sub.addConsumer(consumer);
+        sub.removeConsumer(consumer);
+
+        // The Exclusive dispatcher no longer has the consumer, so removeConsumer throws inside close()
+        assertThrows(BrokerServiceException.ServerMetadataException.class, consumer::close);
+        verify(serverCnx).scheduleNotifyConsumerClosed(consumer);
+    }
+
+    @Test
     public void testAddRemoveConsumer() throws Exception {
         PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
         PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
@@ -1440,6 +1491,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Consumer(sub, SubType.Shared, topic.getName(), consumerId, 0, consumerNameBase + consumerId, true,
                 cnx, role, Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);

@@ -662,7 +662,7 @@ public abstract class AdminResource extends PulsarWebResource {
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
                                 .log("Failed to create partitioned topic");
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1109,7 +1109,7 @@ public abstract class AdminResource extends PulsarWebResource {
         return !isRedirectException(ex) && !isNotFoundException(ex) && !isBadRequest(ex);
     }
 
-    protected static boolean isNot307And4xxException(Throwable ex) {
+    public static boolean isNot307And4xxException(Throwable ex) {
         return !isRedirectException(ex) && !is4xxRestException(ex);
     }
 
@@ -1184,7 +1184,7 @@ public abstract class AdminResource extends PulsarWebResource {
         });
     }
 
-    protected static String getTopicNotFoundErrorMessage(String topic) {
+    public static String getTopicNotFoundErrorMessage(String topic) {
         return String.format("Topic %s not found", topic);
     }
 

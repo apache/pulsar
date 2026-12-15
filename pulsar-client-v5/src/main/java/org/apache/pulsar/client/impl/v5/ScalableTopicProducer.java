@@ -309,7 +309,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         this.producerConf = producerConf;
         this.sendTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(producerConf.getSendTimeoutMs());
         this.dagWatch = dagWatch;
-        this.router = new SegmentRouter();
+        // ProducerBuilderV5 sets Murmur3_32Hash unless the application opted in to JavaStringHash,
+        // which is the default of a plain ProducerConfigurationData
+        this.router = new SegmentRouter(producerConf.getHashingScheme());
         this.topicName = dagWatch.topicName().toString();
         this.log = LOG.with().attr("topic", topicName).build();
         this.memoryLimit = client.v4Client().getMemoryLimitController();
