@@ -29,6 +29,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import lombok.CustomLog;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
 import org.apache.pulsar.broker.resources.LoadBalanceResources;
@@ -37,10 +38,12 @@ import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 
 /**
- * Paces one round of leader load data writes. The manager uses this monitor for aggregation and removal
- * too, so a removal can either drop a queued key or order its deletion after an already submitted write.
+ * Paces leader load data writes. The manager shares the bundle data lock so that removals can
+ * drop queued keys or order deletion after a submitted write.
  */
+@CustomLog
 final class LoadDataWriter {
+    private final Object bundleDataLock;
     private final LoadData data;
     private final LoadBalanceResources resources;
     private final ScheduledExecutorService scheduler;
@@ -50,11 +53,14 @@ final class LoadDataWriter {
     private final LinkedHashSet<String> brokers = new LinkedHashSet<>();
     private final Map<String, CompletableFuture<Void>> bundleWrites = new HashMap<>();
     private final Map<String, CompletableFuture<Void>> brokerWrites = new HashMap<>();
+    // A periodic tick must never wait for aggregation holding bundleDataLock.
+    private final Object roundLock = new Object();
     private CompletableFuture<Void> current = CompletableFuture.completedFuture(null);
-    private boolean stopped;
+    private volatile boolean stopped;
 
     LoadDataWriter(LoadData data, LoadBalanceResources resources, ScheduledExecutorService scheduler,
-                   ServiceConfiguration conf) {
+                   ServiceConfiguration conf, Object bundleDataLock) {
+        this.bundleDataLock = bundleDataLock;
         this.data = data;
         this.resources = resources;
         this.scheduler = scheduler;
@@ -63,15 +69,26 @@ final class LoadDataWriter {
         delayMillis = Math.max(0, conf.getLoadBalancerLoadDataWriteBatchDelayMillis());
     }
 
-    synchronized CompletableFuture<Void> write(BooleanSupplier isLeader, Supplier<List<String>> selectBundles) {
-        if (stopped || !current.isDone()) {
-            return current.copy();
+    CompletableFuture<Void> write(BooleanSupplier isLeader, Supplier<List<String>> selectBundles) {
+        CompletableFuture<Void> round;
+        synchronized (roundLock) {
+            if (stopped) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (!current.isDone()) {
+                log.debug().log("Skipping load data refresh while the previous round is still running");
+                return current.copy();
+            }
+            // Register before enqueueing so stop() can release callers even if shutdown discards the task.
+            round = new CompletableFuture<>();
+            current = round;
         }
-        current = new CompletableFuture<>();
         try {
-            if (!isLeader.getAsBoolean()) {
-                current.complete(null);
-            } else {
+            scheduler.execute(batchTask(round, () -> {
+                if (!isLeader.getAsBoolean()) {
+                    round.complete(null);
+                    return;
+                }
                 bundles.clear();
                 brokers.clear();
                 List<String> selected = selectBundles.get();
@@ -80,18 +97,30 @@ final class LoadDataWriter {
                     bundles.addAll(selected);
                     brokers.addAll(data.getBrokerData().keySet());
                 }
-                writeBatch(isLeader, null);
-            }
-        } catch (Throwable error) {
-            current.completeExceptionally(error);
+                writeBatch(round, isLeader, null);
+            }));
+        } catch (RuntimeException error) {
+            round.completeExceptionally(error);
         }
-        return current.copy();
+        return round.copy();
     }
 
-    private synchronized void writeBatch(BooleanSupplier isLeader, Throwable firstFailure) {
-        if (stopped) {
-            return;
-        }
+    private Runnable batchTask(CompletableFuture<Void> round, Runnable action) {
+        return () -> {
+            try {
+                synchronized (bundleDataLock) {
+                    if (!stopped) {
+                        action.run();
+                    }
+                }
+            } catch (Throwable error) {
+                round.completeExceptionally(error);
+            }
+        };
+    }
+
+    // Called with bundleDataLock held for both the initial batch and each continuation.
+    private void writeBatch(CompletableFuture<Void> round, BooleanSupplier isLeader, Throwable firstFailure) {
         bundleWrites.clear();
         brokerWrites.clear();
         List<CompletableFuture<Void>> writes = new ArrayList<>();
@@ -129,7 +158,6 @@ final class LoadDataWriter {
         }
 
         boolean lastBatch = bundles.isEmpty() && brokers.isEmpty();
-        CompletableFuture<Void> round = current;
         FutureUtil.waitForAll(writes).whenComplete((ignored, error) -> {
             Throwable failure = firstFailure != null ? firstFailure : error;
             if (lastBatch) {
@@ -142,13 +170,8 @@ final class LoadDataWriter {
             }
             // A failed write must not starve the remaining bundles or the broker time averages.
             try {
-                scheduler.schedule(() -> {
-                    try {
-                        writeBatch(isLeader, failure);
-                    } catch (Throwable t) {
-                        round.completeExceptionally(t);
-                    }
-                }, delayMillis, TimeUnit.MILLISECONDS);
+                scheduler.schedule(batchTask(round, () -> writeBatch(round, isLeader, failure)),
+                        delayMillis, TimeUnit.MILLISECONDS);
             } catch (RuntimeException e) {
                 round.completeExceptionally(e);
             }
@@ -156,23 +179,30 @@ final class LoadDataWriter {
     }
 
     void stop() {
-        CompletableFuture<Void> round;
-        synchronized (this) {
+        synchronized (bundleDataLock) {
             stopped = true;
+        }
+        CompletableFuture<Void> round;
+        synchronized (roundLock) {
             round = current;
         }
         round.complete(null);
     }
 
-    synchronized CompletableFuture<Void> deleteBundle(String bundle) {
-        bundles.remove(bundle);
-        return deleteAfter(bundleWrites.get(bundle), () -> resources.getBundleDataResources().deleteBundleData(bundle));
+    CompletableFuture<Void> deleteBundle(String bundle) {
+        synchronized (bundleDataLock) {
+            bundles.remove(bundle);
+            return deleteAfter(bundleWrites.get(bundle),
+                    () -> resources.getBundleDataResources().deleteBundleData(bundle));
+        }
     }
 
-    synchronized CompletableFuture<Void> deleteBroker(String broker) {
-        brokers.remove(broker);
-        return deleteAfter(brokerWrites.get(broker),
-                () -> resources.getBrokerTimeAverageDataResources().deleteTimeAverageBrokerData(broker));
+    CompletableFuture<Void> deleteBroker(String broker) {
+        synchronized (bundleDataLock) {
+            brokers.remove(broker);
+            return deleteAfter(brokerWrites.get(broker),
+                    () -> resources.getBrokerTimeAverageDataResources().deleteTimeAverageBrokerData(broker));
+        }
     }
 
     private static CompletableFuture<Void> deleteAfter(CompletableFuture<Void> write,

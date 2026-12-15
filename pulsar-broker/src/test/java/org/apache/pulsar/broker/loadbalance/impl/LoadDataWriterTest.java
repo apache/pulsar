@@ -54,6 +54,7 @@ import org.testng.annotations.Test;
 @Test(groups = "broker")
 public class LoadDataWriterTest {
     private static final class Fixture {
+        final Object bundleDataLock = new Object();
         final LoadData data = new LoadData();
         final BundleDataResources bundles = mock(BundleDataResources.class);
         final BrokerTimeAverageDataResources brokers = mock(BrokerTimeAverageDataResources.class);
@@ -75,18 +76,70 @@ public class LoadDataWriterTest {
             when(bundles.deleteBundleData(anyString())).thenReturn(CompletableFuture.completedFuture(null));
             when(brokers.deleteTimeAverageBrokerData(anyString())).thenReturn(CompletableFuture.completedFuture(null));
             doAnswer(invocation -> {
+                invocation.<Runnable>getArgument(0).run();
+                return null;
+            }).when(scheduler).execute(any(Runnable.class));
+            doAnswer(invocation -> {
                 timers.add(invocation.getArgument(0));
                 return null;
             }).when(scheduler).schedule(any(Runnable.class), eq(delayMillis), eq(TimeUnit.MILLISECONDS));
             data.getBundleData().put("a", new BundleData(10, 1000));
             data.getBundleData().put("b", new BundleData(10, 1000));
             data.getBrokerData().put("broker", new BrokerData(new LocalBrokerData()));
-            writer = new LoadDataWriter(data, resources, scheduler, conf);
+            writer = new LoadDataWriter(data, resources, scheduler, conf, bundleDataLock);
         }
 
         CompletableFuture<Void> start() {
             return writer.write(leader::get, () -> List.of("a", "b"));
         }
+    }
+
+    @Test
+    public void rejectedInitialTaskFailsTheRound() {
+        Fixture f = new Fixture(1, 0);
+        doAnswer(invocation -> {
+            throw new RejectedExecutionException("stopped");
+        }).when(f.scheduler).execute(any(Runnable.class));
+        assertThatThrownBy(f.start()::join).hasCauseInstanceOf(RejectedExecutionException.class);
+    }
+
+    @Test
+    public void stopReleasesCallersBeforeQueuedAggregationStarts() {
+        Fixture f = new Fixture(1, 100);
+        Queue<Runnable> queued = new ArrayDeque<>();
+        doAnswer(invocation -> {
+            queued.add(invocation.getArgument(0));
+            return null;
+        }).when(f.scheduler).execute(any(Runnable.class));
+        CompletableFuture<Void> first = f.start();
+        CompletableFuture<Void> overlap = f.start();
+        assertThat(queued).hasSize(1);
+        assertThat(first).isNotDone();
+        assertThat(overlap).isNotDone();
+
+        f.writer.stop();
+        assertThat(first).isCompleted();
+        assertThat(overlap).isCompleted();
+        queued.remove().run();
+        verify(f.bundles, never()).updateBundleData(anyString(), any());
+        assertThat(f.timers).isEmpty();
+    }
+
+    @Test
+    public void selectionAndDelayedWritesHoldTheManagersLock() {
+        Fixture f = new Fixture(2, 100);
+        doAnswer(invocation -> {
+            assertThat(Thread.holdsLock(f.bundleDataLock)).isTrue();
+            return CompletableFuture.completedFuture(null);
+        }).when(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
+
+        CompletableFuture<Void> round = f.writer.write(f.leader::get, () -> {
+            assertThat(Thread.holdsLock(f.bundleDataLock)).isTrue();
+            return List.of("a", "b");
+        });
+        f.timers.remove().run();
+        assertThat(round).isCompleted();
+        verify(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
     }
 
     @Test

@@ -113,7 +113,9 @@ public interface LoadManager {
     }
 
     /**
-     * Update namespace bundle resource quota on ZK.
+     * Update namespace bundle resource quota on ZK. The modular manager may wait for an existing round,
+     * including delays between batches. Use {@link #writeResourceQuotasToZooKeeperAsync()} from its update worker
+     * and do not block the worker waiting for the result.
      */
     void writeResourceQuotasToZooKeeper() throws Exception;
 

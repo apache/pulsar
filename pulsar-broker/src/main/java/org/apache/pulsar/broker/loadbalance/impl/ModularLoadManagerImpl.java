@@ -36,7 +36,9 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
@@ -73,7 +75,6 @@ import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.policies.data.ResourceQuota;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.apache.pulsar.common.util.PulsarExecutors;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
@@ -161,8 +162,10 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     private PulsarResources pulsarResources;
 
-    // Executor service used to update broker data.
-    private final ExecutorService executors;
+    // Serialize aggregation and all write batches without occupying the shared load manager scheduler.
+    private final ExecutorProvider.ExtendedThreadFactory updateThreadFactory =
+            new ExecutorProvider.ExtendedThreadFactory("pulsar-modular-load-manager");
+    private final ScheduledExecutorService executors = Executors.newSingleThreadScheduledExecutor(updateThreadFactory);
 
     // check if given broker can load persistent/non-persistent topic
     private final BrokerTopicLoadingPredicate brokerTopicLoadingPredicate;
@@ -185,7 +188,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     private long unloadBundleCount = 0;
 
     private final Lock lock = new ReentrantLock();
-    // The writer's monitor also guards aggregation and bundle removal between batches.
+    // Order aggregation and removal against batch selection and submission.
+    private final Object bundleDataLock = new Object();
     private LoadDataWriter loadDataWriter;
     private final Set<String> knownBrokers = new HashSet<>();
     private Map<String, String> bundleBrokerAffinityMap;
@@ -204,8 +208,6 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         filterPipeline = new ArrayList<>();
         loadData = new LoadData();
         preallocatedBundleToBroker = new ConcurrentHashMap<>();
-        executors = PulsarExecutors.newSingleThreadExecutor(
-                new ExecutorProvider.ExtendedThreadFactory("pulsar-modular-load-manager"), false);
         this.brokerToFailureDomainMap = new HashMap<>();
         this.bundleBrokerAffinityMap = new ConcurrentHashMap<>();
         this.brokerTopicLoadingPredicate = new BrokerTopicLoadingPredicate() {
@@ -236,7 +238,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         this.pulsar = pulsar;
         this.pulsarResources = pulsar.getPulsarResources();
         loadDataWriter = new LoadDataWriter(loadData, pulsarResources.getLoadBalanceResources(),
-                pulsar.getLoadManagerExecutor(), pulsar.getConfiguration());
+                executors, pulsar.getConfiguration(), bundleDataLock);
         brokersData = pulsar.getCoordinationService().getLockManager(LocalBrokerData.class);
         metadataStoreListenerCleanups.add(
                 pulsar.getLocalMetadataStore().registerCancellableListener(this::handleDataNotification));
@@ -571,7 +573,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         log.debug("Updating broker and bundle data for loadreport");
         cleanupDeadBrokersData();
         updateAllBrokerData();
-        synchronized (loadDataWriter) {
+        synchronized (bundleDataLock) {
             updateBundleData();
         }
         // broker has latest load-report: check if any bundle requires split
@@ -927,7 +929,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                             isUnload, null);
 
                     // The split succeeded, so the old bundle must not be selected again.
-                    synchronized (loadDataWriter) {
+                    synchronized (bundleDataLock) {
                         loadData.getBundleData().remove(bundleName);
                         localData.getLastStats().remove(bundleName);
                         // Clear namespace bundle-cache
@@ -1434,10 +1436,17 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     /**
-     * As the leader broker, write bundle data aggregated from all brokers to metadata store.
+     * Wait for the full write round, including the delays between batches. If a round is already
+     * queued or running, wait for that round without refreshing its selection.
+     *
+     * @throws IllegalStateException on the update worker, which must remain free to run the batches.
+     *         Use {@link #writeBundleDataOnZooKeeperAsync()} there without blocking on the result.
      */
     @Override
     public void writeBundleDataOnZooKeeper() {
+        if (Thread.currentThread() == updateThreadFactory.getThread()) {
+            throw new IllegalStateException("Use writeBundleDataOnZooKeeperAsync() on the load manager update worker");
+        }
         try {
             writeBundleDataOnZooKeeperAsync().join();
         } catch (CompletionException e) {
@@ -1447,13 +1456,11 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     @Override
     public CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
-        // Aggregation can read the metadata store. Run it on the same worker as updateAll().
-        return FutureUtil.composeAsync(() -> loadDataWriter.write(
-                () -> !executors.isShutdown() && isLeader(), () -> {
-                    updateBundleData();
-                    int count = selectTopKBundle();
-                    return bundleArr.subList(0, count).stream().map(Map.Entry::getKey).toList();
-                }), executors);
+        return loadDataWriter.write(() -> !executors.isShutdown() && isLeader(), () -> {
+            updateBundleData();
+            int count = selectTopKBundle();
+            return bundleArr.subList(0, count).stream().map(Map.Entry::getKey).toList();
+        });
     }
 
     private void deleteBundleDataFromMetadataStore(String bundle) {
