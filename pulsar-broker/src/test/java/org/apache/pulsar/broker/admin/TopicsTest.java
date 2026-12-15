@@ -427,6 +427,7 @@ public class TopicsTest extends MockedPulsarServiceBaseTest {
         }
         String partitionTopic = "persistent://" + testTenant + "/" + testNamespace + "/"
                 + testTopicName + "-partition-0";
+        admin.lookups().lookupTopic(partitionTopic);
         Topic partition = getTopic(partitionTopic, true).get()
                 .orElseThrow(() -> new IllegalStateException("Topic not found: " + partitionTopic));
         // REST produce publishes without a Producer, so count the entries in the managed ledger.

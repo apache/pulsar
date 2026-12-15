@@ -264,6 +264,7 @@ public class BrokerServiceTopicDeletionTest {
         });
         try (InitializingTopicFixture fixture = new InitializingTopicFixture(initialization)) {
             fixture.setup();
+            fixture.acquireOwnership(name);
             BrokerService realBroker = fixture.service().getBrokerService();
             CompletableFuture<Optional<Topic>> loading = realBroker.getTopic(name, true);
             PersistentTopic original = initializationStarted.get(10, TimeUnit.SECONDS);
@@ -514,10 +515,11 @@ public class BrokerServiceTopicDeletionTest {
             AtomicInteger ownershipChecks = new AtomicInteger();
             doAnswer(invocation -> {
                 int check = ownershipChecks.incrementAndGet();
-                if (check == 1) {
+                // The checks before the topic policy wait and before the load is queued.
+                if (check <= 2) {
                     return CompletableFuture.completedFuture(null);
                 }
-                if (check == 2) {
+                if (check == 3) {
                     dequeued.complete(null);
                     return ownership;
                 }
