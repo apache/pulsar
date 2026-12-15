@@ -731,6 +731,15 @@ public class SinkConfigUtils {
         if (newConfig.getSourceSubscriptionPosition() != null) {
             mergedConfig.setSourceSubscriptionPosition(newConfig.getSourceSubscriptionPosition());
         }
+        if (newConfig.getMaxMessageRetries() != null) {
+            mergedConfig.setMaxMessageRetries(newConfig.getMaxMessageRetries());
+        }
+        if (!StringUtils.isEmpty(newConfig.getDeadLetterTopic())) {
+            mergedConfig.setDeadLetterTopic(newConfig.getDeadLetterTopic());
+        }
+        if (newConfig.getNegativeAckRedeliveryDelayMs() != null && newConfig.getNegativeAckRedeliveryDelayMs() > 0) {
+            mergedConfig.setNegativeAckRedeliveryDelayMs(newConfig.getNegativeAckRedeliveryDelayMs());
+        }
         return mergedConfig;
     }
 
