@@ -19,7 +19,6 @@
 package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.flush.FlushConsolidationHandler;
@@ -29,6 +28,7 @@ import lombok.CustomLog;
 import lombok.Data;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.tls.DefaultBrokerTlsFactory;
 import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.common.protocol.ByteBufPair;
@@ -50,6 +50,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
     private final PulsarService pulsar;
     private final String listenerName;
     private final boolean enableTls;
+    private final RequestFrameMemoryController requestMemory;
     private final ServiceConfiguration brokerConf;
     // PIP-478 TLS SPI factory (the only server TLS path since PIP-337 removal).
     private PulsarTlsFactory tlsFactory;
@@ -71,7 +72,8 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         if (this.enableTls) {
             initializeTlsFactory(serviceConfig);
         }
-        this.brokerConf = pulsar.getConfiguration();
+        this.brokerConf = serviceConfig;
+        this.requestMemory = enableTls ? null : pulsar.getBrokerService().getRequestFrameMemoryController();
     }
 
     // PIP-478: build the PulsarTlsFactory, initialize it, and subscribe to the BROKER purpose. A volatile
@@ -121,6 +123,9 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // disable auto read explicitly so that requests aren't served until auto read is enabled
         // ServerCnx must enable auto read in channelActive after PulsarService is ready to accept incoming requests
         ch.config().setAutoRead(false);
+        if (requestMemory != null) {
+            ch.config().setAllocator(requestMemory.getPool().allocator());
+        }
         ch.config().setWriteBufferHighWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferHighWaterMark());
         ch.config().setWriteBufferLowWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferLowWaterMark());
         ch.pipeline().addLast("consolidation", new FlushConsolidationHandler(1024, true));
@@ -145,9 +150,11 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // PulsarFlowControlHandler is used instead of Netty's FlowControlHandler since Netty 4.2.15 changed the
         // behavior to ignore setAutoRead(false) made by a downstream handler while queued messages are being
         // delivered, which breaks throttling of already buffered messages. See PulsarFlowControlHandler javadoc.
-        ch.pipeline().addLast("flowController", new PulsarFlowControlHandler());
-        // using "ChannelHandler" type to workaround an IntelliJ bug that shows a false positive error
-        ChannelHandler cnx = newServerCnx(pulsar, listenerName);
+        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        var flowControl = requestMemory != null
+                && brokerConf.getInProgressRequestFrameMemoryLimitEnabled() == RequestFrameMemoryMode.ENABLED
+                ? cnx.configureRequestMemory(requestMemory) : new PulsarFlowControlHandler();
+        ch.pipeline().addLast("flowController", flowControl);
         ch.pipeline().addLast("handler", cnx);
     }
 

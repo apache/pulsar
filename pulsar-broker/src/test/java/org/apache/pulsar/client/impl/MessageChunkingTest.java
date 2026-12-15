@@ -40,6 +40,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -1260,14 +1262,17 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
 
         // Test sending large message (totalChunks > maxPendingMessages) should not cause deadlock
         // We need to use a separate thread to send the message instead of using the sendAsync, because the deadlock
-        // might happen before publishing messages to the broker.
+        // might happen before publishing messages to the broker. The senders aren't common pool threads, since the
+        // common pool can have a single worker, which would also make the concurrent sends below sequential.
+        @Cleanup("shutdownNow")
+        ExecutorService senders = Executors.newFixedThreadPool(3);
         CompletableFuture<Void> sendMsg = CompletableFuture.runAsync(() -> {
             try {
                 producer.send(createMessagePayload(200));
             } catch (PulsarClientException e) {
                 throw new RuntimeException(e);
             }
-        });
+        }, senders);
         try {
             sendMsg.get(5, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
@@ -1284,7 +1289,7 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
                 } catch (PulsarClientException e) {
                     throw new RuntimeException(e);
                 }
-            }));
+            }, senders));
         }
 
         try {

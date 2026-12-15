@@ -147,6 +147,6 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
 
   private List<MessageCompactionData> extractMessageCompactionDataFromBatch(RawMessage msg, MessageMetadata metadata)
       throws IOException {
-    return RawBatchConverter.extractMessageCompactionData(msg, metadata);
+    return RawBatchConverter.extractMessageCompactionData(msg, metadata, conf.getMaxMessageUncompressedSize());
   }
 }

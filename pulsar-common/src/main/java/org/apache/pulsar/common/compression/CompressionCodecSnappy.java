@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.compression;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.airlift.compress.MalformedInputException;
 import io.airlift.compress.snappy.SnappyCompressor;
 import io.airlift.compress.snappy.SnappyDecompressor;
 import io.airlift.compress.snappy.SnappyRawCompressor;
@@ -34,6 +35,14 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
  * Snappy Compression.
  */
 public class CompressionCodecSnappy implements CompressionCodec {
+
+    private static final String CODEC_NAME = "Snappy";
+
+    // The uncompressed length is recorded at the start of the input as a varint of at most 5 bytes
+    private static final int MAX_LENGTH_VARINT_BYTES = 5;
+
+    // A copy element of 3 bytes produces at most 64 bytes, so the input expands less than MAX_EXPANSION_RATIO times
+    private static final long MAX_EXPANSION_RATIO = 22;
 
     private final ByteBufAllocator allocator;
 
@@ -108,11 +117,15 @@ public class CompressionCodecSnappy implements CompressionCodec {
 
     @Override
     public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
+        UncompressedSizeChecks.checkNotNegative(CODEC_NAME, uncompressedLength);
+        checkRecordedLength(encoded, uncompressedLength);
+        UncompressedSizeChecks.checkInputCanProduce(CODEC_NAME, encoded, uncompressedLength,
+                MAX_EXPANSION_RATIO * encoded.readableBytes());
         ByteBuf uncompressed = allocator.buffer(uncompressedLength, uncompressedLength);
         try {
-
+            int decompressedLength;
             if (encoded.hasMemoryAddress() && uncompressed.hasMemoryAddress()) {
-                SnappyRawDecompressor.decompress(
+                decompressedLength = SnappyRawDecompressor.decompress(
                         null,
                         encoded.memoryAddress() + encoded.readerIndex(),
                         encoded.memoryAddress() + encoded.writerIndex(),
@@ -124,15 +137,43 @@ public class CompressionCodecSnappy implements CompressionCodec {
 
                 encodedNio = AirliftUtils.ensureAirliftSupported(encodedNio);
                 SNAPPY_DECOMPRESSOR.get().decompress(encodedNio, uncompressedNio);
+                decompressedLength = uncompressedNio.position();
             }
+            UncompressedSizeChecks.checkDecompressedSize(CODEC_NAME, decompressedLength, uncompressedLength);
 
             uncompressed.writerIndex(uncompressedLength);
             return uncompressed;
+        } catch (MalformedInputException e) {
+            uncompressed.release();
+            throw new IOException("Invalid " + CODEC_NAME + " input", e);
         } catch (Throwable t) {
             // The output buffer is only ever handed to the caller on success: release it when the decompressor
             // rejects the input, whether as malformed or as not fitting the advertised uncompressed size.
             uncompressed.release();
             throw t;
         }
+    }
+
+    /**
+     * Checks that the length recorded at the start of the Snappy input equals the given uncompressed length.
+     */
+    private static void checkRecordedLength(ByteBuf encoded, int uncompressedLength) throws IOException {
+        long recordedLength = 0;
+        int index = encoded.readerIndex();
+        for (int i = 0; i < MAX_LENGTH_VARINT_BYTES; i++) {
+            if (index >= encoded.writerIndex()) {
+                break;
+            }
+            int b = encoded.getUnsignedByte(index++);
+            recordedLength |= (long) (b & 0x7f) << (7 * i);
+            if ((b & 0x80) == 0) {
+                if (recordedLength != uncompressedLength) {
+                    throw new IOException(CODEC_NAME + " input records an uncompressed length of " + recordedLength
+                            + " bytes instead of " + uncompressedLength + " bytes");
+                }
+                return;
+            }
+        }
+        throw new IOException("Invalid " + CODEC_NAME + " input: the uncompressed length could not be read");
     }
 }

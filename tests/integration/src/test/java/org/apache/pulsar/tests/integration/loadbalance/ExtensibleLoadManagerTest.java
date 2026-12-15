@@ -42,6 +42,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -150,11 +151,17 @@ public class ExtensibleLoadManagerTest extends TestRetrySupport {
         List<BrokerContainer> brokers = new ArrayList<>(pulsarCluster.getBrokers());
         // Restart the brokers that the previous test method stopped, in parallel. allOf completes only once every
         // restart has finished, so when one fails, the cluster cleanup that follows can't overlap a restart still
-        // in progress.
-        CompletableFuture.allOf(brokers.stream()
-                .filter(brokerContainer -> !brokerContainer.isRunning())
-                .map(brokerContainer -> CompletableFuture.runAsync(brokerContainer::start))
-                .toArray(CompletableFuture<?>[]::new)).get();
+        // in progress. A restart blocks, so the restarts run on threads of their own: the common pool can have a
+        // single worker, which would make them sequential.
+        ExecutorService restartExecutor = Executors.newCachedThreadPool();
+        try {
+            CompletableFuture.allOf(brokers.stream()
+                    .filter(brokerContainer -> !brokerContainer.isRunning())
+                    .map(brokerContainer -> CompletableFuture.runAsync(brokerContainer::start, restartExecutor))
+                    .toArray(CompletableFuture<?>[]::new)).get();
+        } finally {
+            restartExecutor.shutdownNow();
+        }
         // Build admin clients once and reuse across poll iterations to avoid the per-tick
         // connection churn (3 brokers x N polls of admin builder/close). Connection setup
         // contends with brokers that are still warming up after a stop/restart.

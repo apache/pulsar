@@ -151,6 +151,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         long filteredBytesCount = 0;
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
+        try {
         for (int i = 0, entriesSize = entries.size(); i < entriesSize; i++) {
             final Entry entry = entries.get(i);
             if (entry == null) {
@@ -329,23 +330,8 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 interceptor.beforeSendMessage(subscription, entry, ackSet, msgMetadata, consumer);
             }
         }
-        if (CollectionUtils.isNotEmpty(entriesToFiltered)) {
-            individualAcknowledgeMessageIfNeeded(entriesToFiltered, Collections.emptyMap());
-
-            int filtered = entriesToFiltered.size();
-            Topic topic = subscription.getTopic();
-            if (topic instanceof AbstractTopic) {
-                ((AbstractTopic) topic).addFilteredEntriesCount(filtered);
-            }
-        }
-        if (CollectionUtils.isNotEmpty(entriesToRedeliver)) {
-            this.subscription.getTopic().getBrokerService().getPulsar().getExecutor()
-                    .schedule(() -> {
-                        // simulate the Consumer rejected the message
-                        subscription
-                                .redeliverUnacknowledgedMessages(consumer, entriesToRedeliver);
-                    }, serviceConfig.getDispatcherEntryFilterRescheduledMessageDelay(), TimeUnit.MILLISECONDS);
-
+        } finally {
+            settleFilteredEntries(entriesToFiltered, entriesToRedeliver, consumer);
         }
 
         if (serviceConfig.isDispatchThrottlingForFilteredEntriesEnabled()) {
@@ -374,6 +360,33 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         sendMessageInfo.setTotalBytes(totalBytes);
         sendMessageInfo.setTotalChunkedMessages(totalChunkedMessages);
         return totalEntries;
+    }
+
+    /**
+     * Acknowledge the entries the entry filters REJECTed and schedule the redelivery of the entries the entry
+     * filters RESCHEDULEd. This runs when the filtering loop completed, and also when it failed midway: the read
+     * completion only logs a dispatch failure, so without this the decided outcomes of the processed entries would
+     * be lost.
+     */
+    private void settleFilteredEntries(List<Position> entriesToFiltered, List<Position> entriesToRedeliver,
+                                       Consumer consumer) {
+        if (CollectionUtils.isNotEmpty(entriesToFiltered)) {
+            individualAcknowledgeMessageIfNeeded(entriesToFiltered, Collections.emptyMap());
+
+            int filtered = entriesToFiltered.size();
+            Topic topic = subscription.getTopic();
+            if (topic instanceof AbstractTopic) {
+                ((AbstractTopic) topic).addFilteredEntriesCount(filtered);
+            }
+        }
+        if (CollectionUtils.isNotEmpty(entriesToRedeliver)) {
+            this.subscription.getTopic().getBrokerService().getPulsar().getExecutor()
+                    .schedule(() -> {
+                        // simulate the Consumer rejected the message
+                        subscription
+                                .redeliverUnacknowledgedMessages(consumer, entriesToRedeliver);
+                    }, serviceConfig.getDispatcherEntryFilterRescheduledMessageDelay(), TimeUnit.MILLISECONDS);
+        }
     }
 
     private void individualAcknowledgeMessageIfNeeded(List<Position> positions, Map<String, Long> properties) {
@@ -614,7 +627,8 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     public static void checkAndApplyReachedEndOfTopicOrTopicMigration(PersistentTopic topic, List<Consumer> consumers) {
         if (topic.isMigrated()) {
             topic.getMigratedClusterUrlAsync()
-                    .thenAccept(clusterUrl -> consumers.forEach(c -> c.topicMigrated(clusterUrl)))
+                    .thenAccept(clusterUrl -> notifyConsumersSafely(topic, consumers, "topicMigrated",
+                            consumer -> consumer.topicMigrated(clusterUrl)))
                     .whenComplete((ignored, error) -> {
                         if (error != null) {
                             log.warn().attr("topic", topic.getName())
@@ -623,8 +637,29 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                         }
                     });
         } else {
-            consumers.forEach(Consumer::reachedEndOfTopic);
+            notifyConsumersSafely(topic, consumers, "reachedEndOfTopic", Consumer::reachedEndOfTopic);
         }
+    }
+
+    /**
+     * Logs a consumer's notification failure and continues notifying the remaining consumers.
+     * The callback type is qualified to distinguish it from the broker Consumer.
+     */
+    private static void notifyConsumersSafely(PersistentTopic topic, List<Consumer> consumers,
+                                             String notification, java.util.function.Consumer<Consumer> notify) {
+        consumers.forEach(consumer -> {
+            try {
+                notify.accept(consumer);
+            } catch (Throwable e) {
+                Throwable cause = FutureUtil.unwrapCompletionException(e);
+                log.warn().attr("topic", topic.getName())
+                        .attr("notification", notification)
+                        .attr("consumerId", consumer.consumerId())
+                        .attr("consumerName", consumer.consumerName())
+                        .exception(cause)
+                        .log("Failed to notify consumer");
+            }
+        });
     }
 
     @Override

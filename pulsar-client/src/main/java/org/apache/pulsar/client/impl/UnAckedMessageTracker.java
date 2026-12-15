@@ -87,6 +87,11 @@ public class UnAckedMessageTracker implements Closeable {
         }
 
         @Override
+        boolean contains(MessageId messageId) {
+            return false;
+        }
+
+        @Override
         public int removeMessagesTill(MessageId msgId) {
             return 0;
         }
@@ -286,6 +291,19 @@ public class UnAckedMessageTracker implements Closeable {
             return removed;
         } finally {
             writeLock.unlock();
+        }
+    }
+
+    /**
+     * Whether this tracker holds the message id. It normally holds an id from the time the application receives the
+     * message until the message is acknowledged or its redelivery is requested.
+     */
+    boolean contains(MessageId messageId) {
+        readLock.lock();
+        try {
+            return messageIdPartitionMap.containsKey(messageId);
+        } finally {
+            readLock.unlock();
         }
     }
 

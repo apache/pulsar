@@ -156,8 +156,12 @@ public class PulsarRegistrationClient implements RegistrationClient {
             return failedFuture(
                     new IllegalArgumentException("parameter [path] can not be null or empty."));
         }
+        // The continuation only starts async cache reads, so it runs on the thread that completes getChildren. Not on
+        // this client's executor: it notifies the watchers, and a watcher may block on a lock that a thread waiting
+        // for this future holds (the BookKeeper Auditor's start does). Not on the common pool either, which can have
+        // a single worker that other blocking tasks hold up.
         return store.getChildren(path)
-                .thenComposeAsync(children -> {
+                .thenCompose(children -> {
                     final Set<BookieId> bookieIds = PulsarRegistrationClient.convertToBookieAddresses(children);
                     final List<CompletableFuture<?>> bookieInfoUpdated = new ArrayList<>(bookieIds.size());
                     for (BookieId id : bookieIds) {

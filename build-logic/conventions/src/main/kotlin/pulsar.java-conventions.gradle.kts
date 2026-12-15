@@ -81,6 +81,8 @@ val clientProjects = setOf(
     ":pulsar-client-tools-customcommand-example", ":pulsar-cli-utils",
     ":pulsar-package-management:pulsar-package-core",
     ":pulsar-functions:pulsar-functions-api", ":pulsar-io:pulsar-io-core",
+    // Bundled with the client CLI tools, whose conf/log4j2.yaml configures its appender.
+    ":pulsar-log4j2-prometheus-metrics",
     // Test support must also load in the Java 17 consumer compatibility test JVM.
     ":buildtools", ":testmocks", ":tests:pulsar-client-java-compatibility",
 )
@@ -275,6 +277,18 @@ val testJavaMajorVersion = testJavaVersion.orNull ?: JavaVersion.current().major
 val asyncProfilerEnabled = providers.gradleProperty("testAsyncProfiler")
     .map { it.isBlank() || it.toBoolean() }
     .getOrElse(false)
+// The number of CPUs that test JVMs see, -PtestCpuCount=1 or TEST_CPU_COUNT=1, to catch code that stalls or
+// deadlocks when there are few CPUs: thread pools, the common pool and event loops size themselves by the CPU
+// count. Unset or blank means no limit.
+val testCpuCount = providers.gradleProperty("testCpuCount")
+    .orElse(providers.environmentVariable("TEST_CPU_COUNT"))
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+    .map { value ->
+        value.toIntOrNull()?.takeIf { it > 0 }
+            ?: throw GradleException("testCpuCount must be a positive integer, was '$value'")
+    }
+    .orNull
 
 tasks.withType<Test>().configureEach {
     testJavaVersion.orNull?.let { version ->
@@ -370,6 +384,11 @@ tasks.withType<Test>().configureEach {
     // during an fsync wait for it, the clients' pings included, so a slow disk can stall a server long enough
     // for its clients to drop their connection.
     systemProperty("zookeeper.forceSync", "no")
+    testCpuCount?.let { cpuCount ->
+        jvmArgs("-XX:ActiveProcessorCount=$cpuCount")
+        // The integration tests limit the CPUs of the Pulsar containers to the same count.
+        systemProperty("testCpuCount", cpuCount.toString())
+    }
     // Deliberately no org.apache.avro.SERIALIZABLE_* system properties here. Avro 1.12.2 (AVRO-4189)
     // only reflects over classes that are explicitly trusted, and Pulsar declares them where the
     // application hands over a class: building a schema from a class trusts it and everything the
