@@ -43,6 +43,16 @@ public class ScalableTopicsImplTest {
         assertFailsWithIllegalArgument(scalableTopics.revokePermissionsAsync(MALFORMED_TOPIC, "role"));
     }
 
+    @Test
+    public void testSegmentInternalStatsRejectsInvalidNames() {
+        ScalableTopicsImpl scalableTopics = new ScalableTopicsImpl(mock(WebTarget.class), null, 0);
+
+        assertFailsWithIllegalArgument(scalableTopics.getSegmentInternalStatsAsync(MALFORMED_TOPIC, 0L, false));
+        assertFailsWithIllegalArgument(scalableTopics.getSegmentInternalStatsAsync("topic://tenant/ns/orders", false));
+        assertFailsWithIllegalArgument(
+                scalableTopics.getSegmentInternalStatsAsync("segment://tenant/ns/orders/0000-ffff", true));
+    }
+
     private static void assertFailsWithIllegalArgument(CompletableFuture<?> future) {
         assertThat(future).isCompletedExceptionally();
         assertThatThrownBy(future::join).hasCauseInstanceOf(IllegalArgumentException.class);

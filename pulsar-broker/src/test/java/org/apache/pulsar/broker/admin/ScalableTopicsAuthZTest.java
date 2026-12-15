@@ -29,6 +29,7 @@ import org.apache.pulsar.client.impl.auth.AuthenticationToken;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -162,6 +163,22 @@ public class ScalableTopicsAuthZTest extends AuthZTest {
         assertNotAuthorized(() -> nobody.scalableTopics().getSegmentStats(topic, 0L));
         assertAuthorized(() -> tenantManagerAdmin.scalableTopics().getSegmentStats(topic, 0L));
         assertAuthorized(() -> superUserAdmin.scalableTopics().getSegmentStats(topic, 0L));
+    }
+
+    @Test
+    public void testGetSegmentInternalStatsAuthZ() throws Exception {
+        String topic = randomTopic();
+        superUserAdmin.scalableTopics().createScalableTopic(topic, 1);
+        @Cleanup PulsarAdmin nobody = nobodyAdmin();
+        assertNotAuthorized(() -> nobody.scalableTopics().getSegmentInternalStats(topic, 0L, false));
+
+        superUserAdmin.scalableTopics().grantPermission(topic, NOBODY_SUBJECT, Set.of(AuthAction.consume));
+        denyTopicOperation("topic://" + topic, NOBODY_SUBJECT, TopicOperation.GET_METADATA);
+        nobody.scalableTopics().getSegmentInternalStats(topic, 0L, false);
+        assertNotAuthorized(() -> nobody.scalableTopics().getSegmentInternalStats(topic, 0L, true));
+
+        denyTopicOperation("topic://" + topic, NOBODY_SUBJECT, TopicOperation.GET_STATS);
+        assertNotAuthorized(() -> nobody.scalableTopics().getSegmentInternalStats(topic, 0L, true));
     }
 
     @Test

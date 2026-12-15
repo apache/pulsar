@@ -58,6 +58,7 @@ import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.AutoScaleConfig;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicController;
@@ -71,6 +72,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
+import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
@@ -1027,34 +1029,12 @@ public class ScalableTopics extends AdminResource {
         validateNamespaceName(tenant, namespace);
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
 
-        validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
-                .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
-                .thenCompose(optMd -> {
-                    if (optMd.isEmpty()) {
-                        throw new RestException(Response.Status.NOT_FOUND,
-                                "Scalable topic not found: " + tn);
-                    }
-                    SegmentInfo segment = optMd.get().getSegments().get(segmentId);
-                    if (segment == null) {
-                        throw new RestException(Response.Status.NOT_FOUND,
-                                "Segment " + segmentId + " not found in scalable topic " + tn);
-                    }
-                    TopicName backingTopic = TopicName.get(SegmentTopicName.backingTopicName(tn, segment));
-                    return validateTopicOwnershipAsync(backingTopic, authoritative)
-                            .thenCompose(__ -> pulsar().getBrokerService()
-                                    .getTopicIfExists(backingTopic.toString()))
-                            .thenCompose(optTopic -> {
-                                if (optTopic.isEmpty()) {
-                                    throw new RestException(Response.Status.NOT_FOUND,
-                                            "Segment topic not found: " + backingTopic);
-                                }
-                                return optTopic.get().asyncGetStats(ScalableTopicService.SEGMENT_STATS_OPTIONS)
-                                        .thenApply(stats -> SegmentTopicStatsBuilder.fromTopicStats(stats,
-                                                optTopic.get() instanceof PersistentTopic persistentTopic
-                                                        && persistentTopic.getManagedLedger().isTerminated(),
-                                                optTopic.get().getSubscriptions()));
-                            });
-                })
+        getSegmentForStats(tn, segmentId, authoritative, false)
+                .thenCompose(topic -> topic.asyncGetStats(ScalableTopicService.SEGMENT_STATS_OPTIONS)
+                        .thenApply(stats -> SegmentTopicStatsBuilder.fromTopicStats(stats,
+                                topic instanceof PersistentTopic persistentTopic
+                                        && persistentTopic.getManagedLedger().isTerminated(),
+                                topic.getSubscriptions())))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     if (isNot307And4xxException(ex)) {
@@ -1064,6 +1044,66 @@ public class ScalableTopics extends AdminResource {
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
+                });
+    }
+
+    @GET
+    @Path("/{tenant}/{namespace}/{topic}/segments/{segmentId}/internalStats")
+    @Operation(summary = "Get managed ledger and cursor statistics for an active or sealed segment.")
+    @ApiResponses(value = {
+            @ApiResponse(responseCode = "200", description = "Internal stats of the segment's backing topic.",
+                    content = @Content(schema = @Schema(implementation = PersistentTopicInternalStats.class))),
+            @ApiResponse(responseCode = "307", description = "Current broker doesn't serve the segment"),
+            @ApiResponse(responseCode = "401", description = "Not authorized to read segment statistics"),
+            @ApiResponse(responseCode = "403", description = "Insufficient permissions on the scalable topic"),
+            @ApiResponse(responseCode = "404", description = "Scalable topic or segment doesn't exist"),
+            @ApiResponse(responseCode = "500", description = "Internal server error")})
+    public void getSegmentInternalStats(
+            @Suspended final AsyncResponse asyncResponse,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @PathParam("topic") @Encoded String encodedTopic,
+            @PathParam("segmentId") long segmentId,
+            @QueryParam("authoritative") @DefaultValue("false") boolean authoritative,
+            @Parameter(description = "Include BookKeeper ledger metadata")
+            @QueryParam("metadata") @DefaultValue("false") boolean metadata) {
+        validateNamespaceName(tenant, namespace);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+
+        getSegmentForStats(tn, segmentId, authoritative, metadata)
+                .thenCompose(topic -> topic.getInternalStats(metadata))
+                .thenAccept(asyncResponse::resume)
+                .exceptionally(ex -> {
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .attr("segmentId", segmentId)
+                                .exception(ex).log("Failed to get internal stats for scalable topic segment");
+                    }
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    private CompletableFuture<Topic> getSegmentForStats(TopicName tn, long segmentId, boolean authoritative,
+                                                         boolean metadata) {
+        CompletableFuture<Void> authorized = validateTopicOperationAsync(tn, TopicOperation.GET_STATS);
+        if (metadata) {
+            authorized = authorized.thenCompose(__ -> validateTopicOperationAsync(tn, TopicOperation.GET_METADATA));
+        }
+        return authorized.thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
+                .thenCompose(optMd -> {
+                    ScalableTopicMetadata layout = optMd.orElseThrow(() -> new RestException(
+                            Response.Status.NOT_FOUND, "Scalable topic not found: " + tn));
+                    SegmentInfo segment = layout.getSegments().get(segmentId);
+                    if (segment == null) {
+                        throw new RestException(Response.Status.NOT_FOUND,
+                                "Segment " + segmentId + " not found in scalable topic " + tn);
+                    }
+                    TopicName backingTopic = TopicName.get(SegmentTopicName.backingTopicName(tn, segment));
+                    return validateTopicOwnershipAsync(backingTopic, authoritative)
+                            .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(backingTopic.toString()))
+                            .thenApply(optTopic -> optTopic.orElseThrow(() -> new RestException(
+                                    Response.Status.NOT_FOUND, "Segment topic not found: " + backingTopic)));
                 });
     }
 

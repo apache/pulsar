@@ -140,6 +140,21 @@ public class CmdScalableTopics extends CmdBase {
         }
     }
 
+    @Command(description = "Get the managed ledger and cursor statistics of an active or sealed segment")
+    private class GetSegmentInternalStatsCmd extends CliCommand {
+        @Parameters(description = "segment://tenant/namespace/topic/<hashStart>-<hashEnd>-<segmentId>,"
+                + " as listed by 'stats'", arity = "1")
+        private String segment;
+
+        @Option(names = {"-m", "--metadata"}, description = "Include BookKeeper ledger metadata")
+        private boolean metadata;
+
+        @Override
+        void run() throws Exception {
+            prettyPrint(scalableTopics().getSegmentInternalStats(segment, metadata));
+        }
+    }
+
     @Command(description = "Delete a scalable topic and all its segments")
     private class DeleteCmd extends CliCommand {
         @Parameters(description = "tenant/namespace/topic", arity = "1")
@@ -291,6 +306,7 @@ public class CmdScalableTopics extends CmdBase {
         addCommand("get-metadata", new GetMetadataCmd());
         addCommand("stats", new GetStatsCmd());
         addCommand("segment-stats", new GetSegmentStatsCmd());
+        addCommand("stats-internal", new GetSegmentInternalStatsCmd());
         addCommand("delete", new DeleteCmd());
         addCommand("split-segment", new SplitSegmentCmd());
         addCommand("merge-segments", new MergeSegmentsCmd());

@@ -30,6 +30,7 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TestCmdScalableTopics {
@@ -43,6 +44,22 @@ public class TestCmdScalableTopics {
         scalableTopics = mock(ScalableTopics.class);
         when(pulsarAdmin.scalableTopics()).thenReturn(scalableTopics);
         cmdScalableTopics = new CmdScalableTopics(() -> pulsarAdmin);
+    }
+
+    @DataProvider
+    public Object[][] internalStatsOptions() {
+        String segment = "segment://public/default/orders/0000-ffff-0";
+        return new Object[][] {
+                {new String[] {"stats-internal", segment}, segment, false},
+                {new String[] {"stats-internal", "-m", segment}, segment, true},
+                {new String[] {"stats-internal", segment, "--metadata"}, segment, true}
+        };
+    }
+
+    @Test(dataProvider = "internalStatsOptions")
+    public void testSegmentInternalStats(String[] args, String segment, boolean metadata) throws Exception {
+        assertTrue(cmdScalableTopics.run(args));
+        verify(scalableTopics).getSegmentInternalStats(segment, metadata);
     }
 
     @Test
