@@ -5687,7 +5687,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("subscription", subName)
                                                 .exception(t)
                                                 .log("Failed to change replicated subscription status to -");
-                                        asyncResponse.resume(new RestException(t));
+                                        resumeAsyncResponseExceptionally(asyncResponse, t);
                                         return null;
                                     }
                                 }
@@ -5736,13 +5736,18 @@ public class PersistentTopicsBase extends AdminResource {
                                 return;
                             }
 
-                            if (topic instanceof PersistentTopic && sub instanceof PersistentSubscription) {
-                                if (enabled && !((PersistentSubscription) sub).getCursor().isDurable()) {
-                                    asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
-                                            "Cannot enable replicated subscriptions on non-durable subscriptions"));
-                                    return;
+                            if (topic instanceof PersistentTopic
+                                    && sub instanceof PersistentSubscription persistentSub) {
+                                if (enabled) {
+                                    Optional<String> rejectionReason =
+                                            persistentSub.getReplicatedStatusRejectionReason();
+                                    if (rejectionReason.isPresent()) {
+                                        asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
+                                                rejectionReason.get()));
+                                        return;
+                                    }
                                 }
-                                if (!((PersistentSubscription) sub).setReplicated(enabled)) {
+                                if (!persistentSub.setReplicated(enabled)) {
                                     asyncResponse.resume(
                                             new RestException(Status.INTERNAL_SERVER_ERROR,
                                                     "Failed to update cursor properties"));
