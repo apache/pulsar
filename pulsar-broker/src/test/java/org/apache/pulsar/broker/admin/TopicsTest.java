@@ -193,6 +193,46 @@ public class TopicsTest extends SharedPulsarBaseTest {
         Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid eventTime: abc");
     }
 
+    @Test
+    public void testProduceToTopicWithoutMessagesIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // A valid JSON body without a messages list, e.g. "{}", deserializes to a request whose
+        // messages are null.
+        ProducerMessages producerMessages = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readValue("{}", ProducerMessages.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        RestException response = responseCaptor.getValue();
+        Assert.assertEquals(response.getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(),
+                "A request body without messages must be rejected with 400, but got "
+                        + response.getResponse().getStatus() + ": " + response.getMessage());
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithoutMessagesIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        // A valid JSON body without a messages list, e.g. "{}", deserializes to a request whose
+        // messages are null.
+        ProducerMessages producerMessages = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readValue("{}", ProducerMessages.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        RestException response = responseCaptor.getValue();
+        Assert.assertEquals(response.getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(),
+                "A request body without messages must be rejected with 400, but got "
+                        + response.getResponse().getStatus() + ": " + response.getMessage());
+    }
+
     private static ProducerMessages createMessagesWithNonNumericEventTime() throws JsonProcessingException {
         Schema<String> schema = StringSchema.utf8();
         ProducerMessages producerMessages = new ProducerMessages();
