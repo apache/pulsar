@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.instance.state;
 
 import static org.apache.bookkeeper.common.concurrent.FutureUtils.result;
 import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.DEFAULT_STREAM_CONF;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import io.netty.buffer.ByteBuf;
 import java.io.IOException;
@@ -27,6 +28,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.bookkeeper.api.StorageClient;
 import org.apache.bookkeeper.api.kv.Table;
@@ -96,11 +98,21 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                                   String tenant,
                                   String namespace,
                                   String name) throws Exception {
+        createStateTable(() -> new SimpleStorageAdminClientImpl(
+                StorageClientSettings.newBuilder().serviceUri(stateStorageServiceUrl).build(),
+                ClientResources.create().scheduler()),
+                tenant, namespace, name, TimeUnit.MINUTES.toMillis(1));
+    }
+
+    @VisibleForTesting
+    void createStateTable(Supplier<StorageAdminClient> storageAdminClientSupplier,
+                          String tenant,
+                          String namespace,
+                          String name,
+                          long timeoutMs) throws Exception {
         final String tableNs = FunctionCommon.getStateNamespace(tenant, namespace);
         final String tableName = name;
-        try (StorageAdminClient storageAdminClient = new SimpleStorageAdminClientImpl(
-             StorageClientSettings.newBuilder().serviceUri(stateStorageServiceUrl).build(),
-             ClientResources.create().scheduler())){
+        try (StorageAdminClient storageAdminClient = storageAdminClientSupplier.get()) {
             StreamConfiguration streamConf = new StreamConfiguration().copyFrom(DEFAULT_STREAM_CONF)
                 .setInitialNumRanges(4)
                 .setMinNumRanges(4)
@@ -108,15 +120,22 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
             Stopwatch elapsedWatch = Stopwatch.createStarted();
 
             Exception lastException = null;
-            while (elapsedWatch.elapsed(TimeUnit.MINUTES) < 1) {
+            while (elapsedWatch.elapsed(TimeUnit.MILLISECONDS) < timeoutMs) {
                 try {
-                    result(storageAdminClient.getStream(tableNs, tableName));
+                    // each call waits only for the time left of timeoutMs, so that a request that never
+                    // completes can't block the instance from starting forever
+                    result(storageAdminClient.getStream(tableNs, tableName),
+                            remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     return;
+                } catch (TimeoutException te) {
+                    lastException = te;
+                    break;
                 } catch (NamespaceNotFoundException nnfe) {
                     try {
                         NamespaceConfiguration nsConf = new NamespaceConfiguration();
                         nsConf.setDefaultStreamConf().copyFrom(streamConf);
-                        result(storageAdminClient.createNamespace(tableNs, nsConf));
+                        result(storageAdminClient.createNamespace(tableNs, nsConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two clients conflicting at creating table, so let's retrieve the table again
                         // to make sure the table is created.
@@ -127,7 +146,8 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                                 .log("Encountered exception when creating namespace for state table");
                     }
                     try {
-                        result(storageAdminClient.createStream(tableNs, tableName, streamConf));
+                        result(storageAdminClient.createStream(tableNs, tableName, streamConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two clients conflicting at creating table, so let's retrieve the table again
                         // to make sure the table is created.
@@ -140,7 +160,8 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                     }
                 } catch (StreamNotFoundException snfe) {
                     try {
-                        result(storageAdminClient.createStream(tableNs, tableName, streamConf));
+                        result(storageAdminClient.createStream(tableNs, tableName, streamConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two client conflicting at creating table, so let's retrieve it to make
                         // sure the table is created.
@@ -161,8 +182,12 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
             }
             throw new IOException(
                     String.format("Failed to setup / verify state table for function %s/%s/%s within timeout", tenant,
-                            name, name), lastException);
+                            namespace, name), lastException);
         }
+    }
+
+    private static long remainingMs(Stopwatch elapsedWatch, long timeoutMs) {
+        return timeoutMs - elapsedWatch.elapsed(TimeUnit.MILLISECONDS);
     }
 
     private Table<ByteBuf, ByteBuf> openStateTable(String tenant,
