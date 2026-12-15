@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
@@ -35,8 +36,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -273,6 +279,61 @@ public class ScalableStreamConsumerReconcileTest {
         }
     }
 
+    /**
+     * A segment consumer that a concurrent reconcile creates after {@code closeAsync()} has taken
+     * its snapshot of {@code segmentConsumers} must still be closed, or it keeps its connection
+     * and its broker-side subscription until the client itself is closed.
+     */
+    @Test
+    public void closesSegmentConsumerCreatedAfterCloseAsyncTookItsSnapshot() throws Exception {
+        // Segment 1's subscribe is held inside the mapping function of
+        // segmentConsumers.computeIfAbsent: reconcile() has passed its closed check, but the new
+        // segment is not in the map yet.
+        CountDownLatch segment1SubscribeStarted = new CountDownLatch(1);
+        CountDownLatch releaseSegment1Subscribe = new CountDownLatch(1);
+        CountDownLatch segment0Closed = new CountDownLatch(1);
+        AtomicBoolean segment1Closed = new AtomicBoolean();
+        subscribeSegments((segmentId, attempt) -> {
+            if (segmentId == 1) {
+                segment1SubscribeStarted.countDown();
+                try {
+                    releaseSegment1Subscribe.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(
+                        consumer(new CompletableFuture<>(), () -> segment1Closed.set(true)));
+            }
+            return CompletableFuture.completedFuture(
+                    consumer(new CompletableFuture<>(), segment0Closed::countDown));
+        });
+        ScalableStreamConsumer<byte[]> consumer = create(List.of(segment(0)));
+        ExecutorService closer = Executors.newSingleThreadExecutor();
+        Thread reconciler = new Thread(() -> listener.onAssignmentChange(
+                List.of(segment(0), segment(1)), List.of(segment(0))), "reconcile-test-thread");
+        reconciler.setDaemon(true);
+        try {
+            reconciler.start();
+            assertTrue(segment1SubscribeStarted.await(30, TimeUnit.SECONDS), "segment 1's subscribe must start");
+            // closeAsync() runs completely, snapshot and map clear included, while the reconcile
+            // thread sits between its closed check and the put into segmentConsumers.
+            Future<CompletableFuture<Void>> closing = closer.submit(consumer::closeAsync);
+            // The snapshot closes segment 0, the only map entry at that point.
+            boolean snapshotTaken = segment0Closed.await(10, TimeUnit.SECONDS);
+            releaseSegment1Subscribe.countDown();
+            reconciler.join(30_000);
+            assertFalse(reconciler.isAlive(), "the reconcile must finish after segment 1's subscribe");
+            closing.get(30, TimeUnit.SECONDS).get(30, TimeUnit.SECONDS);
+            assertTrue(segment1Closed.get(),
+                    "a segment consumer created after closeAsync took its snapshot"
+                            + " must still be closed (snapshotTaken=" + snapshotTaken + ")");
+        } finally {
+            releaseSegment1Subscribe.countDown();
+            closer.shutdownNow();
+            consumer.close();
+        }
+    }
+
     /** Run the release drain polls, including those they schedule, until none is left. */
     private void runDrainPolls() {
         for (int i = 0; i < 100 && !drainPolls.isEmpty(); i++) {
@@ -316,8 +377,14 @@ public class ScalableStreamConsumerReconcileTest {
     }
 
     /** A segment consumer whose first receive is {@code firstReceive}; later receives never complete. */
-    @SuppressWarnings("unchecked")
     private static Consumer<byte[]> consumer(CompletableFuture<Message<byte[]>> firstReceive) {
+        return consumer(firstReceive, () -> {
+        });
+    }
+
+    /** Like {@link #consumer(CompletableFuture)}, and runs {@code onClose} when it is closed. */
+    @SuppressWarnings("unchecked")
+    private static Consumer<byte[]> consumer(CompletableFuture<Message<byte[]>> firstReceive, Runnable onClose) {
         List<CompletableFuture<Message<byte[]>>> receives = new ArrayList<>();
         return (Consumer<byte[]>) Proxy.newProxyInstance(Consumer.class.getClassLoader(),
                 new Class<?>[]{Consumer.class}, (proxy, method, args) -> switch (method.getName()) {
@@ -329,6 +396,7 @@ public class ScalableStreamConsumerReconcileTest {
                     }
                     case "acknowledgeCumulativeAsync" -> CompletableFuture.completedFuture(null);
                     case "closeAsync" -> {
+                        onClose.run();
                         receives.forEach(receive -> receive.completeExceptionally(
                                 new AlreadyClosedException("closed")));
                         yield CompletableFuture.completedFuture(null);
