@@ -114,7 +114,15 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Publish message to a topic, can be partitioned or non-partitioned
     protected void publishMessages(AsyncResponse asyncResponse, ProducerMessages request, boolean authoritative) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         String topic = topicName.getPartitionedTopicName();
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
+            return;
+        }
         try {
             if (restProducerContext().isTopicOwned(topic)
                     || !findOwnerBrokerForTopic(topicName, authoritative, asyncResponse)) {
@@ -135,6 +143,10 @@ public class TopicsBase extends PersistentTopicsBase {
                             }
                         }).exceptionally(e -> {
                             log.debug().exceptionMessage(e).log("Fail to publish message");
+                            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                                asyncResponse.resume(restException);
+                                return null;
+                            }
                             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                                     "Fail to publish message:"
                                             + e.getMessage()));
@@ -150,9 +162,18 @@ public class TopicsBase extends PersistentTopicsBase {
     // Publish message to single partition of a partitioned topic.
     protected void publishMessagesToPartition(AsyncResponse asyncResponse, ProducerMessages request,
                                                      boolean authoritative, int partition) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
+            return;
+        }
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
+            return;
         }
         String topic = topicName.getPartitionedTopicName();
         try {
@@ -175,6 +196,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         log.debug()
                                 .attr("localizedMessage", e.getLocalizedMessage())
                                 .log("Fail to publish message to single partition");
+                        if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                            asyncResponse.resume(restException);
+                            return null;
+                        }
                                         asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                                                 "Fail to publish message"
                             + "to single partition: "
@@ -221,7 +246,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         .attr("topic", topicName)
                         .exception(e.getCause())
                         .log("Fail publish messages to single partition with rest produce message request for topic");
-                        asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
+                        asyncResponse.resume(e instanceof RestException ? e
+                                : new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
         }
     }
 
@@ -232,6 +258,7 @@ public class TopicsBase extends PersistentTopicsBase {
         if (partitionIndexes.isEmpty()) {
             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR,
                     new BrokerServiceException.TopicNotFoundException("Topic not owned by current broker.")));
+            return;
         }
         try {
             String producerName = null == request.getProducerName() || request.getProducerName().isEmpty()
@@ -271,7 +298,8 @@ public class TopicsBase extends PersistentTopicsBase {
                         .attr("topic", topicName)
                         .exceptionMessage(e)
                         .log("Fail to publish messages with rest produce message request");
-                        asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
+                        asyncResponse.resume(e instanceof RestException ? e
+                                : new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage()));
         }
     }
 
@@ -453,7 +481,13 @@ public class TopicsBase extends PersistentTopicsBase {
             SchemaRegistry.SchemaAndMetadata schemaAndMetadata;
             try {
                 schemaAndMetadata = pulsar().getSchemaRegistryService().getSchema(id, schemaVersion).get();
-                future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                if (schemaAndMetadata == null) {
+                    // The schema registry completes with null when the version is not stored for the topic.
+                    future.completeExceptionally(new RestException(Status.NOT_FOUND,
+                            "Schema version " + schemaVersion.getVersion() + " not found for topic " + topicName));
+                } else {
+                    future.complete(Pair.of(schemaAndMetadata.schema, schemaAndMetadata.version));
+                }
             } catch (Exception e) {
                     log.debug()
                             .attr("version", schemaVersion.getVersion())
@@ -602,11 +636,20 @@ public class TopicsBase extends PersistentTopicsBase {
             messageMetadata.setSequenceId(message.getSequenceId());
             messageMetadata.setSchemaVersion(schemaVersion.bytes());
             if (null != message.getReplicationClusters()) {
+                for (String cluster : message.getReplicationClusters()) {
+                    if (cluster == null) {
+                        throw new RestException(Status.BAD_REQUEST, "Replication cluster must not be null");
+                    }
+                }
                 messageMetadata.addAllReplicateTos(message.getReplicationClusters());
             }
 
             if (null != message.getProperties()) {
                 messageMetadata.addAllProperties(message.getProperties().entrySet().stream().map(entry -> {
+                    if (entry.getValue() == null) {
+                        throw new RestException(Status.BAD_REQUEST,
+                                "Value of property '" + entry.getKey() + "' must not be null");
+                    }
                     KeyValue keyValue = new KeyValue();
                     keyValue.setKey(entry.getKey());
                     keyValue.setValue(entry.getValue());
@@ -627,7 +670,13 @@ public class TopicsBase extends PersistentTopicsBase {
                 }
             }
             if (null != message.getEventTime() && !message.getEventTime().isEmpty()) {
-                messageMetadata.setEventTime(Long.parseLong(message.getEventTime()));
+                long eventTime;
+                try {
+                    eventTime = Long.parseLong(message.getEventTime());
+                } catch (NumberFormatException e) {
+                    throw new RestException(Status.BAD_REQUEST, "Invalid eventTime: " + message.getEventTime());
+                }
+                messageMetadata.setEventTime(eventTime);
             }
             if (message.isDisableReplication()) {
                 messageMetadata.clearReplicateTo();
