@@ -94,10 +94,11 @@ final class SeekPositionRange {
 
     private static @Nullable Position firstCandidate(NavigableMap<Long, LedgerInfo> ledgers, Range<Position> range) {
         Position lower = range.hasLowerBound() ? range.lowerEndpoint() : PositionFactory.EARLIEST;
-        Long id = ledgers.ceilingKey(lower.getLedgerId());
-        if (id == null) {
+        var candidate = ledgers.ceilingEntry(lower.getLedgerId());
+        if (candidate == null) {
             return null;
         }
+        Long id = candidate.getKey();
         if (id > lower.getLedgerId() || lower.getEntryId() < 0) {
             return PositionFactory.create(id, 0);
         }
@@ -111,10 +112,11 @@ final class SeekPositionRange {
             start++;
         }
         if (next != null) {
-            // Once a successor is visible the lower ledger's entry count is final. Trimming a
-            // ledger entirely below the requested range must not invalidate the search.
-            LedgerInfo info = ledgers.get(id);
-            if (info == null || start >= info.getEntries()) {
+            // Refresh the count in case the ledger rolled over after the first lookup. If it was
+            // trimmed, only a count already observed can rule it out. Otherwise keep the candidate
+            // so capture detects the removal instead of silently skipping to the next ledger.
+            LedgerInfo info = ledgers.getOrDefault(id, candidate.getValue());
+            if (info.hasEntries() && start >= info.getEntries()) {
                 return PositionFactory.create(next, 0);
             }
         }

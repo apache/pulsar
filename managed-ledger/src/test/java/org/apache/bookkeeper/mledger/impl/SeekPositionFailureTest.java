@@ -438,15 +438,37 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
     }
 
     @Test
-    public void trimCannotInvalidateAnAlreadyEmptyInterval() throws Exception {
+    public void trimWhileLocatingTheLowerBoundCannotSkipCandidates() throws Exception {
         @Cleanup
-        ManagedLedgerImpl source = open("seek-trim-empty");
+        ManagedLedgerImpl source = openWithRollover("seek-trim-lower-bound");
         Position first = source.addEntry(new byte[]{1});
-        Position last = source.addEntry(new byte[]{2});
-        for (Range<Position> range : List.of(Range.open(first, last), Range.greaterThan(last))) {
-            ManagedLedgerImpl ledger = trimDuringCapture(source, last);
-            assertResult(ledger.asyncFindSeekPosition(range, entry -> true), new SeekResult.Empty());
-            verify(ledger, never()).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+        Position end = source.addEntry(new byte[]{2});
+        Position next = source.addEntry(new byte[]{3});
+        assertThat(next.getLedgerId()).isNotEqualTo(end.getLedgerId());
+
+        for (Range<Position> range : List.of(Range.closed(first, end), Range.atLeast(first),
+                Range.greaterThan(end), Range.open(first, end))) {
+            ManagedLedgerImpl ledger = spy(source);
+            var metadata = spy(new ConcurrentSkipListMap<>(source.getLedgersInfo()));
+            doReturn(metadata).when(ledger).getLedgersInfo();
+            // Trim the sealed ledger after the search has located it but before it checks its entry count.
+            doAnswer(invocation -> {
+                metadata.remove(first.getLedgerId());
+                return invocation.callRealMethod();
+            }).when(metadata).higherKey(first.getLedgerId());
+
+            var search = ledger.asyncFindSeekPosition(range, entry -> true);
+            assertThat(metadata).doesNotContainKey(first.getLedgerId()).containsKey(next.getLedgerId());
+            if (range.contains(first)) {
+                assertThat(failureOf(search, RangeChangedException.class).getRange()).isEqualTo(range);
+                verify(ledger, never()).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+            } else if (range.contains(next)) {
+                assertResult(search, new SeekResult.Matched(next, Range.singleton(next)));
+            } else {
+                // The open interval between adjacent entries was empty before trimming.
+                assertResult(search, new SeekResult.Empty());
+                verify(ledger, never()).asyncReadEntry(any(Position.class), any(ReadEntryCallback.class), any());
+            }
         }
     }
 
@@ -469,9 +491,18 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
         assertResult(trimDuringCapture(source, end).asyncFindSeekPosition(Range.lessThan(first), entry -> true),
                 new SeekResult.Empty());
 
-        // Including the last entry of the first ledger, or losing the second ledger, must still fail.
+        ManagedLedgerImpl emptySuffix = trimDuringCapture(source, end);
+        assertResult(emptySuffix.asyncFindSeekPosition(Range.greaterThan(next), entry -> true), new SeekResult.Empty());
+        assertThat(emptySuffix.getLedgersInfo()).doesNotContainKey(first.getLedgerId()).containsKey(next.getLedgerId());
+
+        // Including the last entry of the first ledger must still fail.
         failureOf(trimDuringCapture(source, end).asyncFindSeekPosition(Range.atLeast(end), entry -> true),
                 RangeChangedException.class);
+
+        // Roll again so that the second ledger can also be trimmed.
+        source.addEntry(new byte[]{4});
+        Position tail = source.addEntry(new byte[]{5});
+        assertThat(tail.getLedgerId()).isGreaterThan(next.getLedgerId());
         failureOf(trimDuringCapture(source, next).asyncFindSeekPosition(after, entry -> true),
                 RangeChangedException.class);
     }
@@ -622,18 +653,23 @@ public class SeekPositionFailureTest extends MockedBookKeeperTestCase {
     @Test
     public void trimDuringSuccessorResolutionInvalidatesTheResult() throws Exception {
         @Cleanup
-        ManagedLedgerImpl source = open("seek-trim-successor");
-        Position last = source.addEntry(new byte[]{1});
+        ManagedLedgerImpl source = openWithRollover("seek-trim-successor");
+        source.addEntry(new byte[]{1});
+        Position last = source.addEntry(new byte[]{2});
+        Position next = source.addEntry(new byte[]{3});
+        assertThat(next.getLedgerId()).isGreaterThan(last.getLedgerId());
         ManagedLedgerImpl ledger = spy(source);
         var metadata = spy(new ConcurrentSkipListMap<>(source.getLedgersInfo()));
         doReturn(metadata).when(ledger).getLedgersInfo();
         doAnswer(invocation -> {
             metadata.remove(last.getLedgerId());
-            return null;
+            return invocation.callRealMethod();
         }).when(metadata).higherKey(last.getLedgerId());
-        RangeChangedException failure = failureOf(ledger.asyncFindSeekPosition(Range.all(), entry -> false),
+        Range<Position> requested = Range.atMost(last);
+        RangeChangedException failure = failureOf(ledger.asyncFindSeekPosition(requested, entry -> false),
                 RangeChangedException.class);
-        assertThat(failure.getRange()).isEqualTo(Range.all());
+        assertThat(failure.getRange()).isEqualTo(requested);
+        assertThat(metadata).doesNotContainKey(last.getLedgerId()).containsKey(next.getLedgerId());
     }
 
     @Test
