@@ -245,6 +245,47 @@ public class TopicsTest extends SharedPulsarBaseTest {
         return producerMessages;
     }
 
+    @Test
+    public void testProduceWithNullPropertyValue() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createStringMessages(
+                        "{\"payload\":\"RestProducer:1\",\"properties\":{\"k\":null},\"sequenceId\":1}"));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Value of property 'k' must not be null");
+    }
+
+    @Test
+    public void testProduceWithNullReplicationCluster() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createStringMessages(
+                        "{\"payload\":\"RestProducer:1\",\"replicationClusters\":[null],\"sequenceId\":1}"));
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Replication cluster must not be null");
+    }
+
+    private static ProducerMessages createStringMessages(String message) throws JsonProcessingException {
+        Schema<String> schema = StringSchema.utf8();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper().
+                writeValueAsString(schema.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[" + message + "]"));
+        return producerMessages;
+    }
+
     static List<ProducerMessage> createMessages(String message) throws JsonProcessingException {
         return ObjectMapperFactory.getMapper().reader()
                 .forType(new TypeReference<List<ProducerMessage>>() {
