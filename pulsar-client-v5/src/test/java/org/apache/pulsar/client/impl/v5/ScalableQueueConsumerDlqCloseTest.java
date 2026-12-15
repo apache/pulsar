@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -43,7 +45,6 @@ import java.util.function.BooleanSupplier;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
-import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
@@ -80,12 +81,15 @@ public class ScalableQueueConsumerDlqCloseTest {
     private ScalableQueueConsumer<byte[]> consumer;
     private ExecutorService externalExecutor;
 
+    // Re-created in setup() for every attempt: TestNG's retry analyzer re-runs a failed test on the
+    // same instance, so state initialized once per instance would leak from the failed attempt.
     /** Counts down once the (mocked) DLQ producer creation has started but not returned. */
-    private final CountDownLatch createStarted = new CountDownLatch(1);
+    private CountDownLatch createStarted;
     /** Released to let the in-flight DLQ producer creation finish. */
-    private final CountDownLatch releaseCreate = new CountDownLatch(1);
-    private final AtomicBoolean producerCreated = new AtomicBoolean(false);
-    private final AtomicInteger dlqProducerCloses = new AtomicInteger(0);
+    private CountDownLatch releaseCreate;
+    private AtomicBoolean producerCreated;
+    private AtomicInteger dlqProducerCloses;
+    private AtomicInteger sourceAcks;
 
     private Thread forwardThread;
     private Thread closeThread;
@@ -93,6 +97,13 @@ public class ScalableQueueConsumerDlqCloseTest {
     @BeforeMethod
     @SuppressWarnings("unchecked")
     public void setup() {
+        createStarted = new CountDownLatch(1);
+        releaseCreate = new CountDownLatch(1);
+        producerCreated = new AtomicBoolean(false);
+        dlqProducerCloses = new AtomicInteger(0);
+        sourceAcks = new AtomicInteger(0);
+        forwardThread = null;
+        closeThread = null;
         externalExecutor = MoreExecutors.newDirectExecutorService();
         ExecutorService internalExecutor = mock(ExecutorService.class);
         doAnswer(invocation -> null).when(internalExecutor).execute(any());
@@ -116,11 +127,13 @@ public class ScalableQueueConsumerDlqCloseTest {
                             nextReceive = new CompletableFuture<>();
                             yield nextReceive;
                         }
-                        case "closeAsync" -> {
-                            nextReceive.completeExceptionally(new AlreadyClosedException("closed"));
+                        // The pending receive is left uncompleted so a test can deliver a
+                        // message after the consumer closed.
+                        case "closeAsync" -> READY;
+                        case "acknowledgeAsync" -> {
+                            sourceAcks.incrementAndGet();
                             yield READY;
                         }
-                        case "acknowledgeAsync" -> READY;
                         default -> throw new UnsupportedOperationException(method.getName());
                     };
                 });
@@ -190,9 +203,10 @@ public class ScalableQueueConsumerDlqCloseTest {
         // assigned it yet) and completes without closing anything. Fixed: closeAsync()
         // reads the field under dlqProducerLock, so it cannot pass the read until the
         // in-flight creation has assigned it — and then closes the producer. Either way,
-        // wait until closeAsync() has read the field (or is blocked trying to), then let
-        // the creation finish.
-        awaitUntil(() -> closeDone.isDone(), Duration.ofSeconds(5));
+        // wait until closeAsync() has read the field (it completed) or is blocked trying to
+        // (parked on the lock), then let the creation finish.
+        awaitUntil(() -> closeDone.isDone() || closeThread.getState() == Thread.State.BLOCKED,
+                Duration.ofSeconds(5));
         releaseCreate.countDown();
 
         forwardThread.join(STEP_TIMEOUT.toMillis());
@@ -208,6 +222,21 @@ public class ScalableQueueConsumerDlqCloseTest {
         assertEquals(dlqProducerCloses.get(), 1,
                 "the DLQ producer created by the in-flight forward after closeAsync() "
                         + "snapshotted dlqProducerFuture was left open");
+    }
+
+    @Test
+    public void forwardAfterCloseDoesNotCreateDlqProducer() throws Exception {
+        consumer.closeAsync().join();
+
+        // A message the receive loop had already requested before the close arrives afterwards.
+        nextReceive.complete(dlqMessage);
+
+        // Expected behaviour: no DLQ producer is created for a closed consumer, and the source
+        // message stays un-acked so that it is redelivered.
+        verify(client, never()).newProducer(any());
+        assertFalse(producerCreated.get(), "a DLQ producer was created after the consumer closed");
+        assertEquals(sourceAcks.get(), 0, "the source message was acked without being forwarded");
+        assertEquals(dlqProducerCloses.get(), 0);
     }
 
     @SuppressWarnings("unchecked")
