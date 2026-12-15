@@ -423,4 +423,24 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
                     SchemaCompatibilityStrategy.FULL);
         }
     }
+
+    @Test
+    public void testMissingSchemaReturns400() throws Exception {
+        String topicName = "persistent://" + getNamespace() + "/test-missing-schema";
+        // an empty schema stays valid, types without a definition such as STRING send it
+        admin.schemas().createSchema(topicName, new PostSchemaPayload("STRING", "", new HashMap<>()));
+
+        for (String type : List.of("STRING", "KEY_VALUE")) {
+            PostSchemaPayload payload = new PostSchemaPayload(type, null, new HashMap<>());
+            assertMissingSchemaRejected(() -> admin.schemas().createSchema(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().testCompatibility(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().getVersionBySchema(topicName, payload));
+        }
+    }
+
+    private static void assertMissingSchemaRejected(Assert.ThrowingRunnable call) {
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, call);
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Schema is required"), e.getMessage());
+    }
 }
