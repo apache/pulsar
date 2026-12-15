@@ -115,6 +115,10 @@ public class TopicsBase extends PersistentTopicsBase {
     // Publish message to a topic, can be partitioned or non-partitioned
     protected void publishMessages(AsyncResponse asyncResponse, ProducerMessages request, boolean authoritative) {
         String topic = topicName.getPartitionedTopicName();
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
+            return;
+        }
         try {
             if (restProducerContext().isTopicOwned(topic)
                     || !findOwnerBrokerForTopic(topicName, authoritative, asyncResponse)) {
@@ -157,6 +161,10 @@ public class TopicsBase extends PersistentTopicsBase {
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
+            return;
+        }
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
             return;
         }
         String topic = topicName.getPartitionedTopicName();
