@@ -99,8 +99,12 @@ public interface SchemaDataValidator {
                     throw new InvalidSchemaDataException(
                         "Invalid kv.encoding.type of KEY_VALUE schema: " + e.getMessage(), e);
                 }
-                KeyValue<SchemaData, SchemaData> kvSchema =
-                    KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                KeyValue<SchemaData, SchemaData> kvSchema;
+                try {
+                    kvSchema = KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                } catch (RuntimeException e) {
+                    throw new InvalidSchemaDataException("Invalid KEY_VALUE schema data", e);
+                }
                 validateSchemaData(kvSchema.getKey(), allowLegacyJacksonFormat);
                 validateSchemaData(kvSchema.getValue(), allowLegacyJacksonFormat);
                 break;
