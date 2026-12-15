@@ -240,7 +240,8 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "Update the schema of a topic", response = PostSchemaResponse.class)
     @ApiResponses(value = {
         @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
-        @ApiResponse(code = 400, message = "Schema is missing or KEY_VALUE schema data is invalid"),
+        @ApiResponse(code = 400,
+                message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
         @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
         @ApiResponse(code = 403, message = "Client is not authenticated"),
         @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),
@@ -286,7 +287,8 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "test the schema compatibility", response = IsCompatibilityResponse.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
-            @ApiResponse(code = 400, message = "Schema is missing or KEY_VALUE schema data is invalid"),
+            @ApiResponse(code = 400,
+                    message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
             @ApiResponse(code = 401, message = "Client lacks permission to produce or consume on this topic"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),
@@ -333,7 +335,8 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "get the version of the schema", response = LongSchemaVersion.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
-            @ApiResponse(code = 400, message = "Schema is missing or KEY_VALUE schema data is invalid"),
+            @ApiResponse(code = 400,
+                    message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
             @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),
