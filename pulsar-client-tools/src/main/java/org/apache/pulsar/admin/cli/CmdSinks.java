@@ -506,7 +506,9 @@ public class CmdSinks extends CmdBase {
                 sinkConfig.setInputSpecs(new Gson().fromJson(inputSpecs, type));
             }
 
-            sinkConfig.setMaxMessageRetries(maxMessageRetries);
+            if (null != maxMessageRetries) {
+                sinkConfig.setMaxMessageRetries(maxMessageRetries);
+            }
             if (null != deadLetterTopic) {
                 sinkConfig.setDeadLetterTopic(deadLetterTopic);
             }
