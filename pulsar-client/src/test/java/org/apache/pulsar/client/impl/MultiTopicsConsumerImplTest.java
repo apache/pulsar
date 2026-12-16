@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerDeregistered;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createDelayedCompletedFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createExceptionFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
@@ -295,6 +297,8 @@ public class MultiTopicsConsumerImplTest {
         MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
                 client, conf, executorProvider, subscribed, 1, Schema.BYTES, null);
         subscribed.get(10, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> firstChild = parent.consumers.get(first);
+        assertConsumerRegistered(connection, firstChild);
 
         PartitionsChangedListener updates = parent.topicsPartitionChangedListener;
         updates.onTopicsExtended(List.of(topic)).get(10, TimeUnit.SECONDS);
@@ -323,6 +327,8 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(parent.getState(), HandlerState.State.Closed);
         try {
             assertFalse(replacement.isConnected(), "Replacement still connected after parent.closeAsync() completed");
+            assertConsumerDeregistered(connection, firstChild);
+            assertConsumerDeregistered(connection, replacement);
         } finally {
             replacement.closeAsync().get(10, TimeUnit.SECONDS);
         }
