@@ -2810,9 +2810,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
         // No DLQ send will run to release the sequences deferred by the timeout or negative-ack tracker.
-        if (deadLetterPolicy != null && !unAckedChunkedMessageIdSequenceMap.isEmpty()) {
+        if (possibleSendToDeadLetterTopicMessages != null && !unAckedChunkedMessageIdSequenceMap.isEmpty()) {
             for (MessageId id : messageIds) {
-                if (id instanceof MessageIdAdv messageId) {
+                if (id instanceof ChunkMessageIdImpl messageId
+                        && possibleSendToDeadLetterTopicMessages.containsKey(messageId)) {
                     releaseChunkSequence(messageId, unAckedChunkedMessageIdSequenceMap.get(messageId));
                 }
             }
@@ -2855,22 +2856,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private CompletableFuture<List<MessageIdData>> redeliveryIdsAfterDeadLetter(MessageIdAdv messageId) {
+        MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
+        List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
         // Keep the sequence available to the ACK path, including a later grouped ACK flush.
         MessageIdImpl[] chunks = unAckedChunkedMessageIdSequenceMap.get(messageId);
-        return processPossibleToDLQ(messageId).thenApply(sent -> {
+        if (cachedMessages == null) {
+            return CompletableFuture.completedFuture(toRedeliveryMessageIdDataList(messageId, chunks));
+        }
+        return processPossibleToDLQ(messageId, deadLetterKey, cachedMessages).thenApply(sent -> {
             if (sent) {
                 return List.of();
-            }
-            if (chunks == null) {
-                return List.of(toRedeliveryMessageIdData(messageId));
             }
             // A parent consumer forwards a TopicMessageId and can still acknowledge the original delivery
             // after requesting redelivery. Only the local tracker deferred removal of its sequence.
             if (messageId instanceof ChunkMessageIdImpl) {
                 releaseChunkSequence(messageId, chunks);
             }
-            return Arrays.stream(chunks).filter(Objects::nonNull).map(ConsumerImpl::toRedeliveryMessageIdData).toList();
+            return toRedeliveryMessageIdDataList(messageId, chunks);
         });
+    }
+
+    private static List<MessageIdData> toRedeliveryMessageIdDataList(MessageIdAdv messageId,
+                                                                     MessageIdImpl[] chunks) {
+        if (chunks == null) {
+            return List.of(toRedeliveryMessageIdData(messageId));
+        }
+        return Arrays.stream(chunks).filter(Objects::nonNull).map(ConsumerImpl::toRedeliveryMessageIdData).toList();
     }
 
     private void releaseChunkSequence(MessageIdAdv messageId, MessageIdImpl[] chunks) {
@@ -2886,12 +2897,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     @SuppressWarnings("unchecked")
-    private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
-        MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
-        List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
-        if (cachedMessages == null) {
-            return CompletableFuture.completedFuture(false);
-        }
+    private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId, MessageIdAdv deadLetterKey,
+                                                            List<MessageImpl<T>> cachedMessages) {
 
         // Producer customizers can throw before returning a future; handle them as send failures.
         CompletableFuture<Producer<byte[]>> producerFuture =

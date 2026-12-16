@@ -195,11 +195,15 @@ public class ConsumerDeadLetterProcessingTest {
 
     @DataProvider
     public Object[][] lateChunkAcks() {
-        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+        return new Object[][] {
+                {false, false, false}, {false, true, false}, {true, false, false}, {true, true, false},
+                {false, false, true}, {false, true, true}, {true, false, true}, {true, true, true}
+        };
     }
 
     @Test(dataProvider = "lateChunkAcks", timeOut = 30000)
-    public void testMultiTopicAckAfterTimeoutCoversAllChunks(boolean groupAcknowledgments, boolean deserialize)
+    public void testMultiTopicAckAfterTimeoutCoversAllChunks(boolean groupAcknowledgments, boolean deserialize,
+                                                             boolean disconnected)
             throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, groupAcknowledgments)) {
             ConsumerImpl<byte[]> child = fixture.consumer;
@@ -217,18 +221,51 @@ public class ConsumerDeadLetterProcessingTest {
                 MessageId id = received.getMessageId();
                 received.release();
 
+                if (disconnected) {
+                    child.connectionClosed(child.getClientCnx(), Optional.of(1000L), Optional.empty());
+                    assertThat(child.isConnected()).isFalse();
+                }
                 expireMessage(parent, id);
+                if (disconnected) {
+                    child.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+                }
                 MessageId ackId = deserialize ? TopicMessageId.create(TOPIC, MessageId.fromByteArray(id.toByteArray()))
                         : id;
                 parent.acknowledgeAsync(ackId).get(1, TimeUnit.SECONDS);
                 assertThat(fixture.sends).isEmpty();
-                assertThat(fixture.redeliveries).isEqualTo(1);
+                assertThat(fixture.redeliveries).isEqualTo(disconnected ? 0 : 1);
                 assertThat(fixture.acknowledgments).hasSize(groupAcknowledgments ? 0 : 1);
             }
             // Closing the parent flushes any grouped acknowledgments.
             assertThat(fixture.acknowledgments).singleElement()
                     .satisfies(ack -> fixture.assertEntries(ack.getAck().getMessageIdsList()));
             assertThat(child.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testReconsumeLaterFailureThenRetryAcksAllChunks() throws Exception {
+        try (Fixture fixture = new Fixture(false, null, null, false, false, true,
+                null, ChunkTimeout.SINGLE_TOPIC)) {
+            fixture.deliverChunks(0);
+            Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            try {
+                CompletableFuture<Void> first = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                fixture.completeSend(0, SendCompletion.FAILURE);
+                assertThat(first.isCompletedExceptionally()).isTrue();
+                assertThat(fixture.redeliveries).isEqualTo(1);
+                assertThat(fixture.acknowledgments).isEmpty();
+
+                CompletableFuture<Void> second = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
+                fixture.completeSend(1, SendCompletion.SUCCESS);
+                second.get(1, TimeUnit.SECONDS);
+                assertThat(fixture.acknowledgments).singleElement()
+                        .satisfies(ack -> fixture.assertEntries(ack.getAck().getMessageIdsList()));
+                assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+            } finally {
+                message.release();
+            }
         }
     }
 
