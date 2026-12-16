@@ -235,6 +235,38 @@ public class TopicsTest extends MockedPulsarServiceBaseTest {
                         + response.getResponse().getStatus() + ": " + response.getMessage());
     }
 
+    @Test
+    public void testProduceToTopicWithNullMessageIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setMessages(Arrays.asList((ProducerMessage) null));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Messages list contains a null message.");
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithNullMessageIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setMessages(Arrays.asList((ProducerMessage) null));
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Messages list contains a null message.");
+    }
+
     private static ProducerMessages createMessagesWithNonNumericEventTime() throws JsonProcessingException {
         Schema<String> schema = StringSchema.utf8();
         ProducerMessages producerMessages = new ProducerMessages();
