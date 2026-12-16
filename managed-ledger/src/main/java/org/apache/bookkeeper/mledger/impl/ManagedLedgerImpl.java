@@ -217,7 +217,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     protected final BookKeeper.DigestType digestType;
     private final AtomicReference<Position> cacheEvictionPosition = new AtomicReference<>();
 
-    protected ManagedLedgerConfig config;
+    protected volatile ManagedLedgerConfig config;
     protected volatile Map<String, String> propertiesMap;
     protected final MetaStore store;
 
@@ -341,10 +341,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     protected volatile ManagedLedgerException interceptorException = null;
 
-    private int minBacklogCursorsForCaching = 0;
-    private int minBacklogEntriesForCaching = 1000;
-    private int maxBacklogBetweenCursorsForCaching = 1000;
-
     private static final Random random = new Random(System.currentTimeMillis());
     private long maximumRolloverTimeMs;
     protected final Supplier<CompletableFuture<Boolean>> mlOwnershipChecker;
@@ -354,7 +350,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     protected ManagedLedgerInterceptor managedLedgerInterceptor;
 
     protected volatile long lastAddEntryTimeMs = 0;
-    private long inactiveLedgerRollOverTimeMs = 0;
 
     /** A signal that may trigger all the subsequent OpAddEntry of current ledger to be failed due to timeout. **/
     protected volatile AtomicBoolean currentLedgerTimeoutTriggered;
@@ -532,10 +527,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         this.maximumRolloverTimeMs = getMaximumRolloverTimeMs(config);
         this.mlOwnershipChecker = mlOwnershipChecker;
         this.propertiesMap = new ConcurrentHashMap<>();
-        this.inactiveLedgerRollOverTimeMs = config.getInactiveLedgerRollOverTimeMs();
-        this.minBacklogCursorsForCaching = config.getMinimumBacklogCursorsForCaching();
-        this.minBacklogEntriesForCaching = config.getMinimumBacklogEntriesForCaching();
-        this.maxBacklogBetweenCursorsForCaching = config.getMaxBacklogBetweenCursorsForCaching();
         this.managedLedgerAttributes = new ManagedLedgerAttributes(this);
         if (config.getLedgerDeletionSemaphore() != null) {
             this.deleteLedgerSemaphore = config.getLedgerDeletionSemaphore();
@@ -7361,6 +7352,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @Override
     public boolean checkInactiveLedgerAndRollOver() {
+        int inactiveLedgerRollOverTimeMs = config.getInactiveLedgerRollOverTimeMs();
         if (factory.isMetadataServiceAvailable()
                 && currentLedgerEntries > 0
                 && inactiveLedgerRollOverTimeMs > 0
@@ -7392,7 +7384,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
 
     public void checkCursorsToCacheEntries() {
-        if (minBacklogCursorsForCaching < 1 || config.isCacheEvictionByExpectedReadCount()) {
+        int minBacklogCursorsForCaching = config.getMinimumBacklogCursorsForCaching();
+        int minBacklogEntriesForCaching = config.getMinimumBacklogEntriesForCaching();
+        int maxBacklogBetweenCursorsForCaching = config.getMaxBacklogBetweenCursorsForCaching();
+        if (config.isCacheEvictionByExpectedReadCount()) {
+            return;
+        }
+        if (minBacklogCursorsForCaching < 1) {
+            cursors.forEach(cursor -> {
+                if (cursor instanceof ManagedCursorImpl managedCursor && cursor.isDurable()) {
+                    managedCursor.setCacheReadEntry(false);
+                }
+            });
             return;
         }
         Iterator<ManagedCursor> it = cursors.iterator();

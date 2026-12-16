@@ -1080,6 +1080,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
     @Override
     public void checkGC() {
+        updateBrokerInactiveTopicPolicies();
         // Close-on-inactive is a broker-level switch and takes precedence over any namespace- or topic-level
         // `deleteWhileInactive` policy, so enabling it can never fall through to the delete path.
         // No delete-mode guard is needed here: isActive() only reports inactivity when there is neither a

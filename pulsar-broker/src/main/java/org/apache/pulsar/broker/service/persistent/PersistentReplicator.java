@@ -181,6 +181,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
         return Math.min(producerQueueSize, brokerService.pulsar().getConfiguration().getDispatcherMaxReadBatchSize());
     }
 
+    @VisibleForTesting
+    int getLedgerCloseTimestampMaxClockSkewMillis() {
+        return expiryMonitor.getLedgerCloseTimestampMaxClockSkewMillis();
+    }
+
     @Override
     protected void setProducerAndTriggerReadEntries(Producer<byte[]> producer) {
         /**

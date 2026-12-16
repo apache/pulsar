@@ -24,6 +24,7 @@ import io.github.merlimat.slog.Logger;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.function.IntSupplier;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -51,6 +52,7 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
     protected final ManagedCursor cursor;
     protected final String subName;
     protected final int ledgerCloseTimestampMaxClockSkewMillis;
+    private final IntSupplier maxClockSkewMillisSupplier;
     protected final String topicName;
     protected long timestamp = 0;
     private final OpenTelemetryMessageFinderStats stats;
@@ -72,16 +74,34 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
 
     public PersistentMessageFinder(String topicName, ManagedCursor cursor, int ledgerCloseTimestampMaxClockSkewMillis,
                                    OpenTelemetryMessageFinderStats stats, FindReason findReason) {
+        this(topicName, cursor, ledgerCloseTimestampMaxClockSkewMillis,
+                () -> ledgerCloseTimestampMaxClockSkewMillis, stats, findReason);
+    }
+
+    PersistentMessageFinder(String topicName, ManagedCursor cursor, IntSupplier maxClockSkewMillisSupplier,
+                            OpenTelemetryMessageFinderStats stats, FindReason findReason) {
+        this(topicName, cursor, maxClockSkewMillisSupplier.getAsInt(), maxClockSkewMillisSupplier, stats, findReason);
+    }
+
+    private PersistentMessageFinder(String topicName, ManagedCursor cursor, int ledgerCloseTimestampMaxClockSkewMillis,
+                                    IntSupplier maxClockSkewMillisSupplier, OpenTelemetryMessageFinderStats stats,
+                                    FindReason findReason) {
         this.topicName = topicName;
         this.cursor = cursor;
         this.subName = Codec.decode(cursor.getName());
         this.ledgerCloseTimestampMaxClockSkewMillis = ledgerCloseTimestampMaxClockSkewMillis;
+        this.maxClockSkewMillisSupplier = maxClockSkewMillisSupplier;
         this.stats = stats;
         this.findReason = findReason;
         this.log = LOG.with()
                 .attr("topic", topicName)
                 .attr("subscription", subName)
                 .build();
+    }
+
+    @VisibleForTesting
+    int getLedgerCloseTimestampMaxClockSkewMillis() {
+        return maxClockSkewMillisSupplier.getAsInt();
     }
 
     public void findMessages(final long timestamp, AsyncCallbacks.FindEntryCallback callback) {
@@ -105,7 +125,7 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
             Pair<Position, Position> range =
                     getFindPositionRange(cursor.getManagedLedger().getLedgersInfo().values(),
                             cursor.getManagedLedger().getLastConfirmedEntry(), timestamp,
-                            ledgerCloseTimestampMaxClockSkewMillis);
+                            maxClockSkewMillisSupplier.getAsInt());
             Position start = range.getLeft();
             if (searchAfter != null) {
                 Position firstPositionToSearch = cursor.getManagedLedger().getNextValidPosition(searchAfter);

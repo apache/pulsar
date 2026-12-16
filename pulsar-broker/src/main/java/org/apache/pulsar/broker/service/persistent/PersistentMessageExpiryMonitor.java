@@ -88,11 +88,14 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         var brokerService = topic.getBrokerService();
         this.clock = brokerService.getClock();
         PulsarService pulsar = brokerService.pulsar();
-        int managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis =
-                pulsar.getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis();
         this.finder = new PersistentMessageFinder(topicName, cursor,
-                managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis,
+                pulsar.getConfig()::getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis,
                 pulsar.getOpenTelemetryMessageFinderStats(), FindReason.EXPIRY);
+    }
+
+    @VisibleForTesting
+    int getLedgerCloseTimestampMaxClockSkewMillis() {
+        return finder.getLedgerCloseTimestampMaxClockSkewMillis();
     }
 
     @VisibleForTesting

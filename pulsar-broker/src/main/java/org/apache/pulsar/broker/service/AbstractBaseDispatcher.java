@@ -77,6 +77,12 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     private static final int MIN_SERIALIZED_BATCHED_MESSAGE_SIZE = 4;
 
     protected final ServiceConfiguration serviceConfig;
+    /**
+     * Construction-time snapshot retained for subclass compatibility.
+     *
+     * @deprecated Use {@link ServiceConfiguration#isDispatchThrottlingOnBatchMessageEnabled()} for the current value.
+     */
+    @Deprecated
     protected final boolean dispatchThrottlingOnBatchMessageEnabled;
     private final LongAdder filterProcessedMsgs = new LongAdder();
     private final LongAdder filterAcceptedMsgs = new LongAdder();
@@ -95,7 +101,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         this.serviceConfig = serviceConfig;
         this.dispatchThrottlingOnBatchMessageEnabled = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled();
     }
-
 
     /**
      * Filter messages that are being sent to a consumers.
@@ -399,7 +404,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                                                       long totalMessagesSent, long totalBytesSent) {
         if (serviceConfig.isDispatchThrottlingOnNonBacklogConsumerEnabled()
                 || (cursor != null && !cursor.isActive())) {
-            long permits = dispatchThrottlingOnBatchMessageEnabled ? totalEntries : totalMessagesSent;
+            long permits = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled() ? totalEntries : totalMessagesSent;
             topic.getBrokerDispatchRateLimiter().ifPresent(rateLimiter ->
                     rateLimiter.consumeDispatchQuota(permits, totalBytesSent));
             topic.getDispatchRateLimiter().ifPresent(rateLimter ->
@@ -487,7 +492,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int availablePermitsOnMsg = (int) rateLimiter.getAvailableDispatchRateLimitOnMsg();
         if (availablePermitsOnMsg >= 0) {
             int maxEntriesByRateLimit = availablePermitsOnMsg;
-            if (!dispatchThrottlingOnBatchMessageEnabled) {
+            if (!serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()) {
                 if (availablePermitsOnMsg == 0) {
                     maxEntriesByRateLimit = 0;
                 } else {

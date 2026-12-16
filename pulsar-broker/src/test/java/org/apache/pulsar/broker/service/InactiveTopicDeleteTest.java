@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -695,27 +696,125 @@ public class InactiveTopicDeleteTest extends BrokerTestBase {
     }
 
     @Test
+    public void testDynamicConfigurationBrokerDeleteInactiveTopicsFrequencyRefreshesLoadedTopic() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(null);
+        super.baseSetup();
+        String topic = "persistent://prop/ns-abc/dynamic-frequency";
+        pulsarClient.newProducer().topic(topic).create().close();
+        AbstractTopic loadedTopic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        assertThat(loadedTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(3600);
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsFrequencySeconds", "1");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(conf.getBrokerDeleteInactiveTopicsFrequencySeconds()).isEqualTo(1);
+            assertThat(loadedTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(1);
+        });
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(admin.topics().getList("prop/ns-abc")).doesNotContain(topic));
+    }
+
+    @Test
+    public void testDynamicReplicationInactiveThresholdUpdatesScheduledCheck() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerReplicationInactiveThresholdSeconds(0);
+        super.baseSetup();
+        BrokerService brokerService = pulsar.getBrokerService();
+        assertThat(brokerService.isInactiveReplicationTaskScheduled()).isFalse();
+
+        admin.brokers().updateDynamicConfiguration("brokerReplicationInactiveThresholdSeconds", "1");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(conf.getBrokerReplicationInactiveThresholdSeconds()).isEqualTo(1);
+            assertThat(brokerService.isInactiveReplicationTaskScheduled()).isTrue();
+        });
+
+        admin.brokers().updateDynamicConfiguration("brokerReplicationInactiveThresholdSeconds", "0");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(conf.getBrokerReplicationInactiveThresholdSeconds()).isZero();
+            assertThat(brokerService.isInactiveReplicationTaskScheduled()).isFalse();
+        });
+    }
+
+    @Test
     public void testDynamicConfigurationBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
         conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(30);
         super.baseSetup();
-        admin.brokers()
-                .updateDynamicConfiguration("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds", "60");
-        Awaitility.await().atMost(2, TimeUnit.SECONDS).untilAsserted(()->{
-            assertEquals(conf.getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(), 60);
+        String persistent = "persistent://prop/ns-abc/dynamic-duration";
+        String nonPersistent = "non-persistent://prop/ns-abc/dynamic-duration";
+        pulsarClient.newProducer().topic(persistent).create().close();
+        pulsarClient.newProducer().topic(nonPersistent).create().close();
+        AbstractTopic persistentTopic = (AbstractTopic) pulsar.getBrokerService()
+                .getTopicReference(persistent).orElseThrow();
+        AbstractTopic nonPersistentTopic = (AbstractTopic) pulsar.getBrokerService()
+                .getTopicReference(nonPersistent).orElseThrow();
+        assertThat(persistentTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(30);
+        assertThat(nonPersistentTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(30);
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds", "60");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(conf.getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds()).isEqualTo(60);
+            assertThat(persistentTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(60);
+            assertThat(nonPersistentTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds()).isEqualTo(60);
         });
     }
 
     @Test
     public void testDynamicConfigurationBrokerDeleteInactiveTopicsMode() throws Exception {
-        conf.setBrokerDeleteInactiveTopicsMode (InactiveTopicDeleteMode.delete_when_no_subscriptions);
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerDeleteInactiveTopicsMode(InactiveTopicDeleteMode.delete_when_no_subscriptions);
         super.baseSetup();
-        String expect = InactiveTopicDeleteMode.delete_when_subscriptions_caught_up.toString();
-        admin.brokers()
-                .updateDynamicConfiguration("brokerDeleteInactiveTopicsMode",
-                        expect);
-        Awaitility.await().atMost(2, TimeUnit.SECONDS).untilAsserted(()->{
-            assertEquals(conf.getBrokerDeleteInactiveTopicsMode().toString(), expect);
+        String persistent = "persistent://prop/ns-abc/dynamic-mode";
+        String nonPersistent = "non-persistent://prop/ns-abc/dynamic-mode";
+        pulsarClient.newProducer().topic(persistent).create().close();
+        pulsarClient.newProducer().topic(nonPersistent).create().close();
+        AbstractTopic persistentTopic = (AbstractTopic) pulsar.getBrokerService()
+                .getTopicReference(persistent).orElseThrow();
+        AbstractTopic nonPersistentTopic = (AbstractTopic) pulsar.getBrokerService()
+                .getTopicReference(nonPersistent).orElseThrow();
+        InactiveTopicDeleteMode expected = InactiveTopicDeleteMode.delete_when_subscriptions_caught_up;
+        assertThat(persistentTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode())
+                .isEqualTo(InactiveTopicDeleteMode.delete_when_no_subscriptions);
+        assertThat(nonPersistentTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode())
+                .isEqualTo(InactiveTopicDeleteMode.delete_when_no_subscriptions);
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMode", expected.toString());
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(conf.getBrokerDeleteInactiveTopicsMode()).isEqualTo(expected);
+            assertThat(persistentTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode()).isEqualTo(expected);
+            assertThat(nonPersistentTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode()).isEqualTo(expected);
         });
+    }
+
+    @Test
+    public void testDynamicInactiveTopicPoliciesPreserveNamespaceOverride() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(30);
+        super.baseSetup();
+        InactiveTopicPolicies override = new InactiveTopicPolicies(
+                InactiveTopicDeleteMode.delete_when_no_subscriptions, 120, false);
+        admin.namespaces().setInactiveTopicPolicies("prop/ns-abc", override);
+        String topic = "persistent://prop/ns-abc/dynamic-override";
+        pulsarClient.newProducer().topic(topic).create().close();
+        AbstractTopic loadedTopic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+        Awaitility.await().untilAsserted(() -> assertThat(loadedTopic.getInactiveTopicPolicies()).isEqualTo(override));
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMode",
+                InactiveTopicDeleteMode.delete_when_subscriptions_caught_up.toString());
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds", "60");
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(conf.getBrokerDeleteInactiveTopicsMode())
+                    .isEqualTo(InactiveTopicDeleteMode.delete_when_subscriptions_caught_up);
+            assertThat(conf.getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds()).isEqualTo(60);
+            assertThat(loadedTopic.getHierarchyTopicPolicies().getInactiveTopicPolicies().getBrokerValue())
+                    .isEqualTo(new InactiveTopicPolicies(
+                            InactiveTopicDeleteMode.delete_when_subscriptions_caught_up, 60, true));
+            assertThat(loadedTopic.getInactiveTopicPolicies()).isEqualTo(override);
+        });
+        admin.namespaces().removeInactiveTopicPolicies("prop/ns-abc");
+        Awaitility.await().untilAsserted(() -> assertThat(loadedTopic.getInactiveTopicPolicies())
+                .isEqualTo(new InactiveTopicPolicies(
+                        InactiveTopicDeleteMode.delete_when_subscriptions_caught_up, 60, true)));
     }
 
     @Test
