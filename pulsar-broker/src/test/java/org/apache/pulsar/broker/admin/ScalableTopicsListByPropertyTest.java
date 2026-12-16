@@ -102,6 +102,33 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
         assertThat(getTopicIfExists(segment).get()).as("deleted canonical segment").isEmpty();
     }
 
+    @DataProvider
+    public Object[][] encodedSubscriptionNames() {
+        return new Object[][] {{"a b"}, {"a+b"}, {"café"}, {"x%20y"}, {"nested/sub"}, {"s;t"}, {"{id}"}};
+    }
+
+    @Test(dataProvider = "encodedSubscriptionNames")
+    public void testEncodedSubscriptionNameRoundTrip(String subscription) throws Exception {
+        String topic = topicName("sub-names");
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        String segment = SegmentTopicName.fromParent(TopicName.get(topic), HashRange.full(), 0).toString();
+        var subscriptions = getPulsar().getPulsarResources().getScalableTopicResources();
+
+        admin.scalableTopics().createSubscription(topic, subscription, ScalableSubscriptionType.QUEUE);
+        assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isPresent();
+        var backingTopic = getTopicIfExists(segment).get().orElseThrow();
+        assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNotNull();
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .isZero();
+        admin.scalableTopics().seekSubscription(topic, subscription, System.currentTimeMillis());
+        admin.scalableTopics().clearBacklog(topic, subscription);
+
+        admin.scalableTopics().deleteSubscription(topic, subscription);
+        assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isEmpty();
+        assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNull();
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+    }
+
     @Test
     public void testLayoutChangesPreserveEncodedTopicName() throws Exception {
         String topic = topicName("layout + café%20/nested");

@@ -146,18 +146,58 @@ public class ScalableTopicsEncodingCompatibilityTest {
             server.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(204)));
             @Cleanup
             PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(server.baseUrl()).build();
-            List<String> actualPaths = new ArrayList<>();
-            for (var call : calls) {
-                server.resetRequests();
-                // Only the request path matters: a response body the client can't read is fine.
-                call.apply(admin.scalableTopics()).handle((r, e) -> null).join();
-                List<ServeEvent> events = server.getAllServeEvents();
-                actualPaths.add(events.size() == 1 ? events.get(0).getRequest().getUrl().split("\\?", 2)[0]
-                        : events.size() + " requests");
-            }
-            assertThat(actualPaths).containsExactlyElementsOf(expectedPaths);
+            assertThat(requestPaths(server, admin, calls)).containsExactlyElementsOf(expectedPaths);
         } finally {
             server.stop();
         }
+    }
+
+    @DataProvider
+    public Object[][] subscriptionPaths() {
+        return new Object[][] {{"sub:eu", "sub:eu"}, {"k=v", "k=v"}, {"a+b", "a+b"}, {"a b", "a%20b"},
+                {"café", "caf%C3%A9"}, {"x%20y", "x%2520y"}, {"a/b", "a%2Fb"}, {"s;t", "s%3Bt"},
+                {"{id}", "%7Bid%7D"}};
+    }
+
+    @Test(dataProvider = "subscriptionPaths")
+    public void testSubscriptionOperationsEncodeTheSubscriptionName(String subscription, String expectedPath)
+            throws Exception {
+        String topic = "topic://t/ns/orders";
+        String subscriptionPath = "/admin/v2/scalable/t/ns/orders/subscriptions/" + expectedPath;
+        List<Function<ScalableTopics, CompletableFuture<?>>> calls = List.of(
+                a -> a.createSubscriptionAsync(topic, subscription, ScalableSubscriptionType.QUEUE),
+                a -> a.deleteSubscriptionAsync(topic, subscription),
+                a -> a.seekSubscriptionAsync(topic, subscription, 1L),
+                a -> a.clearBacklogAsync(topic, subscription));
+        List<String> expectedPaths = List.of(subscriptionPath, subscriptionPath, subscriptionPath + "/seek",
+                subscriptionPath + "/skip-all");
+
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
+        server.start();
+        try {
+            server.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(204)));
+            @Cleanup
+            PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(server.baseUrl()).build();
+            assertThat(requestPaths(server, admin, calls)).containsExactlyElementsOf(expectedPaths);
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Makes each call and returns the path of the single request it sent. Only the request path matters, so a
+     * response the client can't read is fine.
+     */
+    private static List<String> requestPaths(WireMockServer server, PulsarAdmin admin,
+                                             List<Function<ScalableTopics, CompletableFuture<?>>> calls) {
+        List<String> paths = new ArrayList<>();
+        for (var call : calls) {
+            server.resetRequests();
+            call.apply(admin.scalableTopics()).handle((r, e) -> null).join();
+            List<ServeEvent> events = server.getAllServeEvents();
+            paths.add(events.size() == 1 ? events.get(0).getRequest().getUrl().split("\\?", 2)[0]
+                    : events.size() + " requests");
+        }
+        return paths;
     }
 }

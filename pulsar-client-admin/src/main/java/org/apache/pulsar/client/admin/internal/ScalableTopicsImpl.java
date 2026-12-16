@@ -71,6 +71,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
         return topicPath(adminSegments, tn).path(tn.getSegmentDescriptor());
     }
 
+    private WebTarget subscriptionPath(TopicName tn, String subscription) {
+        return topicPath(tn).path("subscriptions")
+                .path(UriComponent.encode(subscription, UriComponent.Type.PATH_SEGMENT));
+    }
+
     // --- List ---
 
     @Override
@@ -329,7 +334,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Void> createSubscriptionAsync(String topic, String subscription,
             org.apache.pulsar.common.policies.data.ScalableSubscriptionType type) {
         TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("subscriptions").path(subscription)
+        WebTarget path = subscriptionPath(tn, subscription)
                 .queryParam("type", type.name());
         return asyncPutRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
@@ -342,7 +347,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> deleteSubscriptionAsync(String topic, String subscription) {
         TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("subscriptions").path(subscription);
+        WebTarget path = subscriptionPath(tn, subscription);
         return asyncDeleteRequest(path);
     }
 
@@ -356,7 +361,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     public CompletableFuture<Void> seekSubscriptionAsync(String topic, String subscription,
                                                           long timestampMs) {
         TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("subscriptions").path(subscription).path("seek")
+        WebTarget path = subscriptionPath(tn, subscription).path("seek")
                 .queryParam("timestamp", timestampMs);
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
@@ -369,7 +374,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> clearBacklogAsync(String topic, String subscription) {
         TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("subscriptions").path(subscription).path("skip-all");
+        WebTarget path = subscriptionPath(tn, subscription).path("skip-all");
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
 
