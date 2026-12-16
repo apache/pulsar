@@ -36,9 +36,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
@@ -75,6 +73,7 @@ import org.apache.pulsar.common.naming.ServiceUnitId;
 import org.apache.pulsar.common.policies.data.ResourceQuota;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.PulsarExecutors;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
@@ -162,10 +161,10 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     private PulsarResources pulsarResources;
 
-    // Serialize aggregation and all write batches without occupying the shared load manager scheduler.
+    // Executor service used to update broker data. It also runs the load data write batches.
     private final ExecutorProvider.ExtendedThreadFactory updateThreadFactory =
             new ExecutorProvider.ExtendedThreadFactory("pulsar-modular-load-manager");
-    private final ScheduledExecutorService executors = Executors.newSingleThreadScheduledExecutor(updateThreadFactory);
+    private final ExecutorService executors;
 
     // check if given broker can load persistent/non-persistent topic
     private final BrokerTopicLoadingPredicate brokerTopicLoadingPredicate;
@@ -208,6 +207,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         filterPipeline = new ArrayList<>();
         loadData = new LoadData();
         preallocatedBundleToBroker = new ConcurrentHashMap<>();
+        executors = PulsarExecutors.newSingleThreadExecutor(updateThreadFactory, false);
         this.brokerToFailureDomainMap = new HashMap<>();
         this.bundleBrokerAffinityMap = new ConcurrentHashMap<>();
         this.brokerTopicLoadingPredicate = new BrokerTopicLoadingPredicate() {

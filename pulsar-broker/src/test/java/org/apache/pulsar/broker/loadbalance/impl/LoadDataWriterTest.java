@@ -21,7 +21,6 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -33,8 +32,10 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -58,16 +59,17 @@ public class LoadDataWriterTest {
         final LoadData data = new LoadData();
         final BundleDataResources bundles = mock(BundleDataResources.class);
         final BrokerTimeAverageDataResources brokers = mock(BrokerTimeAverageDataResources.class);
-        final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        // Runs the first batch inline unless a test replaces it.
+        Executor worker = Runnable::run;
+        // Collects the delayed batches so a test can run them one at a time.
         final Queue<Runnable> timers = new ArrayDeque<>();
+        Executor nextBatchExecutor = timers::add;
         final AtomicBoolean leader = new AtomicBoolean(true);
+        final LoadBalanceResources resources;
         final LoadDataWriter writer;
 
-        Fixture(int batchSize, long delayMillis) {
-            ServiceConfiguration conf = new ServiceConfiguration();
-            conf.setLoadBalancerLoadDataWriteBatchSize(batchSize);
-            conf.setLoadBalancerLoadDataWriteBatchDelayMillis(delayMillis);
-            LoadBalanceResources resources = mock(LoadBalanceResources.class);
+        Fixture(int batchSize) {
+            resources = mock(LoadBalanceResources.class);
             when(resources.getBundleDataResources()).thenReturn(bundles);
             when(resources.getBrokerTimeAverageDataResources()).thenReturn(brokers);
             when(bundles.updateBundleData(anyString(), any())).thenReturn(CompletableFuture.completedFuture(null));
@@ -75,18 +77,11 @@ public class LoadDataWriterTest {
                     .thenReturn(CompletableFuture.completedFuture(null));
             when(bundles.deleteBundleData(anyString())).thenReturn(CompletableFuture.completedFuture(null));
             when(brokers.deleteTimeAverageBrokerData(anyString())).thenReturn(CompletableFuture.completedFuture(null));
-            doAnswer(invocation -> {
-                invocation.<Runnable>getArgument(0).run();
-                return null;
-            }).when(scheduler).execute(any(Runnable.class));
-            doAnswer(invocation -> {
-                timers.add(invocation.getArgument(0));
-                return null;
-            }).when(scheduler).schedule(any(Runnable.class), eq(delayMillis), eq(TimeUnit.MILLISECONDS));
             data.getBundleData().put("a", new BundleData(10, 1000));
             data.getBundleData().put("b", new BundleData(10, 1000));
             data.getBrokerData().put("broker", new BrokerData(new LocalBrokerData()));
-            writer = new LoadDataWriter(data, resources, scheduler, conf, bundleDataLock);
+            writer = new LoadDataWriter(data, resources, task -> worker.execute(task),
+                    task -> nextBatchExecutor.execute(task), batchSize, bundleDataLock);
         }
 
         CompletableFuture<Void> start() {
@@ -96,21 +91,18 @@ public class LoadDataWriterTest {
 
     @Test
     public void rejectedInitialTaskFailsTheRound() {
-        Fixture f = new Fixture(1, 0);
-        doAnswer(invocation -> {
+        Fixture f = new Fixture(1);
+        f.worker = task -> {
             throw new RejectedExecutionException("stopped");
-        }).when(f.scheduler).execute(any(Runnable.class));
+        };
         assertThatThrownBy(f.start()::join).hasCauseInstanceOf(RejectedExecutionException.class);
     }
 
     @Test
     public void stopReleasesCallersBeforeQueuedAggregationStarts() {
-        Fixture f = new Fixture(1, 100);
+        Fixture f = new Fixture(1);
         Queue<Runnable> queued = new ArrayDeque<>();
-        doAnswer(invocation -> {
-            queued.add(invocation.getArgument(0));
-            return null;
-        }).when(f.scheduler).execute(any(Runnable.class));
+        f.worker = queued::add;
         CompletableFuture<Void> first = f.start();
         CompletableFuture<Void> overlap = f.start();
         assertThat(queued).hasSize(1);
@@ -127,7 +119,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void selectionAndDelayedWritesHoldTheManagersLock() {
-        Fixture f = new Fixture(2, 100);
+        Fixture f = new Fixture(2);
         doAnswer(invocation -> {
             assertThat(Thread.holdsLock(f.bundleDataLock)).isTrue();
             return CompletableFuture.completedFuture(null);
@@ -144,7 +136,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void waitsForWholeBatchAndCoalescesOverlappingRounds() {
-        Fixture f = new Fixture(2, 100);
+        Fixture f = new Fixture(2);
         CompletableFuture<Void> slow = new CompletableFuture<>();
         when(f.bundles.updateBundleData(eq("a"), any())).thenReturn(slow);
         CompletableFuture<Void> first = f.start();
@@ -165,7 +157,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void failedWriteDoesNotStarveLaterBatchesOrTheNextRound() {
-        Fixture f = new Fixture(1, 0);
+        Fixture f = new Fixture(1);
         RuntimeException failure = new IllegalStateException("failed write");
         when(f.bundles.updateBundleData(eq("a"), any())).thenThrow(failure)
                 .thenReturn(CompletableFuture.completedFuture(null));
@@ -182,7 +174,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void losingLeadershipBetweenBatchesStopsBothTypesOfWrite() {
-        Fixture f = new Fixture(1, 100);
+        Fixture f = new Fixture(1);
         CompletableFuture<Void> round = f.start();
         f.leader.set(false);
         f.timers.remove().run();
@@ -194,7 +186,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void deletionSkipsQueuedKeysAndFollowsEvenAFailedInFlightWrite() {
-        Fixture f = new Fixture(1, 100);
+        Fixture f = new Fixture(1);
         CompletableFuture<Void> slow = new CompletableFuture<>();
         when(f.bundles.updateBundleData(eq("a"), any())).thenReturn(slow);
         CompletableFuture<Void> round = f.start();
@@ -213,7 +205,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void zeroBatchSizeSubmitsAllWritesAndSnapshotsMutableAverages() {
-        Fixture f = new Fixture(0, 100);
+        Fixture f = new Fixture(0);
         CompletableFuture<Void> slow = new CompletableFuture<>();
         when(f.brokers.updateTimeAverageBrokerData(eq("broker"), any())).thenReturn(slow);
         CompletableFuture<Void> round = f.start();
@@ -235,7 +227,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void stoppingWithAPendingTimerPreventsFurtherWrites() {
-        Fixture f = new Fixture(1, 100);
+        Fixture f = new Fixture(1);
         CompletableFuture<Void> round = f.start();
         f.writer.stop();
         assertThat(round).isCompleted();
@@ -246,7 +238,7 @@ public class LoadDataWriterTest {
 
     @Test
     public void sharesTheBatchBudgetAcrossBundleAndBrokerWrites() {
-        Fixture f = new Fixture(32, 100);
+        Fixture f = new Fixture(32);
         List<String> keys = IntStream.range(0, 3000).mapToObj(Integer::toString).toList();
         keys.forEach(key -> f.data.getBundleData().put(key, new BundleData(10, 1000)));
         for (int i = 1; i < 300; i++) {
@@ -275,10 +267,35 @@ public class LoadDataWriterTest {
 
     @Test
     public void rejectedTimerFailsRoundWithoutHanging() {
-        Fixture f = new Fixture(1, 10);
-        doAnswer(invocation -> {
+        Fixture f = new Fixture(1);
+        f.nextBatchExecutor = task -> {
             throw new RejectedExecutionException();
-        }).when(f.scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        };
         assertThatThrownBy(f.start()::join).hasCauseInstanceOf(RejectedExecutionException.class);
+    }
+
+    @Test
+    public void configuredDelayRunsEachLaterBatchOnTheWorker() throws Exception {
+        Fixture f = new Fixture(1);
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setLoadBalancerLoadDataWriteBatchSize(1);
+        conf.setLoadBalancerLoadDataWriteBatchDelayMillis(50);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Thread workerThread = worker.submit(Thread::currentThread).get();
+            doAnswer(invocation -> {
+                assertThat(Thread.currentThread()).isSameAs(workerThread);
+                return CompletableFuture.completedFuture(null);
+            }).when(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
+            LoadDataWriter writer = new LoadDataWriter(f.data, f.resources, worker, conf, f.bundleDataLock);
+            long start = System.nanoTime();
+            writer.write(f.leader::get, () -> List.of("a", "b")).get(10, TimeUnit.SECONDS);
+            // Three single-write batches are separated by two delays.
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isGreaterThanOrEqualTo(100);
+            verify(f.bundles).updateBundleData(eq("b"), any());
+            verify(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
+        } finally {
+            worker.shutdownNow();
+        }
     }
 }
