@@ -863,11 +863,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     // The ids of this consumer are TopicMessageIdImpl wrappers that carry the position of the last chunk of a chunked
     // message. Only the partition consumer that assembled the message knows the positions of all its chunks, and the
-    // broker has to redeliver every chunk for the message to be reassembled.
+    // broker has to redeliver every chunk for the message to be reassembled. As in the single-topic consumer, the
+    // sequence is removed once it is expanded: the redelivery registers it again if the message comes back here.
     private static Set<MessageId> expandChunkedMessageIds(ConsumerImpl<?> consumer, Set<MessageId> messageIds) {
         Set<MessageId> expanded = new HashSet<>(messageIds.size());
         for (MessageId messageId : messageIds) {
-            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.get((MessageIdAdv) messageId);
+            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.remove((MessageIdAdv) messageId);
             if (chunkMsgIds != null && chunkMsgIds.length > 0) {
                 Collections.addAll(expanded, chunkMsgIds);
             } else {

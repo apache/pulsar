@@ -1119,6 +1119,7 @@ public class MultiTopicsConsumerImplTest {
         verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
         assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
                 .containsExactlyInAnyOrder(chunkIds[0], chunkIds[1], chunkIds[2], plainId);
+        assertThat(partitionConsumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(chunkedId);
     }
 
     @Test(timeOut = 10000)
