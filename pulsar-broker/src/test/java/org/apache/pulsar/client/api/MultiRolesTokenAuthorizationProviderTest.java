@@ -187,6 +187,7 @@ public class MultiRolesTokenAuthorizationProviderTest extends MockedPulsarServic
         String topic = "persistent://" + tenant + "/ns/events";
         admin.topics().createPartitionedTopic(topic, 1);
         String partition = topic + "-partition-0";
+        admin.lookups().lookupTopic(partition);
         pulsar.getBrokerService().getOrCreateTopic(partition).get(10, TimeUnit.SECONDS);
         var request = new PublishTraceRequest(topic, 1, 0, 60);
         var response = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);

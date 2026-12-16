@@ -134,8 +134,10 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsyncWithoutAuth())
                 .thenCompose(schemaCompatibilityStrategy -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
+                    final SchemaType schemaType = parseSchemaType(payload.getType());
                     byte[] data;
-                    if (SchemaType.KEY_VALUE.name().equals(payload.getType())) {
+                    if (schemaType == SchemaType.KEY_VALUE) {
                         try {
                             data = DefaultImplementation.getDefaultImplementation()
                                     .convertKeyValueDataStringToSchemaInfoSchema(payload.getSchema()
@@ -149,7 +151,7 @@ public class SchemasResourceBase extends AdminResource {
                     return pulsar().getSchemaRegistryService()
                             .putSchemaIfAbsent(getSchemaId(),
                                     SchemaData.builder().data(data).isDeleted(false).timestamp(clock.millis())
-                                            .type(SchemaType.valueOf(payload.getType()))
+                                            .type(schemaType)
                                             .user(defaultIfEmpty(clientAppId(), ""))
                                             .props(payload.getProperties())
                                             .build(),
@@ -164,8 +166,9 @@ public class SchemasResourceBase extends AdminResource {
                 .thenCompose(__ -> getSchemaCompatibilityStrategyAsync())
                 .thenCompose(strategy -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
-                    final SchemaType schemaType = SchemaType.valueOf(payload.getType());
+                    final SchemaType schemaType = parseSchemaType(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
                     if (schemaType.getValue() == SchemaType.KEY_VALUE.getValue()) {
                         data = SchemaUtils.convertKeyValueDataStringToSchemaInfoSchema(data);
@@ -173,7 +176,7 @@ public class SchemasResourceBase extends AdminResource {
                     return pulsar().getSchemaRegistryService().isCompatible(schemaId,
                             SchemaData.builder().data(data)
                                     .isDeleted(false)
-                                    .timestamp(clock.millis()).type(SchemaType.valueOf(payload.getType()))
+                                    .timestamp(clock.millis()).type(schemaType)
                                     .user(defaultIfEmpty(clientAppId(), ""))
                                     .props(payload.getProperties())
                                     .build(), strategy)
@@ -185,8 +188,9 @@ public class SchemasResourceBase extends AdminResource {
         return validateOwnershipAndOperationAsync(authoritative, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> {
                     validatePayloadPresent(payload);
+                    checkSchemaPresent(payload);
                     String schemaId = getSchemaId();
-                    final SchemaType schemaType = SchemaType.valueOf(payload.getType());
+                    final SchemaType schemaType = parseSchemaType(payload.getType());
                     byte[] data = payload.getSchema().getBytes(StandardCharsets.UTF_8);
                     if (schemaType.getValue() == SchemaType.KEY_VALUE.getValue()) {
                         data = SchemaUtils.convertKeyValueDataStringToSchemaInfoSchema(data);
@@ -194,10 +198,21 @@ public class SchemasResourceBase extends AdminResource {
                     return pulsar().getSchemaRegistryService()
                             .findSchemaVersion(schemaId,
                                     SchemaData.builder().data(data).isDeleted(false).timestamp(clock.millis())
-                                            .type(SchemaType.valueOf(payload.getType()))
+                                            .type(schemaType)
                                             .user(defaultIfEmpty(clientAppId(), ""))
                                             .props(payload.getProperties()).build());
                 });
+    }
+
+    private static SchemaType parseSchemaType(String type) {
+        if (type == null) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Schema type is required");
+        }
+        try {
+            return SchemaType.valueOf(type);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Invalid schema type: " + type);
+        }
     }
 
     @Override
@@ -247,6 +262,16 @@ public class SchemasResourceBase extends AdminResource {
     private CompletableFuture<Void> validateDestinationAndAdminOperationAsync(boolean authoritative) {
         return validateTopicOwnershipAsync(topicName, authoritative)
                 .thenCompose(__ -> validateAdminAccessForTenantAsync(topicName.getTenant()));
+    }
+
+    /**
+     * A payload without the "schema" field is the client's error and is answered with 400. An empty schema stays
+     * valid: types without a definition, such as STRING, send one.
+     */
+    private static void checkSchemaPresent(PostSchemaPayload payload) {
+        if (payload.getSchema() == null) {
+            throw new RestException(Response.Status.BAD_REQUEST, "Schema is required");
+        }
     }
 
     private CompletableFuture<Void> validateSchemaCompatibilityAccessAsync() {

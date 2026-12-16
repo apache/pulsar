@@ -377,9 +377,27 @@ public class OffloadPoliciesTest {
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadDeletionLagInMillis(), nsDeletionLag);
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadThresholdInBytes(), brokerOffloadThreshold);
         Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadMaxThreads(), brokerOffloadMaxThreads);
-        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadPrefetchRounds(),
-                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_PREFETCH_ROUNDS));
+        Assert.assertNull(offloadPolicies.getManagedLedgerOffloadPrefetchRounds());
         Assert.assertNull(offloadPolicies.getS3ManagedLedgerOffloadRegion());
+    }
+
+    @Test
+    public void brokerMaxThreadsAndPrefetchRoundsMergeTest() {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadMaxThreads", "20");
+        brokerProperties.setProperty("managedLedgerOffloadPrefetchRounds", "10");
+
+        // The namespace policies that set-offload-threshold creates.
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadThresholdInBytes(0L);
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        assertThat(offloadPolicies.getManagedLedgerOffloadMaxThreads())
+                .as("managedLedgerOffloadMaxThreads from the broker").isEqualTo(20);
+        assertThat(offloadPolicies.getManagedLedgerOffloadPrefetchRounds())
+                .as("managedLedgerOffloadPrefetchRounds from the broker").isEqualTo(10);
     }
 
     @Test
@@ -639,5 +657,7 @@ public class OffloadPoliciesTest {
         assertNull(offloadPolicies.getManagedLedgerOffloadDeletionLagInMillis());
         assertNull(offloadPolicies.getManagedLedgerOffloadThresholdInSeconds());
         assertNull(offloadPolicies.getManagedLedgerOffloadThresholdInBytes());
+        assertNull(offloadPolicies.getManagedLedgerOffloadMaxThreads());
+        assertNull(offloadPolicies.getManagedLedgerOffloadPrefetchRounds());
     }
 }

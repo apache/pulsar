@@ -171,6 +171,6 @@ public class PublishTraceTest extends SharedPulsarBaseTest {
     }
 
     private PersistentTopic loadPersistentTopic(String name) throws Exception {
-        return (PersistentTopic) getPulsar().getBrokerService().getOrCreateTopic(name).get(10, TimeUnit.SECONDS);
+        return (PersistentTopic) getTopic(name, true).get(10, TimeUnit.SECONDS).orElseThrow();
     }
 }
