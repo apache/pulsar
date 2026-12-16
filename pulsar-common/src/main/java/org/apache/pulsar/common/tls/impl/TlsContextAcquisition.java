@@ -31,6 +31,7 @@ import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import lombok.CustomLog;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsEndpoint;
 import org.apache.pulsar.tls.TlsHandle;
@@ -53,7 +54,8 @@ import org.apache.pulsar.tls.TlsPurpose;
  * <p>The synthesized context bakes the role-appropriate settings the factory could not apply, carried by the
  * {@link TlsSynthesisSpec}: for a client purpose the hostname-verification algorithm (see
  * {@link TlsContexts#synthesizeNettyClientFromJdk}); for a server purpose the client-auth requirement (see
- * {@link TlsContexts#synthesizeNettyServerFromJdk}). For a subscribing acquisition the synthesis re-wraps on
+ * {@link TlsContexts#synthesizeNettyServerFromJdk}); for both the consumer's TLS named groups. For a
+ * subscribing acquisition the synthesis re-wraps on
  * every delivery, so rotated JDK material reaches the consumer as a freshly synthesized Netty context.
  *
  * <p><b>{@code SSLParameters} companion (PIP-478).</b> On the synthesis path the framework additionally asks
@@ -68,7 +70,8 @@ import org.apache.pulsar.tls.TlsPurpose;
  * hostname-verification flag applies {@code "HTTPS"} on client purposes; SNI is always set per connection from
  * the target endpoint (never taken from the companion); and on server purposes the companion's
  * {@code needClientAuth}/{@code wantClientAuth} are authoritative when it is supplied, else the consumer's
- * client-auth flag maps as usual. A factory-supplied companion is mutable, so the framework snapshots it per
+ * client-auth flag maps as usual; the companion's named groups win when it sets any, else the consumer's
+ * apply, checked against the JSSE provider on every delivery. A factory-supplied companion is mutable, so the framework snapshots it per
  * synthesis (see {@link TlsContexts}); {@code empty()} means the consumer's configuration applies, as before.
  * The subscribing form re-requests the companion on each rotation but composes it asynchronously — it never
  * joins on the delivery thread — so a factory that dispatches companion creation to the same executor that
@@ -278,10 +281,10 @@ public final class TlsContextAcquisition {
                                          SSLParameters factoryBaseline) {
         if (purpose.role() == TlsPurpose.Role.CLIENT) {
             return TlsContexts.synthesizeNettyClientFromJdk(jdkContext, synthesis.enableHostnameVerification(),
-                    factoryBaseline);
+                    factoryBaseline, synthesis.namedGroups());
         }
         return TlsContexts.synthesizeNettyServerFromJdk(jdkContext, synthesis.clientAuthMode(),
-                factoryBaseline);
+                factoryBaseline, synthesis.namedGroups());
     }
 
     /**
@@ -333,6 +336,10 @@ public final class TlsContextAcquisition {
         // consumer disposed this handle. Publishing then would invoke the consumer callback — and synthesize a
         // context — against state the consumer has already torn down.
         private final AtomicBoolean disposed = new AtomicBoolean();
+        // Why the first delivery produced no context. It fires synchronously during subscribe, so a
+        // configuration that cannot be synthesized (named groups the JSSE provider does not support) fails
+        // the acquisition instead of handing the consumer a handle without a context.
+        private volatile Throwable firstDeliveryFailure;
 
         SynthesizingSubscription(PulsarTlsFactory factory, TlsPurpose purpose, TlsSynthesisSpec synthesis,
                                  SSLParameters initialBaseline, Consumer<SslContext> onLoadOrReload) {
@@ -390,13 +397,23 @@ public final class TlsContextAcquisition {
                 this.latest = wrapped;
                 onLoadOrReload.accept(wrapped);
             } catch (Throwable t) {
+                if (generation == 1) {
+                    firstDeliveryFailure = t;
+                    return;
+                }
                 log.warn().attr("purpose", purpose).exception(t)
                         .log("Failed to publish rotated TLS context to the consumer; keeping the last-good one");
             }
         }
 
+        // Runs inside a stage of the acquisition future, so the failure of the first delivery fails that future.
         TlsHandle<SslContext> bind(TlsHandle<SSLContext> jdkHandle) {
             this.underlying = jdkHandle;
+            Throwable failure = firstDeliveryFailure;
+            if (failure != null) {
+                dispose();
+                throw FutureUtil.wrapToCompletionException(failure);
+            }
             return this;
         }
 

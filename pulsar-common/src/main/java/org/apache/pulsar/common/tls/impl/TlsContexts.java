@@ -375,6 +375,31 @@ public final class TlsContexts {
     public static SslContext synthesizeNettyClientFromJdk(SSLContext sslContext,
                                                           boolean enableHostnameVerification,
                                                           SSLParameters factoryBaseline) {
+        return synthesizeNettyClientFromJdk(sslContext, enableHostnameVerification, factoryBaseline, List.of());
+    }
+
+    /**
+     * Synthesize a <em>client</em> Netty {@link SslContext} from a JDK {@link SSLContext}, as
+     * {@link #synthesizeNettyClientFromJdk(SSLContext, boolean, SSLParameters)} does, restricting the TLS key
+     * exchange groups of the produced engines to the consumer's configured named groups.
+     *
+     * <p>The factory companion's named groups win when it sets any; otherwise the consumer's apply. Either
+     * way they are checked against the JSSE provider of {@code sslContext}: groups it does not support are
+     * skipped with a warning, and the synthesis fails when none is supported.
+     *
+     * @param sslContext                 the JDK context to wrap
+     * @param enableHostnameVerification whether the client policy enables hostname verification
+     * @param factoryBaseline            the factory's engine-policy companion, or {@code null} if none supplied
+     * @param namedGroups                the consumer's TLS named groups in preference order, empty for the TLS
+     *                                   engine's defaults
+     * @return a Netty client context backed by the JDK context, carrying the composed engine policy
+     * @throws IllegalArgumentException when none of the effective named groups is supported
+     * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
+     */
+    public static SslContext synthesizeNettyClientFromJdk(SSLContext sslContext,
+                                                          boolean enableHostnameVerification,
+                                                          SSLParameters factoryBaseline,
+                                                          List<String> namedGroups) {
         // The synthesis path carries the flag rather than a policy, so it cannot dedupe per policy value the
         // way buildNettyClientContext does; one warning per process is enough to satisfy "warned on first use"
         // without turning a per-connection synthesis into a log flood.
@@ -385,6 +410,7 @@ public final class TlsContexts {
         }
         SslContext clientContext = synthesizeNettyFromJdk(sslContext, true, TlsClientAuthMode.NONE);
         SSLParameters overlay = composeClientOverlay(factoryBaseline, enableHostnameVerification);
+        applyNamedGroups(overlay, sslContext, namedGroups);
         return new SynthesizedEngineSslContext(clientContext, overlay, false);
     }
 
@@ -410,12 +436,56 @@ public final class TlsContexts {
     public static SslContext synthesizeNettyServerFromJdk(SSLContext sslContext,
                                                           TlsClientAuthMode clientAuthMode,
                                                           SSLParameters factoryBaseline) {
+        return synthesizeNettyServerFromJdk(sslContext, clientAuthMode, factoryBaseline, List.of());
+    }
+
+    /**
+     * Synthesize a <em>server</em> Netty {@link SslContext} from a JDK {@link SSLContext}, as
+     * {@link #synthesizeNettyServerFromJdk(SSLContext, TlsClientAuthMode, SSLParameters)} does, restricting the
+     * TLS key exchange groups of the produced engines to the consumer's configured named groups; see
+     * {@link #synthesizeNettyClientFromJdk(SSLContext, boolean, SSLParameters, List)} for how they combine
+     * with the factory companion.
+     *
+     * @param sslContext      the JDK context to wrap
+     * @param clientAuthMode  the consumer's client-auth mode (used when no companion supplied)
+     * @param factoryBaseline the factory's engine-policy companion, or {@code null} if none supplied
+     * @param namedGroups     the consumer's TLS named groups in preference order, empty for the TLS engine's
+     *                        defaults
+     * @return a Netty server context backed by the JDK context, carrying the composed engine policy
+     * @throws IllegalArgumentException when none of the effective named groups is supported
+     * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
+     */
+    public static SslContext synthesizeNettyServerFromJdk(SSLContext sslContext,
+                                                          TlsClientAuthMode clientAuthMode,
+                                                          SSLParameters factoryBaseline,
+                                                          List<String> namedGroups) {
         SslContext serverContext = synthesizeNettyFromJdk(sslContext, false, clientAuthMode);
         // Apply the companion's client-auth mode (merge rule 4) only when a companion was supplied; with none,
         // the base context already carries the consumer's client-auth mode and the overlay pins only protocols.
         SSLParameters overlay = factoryBaseline == null ? new SSLParameters() : copyBaselineMembers(factoryBaseline);
         applyDefaultProtocolsIfUnset(overlay);
+        applyNamedGroups(overlay, sslContext, namedGroups);
         return new SynthesizedEngineSslContext(serverContext, overlay, factoryBaseline != null);
+    }
+
+    /**
+     * Settle the named groups of a synthesized context's overlay: the factory companion's when it sets any
+     * (already copied onto the overlay), else the consumer's. A synthesized context is rebuilt on every
+     * delivery, so this runs again for each rotation, against the provider of the context just delivered.
+     */
+    private static void applyNamedGroups(SSLParameters overlay, SSLContext sslContext,
+                                         List<String> consumerNamedGroups) {
+        String[] companionNamedGroups = TlsNamedGroups.getNamedGroups(overlay);
+        if (companionNamedGroups != null && companionNamedGroups.length == 0) {
+            return;
+        }
+        List<String> namedGroups = companionNamedGroups != null ? List.of(companionNamedGroups)
+                : consumerNamedGroups;
+        if (namedGroups == null || namedGroups.isEmpty()) {
+            return;
+        }
+        TlsNamedGroups.setNamedGroups(overlay,
+                TlsNamedGroups.filterSupported(sslContext, namedGroups).toArray(new String[0]));
     }
 
     private static ClientAuth toNettyClientAuth(TlsClientAuthMode clientAuthMode) {

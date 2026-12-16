@@ -81,7 +81,8 @@ public class ServiceChannelInitializer extends ChannelInitializer<SocketChannel>
                     scheduler, scheduler, proxyService.getOpenTelemetry().getOpenTelemetry());
             TlsFactorySupport.initializeBlocking(this.tlsFactory, initContext);
             this.tlsSubscription = TlsContextAcquisition.acquireNettyContext(this.tlsFactory, TlsPurpose.PROXY,
-                            TlsSynthesisSpec.server(serviceConfig.resolveTlsClientAuthMode()),
+                            TlsSynthesisSpec.server(serviceConfig.resolveTlsClientAuthMode(),
+                                    serviceConfig.getTlsNamedGroups()),
                             ctx -> this.tlsServerContext = ctx)
                     .get()
                     .orElseThrow(() -> new IllegalStateException(

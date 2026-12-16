@@ -90,7 +90,8 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
                     pulsar.getExecutor(), pulsar.getExecutor(), pulsar.getOpenTelemetry().getOpenTelemetry());
             TlsFactorySupport.initializeBlocking(this.tlsFactory, initContext);
             this.tlsSubscription = TlsContextAcquisition.acquireNettyContext(this.tlsFactory, TlsPurpose.BROKER,
-                            TlsSynthesisSpec.server(serviceConfig.resolveTlsClientAuthMode()),
+                            TlsSynthesisSpec.server(serviceConfig.resolveTlsClientAuthMode(),
+                                    serviceConfig.getTlsNamedGroups()),
                             ctx -> this.tlsServerContext = ctx)
                     .get()
                     .orElseThrow(() -> new IllegalStateException(
