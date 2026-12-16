@@ -292,26 +292,36 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
     @Test(timeOut = 60_000)
     public void testSeekReplaysPreviouslyAcknowledgedBatchIndex() throws Exception {
+        verifyBatchReplayAfterSeek(false);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSeekPreservesTransactionReservationInSameBatch() throws Exception {
+        verifyBatchReplayAfterSeek(true);
+    }
+
+    private void verifyBatchReplayAfterSeek(boolean reserveInSameBatch) throws Exception {
         String subscriptionName = "seek-ordinary-partial-batch-ack";
+        var builder = pulsarClient.newConsumer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC).subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared).enableBatchIndexAcknowledgment(true)
+                .isAckReceiptEnabled(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS);
+        List<MessageIdAdv> delivered = new ArrayList<>();
+        PersistentSubscription subscription;
+        Position reservedPosition;
         Transaction transaction = pulsarClient.newTransaction()
                 .withTransactionTimeout(45, TimeUnit.SECONDS).build().get(10, TimeUnit.SECONDS);
         try {
-            PersistentSubscription subscription;
             Position batchPosition;
-            Position reservedPosition;
-            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
-                        .topic(PENDING_ACK_REPLAY_TOPIC).subscriptionName(subscriptionName)
-                        .subscriptionType(SubscriptionType.Shared).enableBatchIndexAcknowledgment(true)
-                        .isAckReceiptEnabled(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).subscribe();
+            try (Consumer<String> consumer = builder.clone().subscribe();
                  Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
                         .topic(PENDING_ACK_REPLAY_TOPIC).enableBatching(true).batchingMaxMessages(2)
                         .batchingMaxPublishDelay(10, TimeUnit.SECONDS).create()) {
                 CompletableFuture<Void> sent = CompletableFuture.allOf(
-                        producer.sendAsync("first"), producer.sendAsync("second"), producer.sendAsync("reserved"));
+                        producer.sendAsync("first"), producer.sendAsync("second"), producer.sendAsync("tail"));
                 producer.flush();
                 sent.get(10, TimeUnit.SECONDS);
-                List<MessageIdAdv> delivered = new ArrayList<>();
-                for (String value : List.of("first", "second", "reserved")) {
+                for (String value : List.of("first", "second", "tail")) {
                     Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
                     assertThat(message).isNotNull();
                     assertThat(message.getValue()).isEqualTo(value);
@@ -320,14 +330,16 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
                 MessageIdAdv firstId = delivered.get(0);
                 MessageIdAdv secondId = delivered.get(1);
-                MessageIdAdv reservedId = delivered.get(2);
+                MessageIdAdv tailId = delivered.get(2);
+                MessageIdAdv reservedId = reserveInSameBatch ? secondId : tailId;
                 batchPosition = PositionFactory.create(firstId.getLedgerId(), firstId.getEntryId());
                 reservedPosition = PositionFactory.create(reservedId.getLedgerId(), reservedId.getEntryId());
                 assertThat(PositionFactory.create(secondId.getLedgerId(), secondId.getEntryId()))
                         .isEqualTo(batchPosition);
                 assertThat(firstId.getBatchIndex()).isZero();
                 assertThat(secondId.getBatchIndex()).isEqualTo(1);
-                assertThat(reservedPosition).isGreaterThan(batchPosition);
+                assertThat(PositionFactory.create(tailId.getLedgerId(), tailId.getEntryId()))
+                        .isGreaterThan(batchPosition);
 
                 PersistentTopic topic = (PersistentTopic) pulsarServiceList.get(0).getBrokerService()
                         .getTopic(TopicName.get(PENDING_ACK_REPLAY_TOPIC).toString(), false).get(10, TimeUnit.SECONDS)
@@ -341,19 +353,29 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
             subscription.resetCursor(batchPosition).get(10, TimeUnit.SECONDS);
             assertThat(subscription.getCursor().getBatchPositionAckSet(batchPosition)).isNull();
-            assertThat(subscription.getPositionInPendingAck(batchPosition)).isNull();
-            assertThat(subscription.getPositionInPendingAck(reservedPosition)).isNotNull();
-            try (Consumer<String> replay = pulsarClient.newConsumer(Schema.STRING)
-                    .topic(PENDING_ACK_REPLAY_TOPIC).subscriptionName(subscriptionName)
-                    .subscriptionType(SubscriptionType.Shared).enableBatchIndexAcknowledgment(true).subscribe()) {
-                for (String value : List.of("first", "second")) {
-                    Message<String> message = replay.receive(5, TimeUnit.SECONDS);
-                    assertThat(message).isNotNull();
-                    assertThat(message.getValue()).isEqualTo(value);
-                }
+            Position pending = subscription.getPositionInPendingAck(reservedPosition);
+            assertThat(pending).isNotNull();
+            if (reserveInSameBatch) {
+                // Only index 0 is available until the transaction releases index 1.
+                assertThat(getAckSetArrayOrNull(pending)).containsExactly(0b01L);
+            } else {
+                assertThat(subscription.getPositionInPendingAck(batchPosition)).isNull();
+            }
+            try (Consumer<String> replay = builder.clone().subscribe()) {
+                assertThat(replay.receive(5, TimeUnit.SECONDS)).extracting(Message::getMessageId)
+                        .isEqualTo(delivered.get(0));
+                // Seeing the tail proves the reserved index was skipped without waiting for a receive timeout.
+                assertThat(replay.receive(5, TimeUnit.SECONDS)).extracting(Message::getMessageId)
+                        .isEqualTo(delivered.get(reserveInSameBatch ? 2 : 1));
             }
         } finally {
             transaction.abort().get(10, TimeUnit.SECONDS);
+        }
+        assertThat(subscription.getPositionInPendingAck(reservedPosition)).isNull();
+        try (Consumer<String> afterAbort = builder.subscribe()) {
+            for (MessageIdAdv id : delivered) {
+                assertThat(afterAbort.receive(5, TimeUnit.SECONDS)).extracting(Message::getMessageId).isEqualTo(id);
+            }
         }
     }
 

@@ -109,6 +109,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         this.initializeDispatchRateLimiterIfNeeded();
     }
 
+    // A Failover standby can stay connected across seek. All read, retry and redelivery paths must wait
+    // for PersistentSubscription.releaseCursorResetFence() to resume dispatch after the generation update.
     private boolean isPausedForCursorReset() {
         return subscriptionType == SubType.Failover && subscription instanceof PersistentSubscription persistent
                 && persistent.isConsumerAckResetInProgress();
