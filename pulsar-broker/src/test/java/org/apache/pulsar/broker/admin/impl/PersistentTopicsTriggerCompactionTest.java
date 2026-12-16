@@ -91,6 +91,22 @@ public class PersistentTopicsTriggerCompactionTest {
         assertThat(compactionFailureErrors(appender)).hasSize(1);
     }
 
+    @Test
+    public void testTriggerCompactionOnPartitionedTopicPrefersHttpErrorOfPartition() throws Exception {
+        TriggerCompactionTopics topics = new TriggerCompactionTopics(2);
+        topics.requestCompaction();
+
+        // The message of the exception is produced by the client and differs from the error the partition's
+        // broker answered with: the caller must get what the broker said.
+        topics.partitionCompaction.get(0).complete(null);
+        topics.partitionCompaction.get(1).completeExceptionally(new PulsarAdminException(
+                "client-side message", null, "server http error", 503));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(503);
+        assertThat(error.getMessage()).contains("server http error").doesNotContain("client-side message");
+    }
+
     private static List<LogEvent> compactionFailureErrors(TestLogAppender appender) {
         return appender.getEvents().stream()
                 .filter(e -> e.getLevel() == Level.ERROR
