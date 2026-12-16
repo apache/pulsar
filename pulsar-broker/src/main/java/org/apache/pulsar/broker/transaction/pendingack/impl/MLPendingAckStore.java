@@ -812,12 +812,14 @@ public class MLPendingAckStore implements PendingAckStore {
         // Segment topics ("segment://tenant/ns/topic/<hexStart>-<hexEnd>-<segmentId>") cannot
         // host a derived pending-ack topic in the segment domain — the descriptor parser would
         // reject any name with extra dashes appended. Map to a flat persistent topic in the same
-        // namespace, encoding the segment descriptor into the local name.
+        // namespace, encoding the segment descriptor into the local name. The parent's local name
+        // is URL-encoded so that a '/' in it does not create extra path segments. URL encoding
+        // escapes ':', so the ':' separators keep the name unique for every parent, descriptor and
+        // subscription.
         if (origin.isSegment()) {
-            return String.format("persistent://%s/%s/%s-%s-%s%s",
-                    origin.getTenant(), origin.getNamespacePortion(),
-                    origin.getLocalName(), origin.getSegmentDescriptor(),
-                    encodedSubName, SystemTopicNames.PENDING_ACK_STORE_SUFFIX);
+            return String.format("persistent://%s/%s/%s:%s:%s:%s",
+                    origin.getTenant(), origin.getNamespacePortion(), origin.getEncodedLocalName(),
+                    origin.getSegmentDescriptor(), encodedSubName, SystemTopicNames.PENDING_ACK_STORE_SUFFIX);
         }
         return origin + "-" + encodedSubName + SystemTopicNames.PENDING_ACK_STORE_SUFFIX;
     }
