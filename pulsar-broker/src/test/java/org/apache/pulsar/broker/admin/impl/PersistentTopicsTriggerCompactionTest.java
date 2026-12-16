@@ -29,7 +29,11 @@ import java.net.ConnectException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import lombok.Cleanup;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -38,6 +42,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
@@ -47,6 +52,8 @@ public class PersistentTopicsTriggerCompactionTest {
     @Test
     public void testTriggerCompactionOnPartitionedTopicReturnsConflictWhenPartitionAlreadyCompact()
             throws Exception {
+        @Cleanup
+        TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
         TriggerCompactionTopics topics = new TriggerCompactionTopics(2);
         topics.requestCompaction();
 
@@ -61,10 +68,14 @@ public class PersistentTopicsTriggerCompactionTest {
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(409);
         assertThat(error.getMessage()).contains("Compaction already in progress");
+        // A client error of the partition is not a failure of this broker.
+        assertThat(compactionFailureErrors(appender)).isEmpty();
     }
 
     @Test
     public void testTriggerCompactionOnPartitionedTopicKeepsServerErrorOfPartition() throws Exception {
+        @Cleanup
+        TestLogAppender appender = TestLogAppender.create(PulsarWebResource.class);
         TriggerCompactionTopics topics = new TriggerCompactionTopics(2);
         topics.requestCompaction();
 
@@ -75,6 +86,14 @@ public class PersistentTopicsTriggerCompactionTest {
 
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(500);
+        assertThat(compactionFailureErrors(appender)).hasSize(1);
+    }
+
+    private static List<LogEvent> compactionFailureErrors(TestLogAppender appender) {
+        return appender.getEvents().stream()
+                .filter(e -> e.getLevel() == Level.ERROR
+                        && e.getMessage().getFormattedMessage().contains("Failed to trigger compaction on topic"))
+                .toList();
     }
 
     private static RestException resumedError(AsyncResponse response) {
