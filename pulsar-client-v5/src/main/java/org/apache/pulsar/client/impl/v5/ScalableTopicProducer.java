@@ -1556,8 +1556,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 ? creation.thenAccept(drain) : creation.thenAcceptAsync(drain, dispatchExecutor);
         dispatched.exceptionally(failure -> {
             if (creation.isCompletedExceptionally()) {
-                // The creation failed, and the segment producer is not cached: let the next send
-                // start a new chain, which creates it again, instead of keeping this chain failed.
+                // The creation failed: evict it before the failure reaches any send, so that a send
+                // issued from a failure callback creates the segment producer anew instead of
+                // finding the failed one cached. The eviction in getOrCreateSegmentProducerAsync
+                // may still be pending, since dependents of a future run most recent first.
+                segmentProducers.remove(segmentId, creation);
+                // Let the next send start a new chain instead of keeping this chain failed.
                 // The failed head stays tracked until it completes, as for a dropped chain.
                 synchronized (dispatchLock) {
                     if (dispatchChains.remove(segmentId, pending.head)) {

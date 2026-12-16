@@ -191,6 +191,38 @@ public class ScalableTopicProducerRetryContractTest {
         }
     }
 
+    @Test
+    public void aSendIssuedFromTheFailureOfAPendingSegmentProducerCreationRetriesIt() throws Exception {
+        try (var harness = new Harness(0)) {
+            CompletableFuture<Producer<String>> pendingCreation = new CompletableFuture<>();
+            Producer<String> recovered = harness.segmentProducer(0);
+            doReturn(pendingCreation)
+                    .doReturn(CompletableFuture.completedFuture(recovered))
+                    .when(harness.v4).createSegmentProducerAsync(any(), any());
+
+            var first = harness.send(false);
+            // A retry from the failure callback, as an application retrying a failed send does.
+            AtomicReference<CompletableFuture<org.apache.pulsar.client.api.v5.MessageId>> retry =
+                    new AtomicReference<>();
+            first.whenComplete((__, failure) -> retry.set(harness.send(false)));
+            assertThat(first).isNotDone();
+            assertThat(harness.producer.segmentProducersCreated.get()).isEqualTo(1);
+
+            pendingCreation.completeExceptionally(new ConnectException("broker unavailable"));
+            assertThat(first).failsWithin(10, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                    .isInstanceOf(PulsarClientException.class);
+
+            assertThat(retry.get()).as("the retry sent from the failure callback must create "
+                    + "the segment producer again, not fail with the cached failure").isNotDone();
+            Attempt retried = harness.nextAttempt();
+            assertThat(retried.segmentId()).isZero();
+            assertThat(harness.producer.segmentProducersCreated.get()).isEqualTo(2);
+            retried.result().complete(MessageId.earliest);
+            assertThat(retry.get()).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
     @Test(dataProvider = "sendModes")
     public void aShortDeadlineWinsBeforeTheRetryBudgetIsExhausted(boolean synchronous) throws Exception {
         try (var harness = new Harness(100)) {
