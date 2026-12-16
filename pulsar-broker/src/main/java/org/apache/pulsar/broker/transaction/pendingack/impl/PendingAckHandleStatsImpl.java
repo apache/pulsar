@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -37,13 +38,22 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     private static Counter abortTxnCounter;
     private static Summary commitTxnLatency;
     private static boolean exposeTopicLevelMetrics0;
+    /**
+     * The number of open handles per namespace. It is only used with the namespace-level layout, whose series are
+     * shared by all handles of a namespace and can be removed only when the last one is closed.
+     */
+    private static final ConcurrentHashMap<String, Integer> NAMESPACE_HANDLES = new ConcurrentHashMap<>();
 
     private final String[] labelSucceed;
     private final String[] labelFailed;
     private final String[] commitLatencyLabel;
 
+    private final String namespace;
     private final String topic;
     private final String subscription;
+
+    /** Set when this handle released its namespace-level series, so that a late record does not create them. */
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     private final LongAdder commitTxnSucceedCounter = new LongAdder();
     private final LongAdder commitTxnFailedCounter = new LongAdder();
@@ -69,6 +79,7 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
             }
         }
 
+        this.namespace = namespace;
         this.topic = topic;
         this.subscription = subscription;
 
@@ -78,6 +89,10 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
                 ? new String[]{namespace, topic, subscription, "failed"} : new String[]{namespace, "failed"};
         commitLatencyLabel = exposeTopicLevelMetrics0
                 ? new String[]{namespace, topic, subscription} : new String[]{namespace};
+
+        if (!exposeTopicLevelMetrics0) {
+            NAMESPACE_HANDLES.merge(namespace, 1, Integer::sum);
+        }
     }
 
     @Override
@@ -87,18 +102,24 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
         if (success) {
             labels = labelSucceed;
             counter = commitTxnSucceedCounter;
-            commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
+            if (!closed.get()) {
+                commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
+            }
         } else {
             labels = labelFailed;
             counter = commitTxnFailedCounter;
         }
-        commitTxnCounter.labelValues(labels).inc();
+        if (!closed.get()) {
+            commitTxnCounter.labelValues(labels).inc();
+        }
         counter.increment();
     }
 
     @Override
     public void recordAbortTxn(boolean success) {
-        abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
+        if (!closed.get()) {
+            abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
+        }
         var counter = success ? abortTxnSucceedCounter : abortTxnFailedCounter;
         counter.increment();
     }
@@ -110,6 +131,19 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
             commitTxnCounter.remove(this.labelFailed);
             abortTxnCounter.remove(this.labelSucceed);
             abortTxnCounter.remove(this.labelFailed);
+        } else if (closed.compareAndSet(false, true)) {
+            // The namespace-level series are shared by all handles of the namespace: remove them with the last one.
+            NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
+                if (handles > 1) {
+                    return handles - 1;
+                }
+                commitTxnCounter.remove(ns, "succeed");
+                commitTxnCounter.remove(ns, "failed");
+                abortTxnCounter.remove(ns, "succeed");
+                abortTxnCounter.remove(ns, "failed");
+                commitTxnLatency.remove(ns);
+                return null;
+            });
         }
     }
 
