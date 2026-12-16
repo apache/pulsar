@@ -21,17 +21,19 @@ package org.apache.pulsar.proxy.server;
 import static org.apache.pulsar.proxy.server.ProxyServiceStarterTest.getArgs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import java.io.IOException;
+import com.google.common.base.Throwables;
 import java.net.URI;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -79,8 +81,16 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
     protected void setup() throws Exception {
         internalSetup();
         setupDefaultTenantAndNamespace();
-        serviceStarter = new ProxyServiceStarter(getArgs(), null, true);
-        ProxyConfiguration config = serviceStarter.getConfig();
+        // brokerClientTlsNamedGroups stays empty, so the proxy's connections to the hybrid-only broker use the
+        // default groups.
+        serviceStarter = startProxy(List.of());
+        proxyServiceUrlTls = serviceUrlTls(serviceStarter);
+        proxyWebServiceUrlTls = webServiceUrlTls(serviceStarter);
+    }
+
+    private ProxyServiceStarter startProxy(List<String> brokerClientTlsNamedGroups) throws Exception {
+        ProxyServiceStarter starter = new ProxyServiceStarter(getArgs(), null, true);
+        ProxyConfiguration config = starter.getConfig();
         config.setBrokerServiceURLTLS(pulsar.getBrokerServiceUrlTls());
         config.setBrokerWebServiceURLTLS(pulsar.getWebServiceAddressTls());
         config.setTlsEnabledWithBroker(true);
@@ -92,16 +102,23 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         config.setTlsCertificateFilePath(PROXY_CERT_FILE_PATH);
         config.setTlsKeyFilePath(PROXY_KEY_FILE_PATH);
         config.setTlsTrustCertsFilePath(CA_CERT_FILE_PATH);
-        // Both proxy listeners: the web one falls back to tlsNamedGroups. brokerClientTlsNamedGroups stays
-        // empty, so the proxy's connections to the hybrid-only broker use the default groups.
+        // Both proxy listeners: the web one falls back to tlsNamedGroups.
         config.setTlsNamedGroups(List.of(HYBRID));
+        config.setBrokerClientTlsNamedGroups(brokerClientTlsNamedGroups);
         config.setBrokerProxyAllowedTargetPorts("*");
         config.setClusterName(configClusterName);
         // The proxy certificate is issued for localhost.
         config.setAdvertisedAddress("localhost");
-        serviceStarter.start();
-        proxyServiceUrlTls = serviceStarter.getProxyService().getServiceUrlTls();
-        proxyWebServiceUrlTls = "https://localhost:" + serviceStarter.getServer().getListenPortHTTPS().get();
+        starter.start();
+        return starter;
+    }
+
+    private static String serviceUrlTls(ProxyServiceStarter starter) {
+        return starter.getProxyService().getServiceUrlTls();
+    }
+
+    private static String webServiceUrlTls(ProxyServiceStarter starter) {
+        return "https://localhost:" + starter.getServer().getListenPortHTTPS().get();
     }
 
     @Override
@@ -204,22 +221,81 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         produceAndConsume(proxied, "persistent://public/default/pqc-jdk-proxied");
     }
 
+    /**
+     * A client limited to classical groups fails its TLS handshake with every listener. The same client with
+     * the hybrid group added connects, so nothing else about the client or the listener causes the failure.
+     */
     @Test
     public void classicalOnlyClientsAreRejected() throws Exception {
+        List<String> classicalAndHybrid = List.of("x25519", "secp256r1", HYBRID);
         for (String serviceUrl : List.of(pulsar.getBrokerServiceUrlTls(), proxyServiceUrlTls)) {
+            @Cleanup
+            PulsarClient control = client(serviceUrl, classicalAndHybrid);
+            control.newProducer().topic("persistent://public/default/pqc-rejected").create().close();
             @Cleanup
             PulsarClient client = client(serviceUrl, CLASSICAL_ONLY);
             assertThatThrownBy(() -> client.newProducer().topic("persistent://public/default/pqc-rejected")
                     .create())
                     .as("a classical-only client must not connect to %s", serviceUrl)
-                    .isInstanceOf(PulsarClientException.class);
+                    .isInstanceOf(PulsarClientException.class)
+                    .satisfies(ProxyPostQuantumTlsTest::assertTlsHandshakeFailure);
         }
         for (String serviceHttpUrl : List.of(pulsar.getWebServiceAddressTls(), proxyWebServiceUrlTls)) {
+            @Cleanup
+            PulsarAdmin control = admin(serviceHttpUrl, classicalAndHybrid);
+            assertThat(control.clusters().getClusters()).contains(configClusterName);
             @Cleanup
             PulsarAdmin admin = admin(serviceHttpUrl, CLASSICAL_ONLY);
             assertThatThrownBy(() -> admin.clusters().getClusters())
                     .as("a classical-only admin client must not connect to %s", serviceHttpUrl)
-                    .isInstanceOf(Exception.class);
+                    .isInstanceOf(PulsarAdminException.class)
+                    .satisfies(ProxyPostQuantumTlsTest::assertTlsHandshakeFailure);
+        }
+    }
+
+    // The failure is the client's own TLS handshake, not a timeout, a refused connection or a server error.
+    private static void assertTlsHandshakeFailure(Throwable failure) {
+        assertThat(Throwables.getCausalChain(failure))
+                .as("the causes of %s", failure)
+                .hasAtLeastOneElementOfType(SSLException.class);
+    }
+
+    /**
+     * The proxy's own connections to the broker: with {@code brokerClientTlsNamedGroups} limited to classical
+     * groups the proxy cannot reach the hybrid-only broker, on the binary protocol or for the admin requests
+     * it forwards, and with the hybrid group configured it can. The clients are the same in both cases and
+     * always complete their handshake with the proxy, so the difference is the proxy's outbound handshake.
+     */
+    @Test
+    public void proxyBrokerClientNamedGroupsApplyToConnectionsToTheBroker() throws Exception {
+        // The proxy forwards admin requests with Jetty's HTTP client on the platform JSSE provider.
+        requireJdkHybridSupport();
+        ProxyServiceStarter classicalOnly = startProxy(CLASSICAL_ONLY);
+        ProxyServiceStarter hybrid = startProxy(List.of(HYBRID));
+        try {
+            @Cleanup
+            PulsarClient client = client(serviceUrlTls(hybrid), DEFAULT_GROUPS);
+            produceAndConsume(client, "persistent://public/default/pqc-outbound");
+            @Cleanup
+            PulsarAdmin admin = admin(webServiceUrlTls(hybrid), DEFAULT_GROUPS);
+            assertThat(admin.clusters().getClusters()).contains(configClusterName);
+
+            @Cleanup
+            PulsarClient rejectedClient = client(serviceUrlTls(classicalOnly), DEFAULT_GROUPS);
+            // The proxy reports why it could not reach the broker: the broker's handshake_failure alert.
+            assertThatThrownBy(() -> rejectedClient.newProducer().topic("persistent://public/default/pqc-outbound")
+                    .create())
+                    .isInstanceOf(PulsarClientException.LookupException.class)
+                    .message().containsIgnoringCase("handshake_failure");
+            @Cleanup
+            PulsarAdmin rejectedAdmin = admin(webServiceUrlTls(classicalOnly), DEFAULT_GROUPS);
+            assertThatThrownBy(() -> rejectedAdmin.clusters().getClusters())
+                    .as("the proxy cannot forward the request to the broker")
+                    .isInstanceOfSatisfying(PulsarAdminException.class,
+                            e -> assertThat(e.getStatusCode()).isEqualTo(502));
+        } finally {
+            classicalOnly.close();
+            hybrid.close();
         }
     }
 
@@ -237,7 +313,7 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
             handshake(listener, HYBRID);
             assertThatThrownBy(() -> handshake(listener, "x25519", "secp256r1", "secp384r1"))
                     .as("a classical-only handshake with %s must fail", listener)
-                    .isInstanceOf(IOException.class);
+                    .isInstanceOf(SSLException.class);
         }
     }
 

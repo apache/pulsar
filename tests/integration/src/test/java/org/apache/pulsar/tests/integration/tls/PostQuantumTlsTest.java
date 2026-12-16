@@ -20,8 +20,8 @@ package org.apache.pulsar.tests.integration.tls;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.google.common.base.Throwables;
 import com.google.common.io.Resources;
-import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -29,10 +29,12 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
@@ -129,14 +131,24 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
         @Cleanup
         PulsarClient client = client(getPulsarCluster().getProxy().getServiceUrlTls(), CLASSICAL_ONLY);
         assertThatThrownBy(() -> client.newProducer().topic("persistent://public/default/pqc-rejected").create())
-                .isInstanceOf(PulsarClientException.class);
+                .isInstanceOf(PulsarClientException.class)
+                .satisfies(PostQuantumTlsTest::assertTlsHandshakeFailure);
         for (String url : adminUrls()) {
             @Cleanup
             PulsarAdmin admin = admin(url, CLASSICAL_ONLY);
             assertThatThrownBy(() -> admin.tenants().getTenants())
                     .as("a classical-only admin client must not connect to %s", url)
-                    .isInstanceOf(Exception.class);
+                    .isInstanceOf(PulsarAdminException.class)
+                    .satisfies(PostQuantumTlsTest::assertTlsHandshakeFailure);
         }
+    }
+
+    // The failure is the client's own TLS handshake, not a timeout, a refused connection or a server error. The
+    // tests above connect the same clients with their default groups.
+    private static void assertTlsHandshakeFailure(Throwable failure) {
+        assertThat(Throwables.getCausalChain(failure))
+                .as("the causes of %s", failure)
+                .hasAtLeastOneElementOfType(SSLException.class);
     }
 
     /**
@@ -159,7 +171,7 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
             handshake(listener, HYBRID);
             assertThatThrownBy(() -> handshake(listener, "x25519", "secp256r1", "secp384r1"))
                     .as("a classical-only handshake with %s must fail", listener)
-                    .isInstanceOf(IOException.class);
+                    .isInstanceOf(SSLException.class);
         }
     }
 
