@@ -19,9 +19,11 @@
 package org.apache.pulsar.broker.loadbalance.impl;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.SequencedSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -38,7 +40,7 @@ import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 
 /**
  * Paces leader load data writes. The manager shares the bundle data lock so that removals can
- * drop queued keys or order deletion after the batch in flight.
+ * drop queued keys or order deletion after the write in flight for that key.
  */
 @CustomLog
 final class LoadDataWriter {
@@ -51,8 +53,11 @@ final class LoadDataWriter {
     private final int batchSize;
     private final SequencedSet<String> bundles = new LinkedHashSet<>();
     private final SequencedSet<String> brokers = new LinkedHashSet<>();
-    // The writes of the latest batch. A deletion waits for them, so a stale write cannot recreate the data.
-    private CompletableFuture<Void> inFlight = CompletableFuture.completedFuture(null);
+    // The writes of the latest batch by key. A deletion waits only for the write of its own key, so a stale write
+    // cannot recreate the data and an unrelated slow write does not delay the deletion. A batch starts only after
+    // the previous one completes, so the previous batch's entries can be dropped.
+    private final Map<String, CompletableFuture<Void>> bundleWrites = new HashMap<>();
+    private final Map<String, CompletableFuture<Void>> brokerWrites = new HashMap<>();
     // A periodic tick must never wait for aggregation holding bundleDataLock.
     private final Object roundLock = new Object();
     private CompletableFuture<Void> current = CompletableFuture.completedFuture(null);
@@ -152,6 +157,8 @@ final class LoadDataWriter {
 
     // Called with bundleDataLock held.
     private CompletableFuture<Void> submitBatch(BooleanSupplier isLeader) {
+        bundleWrites.clear();
+        brokerWrites.clear();
         List<CompletableFuture<Void>> writes = new ArrayList<>();
         Iterator<String> bundleKeys = bundles.iterator();
         Iterator<String> brokerKeys = brokers.iterator();
@@ -167,21 +174,25 @@ final class LoadDataWriter {
                 BundleData value = data.getBundleData().get(bundle);
                 if (value != null) {
                     // Aggregation mutates these averages in place while the store may still be serializing them.
-                    writes.add(FutureUtil.supplySafely(() ->
-                            resources.getBundleDataResources().updateBundleData(bundle, new BundleData(value))));
+                    CompletableFuture<Void> write = FutureUtil.supplySafely(() ->
+                            resources.getBundleDataResources().updateBundleData(bundle, new BundleData(value)));
+                    bundleWrites.put(bundle, write);
+                    writes.add(write);
                 }
             } else {
                 String broker = brokerKeys.next();
                 brokerKeys.remove();
                 BrokerData value = data.getBrokerData().get(broker);
                 if (value != null) {
-                    writes.add(FutureUtil.supplySafely(() -> resources.getBrokerTimeAverageDataResources()
-                            .updateTimeAverageBrokerData(broker, value.getTimeAverageData())));
+                    CompletableFuture<Void> write = FutureUtil.supplySafely(() -> resources
+                            .getBrokerTimeAverageDataResources().updateTimeAverageBrokerData(
+                                    broker, value.getTimeAverageData()));
+                    brokerWrites.put(broker, write);
+                    writes.add(write);
                 }
             }
         }
-        inFlight = FutureUtil.waitForAll(writes);
-        return inFlight;
+        return FutureUtil.waitForAll(writes);
     }
 
     /**
@@ -199,22 +210,26 @@ final class LoadDataWriter {
 
     CompletableFuture<Void> deleteBundle(String bundle) {
         synchronized (bundleDataLock) {
-            return delete(bundles.remove(bundle), () -> resources.getBundleDataResources().deleteBundleData(bundle));
+            bundles.remove(bundle);
+            return deleteAfter(bundleWrites.get(bundle),
+                    () -> resources.getBundleDataResources().deleteBundleData(bundle));
         }
     }
 
     CompletableFuture<Void> deleteBroker(String broker) {
         synchronized (bundleDataLock) {
-            return delete(brokers.remove(broker),
+            brokers.remove(broker);
+            return deleteAfter(brokerWrites.get(broker),
                     () -> resources.getBrokerTimeAverageDataResources().deleteTimeAverageBrokerData(broker));
         }
     }
 
-    // A key still queued has no write in flight. Any other key may be in the batch in flight.
-    private CompletableFuture<Void> delete(boolean wasQueued, Supplier<CompletableFuture<Void>> delete) {
-        if (wasQueued || inFlight.isDone()) {
+    // Deletes after the key's write in flight, even a failed one. A key without one is deleted right away.
+    private static CompletableFuture<Void> deleteAfter(CompletableFuture<Void> write,
+                                                       Supplier<CompletableFuture<Void>> delete) {
+        if (write == null || write.isDone()) {
             return FutureUtil.supplySafely(delete);
         }
-        return inFlight.handle((ignored, error) -> null).thenCompose(ignored -> delete.get());
+        return write.handle((ignored, error) -> null).thenCompose(ignored -> delete.get());
     }
 }

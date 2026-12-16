@@ -347,4 +347,23 @@ public class LoadDataWriterTest {
             holder.join();
         }
     }
+
+    @Test
+    public void deletionDoesNotWaitForAnUnrelatedSlowWrite() {
+        Fixture f = new Fixture(0);
+        CompletableFuture<Void> slow = new CompletableFuture<>();
+        when(f.bundles.updateBundleData(eq("a"), any())).thenReturn(slow);
+        CompletableFuture<Void> round = f.start();
+        verify(f.bundles).updateBundleData(eq("b"), any());
+
+        assertThat(f.writer.deleteBundle("b")).as("b's own write is done").isCompleted();
+        assertThat(f.writer.deleteBroker("broker")).as("the broker's own write is done").isCompleted();
+        CompletableFuture<Void> deletion = f.writer.deleteBundle("a");
+        assertThat(deletion).as("a's write is still in flight").isNotDone();
+        verify(f.bundles, never()).deleteBundleData("a");
+
+        slow.complete(null);
+        assertThat(deletion).isCompleted();
+        assertThat(round).isCompleted();
+    }
 }
