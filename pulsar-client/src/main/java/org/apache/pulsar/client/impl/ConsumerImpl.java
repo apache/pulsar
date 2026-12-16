@@ -1222,6 +1222,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1377,6 +1378,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("Consumer creation failed for consumer after timeout");
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;

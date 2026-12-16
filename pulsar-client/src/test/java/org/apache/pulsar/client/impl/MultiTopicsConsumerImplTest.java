@@ -71,6 +71,7 @@ import lombok.Cleanup;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Messages;
@@ -265,6 +266,29 @@ public class MultiTopicsConsumerImplTest {
         // An expired timeout can still run after cleanup cancelled partition updates.
         timeout.task().run(timeout);
         assertNull(parent.getPartitionsAutoUpdateTimeout());
+    }
+
+    @Test
+    public void testFailedPartitionedSubscribeClosesInterceptorsOnce() throws Exception {
+        String topic = "persistent://public/default/failed-subscribe-interceptors";
+        String partition = topic + "-partition-0";
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+        when(client.getConnection(eq(partition), anyInt())).thenReturn(CompletableFuture.failedFuture(
+                new PulsarClientException.AuthorizationException("lookup denied")));
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.getTopicNames().add(topic);
+        conf.setSubscriptionName("subscription");
+        CompletableFuture<Consumer<byte[]>> subscription = new CompletableFuture<>();
+        MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
+                client, conf, executorProvider, subscription, 1, Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)));
+
+        expectThrows(ExecutionException.class, () -> subscription.get(5, TimeUnit.SECONDS));
+        assertEquals(parent.getState(), HandlerState.State.Failed);
+        verify(interceptor).close();
     }
 
     @Test
