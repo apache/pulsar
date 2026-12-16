@@ -1555,6 +1555,17 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         var dispatched = warmStart && creation.isDone()
                 ? creation.thenAccept(drain) : creation.thenAcceptAsync(drain, dispatchExecutor);
         dispatched.exceptionally(failure -> {
+            if (creation.isCompletedExceptionally()) {
+                // The creation failed, and the segment producer is not cached: let the next send
+                // start a new chain, which creates it again, instead of keeping this chain failed.
+                // The failed head stays tracked until it completes, as for a dropped chain.
+                synchronized (dispatchLock) {
+                    if (dispatchChains.remove(segmentId, pending.head)) {
+                        droppedChainTails.add(pending.head);
+                        pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
+                    }
+                }
+            }
             pending.head.completeExceptionally(failure);
             return null;
         });
@@ -1853,7 +1864,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      */
     private CompletableFuture<org.apache.pulsar.client.api.Producer<T>> getOrCreateSegmentProducerAsync(
             long segmentId) {
+        boolean[] creating = new boolean[1];
         SegmentProducerFuture<T> future = segmentProducers.computeIfAbsent(segmentId, id -> {
+            creating[0] = true;
             SegmentProducerFuture<T> created = new SegmentProducerFuture<>();
             // Find the segment and the URI to attach the per-segment v4 producer to.
             // Regular segments use the computed segment:// URI; legacy segments (synthetic
@@ -1911,6 +1924,16 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             });
             return created;
         });
+        if (creating[0]) {
+            // Do not cache a failed creation: evict it, so that the next attempt creates the segment
+            // producer anew. This cannot run inside the mapping function above, where the creation
+            // may already have failed, before the entry is inserted.
+            future.whenComplete((__, failure) -> {
+                if (failure != null) {
+                    segmentProducers.remove(segmentId, future);
+                }
+            });
+        }
         // Creation may complete inside computeIfAbsent, before map insertion. Either close sees
         // the inserted owner, or this post-insertion check closes it if close already took its snapshot.
         if (isShuttingDown()) {
