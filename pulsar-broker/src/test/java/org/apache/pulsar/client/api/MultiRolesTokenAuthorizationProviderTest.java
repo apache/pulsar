@@ -53,6 +53,7 @@ import org.apache.pulsar.client.impl.auth.AuthenticationToken;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.SubscriptionAuthMode;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.awaitility.Awaitility;
@@ -73,16 +74,13 @@ public class MultiRolesTokenAuthorizationProviderTest extends MockedPulsarServic
 
     public MultiRolesTokenAuthorizationProviderTest() {
         Map<String, Object> claims = new HashMap<>();
-        Set<String> roles = new HashSet<>();
-        roles.add("user1");
-        roles.add("superUser");
-        claims.put("roles", roles);
+        claims.put("roles", List.of("user1", "superUser"));
         superUserToken = Jwts.builder()
                 .claims(claims)
                 .signWith(secretKey)
                 .compact();
 
-        roles = new HashSet<>();
+        Set<String> roles = new HashSet<>();
         roles.add("normalUser");
         roles.add("user2");
         roles.add("user5");
@@ -179,6 +177,23 @@ public class MultiRolesTokenAuthorizationProviderTest extends MockedPulsarServic
         admin.brokers().getAllDynamicConfigurations();
         admin.tenants().getTenants();
         admin.topics().getList(tenant + "/" + namespace);
+    }
+
+    @Test
+    public void logicalPublishTraceUsesAllBrokerClientRoles() throws Exception {
+        String tenant = "multi-role-trace";
+        admin.tenants().createTenant(tenant, TenantInfo.builder().allowedClusters(Set.of(configClusterName)).build());
+        admin.namespaces().createNamespace(tenant + "/ns");
+        String topic = "persistent://" + tenant + "/ns/events";
+        admin.topics().createPartitionedTopic(topic, 1);
+        String partition = topic + "-partition-0";
+        pulsar.getBrokerService().getOrCreateTopic(partition).get(10, TimeUnit.SECONDS);
+        var request = new PublishTraceRequest(topic, 1, 0, 60);
+        var response = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
+        assertThat(response.results()).singleElement().satisfies(row -> {
+            assertThat(row.target()).isEqualTo(partition);
+            assertThat(row.status()).isEqualTo("started");
+        });
     }
 
     @Test

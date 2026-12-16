@@ -5595,7 +5595,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     public Result startPublishTrace(PublishTraceRule requested) {
         if (getShadowSourceTopic().isPresent()) {
-            return Result.failed(topic, "Publish tracing is unsupported on Shadow topics", false);
+            return PublishTraceRule.unsupportedShadowTopic(topic);
         }
         while (true) {
             PublishTraceRule current = activePublishTraceRule();

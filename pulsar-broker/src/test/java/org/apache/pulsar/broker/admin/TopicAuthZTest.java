@@ -1527,6 +1527,56 @@ public class TopicAuthZTest extends AuthZTest {
                 .results().get(0).status()).isEqualTo("started");
     }
 
+    @Test(dataProvider = "shadowTopicPartitionCounts")
+    public void unloadedShadowTraceIsNotRetryable(int partitions) throws Exception {
+        // Keep the policy system topic in a separate bundle so its reader can reconnect independently.
+        String ns = "public/trace-shadow-" + partitions;
+        superUserAdmin.namespaces().createNamespace(ns, 16);
+        String source = "persistent://" + ns + "/source";
+        String shadow = source + "-shadow";
+        var topics = superUserAdmin.topics();
+        var broker = getPulsarService().getBrokerService();
+        createTopic(source, partitions > 0);
+        topics.createShadowTopic(shadow, source);
+        String physical = partitions == 0 ? shadow : TopicName.get(shadow).getPartition(0).toString();
+        superUserAdmin.lookups().lookupTopic(physical);
+        assertThat(broker.getTopicIfExists(physical).get()).isPresent();
+        // Clear the bundle owner as well as the loaded instances.
+        superUserAdmin.namespaces().unload(ns);
+        assertThat(broker.getTopics()).doesNotContainKey(physical);
+        var exact = topics.startPublishTraceAsync(new PublishTraceRequest(physical, 1, 0, 60)).get();
+        assertThat(exact.results()).singleElement().satisfies(row -> {
+            assertThat(row.target()).isEqualTo(physical);
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.reason()).contains("Shadow");
+            assertThat(row.retryable()).isFalse();
+        });
+        assertThat(broker.getTopics()).doesNotContainKey(physical);
+        if (partitions > 0) {
+            var logical = topics.startPublishTraceAsync(new PublishTraceRequest(shadow, 1, 0, 60)).get();
+            assertThat(logical.results()).hasSize(partitions).allSatisfy(row -> {
+                assertThat(row.status()).isEqualTo("failed");
+                assertThat(row.reason()).contains("Shadow");
+                assertThat(row.retryable()).isFalse();
+                assertThat(broker.getTopics()).doesNotContainKey(row.target());
+            });
+            String missing = TopicName.get(shadow).getPartition(partitions).toString();
+            var absent = topics.startPublishTraceAsync(new PublishTraceRequest(missing, 1, 0, 60)).get();
+            assertThat(absent.results()).singleElement().satisfies(row -> {
+                assertThat(row.status()).isEqualTo("failed");
+                assertThat(row.retryable()).isTrue();
+            });
+            assertThat(broker.getTopics()).doesNotContainKey(missing);
+        }
+        String regular = partitions == 0 ? source : TopicName.get(source).getPartition(0).toString();
+        var unloaded = topics.startPublishTraceAsync(new PublishTraceRequest(regular, 1, 0, 60)).get();
+        assertThat(unloaded.results()).singleElement().satisfies(row -> {
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.retryable()).isTrue();
+        });
+        assertThat(broker.getTopics()).doesNotContainKey(regular);
+    }
+
     @Test
     @SneakyThrows
     public void testShadowTopic() {

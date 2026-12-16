@@ -49,6 +49,10 @@ public record PublishTraceRule(Scope scope, double rate, long thresholdMs, long 
         return rate == other.rate && thresholdMs == other.thresholdMs && periodSeconds == other.periodSeconds;
     }
 
+    public static Result unsupportedShadowTopic(String target) {
+        return Result.failed(target, "Publish tracing is unsupported on Shadow topics", false);
+    }
+
     public Result result(String target, String status) {
         return new Result(target, status, rate, thresholdMs, Instant.ofEpochMilli(expiresAt).toString(), null, null);
     }

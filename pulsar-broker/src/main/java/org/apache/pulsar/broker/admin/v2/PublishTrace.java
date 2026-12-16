@@ -34,12 +34,14 @@ import jakarta.ws.rs.core.Response.Status;
 import jakarta.ws.rs.core.UriBuilder;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataAnonymous;
 import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.service.PublishTraceRule;
@@ -133,13 +135,12 @@ public class PublishTrace extends AdminResource {
     }
 
     private CompletableFuture<Void> authorizeFanout() {
-        return validateSuperUserAccessAsync().thenAccept(__ -> {
-            if (!config().isAuthenticationEnabled() || clientAppId() == null
-                    || !config().getSuperUserRoles().contains(clientAppId())
-                    || originalPrincipal() != null && !config().getSuperUserRoles().contains(originalPrincipal())) {
-                throw new RestException(Status.FORBIDDEN, "Logical publish tracing requires a superuser broker client");
-            }
-        });
+        if (!config().isAuthenticationEnabled() || clientAppId() == null
+                || clientAuthData() instanceof AuthenticationDataAnonymous) {
+            return CompletableFuture.failedFuture(new RestException(Status.FORBIDDEN,
+                    "Logical publish tracing requires an authenticated superuser broker client"));
+        }
+        return checkSuperUserAccessAsync();
     }
 
     private CompletableFuture<PublishTraceResponse> scalable(TopicName name, PublishTraceRequest request,
@@ -211,9 +212,9 @@ public class PublishTrace extends AdminResource {
                 .webServiceAdvertisedListenerName(getWebServiceListenerName()).build();
         return ns.getLookupResultForWebRequestAsync(name, options).thenCompose(owner -> {
             if (owner.isEmpty()) {
-                return CompletableFuture.completedFuture(unloaded(name));
+                return unloaded(name);
             }
-            return ns.isServiceUnitOwnedAsync(name).thenApply(local -> {
+            return ns.isServiceUnitOwnedAsync(name).thenCompose(local -> {
                 if (!local) {
                     redirect(owner.get());
                 }
@@ -224,7 +225,7 @@ public class PublishTrace extends AdminResource {
                 var result = pt.startPublishTrace(new PublishTraceRule(scope, request, expires));
                 return pt.isFenced() || pt.isTransferring()
                         || pulsar().getBrokerService().getTopicReference(name.toString()).orElse(null) != pt
-                        ? unloaded(name) : one(result);
+                        ? unloaded(name) : CompletableFuture.completedFuture(one(result));
             });
         });
     }
@@ -276,7 +277,9 @@ public class PublishTrace extends AdminResource {
 
     static Result dispatchFailure(String target, Throwable error) {
         Throwable cause = FutureUtil.unwrapCompletionException(error);
-        if (cause instanceof PulsarAdminException admin && admin.getStatusCode() > 0) {
+        // A client-side PulsarAdminException also defaults to 500. Only an HTTP response establishes rejection.
+        if (cause instanceof PulsarAdminException admin
+                && (admin.getHttpError() != null || admin.getCause() instanceof WebApplicationException)) {
             int code = admin.getStatusCode();
             if (code == 502 || code == 504) {
                 return unconfirmed(target);
@@ -284,7 +287,8 @@ public class PublishTrace extends AdminResource {
             return Result.failed(target, "Topic owner returned HTTP " + code, code >= 500);
         }
         for (Throwable t = cause; t != null; t = t.getCause()) {
-            if (t instanceof ConnectException || t instanceof PulsarAdminException.GettingAuthenticationDataException) {
+            if (t instanceof ConnectException || t instanceof UnknownHostException
+                    || t instanceof PulsarAdminException.GettingAuthenticationDataException) {
                 return Result.failed(target, "Could not connect or authenticate to the topic owner", true);
             }
         }
@@ -352,8 +356,15 @@ public class PublishTrace extends AdminResource {
         return new RestException(Status.NOT_FOUND, "Unknown topic " + name);
     }
 
-    private static PublishTraceResponse unloaded(TopicName name) {
-        return one(Result.failed(name.toString(), "Target is not fully loaded on its owner", true));
+    private CompletableFuture<PublishTraceResponse> unloaded(TopicName name) {
+        String target = name.toString();
+        return pulsar().getBrokerService().isShadowTopicAsync(name).handle((shadow, error) -> {
+            if (error != null) {
+                return one(Result.failed(target, "Could not read metadata for the unloaded target", true));
+            }
+            return one(shadow ? PublishTraceRule.unsupportedShadowTopic(target)
+                    : Result.failed(target, "Target is not fully loaded on its owner", true));
+        });
     }
 
     private static PublishTraceResponse one(Result result) {

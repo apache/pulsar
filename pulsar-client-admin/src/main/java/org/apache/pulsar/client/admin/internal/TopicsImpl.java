@@ -59,6 +59,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -125,7 +126,10 @@ public class TopicsImpl extends BaseResource implements Topics {
                                                                                 long expiresAt) {
         ObjectNode body = ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(request);
         body.put("expires_at_epoch_ms", expiresAt);
-        return asyncPostRequest(publishTrace.path("internal/topics"), Entity.json(body),
+        // Reapplying after a lost reply could hide an earlier installation, especially across ownership changes.
+        var owner = requestAsync(publishTrace.path("internal/topics"))
+                .thenApply(builder -> builder.property(AsyncHttpConnector.DISABLE_RETRIES, true));
+        return asyncPostRequest(owner, Entity.json(body),
                 new FutureCallback<PublishTraceResponse>() { });
     }
 

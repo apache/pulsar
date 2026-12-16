@@ -225,6 +225,11 @@ public abstract class PulsarWebResource {
         if (!config().isAuthenticationEnabled() || !config().isAuthorizationEnabled()) {
             return CompletableFuture.completedFuture(null);
         }
+        return checkSuperUserAccessAsync();
+    }
+
+    /** Check the authenticated caller and any proxied principal using the configured authorization provider. */
+    protected CompletableFuture<Void> checkSuperUserAccessAsync() {
         String appId = clientAppId();
             log.debug()
                     .attr("requestUri", uri.getRequestUri())
