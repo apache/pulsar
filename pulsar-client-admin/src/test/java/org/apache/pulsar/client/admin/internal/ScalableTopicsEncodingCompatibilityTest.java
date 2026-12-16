@@ -156,7 +156,7 @@ public class ScalableTopicsEncodingCompatibilityTest {
     public Object[][] subscriptionPaths() {
         return new Object[][] {{"sub:eu", "sub:eu"}, {"k=v", "k=v"}, {"a+b", "a+b"}, {"a b", "a%20b"},
                 {"café", "caf%C3%A9"}, {"x%20y", "x%2520y"}, {"a/b", "a%2Fb"}, {"s;t", "s%3Bt"},
-                {"{id}", "%7Bid%7D"}};
+                {"{id}", "%7Bid%7D"}, {"a/../b", "a%2F..%2Fb"}};
     }
 
     @Test(dataProvider = "subscriptionPaths")
