@@ -462,7 +462,7 @@ Eclipse Distribution License 1.0 -- ../licenses/LICENSE-EDL-1.0.txt
     - jakarta.activation-api-2.1.4.jar
     - angus-activation-2.0.3.jar
     - validation-api-1.1.0.Final.jar
- * Jakarta XML Binding -- jakarta.xml.bind-api-4.0.5.jar
+ * Jakarta XML Binding -- jakarta.xml.bind-api-4.0.6.jar
 
 Eclipse Public License - v2.0 -- ../licenses/LICENSE-EPL-2.0.txt
  * Jakarta Annotations API -- jakarta.annotation-api-2.1.1.jar
