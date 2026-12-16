@@ -456,10 +456,8 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
         final Map<Consumer, List<Entry>> entriesByConsumerForDispatching =
                 filterAndGroupEntriesForDispatching(entries, readType, triggerLookAhead, replayAdditions);
 
-        final Iterator<Map.Entry<Consumer, List<Entry>>> consumersForDispatching =
-                entriesByConsumerForDispatching.entrySet().iterator();
-        while (consumersForDispatching.hasNext()) {
-            Map.Entry<Consumer, List<Entry>> current = consumersForDispatching.next();
+        boolean filteringFailed = false;
+        for (Map.Entry<Consumer, List<Entry>> current : entriesByConsumerForDispatching.entrySet()) {
             Consumer consumer = current.getKey();
             List<Entry> entriesForConsumer = current.getValue();
             log.debug()
@@ -486,23 +484,19 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
                         .attr("consumerName", consumer.consumerName())
                         .exception(t)
                         .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
-                // The read completion only logs this failure: without handling it here, no new read would be
-                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
-                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
-                // redelivery by the filter handling itself; replay the entries that still hold memory, and the
-                // entries grouped for the consumers that were not reached yet.
-                // The batches already handed off to consumers in the previous iterations still count against the
-                // dispatch rate: charge their quota like the normal exit does. The replayed entries are not
-                // counted as delivered. The consumer handoff that recycles the pooled batch metadata never
+                // The read completion only logs this failure: without handling it here, the entries of this
+                // consumer would never be dispatched and no new read would be scheduled. The entries the filter
+                // loop already settled (they are null in the list) were acknowledged or scheduled for redelivery
+                // by the filter handling itself; replay the entries that still hold memory. The other consumers
+                // are still served by this read: their groups hold disjoint sticky-key hashes, so dispatching
+                // them does not change the order within a key, and a message that keeps failing the filter must
+                // not hold their keys back. The consumer handoff that recycles the pooled batch metadata never
                 // happened, so return both objects to their recyclers here.
-                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
                 batchSizes.recyle();
                 batchIndexesAcks.recycle();
                 replayUndispatchedEntries(entriesForConsumer);
-                while (consumersForDispatching.hasNext()) {
-                    replayUndispatchedEntries(consumersForDispatching.next().getValue());
-                }
-                return true;
+                filteringFailed = true;
+                continue;
             }
             totalEntriesProcessed += entriesForConsumer.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
@@ -527,6 +521,12 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
         // acquire message-dispatch permits for already delivered messages
         acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+
+        // The failed entries were put back to the replay queue: read again through the normal read backoff, so
+        // a filter that keeps failing does not turn into a hot loop.
+        if (filteringFailed) {
+            return true;
+        }
 
         // trigger read more messages if necessary
         if (triggerLookAhead.booleanValue() && cursor.hasMoreEntries()) {
