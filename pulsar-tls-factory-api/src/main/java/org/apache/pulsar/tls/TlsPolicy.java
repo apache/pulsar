@@ -198,7 +198,15 @@ public final class TlsPolicy {
      * implement it. Setting the list restricts the handshake to these groups, so
      * listing only post-quantum groups requires post-quantum key exchange and rejects peers that cannot do it.
      * Groups the TLS engine does not support are skipped with a warning; when none of the groups is
-     * supported, building the TLS context fails. Hybrid groups exist only in TLS 1.3.
+     * supported, building the TLS context fails.
+     *
+     * <p>The groups restrict the key exchange of TLS 1.3. The post-quantum groups, hybrid or not, do not
+     * exist in TLS 1.2, where a handshake would complete with a classical key exchange outside this list. So
+     * when the supported groups of the list are all post-quantum groups, Pulsar limits the TLS context to
+     * TLS 1.3: with empty {@link #protocols()} only TLS 1.3 is enabled, and building the TLS context fails
+     * when {@link #protocols()} enable an older version. A list with a classical group, such as
+     * {@code x25519}, leaves the protocols as they are. A factory that builds its own TLS contexts from
+     * this policy should do the same.
      *
      * @return the TLS named groups, or an empty list to use the TLS engine's defaults
      */

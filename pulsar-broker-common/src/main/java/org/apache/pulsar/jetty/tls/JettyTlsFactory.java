@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.jetty.tls;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -52,7 +53,9 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * pre-built {@code SSLContext} cannot carry; they never override {@code getSslContext()}. The named groups
  * are resolved against the JSSE provider of each delivered {@code SSLContext} before that delivery is
  * applied: at build time, where a list the provider supports none of fails the build, and for a rotation
- * on the reload executor, where it leaves the running context and engine policy in place. The
+ * on the reload executor, where it leaves the running context and engine policy in place. Named groups
+ * that exist only in TLS 1.3 &mdash; post-quantum groups without a classical one &mdash; also limit the
+ * factory to TLS 1.3, see {@link TlsNamedGroups#enabledProtocols}. The
  * default {@code FileBasedTlsFactory} returns {@code empty()} for the Jetty classes, so the synthesized
  * path is the usual one.
  *
@@ -181,9 +184,12 @@ public final class JettyTlsFactory {
      *                    or {@code null}/empty for the TLS engine's defaults; groups the JSSE provider does not
      *                    support are skipped with a warning. A factory-supplied {@code SSLParameters}
      *                    companion with named groups wins; one whose named groups are an empty array is
-     *                    rejected.
+     *                    rejected. When the groups in force exist only in TLS 1.3 (post-quantum groups
+     *                    without a classical one), the factory enables TLS 1.3 only.
      * @return the reloading factory and its subscription handle
-     * @throws IllegalArgumentException when the JSSE provider supports none of the named groups in force
+     * @throws IllegalArgumentException when the JSSE provider supports none of the named groups in force, or
+     *                                  the groups exist only in TLS 1.3 and {@code protocols} (or the
+     *                                  companion's protocols) include an older version
      */
     public static ReloadableServerTls createReloadingServerFactory(PulsarTlsFactory factory, TlsPurpose purpose,
                                                                    Executor reloadExecutor,
@@ -221,7 +227,7 @@ public final class JettyTlsFactory {
         // a generation guard so an out-of-order companion cannot pin a stale context, retaining the last-good
         // baseline across a transient companion failure. See JettyReloadCoordinator.
         JettyReloadCoordinator coordinator = new JettyReloadCoordinator(factory, purpose, reloadExecutor,
-                sslContextFactory, initialBaseline, namedGroups, sslContextFactory.namedGroups,
+                sslContextFactory, initialBaseline, namedGroups, protocols, sslContextFactory.namedGroups,
                 (newContext, baseline) -> {
                     sslContextFactory.setSslContext(newContext);
                     // Re-apply the consumer defaults first so a companion member dropped by this delivery
@@ -332,7 +338,7 @@ public final class JettyTlsFactory {
         // generation guard, retaining the last-good baseline across a transient companion failure (client-auth
         // is a server concept; endpoint identification stays as set at build). See JettyReloadCoordinator.
         JettyReloadCoordinator coordinator = new JettyReloadCoordinator(factory, purpose, reloadExecutor, client,
-                initialBaseline, namedGroups, client.namedGroups,
+                initialBaseline, namedGroups, null, client.namedGroups,
                 (newContext, baseline) -> {
                     client.setSslContext(newContext);
                     // Re-apply the consumer defaults first (the {TLSv1.3, TLSv1.2} floor and an unrestricted cipher
@@ -540,7 +546,7 @@ public final class JettyTlsFactory {
      * enabled protocols/cipher suites when the companion sets them, and the companion's client-auth mode as
      * authoritative (rule 4) — {@code needClientAuth} wins over {@code wantClientAuth}, neither means none.
      * The companion's named groups are not applied here: they need the delivered {@code SSLContext} and are
-     * resolved by the {@link JettyReloadCoordinator} (see {@link #resolveNamedGroups}).
+     * resolved by the {@link JettyReloadCoordinator} (see {@link #resolveEnginePolicy}).
      */
     private static void applyServerBaseline(NamedGroupsServerSslContextFactory sslContextFactory,
                                             SSLParameters baseline) {
@@ -575,11 +581,27 @@ public final class JettyTlsFactory {
     }
 
     /**
-     * The TLS key exchange groups in force for one delivery of a synthesized Jetty factory: the factory
-     * companion's when it sets any, else the consumer's, reduced to the groups the JSSE provider of the
-     * delivered {@code SSLContext} supports. This is the resolution the synthesized Netty contexts use
-     * ({@link TlsNamedGroups#resolveForSynthesis}), so both treat a companion alike; in particular both
-     * reject a companion whose named groups are an empty array.
+     * The part of a delivery's engine policy that depends on the delivered {@code SSLContext}.
+     *
+     * @param namedGroups the groups to set on every engine, or {@code null} to keep the TLS engine's defaults
+     * @param protocols   the protocols to include instead of the default floor, or {@code null} to keep what
+     *                    the consumer configuration and the companion set
+     */
+    record EnginePolicy(String[] namedGroups, String[] protocols) {
+    }
+
+    /**
+     * Resolve the TLS key exchange groups in force for one delivery of a synthesized Jetty factory, and what
+     * they mean for its protocols.
+     *
+     * <p>The groups are the factory companion's when it sets any, else the consumer's, reduced to the groups
+     * the JSSE provider of the delivered {@code SSLContext} supports. This is the resolution the synthesized
+     * Netty contexts use ({@link TlsNamedGroups#resolveForSynthesis}), so both treat a companion alike; in
+     * particular both reject a companion whose named groups are an empty array.
+     *
+     * <p>Groups that exist only in TLS 1.3 limit the factory to TLS 1.3, as they do for a Netty context: the
+     * default protocol floor is replaced by TLS 1.3 alone, and protocols configured by the consumer or the
+     * companion that include an older version are rejected (see {@link TlsNamedGroups#enabledProtocols}).
      *
      * <p>This may probe the provider (see {@link TlsNamedGroups#filterSupported}), so it runs where a delivery
      * is prepared &mdash; the build, or the reload executor &mdash; and never while an engine is created for a
@@ -588,20 +610,35 @@ public final class JettyTlsFactory {
      * @param context             the delivered context
      * @param baseline            the factory companion in force for the delivery, or {@code null}
      * @param consumerNamedGroups the consumer's configured groups, or {@code null}/empty
-     * @return the groups to set on every engine, or {@code null} to keep the TLS engine's defaults
-     * @throws IllegalArgumentException when the companion's named groups are empty, or the provider supports
-     *                                  none of the groups in force
+     * @param consumerProtocols   the consumer's configured protocols, or {@code null}/empty
+     * @return the resolved groups and protocols
+     * @throws IllegalArgumentException when the companion's named groups are empty, the provider supports
+     *                                  none of the groups in force, or the groups exist only in TLS 1.3 and
+     *                                  the configured protocols include an older version
      * @throws IllegalStateException    when groups are in force and this JVM has no named-group API (Java 17-19)
      */
-    static String[] resolveNamedGroups(SSLContext context, SSLParameters baseline,
-                                       List<String> consumerNamedGroups) {
-        return TlsNamedGroups.resolveForSynthesis(context, baseline, consumerNamedGroups);
+    static EnginePolicy resolveEnginePolicy(SSLContext context, SSLParameters baseline,
+                                            List<String> consumerNamedGroups, Set<String> consumerProtocols) {
+        String[] namedGroups = TlsNamedGroups.resolveForSynthesis(context, baseline, consumerNamedGroups);
+        if (namedGroups == null) {
+            return new EnginePolicy(null, null);
+        }
+        // What applyServerConfig/applyClientConfig and the baseline overlay leave on the factory: the
+        // companion's protocols, else the consumer's, else the default floor.
+        String[] companionProtocols = baseline == null ? null : baseline.getProtocols();
+        Collection<String> configuredProtocols = companionProtocols != null ? List.of(companionProtocols)
+                : consumerProtocols;
+        List<String> protocols = TlsNamedGroups.enabledProtocols(configuredProtocols,
+                TlsContexts.DEFAULT_ENABLED_PROTOCOLS, List.of(namedGroups));
+        boolean configured = configuredProtocols != null && !configuredProtocols.isEmpty();
+        boolean narrowed = !configured && !protocols.equals(TlsContexts.DEFAULT_ENABLED_PROTOCOLS);
+        return new EnginePolicy(namedGroups, narrowed ? protocols.toArray(new String[0]) : null);
     }
 
     /**
      * The TLS key exchange groups of a synthesized Jetty factory. A JDK {@code SSLContext} cannot carry them,
      * so they are applied to the {@code SSLParameters} of each engine. They are resolved before they are set
-     * here (see {@link #resolveNamedGroups}), so applying them to an engine cannot fail.
+     * here (see {@link #resolveEnginePolicy}), so applying them to an engine cannot fail.
      */
     static final class NamedGroups {
         // null: the TLS engine's default groups.
@@ -661,7 +698,8 @@ public final class JettyTlsFactory {
      *       non-superseded companion, under the same lock.</li>
      *   <li><b>Validation before publication.</b> The TLS named groups in force for a delivery are resolved
      *       against the delivered context's JSSE provider before the delivery touches the factory. A rotation
-     *       whose named groups the provider supports none of &mdash; a companion that changed them &mdash; is
+     *       whose named groups the provider supports none of, or whose protocols contradict them &mdash; a
+     *       companion that changed either &mdash; is
      *       dropped as a whole: the running context, the engine policy and the retained baseline all stay.
      *       Jetty's {@code reload()} does not validate anything itself, so publishing first would replace a
      *       working listener with one that fails every handshake.</li>
@@ -691,6 +729,8 @@ public final class JettyTlsFactory {
         private final BiConsumer<SSLContext, SSLParameters> applyReload;
         // The consumer's TLS named groups, in force when the companion sets none.
         private final List<String> consumerNamedGroups;
+        // The consumer's TLS protocols (null/empty: the default floor), in force when the companion sets none.
+        private final Set<String> consumerProtocols;
         // Where the named groups resolved for the applied delivery are published for the factory's engines.
         private final NamedGroups namedGroups;
         // Whether a rotation was applied, i.e. the factory is past the build-time delivery (guarded by this).
@@ -710,37 +750,50 @@ public final class JettyTlsFactory {
 
         JettyReloadCoordinator(PulsarTlsFactory factory, TlsPurpose purpose, Executor reloadExecutor,
                                SslContextFactory target, SSLParameters initialBaseline,
-                               List<String> consumerNamedGroups, NamedGroups namedGroups,
-                               BiConsumer<SSLContext, SSLParameters> applyReload) {
+                               List<String> consumerNamedGroups, Set<String> consumerProtocols,
+                               NamedGroups namedGroups, BiConsumer<SSLContext, SSLParameters> applyReload) {
             this.factory = factory;
             this.purpose = purpose;
             this.reloadExecutor = reloadExecutor;
             this.target = target;
             this.lastBaseline = initialBaseline;
             this.consumerNamedGroups = consumerNamedGroups;
+            this.consumerProtocols = consumerProtocols;
             this.namedGroups = namedGroups;
             this.applyReload = applyReload;
         }
 
         /**
-         * Resolve the TLS named groups of the build-time delivery, once the subscription is established and
-         * before the factory is handed out. Run by the builder, on the component's startup thread, so a
-         * configuration the JSSE provider cannot serve fails the build instead of every handshake.
+         * Resolve the TLS named groups of the build-time delivery, and the protocols they allow, once the
+         * subscription is established and before the factory is handed out. Run by the builder, on the
+         * component's startup thread, so a configuration the JSSE provider cannot serve fails the build
+         * instead of every handshake.
          *
          * @param subscription the bound subscription, disposed when the resolution fails
-         * @throws IllegalArgumentException when the provider supports none of the named groups in force
+         * @throws IllegalArgumentException when the provider supports none of the named groups in force, or
+         *                                  the configured protocols contradict them
          */
         void resolveInitial(TlsHandle<SSLContext> subscription) {
             try {
                 synchronized (this) {
                     // A rotation applied in the meantime has resolved the groups for its own, newer delivery.
                     if (!rotationApplied) {
-                        namedGroups.set(resolveNamedGroups(subscription.get(), lastBaseline, consumerNamedGroups));
+                        apply(resolveEnginePolicy(subscription.get(), lastBaseline, consumerNamedGroups,
+                                consumerProtocols));
                     }
                 }
             } catch (RuntimeException e) {
                 subscription.dispose();
                 throw e;
+            }
+        }
+
+        // Publish a delivery's resolved policy to the factory, after the consumer configuration and the
+        // companion baseline were applied to it: those leave the default protocol floor in place.
+        private void apply(EnginePolicy policy) {
+            namedGroups.set(policy.namedGroups());
+            if (policy.protocols() != null) {
+                target.setIncludeProtocols(policy.protocols());
             }
         }
 
@@ -803,16 +856,17 @@ public final class JettyTlsFactory {
             // A transient companion-fetch failure must not downgrade engine policy: reload with the last-good
             // baseline, read under the same guard so a stale companion can never have regressed it.
             final SSLParameters effectiveBaseline = baselineResolved ? baseline : lastBaseline;
-            final String[] resolvedNamedGroups;
+            final EnginePolicy policy;
             try {
                 // Before anything of this delivery is published. This is where the JSSE provider is probed,
                 // on the reload executor; Jetty's reload() would not notice named groups the provider cannot
                 // serve, and resolving them when an engine is created would fail each connection instead.
-                resolvedNamedGroups = resolveNamedGroups(newContext, effectiveBaseline, consumerNamedGroups);
+                policy = resolveEnginePolicy(newContext, effectiveBaseline, consumerNamedGroups,
+                        consumerProtocols);
             } catch (RuntimeException e) {
                 log.warn().attr("purpose", purpose).exception(e)
-                        .log("Rejected a rotated TLS configuration whose named groups the TLS engine cannot "
-                                + "serve; keeping the running context and engine policy");
+                        .log("Rejected a rotated TLS configuration whose named groups cannot be applied; "
+                                + "keeping the running context and engine policy");
                 return;
             }
             if (baselineResolved) {
@@ -829,7 +883,7 @@ public final class JettyTlsFactory {
                 // start() loads from it afterwards.
                 target.reload(f -> {
                     applyReload.accept(newContext, effectiveBaseline);
-                    namedGroups.set(resolvedNamedGroups);
+                    apply(policy);
                 });
                 rotationApplied = true;
             } catch (Exception e) {

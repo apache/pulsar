@@ -81,7 +81,9 @@ OPTS="-Dpulsar.allocator.default.type=adaptive -Dio.netty.allocator.type=adaptiv
 # The jdk.tls.namedGroups system property sets the groups for every TLS connection of the process that has no
 # groups of its own: the JDK provider, the OpenSSL engine and Conscrypt all read it. It also covers the
 # ZooKeeper and BookKeeper clients and servers, which have no setting of their own. Listing only post-quantum
-# groups rejects peers without post-quantum support:
+# groups in this property rejects TLS 1.3 peers without post-quantum support, but not TLS 1.2 peers: TLS 1.2
+# has no post-quantum key exchange and does not use these groups. To require post-quantum key exchange, use the
+# *TlsNamedGroups settings, which then enable TLS 1.3 only, or limit the protocols to TLSv1.3 as well.
 # PULSAR_EXTRA_OPTS="${PULSAR_EXTRA_OPTS} -Djdk.tls.namedGroups=X25519MLKEM768,x25519,secp256r1"
 # ZooKeeper's TLS client and Netty server use the JDK provider by default; on a JDK without post-quantum groups,
 # switch them to the OpenSSL engine (TLS for the ZooKeeper client requires the Netty client socket):

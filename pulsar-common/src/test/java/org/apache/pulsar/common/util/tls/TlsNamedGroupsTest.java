@@ -122,6 +122,68 @@ public class TlsNamedGroupsTest {
                 .containsExactly("P-256");
     }
 
+    // ---- groups that exist only in TLS 1.3 limit a context to TLS 1.3 ----
+
+    private static final List<String> DEFAULT_PROTOCOLS = List.of("TLSv1.3", "TLSv1.2");
+
+    @DataProvider
+    public static Object[][] classicalGroups() {
+        return new Object[][] {{"x25519"}, {"X25519"}, {"x448"}, {"secp256r1"}, {"SECP384R1"}, {"secp521r1"},
+                {"secp256k1"}, {"sect283k1"}, {"prime256v1"}, {"P-256"}, {"brainpoolP256r1"}, {"ffdhe2048"},
+                {"ffdhe8192"}};
+    }
+
+    @DataProvider
+    public static Object[][] tls13OnlyGroups() {
+        return new Object[][] {{"X25519MLKEM768"}, {"x25519mlkem768"}, {"SecP256r1MLKEM768"},
+                {"SecP384r1MLKEM1024"}, {"MLKEM768"}, {"MLKEM1024"}, {"X25519Kyber768Draft00"},
+                {"brainpoolP256r1tls13"}, {"SomeFutureGroup"}};
+    }
+
+    @Test(dataProvider = "classicalGroups")
+    public void classicalGroupsAreUsableBeforeTls13(String group) {
+        assertThat(TlsNamedGroups.isUsableBeforeTls13(group)).isTrue();
+        assertThat(TlsNamedGroups.requiresTls13(List.of("X25519MLKEM768", group))).isFalse();
+        assertThat(TlsNamedGroups.enabledProtocols(null, DEFAULT_PROTOCOLS, List.of("X25519MLKEM768", group)))
+                .isEqualTo(DEFAULT_PROTOCOLS);
+    }
+
+    /** A name that is not known counts as a TLS 1.3 group, which errs on the side of not enabling TLS 1.2. */
+    @Test(dataProvider = "tls13OnlyGroups")
+    public void postQuantumAndUnknownGroupsNeedTls13(String group) {
+        assertThat(TlsNamedGroups.isUsableBeforeTls13(group)).isFalse();
+        assertThat(TlsNamedGroups.requiresTls13(List.of(group))).isTrue();
+        assertThat(TlsNamedGroups.enabledProtocols(List.of(), DEFAULT_PROTOCOLS, List.of(group)))
+                .containsExactly("TLSv1.3");
+    }
+
+    @Test
+    public void protocolsAreUntouchedWithoutNamedGroups() {
+        assertThat(TlsNamedGroups.requiresTls13(List.of())).isFalse();
+        assertThat(TlsNamedGroups.enabledProtocols(null, DEFAULT_PROTOCOLS, List.of()))
+                .isEqualTo(DEFAULT_PROTOCOLS);
+        assertThat(TlsNamedGroups.enabledProtocols(List.of("TLSv1.2"), DEFAULT_PROTOCOLS, List.of()))
+                .containsExactly("TLSv1.2");
+        assertThat(TlsNamedGroups.enabledProtocols(List.of("TLSv1.2", "TLSv1.1"), DEFAULT_PROTOCOLS,
+                List.of("X25519MLKEM768", "x25519")))
+                .containsExactly("TLSv1.2", "TLSv1.1");
+    }
+
+    @Test
+    public void configuredProtocolsBeforeTls13AreRejectedWithTls13OnlyGroups() {
+        assertThat(TlsNamedGroups.enabledProtocols(List.of("TLSv1.3"), DEFAULT_PROTOCOLS,
+                List.of("X25519MLKEM768")))
+                .containsExactly("TLSv1.3");
+        assertThatThrownBy(() -> TlsNamedGroups.enabledProtocols(List.of("TLSv1.3", "TLSv1.2"),
+                DEFAULT_PROTOCOLS, List.of("X25519MLKEM768", "MLKEM1024")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("[X25519MLKEM768, MLKEM1024]")
+                .hasMessageContaining("enable [TLSv1.2]");
+        assertThatThrownBy(() -> TlsNamedGroups.enabledProtocols(List.of("TLSv1.1"), DEFAULT_PROTOCOLS,
+                List.of("X25519MLKEM768")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     public void offeredGroupsReadsTheSupportedGroupsExtension() {
         // server_name (0), then supported_groups (10) with a GREASE value, X25519MLKEM768 and x25519.

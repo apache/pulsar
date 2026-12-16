@@ -318,8 +318,10 @@ public class WebSocketProxyConfiguration implements PulsarConfiguration {
                     + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
                     + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
                     + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
-                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
-                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + " exchange and rejects peers that do not support it: these groups exist only in TLS 1.3, so only"
+                    + " TLS 1.3 is then enabled, and it is a configuration error to also enable an older version"
+                    + " with the matching TLS protocols setting. Groups the TLS engine does not support are skipped"
+                    + " with a warning.\n\n"
                     + "Example:- [X25519MLKEM768, x25519, secp256r1]"
     )
     private List<String> brokerClientTlsNamedGroups = new ArrayList<>();
@@ -389,8 +391,10 @@ public class WebSocketProxyConfiguration implements PulsarConfiguration {
                     + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
                     + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
                     + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
-                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
-                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + " exchange and rejects peers that do not support it: these groups exist only in TLS 1.3, so only"
+                    + " TLS 1.3 is then enabled, and it is a configuration error to also enable an older version"
+                    + " with the matching TLS protocols setting. Groups the TLS engine does not support are skipped"
+                    + " with a warning.\n\n"
                     + "Example:- [X25519MLKEM768, x25519, secp256r1]"
     )
     private List<String> webServiceTlsNamedGroups = new ArrayList<>();

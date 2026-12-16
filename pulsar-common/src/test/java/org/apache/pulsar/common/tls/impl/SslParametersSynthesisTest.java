@@ -564,6 +564,107 @@ public class SslParametersSynthesisTest {
         assertThat(subscribing.jdkHandleDisposals).as("the SSLContext subscription is released").hasValue(1);
     }
 
+    // ---- named groups that exist only in TLS 1.3 limit a synthesized context to TLS 1.3 ----
+
+    private static final String HYBRID = "X25519MLKEM768";
+
+    private static void requireHybrid() throws Exception {
+        requireNamedGroupsApi();
+        try {
+            TlsNamedGroups.filterSupported(serverJdkContext(), List.of(HYBRID));
+        } catch (IllegalArgumentException e) {
+            throw new SkipException("The JDK TLS provider has no " + HYBRID + " support (Java "
+                    + Runtime.version() + ")");
+        }
+    }
+
+    private static String[] engineProtocols(SslContext context) {
+        return context.newEngine(ByteBufAllocator.DEFAULT).getEnabledProtocols();
+    }
+
+    private static SSLParameters namedGroupsAndProtocols(String namedGroup, String... protocols) {
+        SSLParameters params = namedGroups(namedGroup);
+        params.setProtocols(protocols);
+        return params;
+    }
+
+    /**
+     * TLS 1.2 has no post-quantum key exchange, so a synthesized context restricted to the hybrid group
+     * drops TLS 1.2 from the default floor, whether the groups are the consumer's or the companion's, and a
+     * TLS 1.2 peer cannot connect.
+     */
+    @Test
+    public void hybridOnlyNamedGroupsLimitTheDefaultProtocolsToTls13() throws Exception {
+        requireHybrid();
+        SslContext consumerServer = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null, List.of(HYBRID, "NoSuchGroup"));
+        assertThat(engineProtocols(consumerServer)).containsExactly("TLSv1.3");
+        SslContext companionServer = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, namedGroups(HYBRID), List.of("secp384r1"));
+        assertThat(engineProtocols(companionServer)).containsExactly("TLSv1.3");
+        SslContext client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false, null,
+                List.of(HYBRID));
+        assertThat(engineProtocols(client)).containsExactly("TLSv1.3");
+
+        SslContext tls12Client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                protocols("TLSv1.2"));
+        SSLEngine clientEngine = tls12Client.newEngine(ByteBufAllocator.DEFAULT);
+        SSLEngine serverEngine = consumerServer.newEngine(ByteBufAllocator.DEFAULT);
+        assertThatThrownBy(() -> handshake(clientEngine, serverEngine)).isInstanceOf(SSLException.class);
+    }
+
+    /** The default floor is unchanged without named groups, and with a classical group among them. */
+    @Test
+    public void defaultProtocolsKeepTls12WithoutNamedGroupsOrWithAClassicalGroup() throws Exception {
+        requireHybrid();
+        assertThat(engineProtocols(TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null)))
+                .containsExactly("TLSv1.3", "TLSv1.2");
+        SslContext withFallback = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null, List.of(HYBRID, "secp256r1"));
+        assertThat(engineProtocols(withFallback)).containsExactly("TLSv1.3", "TLSv1.2");
+
+        SslContext tls12Client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                protocols("TLSv1.2"));
+        SSLEngine clientEngine = tls12Client.newEngine(ByteBufAllocator.DEFAULT);
+        SSLEngine serverEngine = withFallback.newEngine(ByteBufAllocator.DEFAULT);
+        handshake(clientEngine, serverEngine);
+        assertThat(clientEngine.getSession().getProtocol()).isEqualTo("TLSv1.2");
+    }
+
+    /**
+     * A companion that enables TLS 1.2 while the groups in force are the hybrid only asks for two things that
+     * exclude each other. The synthesis fails rather than dropping one of them; a companion that pins TLS 1.3
+     * is fine.
+     */
+    @Test
+    public void companionProtocolsBeforeTls13AreRejectedWithHybridOnlyNamedGroups() throws Exception {
+        requireHybrid();
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, protocols("TLSv1.3", "TLSv1.2"), List.of(HYBRID)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(HYBRID)
+                .hasMessageContaining("TLSv1.2");
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                namedGroupsAndProtocols(HYBRID, "TLSv1.2")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(engineProtocols(TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, protocols("TLSv1.3"), List.of(HYBRID))))
+                .containsExactly("TLSv1.3");
+
+        // On a rotation the rejected delivery publishes nothing and the last-good context stays.
+        CompanionFactory factory = new CompanionFactory(serverJdkContext(), namedGroups(HYBRID));
+        List<SslContext> deliveries = new ArrayList<>();
+        TlsHandle<SslContext> handle = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL), deliveries::add).join().orElseThrow();
+        SslContext lastGood = handle.get();
+        factory.rotate(serverJdkContext(), namedGroupsAndProtocols(HYBRID, "TLSv1.2"));
+        assertThat(handle.get()).isSameAs(lastGood);
+        assertThat(deliveries).containsExactly(lastGood);
+        assertThat(engineProtocols(handle.get())).containsExactly("TLSv1.3");
+        handle.dispose();
+    }
+
     /**
      * An empty named-groups array is not "the defaults" for {@code SSLParameters}: it leaves an engine
      * without any key exchange group. A companion carrying one is rejected, on a first delivery and on a

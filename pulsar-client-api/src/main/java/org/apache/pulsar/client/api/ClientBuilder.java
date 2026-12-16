@@ -488,7 +488,11 @@ public interface ClientBuilder extends Serializable, Cloneable {
      * {@code X25519MLKEM768} on the OpenSSL engine, on Conscrypt and on recent JDKs. Listing only post-quantum
      * groups requires post-quantum key exchange, and connections to brokers or proxies that do not support it
      * fail. Groups that the TLS engine does not support are skipped with a warning; if none of the groups is
-     * supported, creating the TLS context fails. Hybrid post-quantum groups need TLS 1.3.
+     * supported, creating the TLS context fails.
+     *
+     * <p>Post-quantum groups, hybrid or not, exist only in TLS 1.3, and a TLS 1.2 handshake would use a
+     * classical key exchange instead. When the list has no classical group, the client therefore enables
+     * TLS 1.3 only, and creating the TLS context fails if {@link #tlsProtocols(Set)} enables an older version.
      *
      * @param tlsNamedGroups the named groups, in preference order; null or empty keeps the TLS engine defaults
      * @return the client builder instance

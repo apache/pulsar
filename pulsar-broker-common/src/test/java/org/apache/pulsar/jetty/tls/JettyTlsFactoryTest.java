@@ -51,6 +51,7 @@ import java.util.function.Consumer;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -1030,17 +1031,23 @@ public class JettyTlsFactoryTest {
 
     // Complete a TLS 1.3 handshake offering only the given groups (none: the JDK default groups).
     private static void handshakeWithGroups(int port, String... namedGroups) throws Exception {
+        handshake(port, "TLSv1.3", namedGroups);
+    }
+
+    // Complete a handshake of the given protocol version, returning the version that was negotiated.
+    private static String handshake(int port, String protocol, String... namedGroups) throws Exception {
         SSLContext clientContext = JdkSslContexts.createSslContext(false,
                 PemReader.loadCertificatesFromPemFile(CA), null);
         try (SSLSocket socket = (SSLSocket) clientContext.getSocketFactory().createSocket("localhost", port)) {
             SSLParameters parameters = socket.getSSLParameters();
-            parameters.setProtocols(new String[] {"TLSv1.3"});
+            parameters.setProtocols(new String[] {protocol});
             if (namedGroups.length > 0) {
                 TlsNamedGroups.setNamedGroups(parameters, namedGroups);
             }
             socket.setSSLParameters(parameters);
             socket.setSoTimeout(10000);
             socket.startHandshake();
+            return socket.getSession().getProtocol();
         }
     }
 
@@ -1064,6 +1071,126 @@ public class JettyTlsFactoryTest {
         } finally {
             created.forEach(r -> r.subscription().dispose());
             server.stop();
+            factory.close();
+        }
+    }
+
+    /**
+     * TLS 1.2 has no post-quantum key exchange: a listener restricted to the hybrid group would complete a
+     * TLS 1.2 handshake with a classical key exchange. It therefore enables TLS 1.3 only and a TLS 1.2 client
+     * is rejected, while the default listener and one with a classical fallback group still accept it.
+     */
+    @Test(dataProvider = "webJsseProviders")
+    public void hybridOnlyServerRejectsTls12Client(String jsseProvider) throws Exception {
+        requireHybridSupport(jsseProvider);
+        FileBasedTlsFactory factory = webFactory(jsseProvider);
+        List<JettyTlsFactory.ReloadableServerTls> created = new CopyOnWriteArrayList<>();
+        Server hybridOnly = startNamedGroupsServer(factory, List.of(HYBRID), created);
+        Server withFallback = startNamedGroupsServer(factory, List.of(HYBRID, "secp256r1"), created);
+        Server defaults = startNamedGroupsServer(factory, List.of(), created);
+        try {
+            assertThat(created.get(0).sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            int hybridOnlyPort = ((ServerConnector) hybridOnly.getConnectors()[0]).getLocalPort();
+            assertThat(handshake(hybridOnlyPort, "TLSv1.3")).isEqualTo("TLSv1.3");
+            assertThatThrownBy(() -> handshake(hybridOnlyPort, "TLSv1.2"))
+                    .as("a TLS 1.2 client must be rejected by a hybrid-only listener")
+                    .isInstanceOf(SSLException.class);
+
+            assertThat(handshake(((ServerConnector) withFallback.getConnectors()[0]).getLocalPort(), "TLSv1.2"))
+                    .isEqualTo("TLSv1.2");
+            assertThat(handshake(((ServerConnector) defaults.getConnectors()[0]).getLocalPort(), "TLSv1.2"))
+                    .isEqualTo("TLSv1.2");
+        } finally {
+            created.forEach(r -> r.subscription().dispose());
+            hybridOnly.stop();
+            withFallback.stop();
+            defaults.stop();
+            factory.close();
+        }
+    }
+
+    /**
+     * Configured protocols that include TLS 1.2 contradict a hybrid-only group list, so the build fails
+     * instead of dropping one of the two settings; TLS 1.3 alone is accepted. The client factory is limited to
+     * TLS 1.3 in the same way.
+     */
+    @Test
+    public void hybridOnlyNamedGroupsAndConfiguredProtocols() throws Exception {
+        requireHybridSupport(null);
+        FileBasedTlsFactory factory = webFactory(null);
+        try {
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, Set.of("TLSv1.3", "TLSv1.2"),
+                    List.of(HYBRID)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(HYBRID)
+                    .hasMessageContaining("TLSv1.2");
+
+            JettyTlsFactory.ReloadableServerTls tls13 = JettyTlsFactory.createReloadingServerFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, Set.of("TLSv1.3"),
+                    List.of(HYBRID));
+            assertThat(tls13.sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            tls13.subscription().dispose();
+
+            JettyTlsFactory.ReloadableServerTls classical = JettyTlsFactory.createReloadingServerFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null,
+                    Set.of("TLSv1.3", "TLSv1.2"), List.of(HYBRID, "x25519"));
+            assertThat(classical.sslContextFactory().getIncludeProtocols())
+                    .containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+            classical.subscription().dispose();
+
+            JettyTlsFactory.ReloadableClientTls client = JettyTlsFactory.createReloadingClientFactory(factory,
+                    TlsPurpose.WEB, SAME_THREAD, null, true, List.of(HYBRID));
+            assertThat(client.sslContextFactory().getIncludeProtocols()).containsExactly("TLSv1.3");
+            client.subscription().dispose();
+        } finally {
+            factory.close();
+        }
+    }
+
+    /**
+     * The limit to TLS 1.3 follows the groups in force for each delivery: a rotation whose companion makes
+     * the groups hybrid-only drops TLS 1.2, one that adds a classical group restores the default floor, and
+     * one whose companion enables TLS 1.2 next to hybrid-only groups is rejected as a whole.
+     */
+    @Test
+    public void serverRotationFollowsTheProtocolsOfTheNamedGroupsInForce() throws Exception {
+        requireHybridSupport(null);
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext hybridOnly = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext classical = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null);
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+
+            factory.deferCompanions();
+            factory.deliver(hybridOnly);
+            factory.completeCompanion(0, namedGroupsCompanion(HYBRID));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(hybridOnly);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactly("TLSv1.3");
+            assertThat(sslContextFactory.newSSLEngine().getEnabledProtocols()).containsExactly("TLSv1.3");
+
+            SSLParameters contradicting = namedGroupsCompanion(HYBRID);
+            contradicting.setProtocols(new String[] {"TLSv1.3", "TLSv1.2"});
+            factory.deliver(rejected);
+            factory.completeCompanion(1, contradicting);
+            assertThat(sslContextFactory.getSslContext()).as("the rejected rotation is not published")
+                    .isSameAs(hybridOnly);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactly("TLSv1.3");
+
+            factory.deliver(classical);
+            factory.completeCompanion(2, namedGroupsCompanion(HYBRID, "secp256r1"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(classical);
+            assertThat(sslContextFactory.getIncludeProtocols()).containsExactlyInAnyOrder("TLSv1.3", "TLSv1.2");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
             factory.close();
         }
     }

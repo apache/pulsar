@@ -269,6 +269,107 @@ public class TlsNamedGroupsHandshakeTest {
                 .hasMessageContaining("NoSuchGroup");
     }
 
+    // ---- post-quantum groups exist only in TLS 1.3: a context restricted to them must not speak TLS 1.2,
+    // where the key exchange would use none of them ----
+
+    private static final List<String> TLS12 = List.of("TLSv1.2");
+
+    /**
+     * TLS 1.2 stays enabled by default, and in TLS 1.2 a peer restricted to post-quantum groups would fall
+     * back to a key exchange without any of them (finite-field Diffie-Hellman with the JDK provider). So a
+     * server restricted to the hybrid group must not complete a handshake with a TLS 1.2 client.
+     */
+    @Test(dataProvider = "enginePairs")
+    public void hybridOnlyServerRejectsTls12Client(Engine client, Engine server) throws Exception {
+        require(client);
+        require(server);
+        assertThat(negotiate(client, clientPolicy(client, List.of(), TLS12), server,
+                serverPolicy(server, List.of(HYBRID))))
+                .as("a hybrid-only %s server must reject a TLS 1.2 %s client", server, client)
+                .isNull();
+    }
+
+    @Test(dataProvider = "enginePairs")
+    public void hybridOnlyClientRejectsTls12Server(Engine client, Engine server) throws Exception {
+        require(client);
+        require(server);
+        assertThat(negotiate(client, clientPolicy(client, List.of(HYBRID)), server,
+                serverPolicy(server, List.of(), TLS12)))
+                .as("a hybrid-only %s client must reject a TLS 1.2 %s server", client, server)
+                .isNull();
+    }
+
+    /** The defaults are untouched: without configured groups TLS 1.2 is still negotiated. */
+    @Test(dataProvider = "enginePairs")
+    public void defaultGroupsStillAcceptTls12(Engine client, Engine server) throws Exception {
+        require(client);
+        require(server);
+        assertThat(negotiate(client, clientPolicy(client, List.of(), TLS12), server,
+                serverPolicy(server, List.of())))
+                .isEqualTo("TLSv1.2");
+        assertThat(negotiate(client, clientPolicy(client, List.of()), server,
+                serverPolicy(server, List.of(), TLS12)))
+                .isEqualTo("TLSv1.2");
+    }
+
+    /** A classical group next to the hybrid one is a configured fallback, also for TLS 1.2. */
+    @Test(dataProvider = "enginePairs")
+    public void hybridWithClassicalFallbackStillAcceptsTls12(Engine client, Engine server) throws Exception {
+        require(client);
+        require(server);
+        assertThat(negotiate(client, clientPolicy(client, List.of(), TLS12), server,
+                serverPolicy(server, List.of(HYBRID, "secp256r1"))))
+                .isEqualTo("TLSv1.2");
+    }
+
+    @Test(dataProvider = "engines")
+    public void hybridOnlyContextEnablesOnlyTls13(Engine engine) throws Exception {
+        require(engine);
+        // An unsupported classical name does not keep TLS 1.2: only the groups in force count.
+        TlsPolicy serverPolicy = serverPolicy(engine, List.of(HYBRID, "NoSuchGroup"));
+        TlsPolicy clientPolicy = clientPolicy(engine, List.of(HYBRID), List.of("TLSv1.3"));
+        SslContext server = TlsContexts.buildNettyServerContext(
+                new TlsMaterialSource(serverPolicy).refresh().material(), serverPolicy, engine.provider,
+                TlsClientAuthMode.NONE);
+        SslContext client = TlsContexts.buildNettyClientContext(
+                new TlsMaterialSource(clientPolicy).refresh().material(), clientPolicy, engine.provider);
+        SSLEngine serverEngine = server.newEngine(ByteBufAllocator.DEFAULT);
+        SSLEngine clientEngine = client.newEngine(ByteBufAllocator.DEFAULT);
+        try {
+            // Netty's OpenSSL engine also lists the SSLv2Hello pseudo-protocol, which is no protocol version.
+            assertThat(serverEngine.getEnabledProtocols()).as("no protocols configured")
+                    .contains("TLSv1.3").doesNotContain("TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3");
+            assertThat(clientEngine.getEnabledProtocols()).as("TLSv1.3 configured")
+                    .contains("TLSv1.3").doesNotContain("TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3");
+        } finally {
+            ReferenceCountUtil.release(serverEngine);
+            ReferenceCountUtil.release(clientEngine);
+            ReferenceCountUtil.release(server);
+            ReferenceCountUtil.release(client);
+        }
+    }
+
+    /**
+     * Configuring a protocol older than TLS 1.3 together with post-quantum groups only asks for two things
+     * that exclude each other, so the context is not built.
+     */
+    @Test(dataProvider = "engines")
+    public void hybridOnlyGroupsWithConfiguredTls12FailTheBuild(Engine engine) throws Exception {
+        require(engine);
+        TlsPolicy serverPolicy = serverPolicy(engine, List.of(HYBRID), List.of("TLSv1.3", "TLSv1.2"));
+        TlsMaterial serverMaterial = new TlsMaterialSource(serverPolicy).refresh().material();
+        assertThatThrownBy(() -> TlsContexts.buildNettyServerContext(serverMaterial, serverPolicy, engine.provider,
+                TlsClientAuthMode.NONE))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(HYBRID)
+                .hasMessageContaining("TLSv1.2");
+        TlsPolicy clientPolicy = clientPolicy(engine, List.of(HYBRID), TLS12);
+        TlsMaterial clientMaterial = new TlsMaterialSource(clientPolicy).refresh().material();
+        assertThatThrownBy(() -> TlsContexts.buildNettyClientContext(clientMaterial, clientPolicy, engine.provider))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("TLSv1.2");
+    }
+
     /** A custom factory's {@code SSLParameters} companion carries named groups to synthesized engines. */
     @Test
     public void synthesizedContextAppliesCompanionNamedGroups() throws Exception {
@@ -288,21 +389,31 @@ public class TlsNamedGroupsHandshakeTest {
     }
 
     private static TlsPolicy serverPolicy(Engine engine, List<String> namedGroups) {
+        return serverPolicy(engine, namedGroups, List.of());
+    }
+
+    private static TlsPolicy serverPolicy(Engine engine, List<String> namedGroups, List<String> protocols) {
         return TlsPolicy.builder()
                 .trustCertsFilePath(CA)
                 .certificateFilePath(SERVER_CERT)
                 .keyFilePath(SERVER_KEY)
                 .jsseProvider(engine.jsseProvider)
                 .namedGroups(namedGroups)
+                .protocols(protocols)
                 .build();
     }
 
     private static TlsPolicy clientPolicy(Engine engine, List<String> namedGroups) {
+        return clientPolicy(engine, namedGroups, List.of());
+    }
+
+    private static TlsPolicy clientPolicy(Engine engine, List<String> namedGroups, List<String> protocols) {
         return TlsPolicy.builder()
                 .trustCertsFilePath(CA)
                 .enableHostnameVerification(false)
                 .jsseProvider(engine.jsseProvider)
                 .namedGroups(namedGroups)
+                .protocols(protocols)
                 .build();
     }
 
@@ -313,8 +424,21 @@ public class TlsNamedGroupsHandshakeTest {
      */
     static boolean handshakes(Engine clientEngine, List<String> clientGroups, Engine serverEngine,
                               List<String> serverGroups) throws Exception {
-        TlsPolicy serverPolicy = serverPolicy(serverEngine, serverGroups);
-        TlsPolicy clientPolicy = clientPolicy(clientEngine, clientGroups);
+        String protocol = negotiate(clientEngine, clientPolicy(clientEngine, clientGroups), serverEngine,
+                serverPolicy(serverEngine, serverGroups));
+        if (protocol != null) {
+            assertThat(protocol).isEqualTo("TLSv1.3");
+        }
+        return protocol != null;
+    }
+
+    /**
+     * Build the contexts through the production path ({@link TlsContexts}) and run one in-memory handshake.
+     *
+     * @return the negotiated protocol version, or {@code null} when the handshake failed
+     */
+    static String negotiate(Engine clientEngine, TlsPolicy clientPolicy, Engine serverEngine,
+                            TlsPolicy serverPolicy) throws Exception {
         SslContext server = TlsContexts.buildNettyServerContext(
                 new TlsMaterialSource(serverPolicy).refresh().material(), serverPolicy, serverEngine.provider,
                 TlsClientAuthMode.NONE);
@@ -324,10 +448,9 @@ public class TlsNamedGroupsHandshakeTest {
         SSLEngine serverSslEngine = server.newEngine(ByteBufAllocator.DEFAULT);
         try {
             handshake(clientSslEngine, serverSslEngine);
-            assertThat(clientSslEngine.getSession().getProtocol()).isEqualTo("TLSv1.3");
-            return true;
+            return clientSslEngine.getSession().getProtocol();
         } catch (SSLException e) {
-            return false;
+            return null;
         } finally {
             ReferenceCountUtil.release(clientSslEngine);
             ReferenceCountUtil.release(serverSslEngine);

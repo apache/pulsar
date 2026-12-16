@@ -28,6 +28,7 @@ import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
@@ -64,6 +66,11 @@ import lombok.CustomLog;
  * decided by what a provider really <em>offers</em>: a client engine restricted to the one group produces a
  * ClientHello, and the group is supported when its code point is in the {@code supported_groups} extension
  * (see {@link #filterSupported}).
+ *
+ * <p>The named groups restrict the key exchange of TLS 1.3 only. The post-quantum groups do not exist in
+ * TLS 1.2, where an engine restricted to them falls back to a key exchange that uses none of them. A context
+ * whose groups in force are all of that kind is therefore limited to TLS 1.3 (see {@link #enabledProtocols}),
+ * which is what makes "only post-quantum groups" mean "only post-quantum key exchange".
  */
 @CustomLog
 public final class TlsNamedGroups {
@@ -123,6 +130,20 @@ public final class TlsNamedGroups {
             Map.entry("x25519mlkem768", 0x11ec),
             Map.entry("secp384r1mlkem1024", 0x11ed));
 
+    /**
+     * The names of the groups that TLS 1.2 can use for its key exchange (lower case): the elliptic curves
+     * and the finite-field groups, by their JSSE standard names and the aliases that OpenSSL and Conscrypt
+     * accept. Every other name is taken for a group that only TLS 1.3 has, which is the safe reading of a
+     * name this class does not know.
+     */
+    private static final Pattern USABLE_BEFORE_TLS13 = Pattern.compile(
+            "x25519|x448|sec[pt]\\d+[kr]\\d|prime\\d+v\\d|brainpoolp\\d+r\\d|p-\\d+|ffdhe\\d+");
+
+    private static final String TLS13 = "TLSv1.3";
+    // The protocol versions before TLS 1.3, by their JSSE names.
+    private static final Set<String> PROTOCOLS_BEFORE_TLS13 =
+            Set.of("SSLv2Hello", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2");
+
     private static final int TLS_RECORD_HANDSHAKE = 22;
     private static final int TLS_HANDSHAKE_CLIENT_HELLO = 1;
     private static final int TLS_EXTENSION_SUPPORTED_GROUPS = 10;
@@ -173,6 +194,69 @@ public final class TlsNamedGroups {
         } catch (Throwable t) {
             throw new IllegalStateException("Failed to set the TLS named groups " + Arrays.toString(namedGroups), t);
         }
+    }
+
+    /**
+     * Whether TLS 1.2 and older versions can use a group for their key exchange. That holds for the classical
+     * elliptic curves and finite-field groups; the post-quantum groups, hybrid or not, exist only in TLS 1.3.
+     *
+     * @param namedGroup the group name
+     * @return whether the group can be negotiated before TLS 1.3; {@code false} for a name that is not known
+     */
+    public static boolean isUsableBeforeTls13(String namedGroup) {
+        return USABLE_BEFORE_TLS13.matcher(namedGroup.toLowerCase(Locale.ROOT)).matches();
+    }
+
+    /**
+     * Whether a TLS context restricted to the given groups must not negotiate anything older than TLS 1.3:
+     * it is restricted, and to groups that only TLS 1.3 has. A TLS 1.2 handshake of such a context would not
+     * fail. It would complete with a key exchange outside the configured groups &mdash; RSA or finite-field
+     * Diffie-Hellman, or an elliptic curve the engine picks on its own.
+     *
+     * @param namedGroups the groups in force for the context (the supported ones of the configured groups),
+     *                    empty when the context keeps the TLS engine's defaults
+     * @return whether the context must be limited to TLS 1.3
+     */
+    public static boolean requiresTls13(Collection<String> namedGroups) {
+        return !namedGroups.isEmpty() && namedGroups.stream().noneMatch(TlsNamedGroups::isUsableBeforeTls13);
+    }
+
+    /**
+     * The TLS protocol versions to enable for a context with the given named groups in force.
+     *
+     * <p>They are the configured protocols, or the defaults when none are configured, unless the groups
+     * exist only in TLS 1.3 (see {@link #requiresTls13}). Then the defaults are replaced by TLS 1.3 alone, and
+     * configured protocols that include an older version are rejected: asking for post-quantum key exchange
+     * only and for TLS 1.2 are two settings that exclude each other, and silently dropping either one would
+     * hide that. A context without configured groups, or with a classical group among them, is not affected.
+     *
+     * @param configuredProtocols the configured protocols, or {@code null}/empty when none are configured
+     * @param defaultProtocols    the protocols to enable when none are configured
+     * @param namedGroups         the groups in force for the context, empty for the TLS engine's defaults
+     * @return the protocols to enable
+     * @throws IllegalArgumentException when the groups need TLS 1.3 and the configured protocols include an
+     *                                  older version
+     */
+    public static List<String> enabledProtocols(Collection<String> configuredProtocols,
+                                                List<String> defaultProtocols, Collection<String> namedGroups) {
+        boolean configured = configuredProtocols != null && !configuredProtocols.isEmpty();
+        if (!requiresTls13(namedGroups)) {
+            return configured ? List.copyOf(configuredProtocols) : defaultProtocols;
+        }
+        if (!configured) {
+            log.debug().attr("namedGroups", namedGroups)
+                    .log("The TLS named groups exist only in TLS 1.3; enabling TLS 1.3 only");
+            return List.of(TLS13);
+        }
+        List<String> older = configuredProtocols.stream().filter(PROTOCOLS_BEFORE_TLS13::contains).toList();
+        if (!older.isEmpty()) {
+            throw new IllegalArgumentException("The TLS named groups " + namedGroups + " exist only in TLS 1.3, "
+                    + "but the configured TLS protocols " + configuredProtocols + " enable " + older
+                    + ", where the key exchange would use none of these groups. Remove the protocols older than "
+                    + TLS13 + ", or add a classical group such as x25519 or secp256r1 to the named groups to "
+                    + "allow it for these protocols.");
+        }
+        return List.copyOf(configuredProtocols);
     }
 
     /**
