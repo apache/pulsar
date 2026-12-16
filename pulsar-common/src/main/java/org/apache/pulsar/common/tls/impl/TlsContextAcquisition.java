@@ -71,8 +71,9 @@ import org.apache.pulsar.tls.TlsPurpose;
  * the target endpoint (never taken from the companion); and on server purposes the companion's
  * {@code needClientAuth}/{@code wantClientAuth} are authoritative when it is supplied, else the consumer's
  * client-auth flag maps as usual; the companion's named groups win when it sets any, else the consumer's
- * apply, checked against the JSSE provider on every delivery. A factory-supplied companion is mutable, so the framework snapshots it per
- * synthesis (see {@link TlsContexts}); {@code empty()} means the consumer's configuration applies, as before.
+ * apply, checked against the JSSE provider on every delivery. A factory-supplied companion is mutable, so the
+ * framework snapshots it per synthesis (see {@link TlsContexts}); {@code empty()} means the consumer's
+ * configuration applies, as before.
  * The subscribing form re-requests the companion on each rotation but composes it asynchronously — it never
  * joins on the delivery thread — so a factory that dispatches companion creation to the same executor that
  * delivers the {@code SSLContext} cannot self-deadlock; a rotation whose companion cannot be resolved keeps the
