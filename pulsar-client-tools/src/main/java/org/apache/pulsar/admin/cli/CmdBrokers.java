@@ -20,7 +20,6 @@ package org.apache.pulsar.admin.cli;
 
 import java.util.function.Supplier;
 import org.apache.pulsar.client.admin.PulsarAdmin;
-import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
@@ -198,7 +197,10 @@ public class CmdBrokers extends CmdBase {
 
         @Override
         void run() throws Exception {
-            var request = new PublishTraceRequest(target, rate, threshold, periodSeconds());
+            if (target.isBlank()) {
+                throw new ParameterException("--broker must specify a broker ID");
+            }
+            var request = buildRequest(target);
             display(sync(() -> getAdmin().brokers().startPublishTraceAsync(request)), request, "brokers");
         }
     }

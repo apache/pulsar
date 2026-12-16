@@ -81,7 +81,6 @@ import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
-import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
@@ -3133,7 +3132,16 @@ public class CmdTopics extends CmdBase {
 
         @Override
         void run() throws Exception {
-            var request = new PublishTraceRequest(target, rate, threshold, periodSeconds());
+            TopicName name;
+            try {
+                name = TopicName.get(target);
+            } catch (IllegalArgumentException e) {
+                throw new ParameterException("Invalid topic name: " + target, e);
+            }
+            if (!name.isPersistent() || !name.toString().equals(target)) {
+                throw new ParameterException("Expected a full persistent://, topic:// or segment:// name");
+            }
+            var request = buildRequest(target);
             display(sync(() -> getAdmin().topics().startPublishTraceAsync(request)), request, "topics");
         }
     }

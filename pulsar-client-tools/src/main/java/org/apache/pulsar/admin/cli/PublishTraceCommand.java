@@ -26,14 +26,35 @@ import picocli.CommandLine.Option;
 
 abstract class PublishTraceCommand extends CliCommand {
     @Option(names = "--sample-rate", required = true, description = "Sampling probability (0 through 1)")
-    double rate;
-    @Option(names = "--min-duration-ms", required = true, description = "Inclusive receipt latency threshold in ms")
-    long threshold;
-    @Option(names = "--period", required = true, description = "Rule lifetime, for example 10m")
-    String period;
+    private double rate;
+    @Option(names = "--min-duration-ms", required = true, description = "Nonnegative inclusive latency threshold in ms")
+    private long threshold;
+    @Option(names = "--period", required = true, description = "Positive integer with a unit, for example 30s or 10m")
+    private String period;
 
-    long periodSeconds() {
-        return RelativeTimeUtil.parseRelativeTimeInSeconds(period);
+    PublishTraceRequest buildRequest(String target) {
+        if (!Double.isFinite(rate) || rate < 0 || rate > 1) {
+            throw new ParameterException("--sample-rate must be a finite number between 0 and 1 inclusive");
+        }
+        if (threshold < 0) {
+            throw new ParameterException("--min-duration-ms must be nonnegative");
+        }
+        if (!period.matches("[0-9]+[a-zA-Z]")) {
+            throw new ParameterException("--period must be a positive integer with a unit, for example 30s or 10m");
+        }
+        long seconds;
+        try {
+            seconds = RelativeTimeUtil.parseRelativeTimeInSeconds(period);
+        } catch (IllegalArgumentException e) {
+            throw new ParameterException("Invalid --period: " + e.getMessage(), e);
+        }
+        if (seconds <= 0) {
+            throw new ParameterException("--period must be positive");
+        }
+        if (seconds > (Long.MAX_VALUE - System.currentTimeMillis()) / 1000) {
+            throw new ParameterException("--period is too large");
+        }
+        return new PublishTraceRequest(target, rate, threshold, seconds);
     }
 
     void display(PublishTraceResponse response, PublishTraceRequest request, String scope) {

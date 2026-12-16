@@ -194,7 +194,9 @@ public class PublishTrace extends AdminResource {
     }
 
     private CompletableFuture<Void> redirectBroker(String id) {
-        return pulsar().getNamespaceService().createLookupResult(id, false, null).thenAccept(this::redirect);
+        var options = LookupOptions.builder()
+                .webServiceAdvertisedListenerName(getWebServiceListenerName()).build();
+        return pulsar().getNamespaceService().createLookupResult(id, false, options).thenAccept(this::redirect);
     }
 
     private void redirect(LookupResult owner) {
