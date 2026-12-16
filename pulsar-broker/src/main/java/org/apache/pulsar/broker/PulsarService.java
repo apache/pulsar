@@ -2220,7 +2220,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
         if (conf.isBrokerClientTlsEnabled()) {
             builder.tlsCiphers(conf.getBrokerClientTlsCiphers())
-                    .tlsProtocols(conf.getBrokerClientTlsProtocols());
+                    .tlsProtocols(conf.getBrokerClientTlsProtocols())
+                    .tlsNamedGroups(conf.getBrokerClientTlsNamedGroups());
             if (conf.isBrokerClientTlsEnabledWithKeyStore()) {
                 builder.useKeyStoreTls(true).tlsTrustStoreType(conf.getBrokerClientTlsTrustStoreType())
                         .tlsTrustStorePath(conf.getBrokerClientTlsTrustStore())
@@ -2246,7 +2247,6 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 builder.sslProvider(conf.getBrokerClientSslProvider());
             }
             if (builder instanceof PulsarAdminBuilderImpl adminBuilder) {
-                adminBuilder.getConf().setTlsNamedGroups(conf.getBrokerClientTlsNamedGroups());
                 if (isNotBlank(conf.getBrokerClientJsseProvider())) {
                     adminBuilder.getConf().setJsseProvider(conf.getBrokerClientJsseProvider());
                 }

@@ -57,8 +57,8 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
     private static final String TRUST_CERTS = loadCertificateAuthorityFile("certs/ca.cert.pem");
     private static final String KEY = loadCertificateAuthorityFile("client-keys/admin.key-pk8.pem");
     private static final String CERTIFICATE = loadCertificateAuthorityFile("client-keys/admin.cert.pem");
-    private static final Map<String, Object> CLASSICAL_ONLY =
-            Map.of("tlsNamedGroups", List.of("x25519", "secp256r1"));
+    private static final List<String> DEFAULT_GROUPS = List.of();
+    private static final List<String> CLASSICAL_ONLY = List.of("x25519", "secp256r1");
 
     private static String loadCertificateAuthorityFile(String name) {
         return Resources.getResource("certificate-authority/" + name).getPath();
@@ -73,24 +73,24 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
                 .proxyEnvs(Map.of("tlsNamedGroups", HYBRID));
     }
 
-    private static PulsarClient client(String serviceUrl, Map<String, Object> conf) throws PulsarClientException {
+    private static PulsarClient client(String serviceUrl, List<String> namedGroups) throws PulsarClientException {
         return PulsarClient.builder().serviceUrl(serviceUrl)
                 .tlsTrustCertsFilePath(TRUST_CERTS)
                 .tlsKeyFilePath(KEY)
                 .tlsCertificateFilePath(CERTIFICATE)
                 .operationTimeout(10, TimeUnit.SECONDS)
-                .loadConf(conf)
+                .tlsNamedGroups(namedGroups)
                 .build();
     }
 
-    private static PulsarAdmin admin(String serviceHttpUrl, Map<String, Object> conf) throws PulsarClientException {
+    private static PulsarAdmin admin(String serviceHttpUrl, List<String> namedGroups) throws PulsarClientException {
         return PulsarAdmin.builder().serviceHttpUrl(serviceHttpUrl)
                 .tlsTrustCertsFilePath(TRUST_CERTS)
                 .tlsKeyFilePath(KEY)
                 .tlsCertificateFilePath(CERTIFICATE)
                 .connectionTimeout(10, TimeUnit.SECONDS)
                 .requestTimeout(20, TimeUnit.SECONDS)
-                .loadConf(conf)
+                .tlsNamedGroups(namedGroups)
                 .build();
     }
 
@@ -102,7 +102,7 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
     @Test
     public void defaultClientUsesHybridKeyExchangeThroughTheProxy() throws Exception {
         @Cleanup
-        PulsarClient client = client(getPulsarCluster().getProxy().getServiceUrlTls(), Map.of());
+        PulsarClient client = client(getPulsarCluster().getProxy().getServiceUrlTls(), DEFAULT_GROUPS);
         String topic = "persistent://public/default/pqc-" + UUID.randomUUID();
         @Cleanup
         Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
@@ -119,7 +119,7 @@ public class PostQuantumTlsTest extends PulsarTestSuite {
     public void defaultAdminClientUsesHybridKeyExchange() throws Exception {
         for (String url : adminUrls()) {
             @Cleanup
-            PulsarAdmin admin = admin(url, Map.of());
+            PulsarAdmin admin = admin(url, DEFAULT_GROUPS);
             assertThat(admin.tenants().getTenants()).as("tenants through %s", url).contains("public");
         }
     }

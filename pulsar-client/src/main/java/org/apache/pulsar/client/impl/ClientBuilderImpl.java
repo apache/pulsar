@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import io.opentelemetry.api.OpenTelemetry;
 import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -353,6 +354,12 @@ public class ClientBuilderImpl implements ClientBuilder {
     @Override
     public ClientBuilder tlsProtocols(Set<String> tlsProtocols) {
         conf.setTlsProtocols(tlsProtocols);
+        return this;
+    }
+
+    @Override
+    public ClientBuilder tlsNamedGroups(List<String> tlsNamedGroups) {
+        conf.setTlsNamedGroups(tlsNamedGroups == null ? new ArrayList<>() : new ArrayList<>(tlsNamedGroups));
         return this;
     }
 

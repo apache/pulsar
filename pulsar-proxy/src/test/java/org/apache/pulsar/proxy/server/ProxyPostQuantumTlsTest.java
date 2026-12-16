@@ -24,7 +24,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.net.URI;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
@@ -33,6 +32,7 @@ import javax.net.ssl.SSLSocket;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
@@ -140,41 +140,47 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         assertThat(message.getValue()).isEqualTo("hello");
     }
 
-    private static PulsarClient client(String serviceUrl, Map<String, Object> conf) throws Exception {
+    private static final List<String> DEFAULT_GROUPS = List.of();
+    private static final List<String> CLASSICAL_ONLY = List.of("x25519", "secp256r1");
+
+    private static ClientBuilder clientBuilder(String serviceUrl, List<String> namedGroups) {
         return PulsarClient.builder()
                 .serviceUrl(serviceUrl)
                 .tlsTrustCertsFilePath(CA_CERT_FILE_PATH)
                 .operationTimeout(5, TimeUnit.SECONDS)
-                .loadConf(conf)
-                .build();
+                .tlsNamedGroups(namedGroups);
     }
 
-    private static PulsarAdmin admin(String serviceHttpUrl, Map<String, Object> conf) throws Exception {
+    private static PulsarClient client(String serviceUrl, List<String> namedGroups) throws Exception {
+        return clientBuilder(serviceUrl, namedGroups).build();
+    }
+
+    private static PulsarAdmin admin(String serviceHttpUrl, List<String> namedGroups) throws Exception {
         return PulsarAdmin.builder()
                 .serviceHttpUrl(serviceHttpUrl)
                 .tlsTrustCertsFilePath(CA_CERT_FILE_PATH)
                 .connectionTimeout(5, TimeUnit.SECONDS)
                 .requestTimeout(10, TimeUnit.SECONDS)
-                .loadConf(conf)
+                .tlsNamedGroups(namedGroups)
                 .build();
     }
 
     @Test
     public void defaultClientUsesHybridKeyExchangeWithBrokerAndProxy() throws Exception {
         @Cleanup
-        PulsarClient direct = client(pulsar.getBrokerServiceUrlTls(), Map.of());
+        PulsarClient direct = client(pulsar.getBrokerServiceUrlTls(), DEFAULT_GROUPS);
         produceAndConsume(direct, "persistent://public/default/pqc-direct");
 
         // The proxy also connects to the hybrid-only broker with its default groups.
         @Cleanup
-        PulsarClient proxied = client(proxyServiceUrlTls, Map.of());
+        PulsarClient proxied = client(proxyServiceUrlTls, DEFAULT_GROUPS);
         produceAndConsume(proxied, "persistent://public/default/pqc-proxied");
     }
 
     @Test
     public void defaultAdminClientUsesHybridKeyExchangeWithBroker() throws Exception {
         @Cleanup
-        PulsarAdmin admin = admin(pulsar.getWebServiceAddressTls(), Map.of());
+        PulsarAdmin admin = admin(pulsar.getWebServiceAddressTls(), DEFAULT_GROUPS);
         assertThat(admin.clusters().getClusters()).contains(configClusterName);
     }
 
@@ -183,7 +189,7 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         // The proxy forwards admin requests with Jetty's HTTP client on the platform JSSE provider.
         requireJdkHybridSupport();
         @Cleanup
-        PulsarAdmin admin = admin(proxyWebServiceUrlTls, Map.of());
+        PulsarAdmin admin = admin(proxyWebServiceUrlTls, DEFAULT_GROUPS);
         assertThat(admin.clusters().getClusters()).contains(configClusterName);
     }
 
@@ -191,19 +197,18 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
     public void jdkEngineClientUsesHybridKeyExchange() throws Exception {
         requireJdkHybridSupport();
         @Cleanup
-        PulsarClient direct = client(pulsar.getBrokerServiceUrlTls(), Map.of("sslProvider", "JDK"));
+        PulsarClient direct = clientBuilder(pulsar.getBrokerServiceUrlTls(), DEFAULT_GROUPS).sslProvider("JDK").build();
         produceAndConsume(direct, "persistent://public/default/pqc-jdk-direct");
         @Cleanup
-        PulsarClient proxied = client(proxyServiceUrlTls, Map.of("sslProvider", "JDK"));
+        PulsarClient proxied = clientBuilder(proxyServiceUrlTls, DEFAULT_GROUPS).sslProvider("JDK").build();
         produceAndConsume(proxied, "persistent://public/default/pqc-jdk-proxied");
     }
 
     @Test
     public void classicalOnlyClientsAreRejected() throws Exception {
-        Map<String, Object> classicalOnly = Map.of("tlsNamedGroups", List.of("x25519", "secp256r1"));
         for (String serviceUrl : List.of(pulsar.getBrokerServiceUrlTls(), proxyServiceUrlTls)) {
             @Cleanup
-            PulsarClient client = client(serviceUrl, classicalOnly);
+            PulsarClient client = client(serviceUrl, CLASSICAL_ONLY);
             assertThatThrownBy(() -> client.newProducer().topic("persistent://public/default/pqc-rejected")
                     .create())
                     .as("a classical-only client must not connect to %s", serviceUrl)
@@ -211,7 +216,7 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         }
         for (String serviceHttpUrl : List.of(pulsar.getWebServiceAddressTls(), proxyWebServiceUrlTls)) {
             @Cleanup
-            PulsarAdmin admin = admin(serviceHttpUrl, classicalOnly);
+            PulsarAdmin admin = admin(serviceHttpUrl, CLASSICAL_ONLY);
             assertThatThrownBy(() -> admin.clusters().getClusters())
                     .as("a classical-only admin client must not connect to %s", serviceHttpUrl)
                     .isInstanceOf(Exception.class);
