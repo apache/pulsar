@@ -28,9 +28,12 @@ import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -51,7 +54,7 @@ import lombok.CustomLog;
  * <p>Configured groups that a TLS engine does not support are skipped with a warning, matching how the JDK
  * treats unknown names in {@code jdk.tls.namedGroups}. When none of the configured groups is supported, the
  * TLS context cannot negotiate any key exchange, so the build fails instead of starting a listener that rejects
- * every handshake.
+ * every handshake. A group listed more than once is used once, at its first position.
  *
  * <p>JSSE has no API that answers whether a provider supports a group: the named groups of
  * {@code SSLContext.getSupportedSSLParameters()} are {@code null} on Conscrypt and BCJSSE, and on the JDK
@@ -376,12 +379,17 @@ public final class TlsNamedGroups {
 
     private static List<String> filter(List<String> namedGroups, GroupSupport support, String engine) {
         List<String> accepted = new ArrayList<>(namedGroups.size());
-        List<String> skipped = new ArrayList<>();
+        Set<String> acceptedLowerCase = new HashSet<>();
+        Set<String> skipped = new LinkedHashSet<>();
         for (String group : namedGroups) {
-            if (support.isSupported(group)) {
-                accepted.add(group);
-            } else {
+            if (!support.isSupported(group)) {
                 skipped.add(group);
+            } else if (acceptedLowerCase.add(group.toLowerCase(Locale.ROOT))) {
+                // A group listed twice keeps its first position. A repeated name is an error for
+                // SSLParameters.setNamedGroups, and one differing only in case names the same group on
+                // the engines that match names case-insensitively, so both are dropped here, after the
+                // support check: an engine may know only one of the spellings.
+                accepted.add(group);
             }
         }
         if (accepted.isEmpty()) {

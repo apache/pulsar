@@ -20,10 +20,12 @@ package org.apache.pulsar.common.util.tls;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import io.netty.handler.ssl.OpenSsl;
 import java.nio.ByteBuffer;
 import java.security.Provider;
 import java.util.List;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import org.testng.SkipException;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -86,6 +88,28 @@ public class TlsNamedGroupsTest {
                 .containsExactly("X25519", "SECP256R1");
         assertThat(TlsNamedGroups.filterSupported(context("Conscrypt"), List.of("SECP256R1", "secp256r1")))
                 .containsExactly("secp256r1");
+    }
+
+    /**
+     * A repeated group is an error for {@code SSLParameters.setNamedGroups}, so it is dropped while the groups
+     * are resolved, as is a repetition that differs only in case.
+     */
+    @Test(dataProvider = "jsseProviders")
+    public void duplicateGroupsAreUsedOnce(String jsseProvider) throws Exception {
+        List<String> groups = TlsNamedGroups.filterSupported(context(jsseProvider),
+                List.of("x25519", "secp256r1", "x25519", "X25519", "NoSuchGroup", "NoSuchGroup"));
+        assertThat(groups).containsExactly("x25519", "secp256r1");
+        // The result is what every engine of the context is given.
+        TlsNamedGroups.setNamedGroups(new SSLParameters(), groups.toArray(new String[0]));
+    }
+
+    @Test
+    public void duplicateGroupsAreUsedOnceByOpenSsl() {
+        if (!OpenSsl.isAvailable()) {
+            throw new SkipException("Netty's OpenSSL engine is not available on this platform");
+        }
+        assertThat(TlsNamedGroups.filterSupportedByOpenSsl(List.of("x25519", "secp256r1", "x25519", "X25519")))
+                .containsExactly("x25519", "secp256r1");
     }
 
     /**

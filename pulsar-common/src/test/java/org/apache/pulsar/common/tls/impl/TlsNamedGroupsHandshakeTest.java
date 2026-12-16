@@ -250,6 +250,14 @@ public class TlsNamedGroupsHandshakeTest {
         assertThat(handshakes(engine, List.of("NoSuchGroup", HYBRID), engine, List.of(HYBRID))).isTrue();
     }
 
+    /** A group listed twice must not break the context: JSSE rejects a repeated name per engine. */
+    @Test(dataProvider = "engines")
+    public void duplicateGroupsAreUsedOnce(Engine engine) throws Exception {
+        require(engine);
+        assertThat(handshakes(engine, List.of(HYBRID, "x25519", HYBRID), engine, List.of(HYBRID, HYBRID)))
+                .isTrue();
+    }
+
     @Test(dataProvider = "engines")
     public void noSupportedGroupFailsTheBuild(Engine engine) throws Exception {
         require(engine);
