@@ -1359,9 +1359,14 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
                 batchSizes.recyle();
                 batchIndexesAcks.recycle();
+                // The assignor dropped the uuid of a chunked message when it assigned its last chunk: pin the
+                // replayed chunks to their consumer again, so that they are not dispatched as orphan chunks
+                assignor.restoreUuidMapping(consumer, entryAndMetadataList);
                 replayUndispatchedEntries(entryAndMetadataList);
                 while (assignIterator.hasNext()) {
-                    replayUndispatchedEntries(assignIterator.next().getValue());
+                    final Map.Entry<Consumer, List<EntryAndMetadata>> notReached = assignIterator.next();
+                    assignor.restoreUuidMapping(notReached.getKey(), notReached.getValue());
+                    replayUndispatchedEntries(notReached.getValue());
                 }
                 return true;
             }
