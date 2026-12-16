@@ -255,6 +255,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 this.writeStorageError.remove(labelValues);
                 this.readOffloadError.remove(labelValues);
                 this.readOffloadRate.remove(labelValues);
+                this.readOffloadBytes.remove(labelValues);
                 this.readOffloadIndexLatency.remove(labelValues);
                 this.readOffloadDataLatency.remove(labelValues);
 
