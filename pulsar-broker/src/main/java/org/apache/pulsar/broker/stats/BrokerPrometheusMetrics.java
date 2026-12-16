@@ -40,8 +40,6 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
     private final PrometheusRegistry registry = new PrometheusRegistry();
     private final String cluster;
     private final Labels labels;
-    private final Counter rangesTruncated;
-    private final Counter indexesTruncated;
     private final Counter acquired;
     private final Counter released;
     private final Counter entryReads;
@@ -56,11 +54,6 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
         this.cluster = cluster;
         // Keep the resource label used by OTel queries in addition to the servlet's standard cluster label.
         labels = Labels.of("pulsar_cluster", cluster);
-        // The native endpoint aggregates across cursors even when per-topic metrics are disabled.
-        rangesTruncated = counter(LEDGER + "cursor_persist_unacked_ranges_truncated",
-                "Cursor writes that truncated unacknowledged ranges.");
-        indexesTruncated = counter(LEDGER + "cursor_persist_batch_deleted_indexes_truncated",
-                "Cursor writes that truncated batch-deleted indexes.");
         acquired = counter(LEDGER + "inflight_read_acquire_count", "In-flight read permit acquisitions.");
         released = counter(LEDGER + "inflight_read_release_count", "In-flight read permit releases.");
         entryReads = counter(FIND + "entry_read_count", "Entries read during a timestamp search.",
@@ -89,16 +82,6 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
                 .classicOnly().classicUpperBounds(OpenTelemetryMessageFinderStats.DURATION_BUCKETS.stream()
                         .mapToDouble(Double::doubleValue).toArray())
                 .withoutExemplars().register(registry);
-    }
-
-    @Override
-    public void unackedRangesTruncated() {
-        rangesTruncated.inc();
-    }
-
-    @Override
-    public void batchDeletedIndexesTruncated() {
-        indexesTruncated.inc();
     }
 
     @Override

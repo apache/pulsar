@@ -25,7 +25,6 @@ import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.ObservableLongMeasurement;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
-import org.apache.pulsar.common.stats.BrokerMetrics;
 import org.apache.pulsar.opentelemetry.Constants;
 
 public class OpenTelemetryManagedCursorStats implements AutoCloseable {
@@ -67,11 +66,9 @@ public class OpenTelemetryManagedCursorStats implements AutoCloseable {
             "pulsar.broker.managed_ledger.cursor.persist.batch_deleted_indexes.truncated";
     private final LongCounter persistBatchDeletedIndexesTruncated;
 
-    private final BrokerMetrics brokerMetrics;
     private final BatchCallback batchCallback;
 
     public OpenTelemetryManagedCursorStats(OpenTelemetry openTelemetry, ManagedLedgerFactoryImpl factory) {
-        this.brokerMetrics = BrokerMetrics.from(openTelemetry);
         var meter = openTelemetry.getMeter(Constants.BROKER_INSTRUMENTATION_SCOPE_NAME);
 
         persistOperationCounter = meter
@@ -147,12 +144,10 @@ public class OpenTelemetryManagedCursorStats implements AutoCloseable {
 
     public void incrementPersistUnackedRangesTruncated(ManagedCursor cursor) {
         persistUnackedRangesTruncated.add(1, cursor.getManagedCursorAttributes().getAttributes());
-        brokerMetrics.unackedRangesTruncated();
     }
 
     public void incrementPersistBatchDeletedIndexesTruncated(ManagedCursor cursor) {
         persistBatchDeletedIndexesTruncated.add(1, cursor.getManagedCursorAttributes().getAttributes());
-        brokerMetrics.batchDeletedIndexesTruncated();
     }
 
     private void recordMetrics(ManagedCursor cursor) {

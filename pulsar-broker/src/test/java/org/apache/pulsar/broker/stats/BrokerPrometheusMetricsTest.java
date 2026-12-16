@@ -91,16 +91,14 @@ public class BrokerPrometheusMetricsTest {
                     .timeCredential(CompletableFuture.completedFuture("ok"), "token").join();
 
             var metrics = endpoint.getMetrics();
-            var truncated = metrics.findSingleMetricByNameAndLabels(
-                    LEDGER + "cursor_persist_unacked_ranges_truncated_total");
-            assertThat(truncated.value).isEqualTo(1);
+            assertThat(metrics.getNameToDataPoints().keySet()).doesNotContain(
+                    LEDGER + "cursor_persist_unacked_ranges_truncated_total",
+                    LEDGER + "cursor_persist_batch_deleted_indexes_truncated_total");
+            var acquired = metrics.findSingleMetricByNameAndLabels(LEDGER + "inflight_read_acquire_count_total");
+            assertThat(acquired.value).isPositive();
             String cluster = pulsar.getConfiguration().getClusterName();
-            assertThat(truncated.tags).containsOnlyKeys("cluster", "pulsar_cluster")
+            assertThat(acquired.tags).containsOnlyKeys("cluster", "pulsar_cluster")
                     .containsEntry("cluster", cluster).containsEntry("pulsar_cluster", cluster);
-            assertThat(metrics.findSingleMetricByNameAndLabels(
-                    LEDGER + "cursor_persist_batch_deleted_indexes_truncated_total").value).isEqualTo(1);
-            assertThat(metrics.findSingleMetricByNameAndLabels(LEDGER + "inflight_read_acquire_count_total").value)
-                    .isPositive();
             assertThat(metrics.findSingleMetricByNameAndLabels(LEDGER + "inflight_read_release_count_total").value)
                     .isPositive();
             var reason = Pair.of(FIND + "reason", "seek");
@@ -129,12 +127,15 @@ public class BrokerPrometheusMetricsTest {
             assertThat(next.findSingleMetricByNameAndLabels(lastSuccess, purpose).value).isEqualTo(timestamp);
             assertThat(next.findSingleMetricByNameAndLabels("pulsar_tls_reload_total",
                     purpose, Pair.of("result", "failure")).value).isEqualTo(1);
-            assertThat(next.findSingleMetricByNameAndLabels(
-                    LEDGER + "cursor_persist_unacked_ranges_truncated_total").value).isEqualTo(1);
+            assertThat(next.findSingleMetricByNameAndLabels(FIND + "entry_read_count_total", reason, storage).value)
+                    .isEqualTo(1);
             if (enableOpenTelemetry) {
                 var otel = context.getOpenTelemetryMetricReader().collectAllMetrics();
+                var attributes = cursor.getManagedCursorAttributes().getAttributes();
                 assertMetricLongSumValue(otel, OpenTelemetryManagedCursorStats.PERSIST_UNACKED_RANGES_TRUNCATED,
-                        cursor.getManagedCursorAttributes().getAttributes(), 1);
+                        attributes, 1);
+                assertMetricLongSumValue(otel, OpenTelemetryManagedCursorStats.PERSIST_BATCH_DELETED_INDEXES_TRUNCATED,
+                        attributes, 1);
             }
         }
     }

@@ -36,10 +36,6 @@ public interface BrokerMetrics {
         return telemetry instanceof WithBrokerMetrics wrapped ? wrapped.metrics() : NOOP;
     }
 
-    default void unackedRangesTruncated() { }
-
-    default void batchDeletedIndexesTruncated() { }
-
     default void readPermitsAcquired() { }
 
     default void readPermitsReleased() { }
