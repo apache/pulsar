@@ -113,23 +113,9 @@ public interface LoadManager {
     }
 
     /**
-     * Update namespace bundle resource quota on ZK. The modular manager may wait for an existing round,
-     * including delays between batches. Use {@link #writeResourceQuotasToZooKeeperAsync()} from its update worker
-     * and do not block the worker waiting for the result.
+     * Update namespace bundle resource quota on ZK.
      */
     void writeResourceQuotasToZooKeeper() throws Exception;
-
-    /**
-     * Periodic version of {@link #writeResourceQuotasToZooKeeper()}. The default preserves synchronous implementations.
-     */
-    default CompletableFuture<Void> writeResourceQuotasToZooKeeperAsync() {
-        try {
-            writeResourceQuotasToZooKeeper();
-            return CompletableFuture.completedFuture(null);
-        } catch (Exception e) {
-            return CompletableFuture.failedFuture(e);
-        }
-    }
 
     /**
      * Generate load balancing stats metrics.

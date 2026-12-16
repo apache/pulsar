@@ -18,18 +18,18 @@
  */
 package org.apache.pulsar.broker.loadbalance.impl;
 
-import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.SequencedSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import lombok.Builder;
 import lombok.CustomLog;
-import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
 import org.apache.pulsar.broker.resources.LoadBalanceResources;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -46,11 +46,11 @@ final class LoadDataWriter {
     private final LoadData data;
     private final LoadBalanceResources resources;
     private final Executor worker;
-    // Runs the next batch on the worker after the configured delay.
+    // Runs the next batch on the worker, after the configured delay in production.
     private final Executor nextBatchExecutor;
     private final int batchSize;
-    private final LinkedHashSet<String> bundles = new LinkedHashSet<>();
-    private final LinkedHashSet<String> brokers = new LinkedHashSet<>();
+    private final SequencedSet<String> bundles = new LinkedHashSet<>();
+    private final SequencedSet<String> brokers = new LinkedHashSet<>();
     // The writes of the latest batch. A deletion waits for them, so a stale write cannot recreate the data.
     private CompletableFuture<Void> inFlight = CompletableFuture.completedFuture(null);
     // A periodic tick must never wait for aggregation holding bundleDataLock.
@@ -58,15 +58,10 @@ final class LoadDataWriter {
     private CompletableFuture<Void> current = CompletableFuture.completedFuture(null);
     private volatile boolean stopped;
 
-    LoadDataWriter(LoadData data, LoadBalanceResources resources, Executor worker, ServiceConfiguration conf,
-                   Object bundleDataLock) {
-        this(data, resources, worker, delayed(worker, conf.getLoadBalancerLoadDataWriteBatchDelayMillis()),
-                conf.getLoadBalancerLoadDataWriteBatchSize(), bundleDataLock);
-    }
-
-    @VisibleForTesting
-    LoadDataWriter(LoadData data, LoadBalanceResources resources, Executor worker, Executor nextBatchExecutor,
-                   int batchSize, Object bundleDataLock) {
+    // A batch size of zero or less submits the whole round at once.
+    @Builder
+    private LoadDataWriter(LoadData data, LoadBalanceResources resources, Object bundleDataLock, Executor worker,
+                           Executor nextBatchExecutor, int batchSize) {
         this.bundleDataLock = bundleDataLock;
         this.data = data;
         this.resources = resources;
@@ -75,9 +70,11 @@ final class LoadDataWriter {
         this.batchSize = batchSize > 0 ? batchSize : Integer.MAX_VALUE;
     }
 
-    private static Executor delayed(Executor worker, long delayMillis) {
-        // The JDK waits on its shared timer thread, then hands the batch to the worker. The worker rejects tasks
-        // only after stop(), which has already completed the round.
+    /**
+     * Returns an executor that runs a task on the worker after the delay. The JDK waits on its shared timer thread.
+     * The worker rejects tasks only after stop(), which has already completed the round.
+     */
+    static Executor delayed(Executor worker, long delayMillis) {
         return delayMillis > 0 ? CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS, worker)
                 : worker;
     }
@@ -97,20 +94,18 @@ final class LoadDataWriter {
             current = round;
         }
         try {
-            worker.execute(batchTask(round, () -> {
-                if (!isLeader.getAsBoolean()) {
-                    round.complete(null);
-                    return;
-                }
+            worker.execute(() -> runBatch(round, isLeader, null, () -> {
                 bundles.clear();
                 brokers.clear();
+                if (!isLeader.getAsBoolean()) {
+                    return;
+                }
                 List<String> selected = selectBundles.get();
-                // Aggregation may have waited on the metadata store since the initial leader check.
+                // Aggregation may have waited on the metadata store since the leader check.
                 if (isLeader.getAsBoolean()) {
                     bundles.addAll(selected);
                     brokers.addAll(data.getBrokerData().keySet());
                 }
-                writeBatch(round, isLeader, null);
             }));
         } catch (RuntimeException error) {
             round.completeExceptionally(error);
@@ -118,22 +113,45 @@ final class LoadDataWriter {
         return round.copy();
     }
 
-    private Runnable batchTask(CompletableFuture<Void> round, Runnable action) {
-        return () -> {
-            try {
-                synchronized (bundleDataLock) {
-                    if (!stopped) {
-                        action.run();
-                    }
+    // Prepares and submits one batch under bundleDataLock, then handles its completion outside the lock.
+    private void runBatch(CompletableFuture<Void> round, BooleanSupplier isLeader, Throwable firstFailure,
+                          Runnable prepare) {
+        CompletableFuture<Void> writes;
+        boolean lastBatch;
+        try {
+            synchronized (bundleDataLock) {
+                if (stopped) {
+                    return;
                 }
-            } catch (Throwable error) {
-                round.completeExceptionally(error);
+                prepare.run();
+                writes = submitBatch(isLeader);
+                lastBatch = bundles.isEmpty() && brokers.isEmpty();
             }
-        };
+        } catch (Throwable error) {
+            round.completeExceptionally(error);
+            return;
+        }
+        writes.whenComplete((ignored, error) -> {
+            Throwable failure = firstFailure != null ? firstFailure : error;
+            if (lastBatch) {
+                if (failure == null) {
+                    round.complete(null);
+                } else {
+                    round.completeExceptionally(failure);
+                }
+                return;
+            }
+            // A failed write must not starve the remaining bundles or the broker time averages.
+            try {
+                nextBatchExecutor.execute(() -> runBatch(round, isLeader, failure, () -> { }));
+            } catch (RuntimeException e) {
+                round.completeExceptionally(e);
+            }
+        });
     }
 
-    // Called with bundleDataLock held for both the initial batch and each continuation.
-    private void writeBatch(CompletableFuture<Void> round, BooleanSupplier isLeader, Throwable firstFailure) {
+    // Called with bundleDataLock held.
+    private CompletableFuture<Void> submitBatch(BooleanSupplier isLeader) {
         List<CompletableFuture<Void>> writes = new ArrayList<>();
         Iterator<String> bundleKeys = bundles.iterator();
         Iterator<String> brokerKeys = brokers.iterator();
@@ -162,32 +180,16 @@ final class LoadDataWriter {
                 }
             }
         }
-
-        boolean lastBatch = bundles.isEmpty() && brokers.isEmpty();
         inFlight = FutureUtil.waitForAll(writes);
-        inFlight.whenComplete((ignored, error) -> {
-            Throwable failure = firstFailure != null ? firstFailure : error;
-            if (lastBatch) {
-                if (failure == null) {
-                    round.complete(null);
-                } else {
-                    round.completeExceptionally(failure);
-                }
-                return;
-            }
-            // A failed write must not starve the remaining bundles or the broker time averages.
-            try {
-                nextBatchExecutor.execute(batchTask(round, () -> writeBatch(round, isLeader, failure)));
-            } catch (RuntimeException e) {
-                round.completeExceptionally(e);
-            }
-        });
+        return inFlight;
     }
 
+    /**
+     * Stops further batches and releases the callers waiting for the current round. A batch that is already
+     * being submitted finishes its submission.
+     */
     void stop() {
-        synchronized (bundleDataLock) {
-            stopped = true;
-        }
+        stopped = true;
         CompletableFuture<Void> round;
         synchronized (roundLock) {
             round = current;

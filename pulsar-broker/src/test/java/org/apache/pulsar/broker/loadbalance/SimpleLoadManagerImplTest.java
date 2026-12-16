@@ -20,7 +20,6 @@ package org.apache.pulsar.broker.loadbalance;
 
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -539,7 +538,6 @@ public class SimpleLoadManagerImplTest extends TestRetrySupport {
     public void testTask() throws Exception {
         LoadManager loadManager = mock(LoadManager.class);
         AtomicReference<LoadManager> atomicLoadManager = new AtomicReference<>(loadManager);
-        doCallRealMethod().when(loadManager).writeResourceQuotasToZooKeeperAsync();
         LoadResourceQuotaUpdaterTask task1 = new LoadResourceQuotaUpdaterTask(atomicLoadManager);
         task1.run();
         verify(loadManager, times(1)).writeResourceQuotasToZooKeeper();

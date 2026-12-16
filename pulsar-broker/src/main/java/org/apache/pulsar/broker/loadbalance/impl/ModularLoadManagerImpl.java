@@ -237,8 +237,15 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     public void initialize(final PulsarService pulsar) {
         this.pulsar = pulsar;
         this.pulsarResources = pulsar.getPulsarResources();
-        loadDataWriter = new LoadDataWriter(loadData, pulsarResources.getLoadBalanceResources(),
-                executors, pulsar.getConfiguration(), bundleDataLock);
+        loadDataWriter = LoadDataWriter.builder()
+                .data(loadData)
+                .resources(pulsarResources.getLoadBalanceResources())
+                .bundleDataLock(bundleDataLock)
+                .worker(executors)
+                .nextBatchExecutor(LoadDataWriter.delayed(executors,
+                        pulsar.getConfiguration().getLoadBalancerLoadDataWriteBatchDelayMillis()))
+                .batchSize(pulsar.getConfiguration().getLoadBalancerLoadDataWriteBatchSize())
+                .build();
         brokersData = pulsar.getCoordinationService().getLockManager(LocalBrokerData.class);
         metadataStoreListenerCleanups.add(
                 pulsar.getLocalMetadataStore().registerCancellableListener(this::handleDataNotification));
@@ -1454,8 +1461,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         }
     }
 
-    @Override
-    public CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
+    // Start a write round without waiting for it. The round runs on the update worker.
+    CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
         return loadDataWriter.write(() -> !executors.isShutdown() && isLeader(), () -> {
             updateBundleData();
             int count = selectTopKBundle();

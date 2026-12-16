@@ -32,6 +32,7 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,7 +41,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
-import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.LoadData;
 import org.apache.pulsar.broker.resources.LoadBalanceResources;
 import org.apache.pulsar.broker.resources.LoadBalanceResources.BrokerTimeAverageDataResources;
@@ -80,8 +80,14 @@ public class LoadDataWriterTest {
             data.getBundleData().put("a", new BundleData(10, 1000));
             data.getBundleData().put("b", new BundleData(10, 1000));
             data.getBrokerData().put("broker", new BrokerData(new LocalBrokerData()));
-            writer = new LoadDataWriter(data, resources, task -> worker.execute(task),
-                    task -> nextBatchExecutor.execute(task), batchSize, bundleDataLock);
+            writer = LoadDataWriter.builder()
+                    .data(data)
+                    .resources(resources)
+                    .bundleDataLock(bundleDataLock)
+                    .worker(task -> worker.execute(task))
+                    .nextBatchExecutor(task -> nextBatchExecutor.execute(task))
+                    .batchSize(batchSize)
+                    .build();
         }
 
         CompletableFuture<Void> start() {
@@ -277,9 +283,6 @@ public class LoadDataWriterTest {
     @Test
     public void configuredDelayRunsEachLaterBatchOnTheWorker() throws Exception {
         Fixture f = new Fixture(1);
-        ServiceConfiguration conf = new ServiceConfiguration();
-        conf.setLoadBalancerLoadDataWriteBatchSize(1);
-        conf.setLoadBalancerLoadDataWriteBatchDelayMillis(50);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try {
             Thread workerThread = worker.submit(Thread::currentThread).get();
@@ -287,7 +290,14 @@ public class LoadDataWriterTest {
                 assertThat(Thread.currentThread()).isSameAs(workerThread);
                 return CompletableFuture.completedFuture(null);
             }).when(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
-            LoadDataWriter writer = new LoadDataWriter(f.data, f.resources, worker, conf, f.bundleDataLock);
+            LoadDataWriter writer = LoadDataWriter.builder()
+                    .data(f.data)
+                    .resources(f.resources)
+                    .bundleDataLock(f.bundleDataLock)
+                    .worker(worker)
+                    .nextBatchExecutor(LoadDataWriter.delayed(worker, 50))
+                    .batchSize(1)
+                    .build();
             long start = System.nanoTime();
             writer.write(f.leader::get, () -> List.of("a", "b")).get(10, TimeUnit.SECONDS);
             // Three single-write batches are separated by two delays.
@@ -296,6 +306,45 @@ public class LoadDataWriterTest {
             verify(f.brokers).updateTimeAverageBrokerData(eq("broker"), any());
         } finally {
             worker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void roundCompletesOutsideTheManagersLock() {
+        Fixture f = new Fixture(0);
+        Queue<Runnable> queued = new ArrayDeque<>();
+        f.worker = queued::add;
+        CompletableFuture<Void> round = f.start();
+        AtomicBoolean lockHeldOnCompletion = new AtomicBoolean(true);
+        round.whenComplete((ignored, error) -> lockHeldOnCompletion.set(Thread.holdsLock(f.bundleDataLock)));
+        queued.remove().run();
+        assertThat(round).isCompleted();
+        assertThat(lockHeldOnCompletion).as("callbacks must not run under bundleDataLock").isFalse();
+    }
+
+    @Test
+    public void stopDoesNotWaitForTheManagersLock() throws Exception {
+        Fixture f = new Fixture(1);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (f.bundleDataLock) {
+                locked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        holder.start();
+        try {
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            CompletableFuture.runAsync(f.writer::stop).get(10, TimeUnit.SECONDS);
+            assertThat(f.start()).isCompleted();
+        } finally {
+            release.countDown();
+            holder.join();
         }
     }
 }

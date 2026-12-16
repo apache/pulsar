@@ -116,22 +116,8 @@ public interface ModularLoadManager {
 
     /**
      * As the leader broker, write bundle data aggregated from all brokers to ZooKeeper.
-     * This can wait for an active round and all inter-batch delays. Use {@link #writeBundleDataOnZooKeeperAsync()}
-     * from the load manager worker and do not block that worker waiting for the result.
      */
     void writeBundleDataOnZooKeeper();
-
-    /**
-     * Periodic version of {@link #writeBundleDataOnZooKeeper()}. The default preserves synchronous implementations.
-     */
-    default CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
-        try {
-            writeBundleDataOnZooKeeper();
-            return CompletableFuture.completedFuture(null);
-        } catch (Exception e) {
-            return CompletableFuture.failedFuture(e);
-        }
-    }
 
     /**
      * Get available broker list in cluster.
