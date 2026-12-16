@@ -564,6 +564,42 @@ public class SslParametersSynthesisTest {
         assertThat(subscribing.jdkHandleDisposals).as("the SSLContext subscription is released").hasValue(1);
     }
 
+    /**
+     * An empty named-groups array is not "the defaults" for {@code SSLParameters}: it leaves an engine
+     * without any key exchange group. A companion carrying one is rejected, on a first delivery and on a
+     * rotation, where the last-good context stays.
+     */
+    @Test
+    public void emptyCompanionNamedGroupsAreRejected() throws Exception {
+        requireNamedGroupsApi();
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, namedGroups(), List.of("secp384r1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                namedGroups()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+
+        CompanionFactory factory = new CompanionFactory(serverJdkContext(), namedGroups("secp384r1"));
+        List<SslContext> deliveries = new ArrayList<>();
+        TlsHandle<SslContext> handle = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL), deliveries::add).join().orElseThrow();
+        SslContext lastGood = handle.get();
+        factory.rotate(serverJdkContext(), namedGroups());
+        assertThat(handle.get()).as("the rejected rotation publishes nothing").isSameAs(lastGood);
+        assertThat(deliveries).containsExactly(lastGood);
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+
+        // The rejected companion is not retained either: a rotation that cannot fetch its companion falls
+        // back to the last one that produced a context.
+        factory.failCompanionRequests();
+        factory.rotate(serverJdkContext(), null);
+        assertThat(handle.get()).as("the next rotation is published").isNotSameAs(lastGood);
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+        handle.dispose();
+    }
+
     @Test
     public void synthesisSpecWithoutNamedGroupsKeepsTheEngineDefaults() throws Exception {
         assertThat(TlsSynthesisSpec.client(true).namedGroups()).isEmpty();

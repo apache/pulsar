@@ -1202,6 +1202,50 @@ public class JettyTlsFactoryTest {
         }
     }
 
+    /**
+     * An empty named-groups array is not "the defaults" for {@code SSLParameters}: it leaves an engine
+     * without any key exchange group. A companion carrying one is rejected, as for the synthesized Netty
+     * contexts: at build time the build fails, on a rotation the running configuration stays.
+     */
+    @Test
+    public void emptyCompanionNamedGroupsAreRejected() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rotated = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+
+        ScriptableFactory emptyAtBuild = new ScriptableFactory(initial, namedGroupsCompanion());
+        assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(emptyAtBuild, TlsPurpose.WEB,
+                SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("secp384r1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+        assertThatThrownBy(() -> JettyTlsFactory.createReloadingClientFactory(emptyAtBuild,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null,
+                List.of("secp384r1"));
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            factory.deferCompanions();
+            factory.deliver(rotated);
+            factory.completeCompanion(0, namedGroupsCompanion());
+            assertThat(sslContextFactory.getSslContext()).isSameAs(initial);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("neither the engine defaults nor an engine without groups: the running groups stay")
+                    .containsExactly("secp384r1");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
     /** The same on the client factory, whose rotations go through the same coordinator. */
     @Test
     public void clientRotationValidatesNamedGroupsBeforeApplyingThem() throws Exception {

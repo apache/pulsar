@@ -393,7 +393,8 @@ public final class TlsContexts {
      * @param namedGroups                the consumer's TLS named groups in preference order, empty for the TLS
      *                                   engine's defaults
      * @return a Netty client context backed by the JDK context, carrying the composed engine policy
-     * @throws IllegalArgumentException when none of the effective named groups is supported
+     * @throws IllegalArgumentException when none of the effective named groups is supported, or the companion's
+     *                                  named groups are an empty array
      * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
      */
     public static SslContext synthesizeNettyClientFromJdk(SSLContext sslContext,
@@ -452,7 +453,8 @@ public final class TlsContexts {
      * @param namedGroups     the consumer's TLS named groups in preference order, empty for the TLS engine's
      *                        defaults
      * @return a Netty server context backed by the JDK context, carrying the composed engine policy
-     * @throws IllegalArgumentException when none of the effective named groups is supported
+     * @throws IllegalArgumentException when none of the effective named groups is supported, or the companion's
+     *                                  named groups are an empty array
      * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
      */
     public static SslContext synthesizeNettyServerFromJdk(SSLContext sslContext,
@@ -475,17 +477,12 @@ public final class TlsContexts {
      */
     private static void applyNamedGroups(SSLParameters overlay, SSLContext sslContext,
                                          List<String> consumerNamedGroups) {
-        String[] companionNamedGroups = TlsNamedGroups.getNamedGroups(overlay);
-        if (companionNamedGroups != null && companionNamedGroups.length == 0) {
-            return;
+        // The same resolution as for a synthesized Jetty factory, including the rejection of a companion
+        // whose named groups are an empty array.
+        String[] namedGroups = TlsNamedGroups.resolveForSynthesis(sslContext, overlay, consumerNamedGroups);
+        if (namedGroups != null) {
+            TlsNamedGroups.setNamedGroups(overlay, namedGroups);
         }
-        List<String> namedGroups = companionNamedGroups != null ? List.of(companionNamedGroups)
-                : consumerNamedGroups;
-        if (namedGroups == null || namedGroups.isEmpty()) {
-            return;
-        }
-        TlsNamedGroups.setNamedGroups(overlay,
-                TlsNamedGroups.filterSupported(sslContext, namedGroups).toArray(new String[0]));
     }
 
     private static ClientAuth toNettyClientAuth(TlsClientAuthMode clientAuthMode) {

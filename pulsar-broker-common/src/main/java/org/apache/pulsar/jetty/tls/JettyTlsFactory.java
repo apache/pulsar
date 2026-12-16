@@ -180,7 +180,8 @@ public final class JettyTlsFactory {
      * @param namedGroups the TLS key exchange groups in preference order (for example {@code X25519MLKEM768}),
      *                    or {@code null}/empty for the TLS engine's defaults; groups the JSSE provider does not
      *                    support are skipped with a warning. A factory-supplied {@code SSLParameters}
-     *                    companion with named groups wins.
+     *                    companion with named groups wins; one whose named groups are an empty array is
+     *                    rejected.
      * @return the reloading factory and its subscription handle
      * @throws IllegalArgumentException when the JSSE provider supports none of the named groups in force
      */
@@ -576,7 +577,9 @@ public final class JettyTlsFactory {
     /**
      * The TLS key exchange groups in force for one delivery of a synthesized Jetty factory: the factory
      * companion's when it sets any, else the consumer's, reduced to the groups the JSSE provider of the
-     * delivered {@code SSLContext} supports.
+     * delivered {@code SSLContext} supports. This is the resolution the synthesized Netty contexts use
+     * ({@link TlsNamedGroups#resolveForSynthesis}), so both treat a companion alike; in particular both
+     * reject a companion whose named groups are an empty array.
      *
      * <p>This may probe the provider (see {@link TlsNamedGroups#filterSupported}), so it runs where a delivery
      * is prepared &mdash; the build, or the reload executor &mdash; and never while an engine is created for a
@@ -586,18 +589,13 @@ public final class JettyTlsFactory {
      * @param baseline            the factory companion in force for the delivery, or {@code null}
      * @param consumerNamedGroups the consumer's configured groups, or {@code null}/empty
      * @return the groups to set on every engine, or {@code null} to keep the TLS engine's defaults
-     * @throws IllegalArgumentException when the provider supports none of the groups in force
+     * @throws IllegalArgumentException when the companion's named groups are empty, or the provider supports
+     *                                  none of the groups in force
      * @throws IllegalStateException    when groups are in force and this JVM has no named-group API (Java 17-19)
      */
     static String[] resolveNamedGroups(SSLContext context, SSLParameters baseline,
                                        List<String> consumerNamedGroups) {
-        String[] companionNamedGroups = baseline == null ? null : TlsNamedGroups.getNamedGroups(baseline);
-        List<String> namedGroups = companionNamedGroups != null ? List.of(companionNamedGroups)
-                : consumerNamedGroups;
-        if (namedGroups == null || namedGroups.isEmpty()) {
-            return null;
-        }
-        return TlsNamedGroups.filterSupported(context, namedGroups).toArray(new String[0]);
+        return TlsNamedGroups.resolveForSynthesis(context, baseline, consumerNamedGroups);
     }
 
     /**

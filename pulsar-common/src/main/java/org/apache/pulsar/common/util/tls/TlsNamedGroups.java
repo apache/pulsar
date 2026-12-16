@@ -203,6 +203,43 @@ public final class TlsNamedGroups {
         return filter(namedGroups, group -> isOfferedBy(sslContext, providerName, group), providerName);
     }
 
+    /**
+     * The named groups in force for engines of a TLS context that Pulsar synthesizes around a
+     * {@code PulsarTlsFactory}'s {@link SSLContext}: those of the factory's {@link SSLParameters} companion
+     * when it sets any, else the consumer's configured groups, reduced to what the context's provider supports
+     * (see {@link #filterSupported}).
+     *
+     * <p>A companion with an <em>empty</em> named-groups array is rejected. For {@link SSLParameters} an
+     * empty array does not mean "the defaults" ({@code null} does): it leaves an engine without any named
+     * group, so TLS 1.3 cannot be negotiated at all and TLS 1.2 is left with the key exchanges that need no
+     * named group. The JSSE providers do not even agree on it &mdash; Conscrypt refuses such an engine. As
+     * that is the opposite of what restricting the groups is for, it is treated as a mistake of the factory
+     * rather than passed on to some engines and replaced by the defaults on others.
+     *
+     * @param sslContext          the context the engines are created from
+     * @param companion           the factory's engine-policy companion, or {@code null} when it supplies none
+     * @param consumerNamedGroups the consumer's configured groups, or {@code null}/empty
+     * @return the groups to set on every engine, or {@code null} to keep the TLS engine's defaults
+     * @throws IllegalArgumentException when the companion's named groups are empty, or the provider supports
+     *                                  none of the groups in force
+     * @throws IllegalStateException    when groups are in force and this JVM has no named-group API (Java 17-19)
+     */
+    public static String[] resolveForSynthesis(SSLContext sslContext, SSLParameters companion,
+                                               List<String> consumerNamedGroups) {
+        String[] companionNamedGroups = companion == null ? null : getNamedGroups(companion);
+        if (companionNamedGroups != null && companionNamedGroups.length == 0) {
+            throw new IllegalArgumentException("The TLS factory's SSLParameters companion sets an empty array of "
+                    + "named groups, which leaves the TLS engines without a key exchange group. Leave the named "
+                    + "groups unset (null) to use the configured TLS named groups or the TLS engine's defaults.");
+        }
+        List<String> namedGroups = companionNamedGroups != null ? List.of(companionNamedGroups)
+                : consumerNamedGroups;
+        if (namedGroups == null || namedGroups.isEmpty()) {
+            return null;
+        }
+        return filterSupported(sslContext, namedGroups).toArray(new String[0]);
+    }
+
     private static boolean isOfferedBy(SSLContext sslContext, String providerName, String group) {
         // Keyed by the name as configured: the JDK provider matches names case-insensitively, Conscrypt
         // does not.

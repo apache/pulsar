@@ -380,9 +380,7 @@ public final class TlsContextAcquisition {
                 return;
             }
             lastPublishedGeneration = generation;
-            if (baselineResolved) {
-                lastBaseline = baseline;
-            } else {
+            if (!baselineResolved) {
                 // A transient companion-fetch failure must not downgrade engine policy: keep the last-good
                 // baseline, read under the same guard so a stale companion can never have regressed it.
                 baseline = lastBaseline;
@@ -394,6 +392,10 @@ public final class TlsContextAcquisition {
             // the subscription stays live) and the equivalent guard in JettyTlsFactory's reload coordinator.
             try {
                 SslContext wrapped = synthesize(jdkContext, purpose, synthesis, baseline);
+                // Retained only once it has produced a context: a companion the synthesis rejects (named
+                // groups the provider does not support) must not become the baseline a later rotation
+                // falls back to.
+                lastBaseline = baseline;
                 this.latest = wrapped;
                 onLoadOrReload.accept(wrapped);
             } catch (Throwable t) {
