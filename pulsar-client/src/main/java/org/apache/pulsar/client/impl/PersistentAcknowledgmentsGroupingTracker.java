@@ -308,6 +308,15 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         return CompletableFuture.completedFuture(null);
     }
 
+    void removeChunkSequenceIfNotPending(MessageIdAdv id, MessageIdImpl[] chunks) {
+        // A flush dequeues an ACK before looking up its chunks. Do not remove the sequence between those steps.
+        synchronized (pendingAcksLock) {
+            if (!pendingIndividualAcks.contains(id)) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+            }
+        }
+    }
+
     @VisibleForTesting
     int getPendingIndividualAcksSize() {
         return pendingIndividualAcks.size();

@@ -27,6 +27,7 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.github.merlimat.slog.Logger;
@@ -2769,15 +2770,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    private boolean supportsIndividualRedelivery() {
+        return conf.getSubscriptionType() == SubscriptionType.Shared
+                || conf.getSubscriptionType() == SubscriptionType.Key_Shared;
+    }
+
+    boolean isDeadLetterCandidate(MessageId messageId) {
+        return possibleSendToDeadLetterTopicMessages != null && supportsIndividualRedelivery()
+                && possibleSendToDeadLetterTopicMessages.containsKey(messageId);
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages(Set<MessageId> messageIds) {
         if (messageIds.isEmpty()) {
             return;
         }
 
-        if (conf.getSubscriptionType() != SubscriptionType.Shared
-                && conf.getSubscriptionType() != SubscriptionType.Key_Shared) {
-            // We cannot redeliver single messages if subscription type is not Shared
+        if (!supportsIndividualRedelivery()) {
             redeliverUnacknowledgedMessages();
             return;
         }
@@ -2786,8 +2795,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
                 getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    if (!messageIdData.isEmpty()) {
-                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, messageIdData);
+                    // A failed DLQ send can expand one message into many chunk IDs.
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
+                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
                 });
@@ -2798,6 +2808,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.debug().attr("increase", messagesFromQueue)
                     .log("Redeliver unacked messages and increase permits");
             return;
+        }
+        // No DLQ send will run to release the sequences deferred by the timeout or negative-ack tracker.
+        if (deadLetterPolicy != null && !unAckedChunkedMessageIdSequenceMap.isEmpty()) {
+            for (MessageId id : messageIds) {
+                if (id instanceof MessageIdAdv messageId) {
+                    releaseChunkSequence(messageId, unAckedChunkedMessageIdSequenceMap.get(messageId));
+                }
+            }
         }
         if (cnx == null || (getState() == State.Connecting)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
@@ -2827,31 +2845,48 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
-        if (messageIds == null || messageIds.isEmpty()) {
-            return CompletableFuture.completedFuture(Collections.emptyList());
+        var ids = messageIds.stream().map(MessageIdAdv.class::cast);
+        if (possibleSendToDeadLetterTopicMessages == null) {
+            return CompletableFuture.completedFuture(ids.map(ConsumerImpl::toRedeliveryMessageIdData).toList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
-            final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
-            CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
-            return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
-                }
-                return null;
-            });
-        }).collect(Collectors.toList());
+        var futures = ids.map(this::redeliveryIdsAfterDeadLetter).toList();
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().map(CompletableFuture::join).flatMap(List::stream).toList());
+    }
+
+    private CompletableFuture<List<MessageIdData>> redeliveryIdsAfterDeadLetter(MessageIdAdv messageId) {
+        // Keep the sequence available to the ACK path, including a later grouped ACK flush.
+        MessageIdImpl[] chunks = unAckedChunkedMessageIdSequenceMap.get(messageId);
+        return processPossibleToDLQ(messageId).thenApply(sent -> {
+            if (sent) {
+                return List.of();
+            }
+            if (chunks == null) {
+                return List.of(toRedeliveryMessageIdData(messageId));
+            }
+            // A parent consumer forwards a TopicMessageId and can still acknowledge the original delivery
+            // after requesting redelivery. Only the local tracker deferred removal of its sequence.
+            if (messageId instanceof ChunkMessageIdImpl) {
+                releaseChunkSequence(messageId, chunks);
+            }
+            return Arrays.stream(chunks).filter(Objects::nonNull).map(ConsumerImpl::toRedeliveryMessageIdData).toList();
+        });
+    }
+
+    private void releaseChunkSequence(MessageIdAdv messageId, MessageIdImpl[] chunks) {
+        if (chunks != null
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
+            tracker.removeChunkSequenceIfNotPending(messageId, chunks);
+        }
+    }
+
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData().setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId()).setEntryId(messageId.getEntryId());
     }
 
     @SuppressWarnings("unchecked")
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
-        if (possibleSendToDeadLetterTopicMessages == null) {
-            return CompletableFuture.completedFuture(false);
-        }
         MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
         List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
         if (cachedMessages == null) {
