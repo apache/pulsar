@@ -583,6 +583,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
+            closeInterceptors();
             closeDeadLetterAndRetryProducers().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
