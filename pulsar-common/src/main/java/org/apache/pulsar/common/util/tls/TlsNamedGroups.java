@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import lombok.CustomLog;
 
@@ -50,6 +52,15 @@ import lombok.CustomLog;
  * treats unknown names in {@code jdk.tls.namedGroups}. When none of the configured groups is supported, the
  * TLS context cannot negotiate any key exchange, so the build fails instead of starting a listener that rejects
  * every handshake.
+ *
+ * <p>JSSE has no API that answers whether a provider supports a group: the named groups of
+ * {@code SSLContext.getSupportedSSLParameters()} are {@code null} on Conscrypt and BCJSSE, and on the JDK
+ * provider they are the <em>enabled defaults</em> (or {@code jdk.tls.namedGroups}), which leave out groups
+ * the provider implements, such as {@code SecP256r1MLKEM768}. Providers also differ in how they treat a name
+ * they do not know: Conscrypt rejects it, the JDK provider and BCJSSE drop it without an error. So support is
+ * decided by what a provider really <em>offers</em>: a client engine restricted to the one group produces a
+ * ClientHello, and the group is supported when its code point is in the {@code supported_groups} extension
+ * (see {@link #filterSupported}).
  */
 @CustomLog
 public final class TlsNamedGroups {
@@ -78,8 +89,40 @@ public final class TlsNamedGroups {
     // Whether Netty's OpenSSL engine accepts a group, by the configured name. Probing builds a throwaway
     // context, so the answers are cached; the set of groups a native library supports does not change.
     private static final Map<String, Boolean> OPENSSL_SUPPORT = new ConcurrentHashMap<>();
-    // The same for JSSE providers that do not report their supported groups, keyed by provider and group.
-    private static final Map<String, Boolean> PROBED_SUPPORT = new ConcurrentHashMap<>();
+    // The same for the JSSE providers, by provider and group. Only conclusive answers are kept (see
+    // probeClientHello), and the names come from configuration, so the cap is only a safety net.
+    private static final int PROBED_SUPPORT_CAPACITY = 1024;
+    private static final Map<ProbeKey, Boolean> PROBED_SUPPORT = new ConcurrentHashMap<>();
+
+    private record ProbeKey(String provider, String group) {
+    }
+
+    /**
+     * The TLS {@code supported_groups} code points of the groups Pulsar knows by their JSSE standard names
+     * (lower case), as registered in the IANA "TLS Supported Groups" registry and listed in the JDK's
+     * {@code sun.security.ssl.NamedGroup}.
+     */
+    private static final Map<String, Integer> KNOWN_CODE_POINTS = Map.ofEntries(
+            Map.entry("secp256r1", 0x0017),
+            Map.entry("secp384r1", 0x0018),
+            Map.entry("secp521r1", 0x0019),
+            Map.entry("x25519", 0x001d),
+            Map.entry("x448", 0x001e),
+            Map.entry("ffdhe2048", 0x0100),
+            Map.entry("ffdhe3072", 0x0101),
+            Map.entry("ffdhe4096", 0x0102),
+            Map.entry("ffdhe6144", 0x0103),
+            Map.entry("ffdhe8192", 0x0104),
+            Map.entry("mlkem512", 0x0200),
+            Map.entry("mlkem768", 0x0201),
+            Map.entry("mlkem1024", 0x0202),
+            Map.entry("secp256r1mlkem768", 0x11eb),
+            Map.entry("x25519mlkem768", 0x11ec),
+            Map.entry("secp384r1mlkem1024", 0x11ed));
+
+    private static final int TLS_RECORD_HANDSHAKE = 22;
+    private static final int TLS_HANDSHAKE_CLIENT_HELLO = 1;
+    private static final int TLS_EXTENSION_SUPPORTED_GROUPS = 10;
 
     private TlsNamedGroups() {
     }
@@ -132,9 +175,15 @@ public final class TlsNamedGroups {
     /**
      * Keep the configured groups that the given JSSE {@link SSLContext} supports, in the configured order.
      *
-     * <p>When the provider does not report its supported groups (Conscrypt returns {@code null}), each group
-     * is probed by producing a ClientHello offering only that group, which fails for a group the provider
-     * does not know.
+     * <p>Each group is probed on the context's provider: a client engine restricted to that one group
+     * produces a ClientHello, and the group is supported when the {@code supported_groups} extension offers
+     * it. For a name with a known code point (the groups of the JDK, for example {@code X25519MLKEM768}) the
+     * extension must hold that code point. A name without a known code point &mdash; a provider's own alias
+     * or a group newer than this class &mdash; is supported when the extension offers exactly one group, since
+     * the engine was restricted to that name alone. The answer therefore does not depend on which groups the
+     * provider enables by default. It is cached per provider and group when it is conclusive: the provider
+     * rejected the name, or produced a ClientHello. A probe that failed for another reason counts as
+     * unsupported for this call only.
      *
      * @param sslContext  the context whose provider will run the handshakes
      * @param namedGroups the configured groups
@@ -147,19 +196,27 @@ public final class TlsNamedGroups {
             // Fail with the explanatory message rather than silently ignoring the configuration.
             setNamedGroups(new SSLParameters(), namedGroups.toArray(new String[0]));
         }
-        String[] supported = getNamedGroups(sslContext.getSupportedSSLParameters());
-        if (supported == null) {
-            String providerName = sslContext.getProvider().getName();
-            return filter(namedGroups, group -> PROBED_SUPPORT.computeIfAbsent(
-                    providerName + '/' + group, key -> probeClientHello(sslContext, group)), providerName);
+        String providerName = sslContext.getProvider().getName();
+        return filter(namedGroups, group -> isOfferedBy(sslContext, providerName, group), providerName);
+    }
+
+    private static boolean isOfferedBy(SSLContext sslContext, String providerName, String group) {
+        // Keyed by the name as configured: the JDK provider matches names case-insensitively, Conscrypt
+        // does not.
+        ProbeKey key = new ProbeKey(providerName, group);
+        Boolean cached = PROBED_SUPPORT.get(key);
+        if (cached != null) {
+            return cached;
         }
-        List<String> supportedLowerCase = new ArrayList<>(supported.length);
-        for (String group : supported) {
-            supportedLowerCase.add(group.toLowerCase(Locale.ROOT));
+        // Not computeIfAbsent: an inconclusive probe must not be cached, and probing twice is harmless.
+        Boolean probed = probeClientHello(sslContext, group);
+        if (probed == null) {
+            return false;
         }
-        // JSSE group names are case-insensitive (for example X25519MLKEM768 and x25519).
-        return filter(namedGroups, group -> supportedLowerCase.contains(group.toLowerCase(Locale.ROOT)),
-                sslContext.getProvider().getName());
+        if (PROBED_SUPPORT.size() < PROBED_SUPPORT_CAPACITY) {
+            PROBED_SUPPORT.put(key, probed);
+        }
+        return probed;
     }
 
     /**
@@ -174,21 +231,128 @@ public final class TlsNamedGroups {
                 "OpenSSL");
     }
 
-    private static boolean probeClientHello(SSLContext sslContext, String group) {
+    /**
+     * Probe whether a client engine of the context's provider, restricted to the one group, offers it.
+     *
+     * @return whether the group is offered, or {@code null} when the probe was inconclusive
+     */
+    private static Boolean probeClientHello(SSLContext sslContext, String group) {
+        SSLEngine engine = null;
         try {
-            SSLEngine engine = sslContext.createSSLEngine();
+            engine = sslContext.createSSLEngine();
             engine.setUseClientMode(true);
             SSLParameters parameters = engine.getSSLParameters();
+            // Probe the provider, not the context's defaults: hybrid groups exist only in TLS 1.3, and a
+            // context may enable less than its provider supports.
+            String[] protocols = Arrays.stream(engine.getSupportedProtocols())
+                    .filter(protocol -> protocol.equals("TLSv1.3") || protocol.equals("TLSv1.2"))
+                    .toArray(String[]::new);
+            if (protocols.length > 0) {
+                parameters.setProtocols(protocols);
+            }
             setNamedGroups(parameters, new String[] {group});
-            engine.setSSLParameters(parameters);
+            try {
+                engine.setSSLParameters(parameters);
+            } catch (IllegalArgumentException e) {
+                // The provider rejects a name it does not know (Conscrypt).
+                return false;
+            }
             engine.beginHandshake();
-            ByteBuffer out = ByteBuffer.allocate(engine.getSession().getPacketBufferSize());
-            engine.wrap(ByteBuffer.allocate(0), out);
-            engine.closeOutbound();
-            return out.position() > 0;
+            ByteBuffer clientHello = ByteBuffer.allocate(engine.getSession().getPacketBufferSize());
+            SSLEngineResult result = engine.wrap(ByteBuffer.allocate(0), clientHello);
+            if (result.getStatus() != SSLEngineResult.Status.OK) {
+                log.debug().attr("group", group).attr("status", result.getStatus())
+                        .log("Inconclusive TLS named group probe: no ClientHello was produced");
+                return null;
+            }
+            clientHello.flip();
+            int[] offered = offeredGroups(clientHello);
+            Integer codePoint = KNOWN_CODE_POINTS.get(group.toLowerCase(Locale.ROOT));
+            if (codePoint == null) {
+                return offered.length == 1;
+            }
+            return Arrays.stream(offered).anyMatch(offeredGroup -> offeredGroup == codePoint);
         } catch (Exception e) {
-            return false;
+            log.debug().attr("group", group).exception(e).log("Inconclusive TLS named group probe");
+            return null;
+        } finally {
+            closeQuietly(engine);
         }
+    }
+
+    private static void closeQuietly(SSLEngine engine) {
+        if (engine == null) {
+            return;
+        }
+        // Closing both directions is what frees the native state of an engine that never completed a
+        // handshake (Conscrypt) without waiting for a finalizer.
+        try {
+            engine.closeOutbound();
+            engine.closeInbound();
+        } catch (SSLException | RuntimeException e) {
+            // The engine never completed a handshake, so there is no close_notify to wait for.
+        }
+    }
+
+    /**
+     * Read the groups a ClientHello offers in its {@code supported_groups} extension, leaving out the GREASE
+     * placeholders of RFC 8701.
+     *
+     * @param record the TLS record holding the ClientHello
+     * @return the offered code points, empty when the extension is absent
+     * @throws IllegalArgumentException when the bytes are not a complete ClientHello
+     */
+    static int[] offeredGroups(ByteBuffer record) {
+        try {
+            ByteBuffer in = record.duplicate();
+            if ((in.get() & 0xff) != TLS_RECORD_HANDSHAKE) {
+                throw new IllegalArgumentException("Not a TLS handshake record");
+            }
+            in.position(in.position() + 2); // legacy record version
+            in = slice(in, in.getShort() & 0xffff);
+            if ((in.get() & 0xff) != TLS_HANDSHAKE_CLIENT_HELLO) {
+                throw new IllegalArgumentException("Not a ClientHello");
+            }
+            in = slice(in, ((in.get() & 0xff) << 16) | (in.getShort() & 0xffff));
+            in.position(in.position() + 2 + 32); // legacy version, random
+            in.position(in.position() + 1 + (in.get(in.position()) & 0xff)); // session id
+            in.position(in.position() + 2 + (in.getShort(in.position()) & 0xffff)); // cipher suites
+            in.position(in.position() + 1 + (in.get(in.position()) & 0xff)); // compression methods
+            if (!in.hasRemaining()) {
+                return new int[0];
+            }
+            ByteBuffer extensions = slice(in, in.getShort() & 0xffff);
+            while (extensions.hasRemaining()) {
+                int type = extensions.getShort() & 0xffff;
+                ByteBuffer extension = slice(extensions, extensions.getShort() & 0xffff);
+                if (type == TLS_EXTENSION_SUPPORTED_GROUPS) {
+                    ByteBuffer groups = slice(extension, extension.getShort() & 0xffff);
+                    List<Integer> offered = new ArrayList<>(groups.remaining() / 2);
+                    while (groups.hasRemaining()) {
+                        int group = groups.getShort() & 0xffff;
+                        if (!isGrease(group)) {
+                            offered.add(group);
+                        }
+                    }
+                    return offered.stream().mapToInt(Integer::intValue).toArray();
+                }
+            }
+            return new int[0];
+        } catch (RuntimeException e) {
+            // BufferUnderflowException and the position checks: the record does not hold a whole ClientHello.
+            throw new IllegalArgumentException("Malformed TLS ClientHello", e);
+        }
+    }
+
+    /** Cut the next {@code length} bytes off {@code in} as their own buffer, advancing {@code in} past them. */
+    private static ByteBuffer slice(ByteBuffer in, int length) {
+        ByteBuffer slice = in.slice(in.position(), length);
+        in.position(in.position() + length);
+        return slice;
+    }
+
+    private static boolean isGrease(int group) {
+        return (group & 0x0f0f) == 0x0a0a && (group >> 8) == (group & 0xff);
     }
 
     private static boolean probeOpenSsl(String group) {

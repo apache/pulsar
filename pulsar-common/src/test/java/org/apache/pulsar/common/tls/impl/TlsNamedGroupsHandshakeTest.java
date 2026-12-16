@@ -24,12 +24,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.ssl.OpenSsl;
+import io.netty.handler.ssl.OpenSslContextOption;
 import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.util.ReferenceCountUtil;
+import java.security.Provider;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
@@ -56,6 +61,8 @@ import org.testng.annotations.Test;
 public class TlsNamedGroupsHandshakeTest {
 
     static final String HYBRID = "X25519MLKEM768";
+    // The hybrid groups standardized for TLS 1.3; the JDK enables only the first one by default.
+    static final List<String> HYBRIDS = List.of(HYBRID, "SecP256r1MLKEM768", "SecP384r1MLKEM1024");
 
     private static final String CA = resource("certificate-authority/certs/ca.cert.pem");
     private static final String SERVER_CERT = resource("certificate-authority/server-keys/broker.cert.pem");
@@ -117,6 +124,94 @@ public class TlsNamedGroupsHandshakeTest {
     @DataProvider
     public static Object[][] engines() {
         return Arrays.stream(Engine.values()).map(engine -> new Object[] {engine}).toArray(Object[][]::new);
+    }
+
+    @DataProvider
+    public static Object[][] engineHybrids() {
+        List<Object[]> cases = new ArrayList<>();
+        for (Engine engine : Engine.values()) {
+            for (String group : HYBRIDS) {
+                cases.add(new Object[] {engine, group});
+            }
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    /**
+     * Whether the engine implements the group, found out with the engine's own API rather than with the code
+     * under test: Netty's OpenSSL engine rejects a context for a group it does not know, and two JSSE engines
+     * pinned to the group either complete a handshake or not.
+     */
+    private static boolean implementsGroup(Engine engine, String group) throws Exception {
+        if (engine == Engine.OPENSSL) {
+            try {
+                ReferenceCountUtil.release(SslContextBuilder.forClient().sslProvider(engine.provider)
+                        .option(OpenSslContextOption.GROUPS, new String[] {group}).build());
+                return true;
+            } catch (SSLException | IllegalArgumentException e) {
+                return false;
+            }
+        }
+        Provider provider = JcaProviders.resolveNamedProvider(engine.jsseProvider);
+        X509Certificate[] ca = PemReader.loadCertificatesFromPemFile(CA);
+        SSLEngine server = JdkSslContexts.createSslContextWithProvider(false, ca,
+                PemReader.loadCertificatesFromPemFile(SERVER_CERT), PemReader.loadPrivateKeyFromPemFile(SERVER_KEY),
+                provider).createSSLEngine();
+        SSLEngine client = JdkSslContexts.createSslContextWithProvider(false, ca, (KeyManager[]) null, provider)
+                .createSSLEngine();
+        try {
+            server.setUseClientMode(false);
+            client.setUseClientMode(true);
+            for (SSLEngine sslEngine : List.of(client, server)) {
+                SSLParameters parameters = sslEngine.getSSLParameters();
+                TlsNamedGroups.setNamedGroups(parameters, new String[] {group});
+                sslEngine.setSSLParameters(parameters);
+            }
+            handshake(client, server);
+            return true;
+        } catch (SSLException | IllegalArgumentException e) {
+            return false;
+        } finally {
+            client.closeOutbound();
+            server.closeOutbound();
+        }
+    }
+
+    /**
+     * Every hybrid group an engine implements can be configured, also one the engine does not enable by
+     * default (on the JDK engine, every hybrid but {@code X25519MLKEM768}).
+     */
+    @Test(dataProvider = "engineHybrids")
+    public void configuredHybridGroupIsNegotiated(Engine engine, String group) throws Exception {
+        require(engine);
+        if (!implementsGroup(engine, group)) {
+            throw new SkipException(engine + " does not implement " + group + " (Java " + Runtime.version() + ")");
+        }
+        assertThat(handshakes(engine, List.of(group), engine, List.of(group)))
+                .as("%s peers restricted to %s must complete a handshake", engine, group)
+                .isTrue();
+        String otherHybrid = group.equals(HYBRID) ? "SecP256r1MLKEM768" : HYBRID;
+        if (implementsGroup(engine, otherHybrid)) {
+            assertThat(handshakes(engine, List.of(otherHybrid), engine, List.of(group)))
+                    .as("a %s server restricted to %s must reject a client offering only %s", engine, group,
+                            otherHybrid)
+                    .isFalse();
+        }
+    }
+
+    /** The case the JDK's enabled defaults hide: a group the JDK implements without enabling it. */
+    @Test
+    public void jdkGroupAbsentFromDefaultsIsSupported() throws Exception {
+        String group = "SecP256r1MLKEM768";
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported() || !implementsGroup(Engine.JDK, group)) {
+            throw new SkipException("The JDK TLS provider does not implement " + group + " (Java "
+                    + Runtime.version() + ")");
+        }
+        SSLContext context = SSLContext.getDefault();
+        assertThat(TlsNamedGroups.getNamedGroups(context.getSupportedSSLParameters()))
+                .as("the JDK does not enable %s by default", group)
+                .doesNotContain(group);
+        assertThat(TlsNamedGroups.filterSupported(context, List.of(group))).containsExactly(group);
     }
 
     @Test(dataProvider = "enginePairs")
