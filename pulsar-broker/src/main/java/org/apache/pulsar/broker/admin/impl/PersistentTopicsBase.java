@@ -4810,6 +4810,10 @@ public class PersistentTopicsBase extends AdminResource {
                                 } else if (th instanceof WebApplicationException) {
                                     asyncResponse.resume(th);
                                     return null;
+                                } else if (th instanceof PulsarAdminException pae) {
+                                    // Keep the status of the partition, e.g. 409 when it is already compacting.
+                                    asyncResponse.resume(new RestException(pae));
+                                    return null;
                                 } else {
                                     log.error()
                                             .attr("topic", topicName)
