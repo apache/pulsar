@@ -22,10 +22,14 @@ import static org.apache.pulsar.proxy.server.ProxyServiceStarterTest.getArgs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.common.base.Throwables;
+import io.netty.handler.ssl.OpenSsl;
 import java.net.URI;
+import java.security.Provider;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
@@ -41,6 +45,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.common.util.tls.JdkSslContexts;
 import org.apache.pulsar.common.util.tls.PemReader;
 import org.apache.pulsar.common.util.tls.TlsNamedGroups;
@@ -55,6 +60,12 @@ import org.testng.annotations.Test;
  * only when its client side offers the hybrid group. The Pulsar client, the admin client and the proxy's
  * connections to the broker keep their default groups, which shows they negotiate post-quantum key exchange
  * by default.
+ *
+ * <p>The listeners can only start on TLS engines that implement the hybrid group, so the class is skipped
+ * before anything starts when the engine of the binary listeners (Netty's OpenSSL engine, else the JDK
+ * provider) or of the HTTPS listeners (Conscrypt, else the JDK provider) does not: a Java 21 JVM without
+ * netty-tcnative or without Conscrypt. With both engines present the class runs on Java 21 too, and only the
+ * tests whose client side is the JDK provider are skipped there.
  */
 public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
 
@@ -79,6 +90,19 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
     @Override
     @BeforeClass
     protected void setup() throws Exception {
+        // Before anything starts: a hybrid-only listener fails to start on an engine without the hybrid group.
+        if (!defaultEngineSupportsHybrid()) {
+            throw new SkipException("The TLS engine of the binary listeners and of the clients ("
+                    + (OpenSsl.isAvailable() ? "Netty's OpenSSL engine"
+                    : "the JDK provider, as Netty's OpenSSL engine is not available")
+                    + ") has no " + HYBRID + " support (Java " + Runtime.version() + ")");
+        }
+        if (!webEngineSupportsHybrid()) {
+            throw new SkipException("The TLS provider of the HTTPS listeners ("
+                    + (JcaProviders.CONSCRYPT_PROVIDER != null ? "Conscrypt"
+                    : "the JDK provider, as Conscrypt is not usable")
+                    + ") has no " + HYBRID + " support (Java " + Runtime.version() + ")");
+        }
         internalSetup();
         setupDefaultTenantAndNamespace();
         // brokerClientTlsNamedGroups stays empty, so the proxy's connections to the hybrid-only broker use the
@@ -130,12 +154,54 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    // ---- which TLS engines of this JVM implement the hybrid group ----
+
+    /**
+     * The engine of the binary listeners and of the Pulsar and admin clients when no provider is configured:
+     * Netty's OpenSSL engine when netty-tcnative is available, else the JDK provider.
+     */
+    private static boolean defaultEngineSupportsHybrid() throws Exception {
+        if (!OpenSsl.isAvailable()) {
+            return jsseSupportsHybrid(null);
+        }
+        try {
+            TlsNamedGroups.filterSupportedByOpenSsl(List.of(HYBRID));
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** The provider of the HTTPS listeners when none is configured: Conscrypt when usable, else the JDK's. */
+    private static boolean webEngineSupportsHybrid() throws Exception {
+        return jsseSupportsHybrid(JcaProviders.CONSCRYPT_PROVIDER);
+    }
+
+    /** The JDK provider: the proxy's HTTP client to the broker, and the clients below that select it. */
     private static boolean jdkSupportsHybrid() throws Exception {
+        return jsseSupportsHybrid(null);
+    }
+
+    /**
+     * @param provider the JSSE provider, or {@code null} for the JDK's default
+     */
+    private static boolean jsseSupportsHybrid(Provider provider) throws Exception {
         if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
             return false;
         }
-        String[] groups = TlsNamedGroups.getNamedGroups(SSLContext.getDefault().getSupportedSSLParameters());
-        return groups != null && List.of(groups).contains(HYBRID);
+        SSLContext context;
+        if (provider == null) {
+            context = SSLContext.getDefault();
+        } else {
+            context = SSLContext.getInstance("TLS", provider);
+            context.init(null, null, null);
+        }
+        try {
+            TlsNamedGroups.filterSupported(context, List.of(HYBRID));
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static void requireJdkHybridSupport() throws Exception {
@@ -241,9 +307,13 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
                     .satisfies(ProxyPostQuantumTlsTest::assertTlsHandshakeFailure);
         }
         for (String serviceHttpUrl : List.of(pulsar.getWebServiceAddressTls(), proxyWebServiceUrlTls)) {
-            @Cleanup
-            PulsarAdmin control = admin(serviceHttpUrl, classicalAndHybrid);
-            assertThat(control.clusters().getClusters()).contains(configClusterName);
+            // The proxy forwards admin requests with Jetty's HTTP client on the JDK provider, so through
+            // the proxy the control only works when the JDK provider has the hybrid group.
+            if (!serviceHttpUrl.equals(proxyWebServiceUrlTls) || jdkSupportsHybrid()) {
+                @Cleanup
+                PulsarAdmin control = admin(serviceHttpUrl, classicalAndHybrid);
+                assertThat(control.clusters().getClusters()).contains(configClusterName);
+            }
             @Cleanup
             PulsarAdmin admin = admin(serviceHttpUrl, CLASSICAL_ONLY);
             assertThatThrownBy(() -> admin.clusters().getClusters())
@@ -268,31 +338,36 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
      */
     @Test
     public void proxyBrokerClientNamedGroupsApplyToConnectionsToTheBroker() throws Exception {
-        // The proxy forwards admin requests with Jetty's HTTP client on the platform JSSE provider.
-        requireJdkHybridSupport();
+        // The proxy forwards admin requests with Jetty's HTTP client on the JDK provider. On a JDK without the
+        // hybrid group that client cannot be limited to it, and the proxy would not start: it then gets a
+        // classical group as well, which the binary connections on the OpenSSL engine rank below the hybrid.
+        boolean jdkHybrid = jdkSupportsHybrid();
         ProxyServiceStarter classicalOnly = startProxy(CLASSICAL_ONLY);
-        ProxyServiceStarter hybrid = startProxy(List.of(HYBRID));
+        ProxyServiceStarter hybrid = startProxy(jdkHybrid ? List.of(HYBRID) : List.of(HYBRID, "x25519"));
         try {
             @Cleanup
             PulsarClient client = client(serviceUrlTls(hybrid), DEFAULT_GROUPS);
             produceAndConsume(client, "persistent://public/default/pqc-outbound");
             @Cleanup
-            PulsarAdmin admin = admin(webServiceUrlTls(hybrid), DEFAULT_GROUPS);
-            assertThat(admin.clusters().getClusters()).contains(configClusterName);
-
-            @Cleanup
             PulsarClient rejectedClient = client(serviceUrlTls(classicalOnly), DEFAULT_GROUPS);
-            // The proxy reports why it could not reach the broker: the broker's handshake_failure alert.
+            // The proxy reports why it could not reach the broker: the fatal TLS alert of the broker, which
+            // is handshake_failure from the OpenSSL engine and unexpected_message from the JDK provider.
             assertThatThrownBy(() -> rejectedClient.newProducer().topic("persistent://public/default/pqc-outbound")
                     .create())
                     .isInstanceOf(PulsarClientException.LookupException.class)
-                    .message().containsIgnoringCase("handshake_failure");
-            @Cleanup
-            PulsarAdmin rejectedAdmin = admin(webServiceUrlTls(classicalOnly), DEFAULT_GROUPS);
-            assertThatThrownBy(() -> rejectedAdmin.clusters().getClusters())
-                    .as("the proxy cannot forward the request to the broker")
-                    .isInstanceOfSatisfying(PulsarAdminException.class,
-                            e -> assertThat(e.getStatusCode()).isEqualTo(502));
+                    .message().containsIgnoringCase("alert");
+
+            if (jdkHybrid) {
+                @Cleanup
+                PulsarAdmin admin = admin(webServiceUrlTls(hybrid), DEFAULT_GROUPS);
+                assertThat(admin.clusters().getClusters()).contains(configClusterName);
+                @Cleanup
+                PulsarAdmin rejectedAdmin = admin(webServiceUrlTls(classicalOnly), DEFAULT_GROUPS);
+                assertThatThrownBy(() -> rejectedAdmin.clusters().getClusters())
+                        .as("the proxy cannot forward the request to the broker")
+                        .isInstanceOfSatisfying(PulsarAdminException.class,
+                                e -> assertThat(e.getStatusCode()).isEqualTo(502));
+            }
         } finally {
             classicalOnly.close();
             hybrid.close();
@@ -302,24 +377,37 @@ public class ProxyPostQuantumTlsTest extends MockedPulsarServiceBaseTest {
     /**
      * Probe each TLS listener directly: a handshake offering only the hybrid group succeeds and one offering
      * only classical groups fails. The HTTPS listeners run on Conscrypt when it is usable (their default).
+     * The probing client is the JDK provider, or Conscrypt on a JDK without the hybrid group.
      */
     @Test
     public void everyTlsListenerRequiresHybridKeyExchange() throws Exception {
-        requireJdkHybridSupport();
+        SSLContext context = probingContext();
         List<URI> listeners = List.of(URI.create(pulsar.getBrokerServiceUrlTls()),
                 URI.create(pulsar.getWebServiceAddressTls()), URI.create(proxyServiceUrlTls),
                 URI.create(proxyWebServiceUrlTls));
         for (URI listener : listeners) {
-            handshake(listener, HYBRID);
-            assertThatThrownBy(() -> handshake(listener, "x25519", "secp256r1", "secp384r1"))
+            handshake(context, listener, HYBRID);
+            assertThatThrownBy(() -> handshake(context, listener, "x25519", "secp256r1", "secp384r1"))
                     .as("a classical-only handshake with %s must fail", listener)
                     .isInstanceOf(SSLException.class);
         }
     }
 
-    private static void handshake(URI listener, String... namedGroups) throws Exception {
-        SSLContext context = JdkSslContexts.createSslContext(false,
-                PemReader.loadCertificatesFromPemFile(CA_CERT_FILE_PATH), null);
+    // A client context that can offer the hybrid group on its own: the JDK provider's, else Conscrypt's.
+    private static SSLContext probingContext() throws Exception {
+        X509Certificate[] trustCerts = PemReader.loadCertificatesFromPemFile(CA_CERT_FILE_PATH);
+        if (jdkSupportsHybrid()) {
+            return JdkSslContexts.createSslContext(false, trustCerts, null);
+        }
+        Provider conscrypt = JcaProviders.CONSCRYPT_PROVIDER;
+        if (conscrypt != null && jsseSupportsHybrid(conscrypt)) {
+            return JdkSslContexts.createSslContextWithProvider(false, trustCerts, (KeyManager[]) null, conscrypt);
+        }
+        throw new SkipException("Neither the JDK TLS provider nor Conscrypt can offer " + HYBRID
+                + " for the probing handshake (Java " + Runtime.version() + ")");
+    }
+
+    private static void handshake(SSLContext context, URI listener, String... namedGroups) throws Exception {
         try (SSLSocket socket = (SSLSocket) context.getSocketFactory()
                 .createSocket(listener.getHost(), listener.getPort())) {
             SSLParameters parameters = socket.getSSLParameters();
