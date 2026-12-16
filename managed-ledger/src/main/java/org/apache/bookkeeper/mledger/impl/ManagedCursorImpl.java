@@ -1871,7 +1871,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         Position startPosition;
         switch (constraint) {
             case SearchAllAvailableEntries ->
-                    startPosition = start == null ?  getFirstPosition() : start;
+                    startPosition = start == null ? getFirstPosition() : start;
             case SearchActiveEntries -> {
                 if (start == null) {
                     startPosition = ledger.getNextValidPosition(markDeletePosition);
@@ -1887,10 +1887,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
         }
-        // startPosition can't be null, should never go here.
+        // A reopened, empty terminated ledger has no first data ledger.
         if (startPosition == null) {
-            callback.findEntryFailed(new ManagedLedgerException("Couldn't find start position"),
-                    Optional.empty(), ctx);
+            callback.findEntryComplete(null, ctx);
             return;
         }
         // Calculate the end position
@@ -1959,8 +1958,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public Position getFirstPosition() {
-        Long firstLedgerId = ledger.getLedgersInfo().firstKey();
-        return firstLedgerId == null ? null : PositionFactory.create(firstLedgerId, 0);
+        Map.Entry<Long, LedgerInfo> firstLedger = ledger.getLedgersInfo().firstEntry();
+        return firstLedger == null ? null : PositionFactory.create(firstLedger.getKey(), 0);
     }
 
     private static final class ResetOperation {
@@ -3975,7 +3974,23 @@ public class ManagedCursorImpl implements ManagedCursor {
                         boolean notOlder = localStat == null || localStat == expectedStat
                                 || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
                                 && localStat.getVersion() <= stat.getVersion());
-                        if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed() && notOlder) {
+                        // A closing cursor waits for an in-flight ledger switch to finish, so install
+                        // the confirmed ledger while Closing only while that switch is still pending:
+                        // the close then writes its final ACK snapshot to the new ledger. When no
+                        // switch is in flight the close has already run (and failed) on its own, so
+                        // the publication must fail and the committed ledger stays retained for a
+                        // later owner instead of reopening the cursor. Only install while Closing
+                        // when the read-back confirms this publication committed: otherwise the
+                        // read-back found a newer checkpoint written by another owner, and
+                        // installing its version would let the close write pass its version check
+                        // and overwrite that checkpoint with this cursor's older ACK snapshot.
+                        boolean switchStillPending;
+                        synchronized (pendingMarkDeleteOps) {
+                            switchStillPending = !ledgerSwitchFuture.isDone();
+                        }
+                        boolean mayInstallLedger = !state.isClosed()
+                                || (state == State.Closing && switchStillPending && committed);
+                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
                             updateCursorLedgerStat(current, stat);
                             if (committed) {
                                 updateIdlePersisted(lastActiveToPersist);

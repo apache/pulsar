@@ -21,6 +21,7 @@ package org.apache.pulsar.broker;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -40,17 +41,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.MessageDeduplication;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -114,6 +119,100 @@ public class BrokerMessageDeduplicationTest {
         doReturn(false).when(context).isMarkerMessage();
         deduplication.recordMessagePersisted(context, null);
         verify(deduplication, times(1)).recordMessagePersistedNormal(any(), any());
+    }
+
+    @Test
+    public void takeSnapshotSkipsWhenWritesArePending() throws Exception {
+        final var cursor = mock(ManagedCursor.class);
+        doAnswer(invocation -> {
+            ((AsyncCallbacks.OpenCursorCallback) invocation.getArgument(1)).openCursorComplete(cursor, null);
+            return null;
+        }).when(managedLedger).asyncOpenCursor(any(), any(), any());
+        doReturn(Map.of()).when(cursor).getProperties();
+        doReturn(false).when(cursor).hasMoreEntries();
+
+        final var policies = new HierarchyTopicPolicies();
+        policies.getDeduplicationSnapshotIntervalSeconds().updateBrokerValue(1);
+        doReturn(policies).when(topic).getHierarchyTopicPolicies();
+
+        deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Enabled");
+
+        final var markDeletedPosition = mock(Position.class);
+        final var lastConfirmedEntry = mock(Position.class);
+        doReturn(1).when(lastConfirmedEntry).compareTo(any());
+        doReturn(markDeletedPosition).when(cursor).getMarkDeletedPosition();
+        doReturn(lastConfirmedEntry).when(managedLedger).getLastConfirmedEntry();
+
+        // Sequence id 0 is persisted at 1:0 and recorded.
+        Topic.PublishContext context0 = mock(Topic.PublishContext.class);
+        doReturn("p1").when(context0).getProducerName();
+        doReturn(0L).when(context0).getSequenceId();
+        doReturn(0L).when(context0).getHighestSequenceId();
+        deduplication.recordMessagePersisted(context0, mock(Position.class));
+
+        // Sequence id 1 is persisted at 1:1 (the last confirmed entry already covers it) but
+        // recordMessagePersisted has not run for it yet: a non-marker write is still in flight. A snapshot
+        // taken now would store {p1=0} at 1:1, and a resend of sequence id 1 would not be
+        // recognised as a duplicate after recovery.
+        doReturn(new AtomicLong(1)).when(topic).getPendingNonMarkerWriteOps();
+        deduplication.takeSnapshot();
+        verify(cursor, never()).asyncMarkDelete(any(), any(), any(), any());
+
+        // Once the write completes and sequence id 1 is recorded, the snapshot is taken at 1:1.
+        Topic.PublishContext context1 = mock(Topic.PublishContext.class);
+        doReturn("p1").when(context1).getProducerName();
+        doReturn(1L).when(context1).getSequenceId();
+        doReturn(1L).when(context1).getHighestSequenceId();
+        deduplication.recordMessagePersisted(context1, mock(Position.class));
+        doReturn(new AtomicLong(0)).when(topic).getPendingNonMarkerWriteOps();
+        deduplication.takeSnapshot();
+
+        final var propertiesCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(cursor, times(1)).asyncMarkDelete(eq(lastConfirmedEntry), propertiesCaptor.capture(), any(), any());
+        assertEquals(propertiesCaptor.getValue(), Map.of("p1", 1L));
+    }
+
+    @Test
+    public void takeSnapshotProceedsWhenOnlyMarkerWritesArePending() throws Exception {
+        final var cursor = mock(ManagedCursor.class);
+        doAnswer(invocation -> {
+            ((AsyncCallbacks.OpenCursorCallback) invocation.getArgument(1)).openCursorComplete(cursor, null);
+            return null;
+        }).when(managedLedger).asyncOpenCursor(any(), any(), any());
+        doReturn(Map.of()).when(cursor).getProperties();
+        doReturn(false).when(cursor).hasMoreEntries();
+
+        final var policies = new HierarchyTopicPolicies();
+        policies.getDeduplicationSnapshotIntervalSeconds().updateBrokerValue(1);
+        doReturn(policies).when(topic).getHierarchyTopicPolicies();
+
+        deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Enabled");
+
+        final var markDeletedPosition = mock(Position.class);
+        final var lastConfirmedEntry = mock(Position.class);
+        doReturn(1).when(lastConfirmedEntry).compareTo(any());
+        doReturn(markDeletedPosition).when(cursor).getMarkDeletedPosition();
+        doReturn(lastConfirmedEntry).when(managedLedger).getLastConfirmedEntry();
+
+        // Sequence id 0 is persisted at 1:0 and recorded.
+        Topic.PublishContext context0 = mock(Topic.PublishContext.class);
+        doReturn("p1").when(context0).getProducerName();
+        doReturn(0L).when(context0).getSequenceId();
+        doReturn(0L).when(context0).getHighestSequenceId();
+        deduplication.recordMessagePersisted(context0, mock(Position.class));
+
+        // Only a replicated-subscription marker write is in flight: it never records a sequence id,
+        // so it cannot create the missed-sequence-id window, and the snapshot must not wait for it.
+        // (The old all-writes guard would have skipped the snapshot here.)
+        doReturn(new AtomicLong(1)).when(topic).getPendingWriteOps();
+        doReturn(new AtomicLong(0)).when(topic).getPendingNonMarkerWriteOps();
+        deduplication.takeSnapshot();
+
+        final var propertiesCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(cursor, times(1)).asyncMarkDelete(eq(lastConfirmedEntry), propertiesCaptor.capture(), any(), any());
+        assertEquals(propertiesCaptor.getValue(), Map.of("p1", 0L));
     }
 
     @Test
