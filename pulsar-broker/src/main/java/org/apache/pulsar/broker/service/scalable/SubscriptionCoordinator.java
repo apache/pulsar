@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_INITIAL_SECONDS;
+import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_MAX_SECONDS;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -102,7 +104,7 @@ public class SubscriptionCoordinator {
      * enough that a freshly subscribed EARLIEST consumer doesn't wait for backlog
      * unblocking on a small topic.
      */
-    static final Duration DEFAULT_DRAIN_INITIAL_DELAY = Duration.ofSeconds(2);
+    private static final Duration DEFAULT_DRAIN_INITIAL_DELAY = Duration.ofSeconds(DEFAULT_DRAIN_POLL_INITIAL_SECONDS);
 
     /**
      * Upper bound on the drain-poll interval. Reached by exponential backoff while a
@@ -110,7 +112,7 @@ public class SubscriptionCoordinator {
      * shouldn't have us hammering the segment owner every couple seconds. Reset on every
      * progress event (drain detected / layout changed / new consumer).
      */
-    static final Duration DEFAULT_DRAIN_MAX_DELAY = Duration.ofMinutes(15);
+    private static final Duration DEFAULT_DRAIN_MAX_DELAY = Duration.ofSeconds(DEFAULT_DRAIN_POLL_MAX_SECONDS);
 
     @Getter
     private final String subscriptionName;
