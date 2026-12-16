@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import jakarta.ws.rs.container.AsyncResponse;
+import java.net.ConnectException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -60,6 +61,20 @@ public class PersistentTopicsTriggerCompactionTest {
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(409);
         assertThat(error.getMessage()).contains("Compaction already in progress");
+    }
+
+    @Test
+    public void testTriggerCompactionOnPartitionedTopicKeepsServerErrorOfPartition() throws Exception {
+        TriggerCompactionTopics topics = new TriggerCompactionTopics(2);
+        topics.requestCompaction();
+
+        // A partition whose broker is unreachable fails without an HTTP error message.
+        topics.partitionCompaction.get(0).complete(null);
+        topics.partitionCompaction.get(1).completeExceptionally(
+                new PulsarAdminException(new ConnectException("connection refused"), null, 500));
+
+        RestException error = resumedError(topics.response);
+        assertThat(error.getResponse().getStatus()).isEqualTo(500);
     }
 
     private static RestException resumedError(AsyncResponse response) {

@@ -4812,6 +4812,12 @@ public class PersistentTopicsBase extends AdminResource {
                                     return null;
                                 } else if (th instanceof PulsarAdminException pae) {
                                     // Keep the status of the partition, e.g. 409 when it is already compacting.
+                                    if (pae.getStatusCode() >= Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+                                        log.error()
+                                                .attr("topic", topicName)
+                                                .exception(exception)
+                                                .log("Failed to trigger compaction on topic");
+                                    }
                                     asyncResponse.resume(new RestException(pae));
                                     return null;
                                 } else {
