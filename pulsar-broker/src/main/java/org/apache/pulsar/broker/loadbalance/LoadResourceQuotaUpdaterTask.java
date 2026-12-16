@@ -39,7 +39,7 @@ public class LoadResourceQuotaUpdaterTask implements Runnable {
             LoadManager manager = loadManager.get();
             // Don't block this shared scheduler while the modular load manager paces its writes.
             if (manager instanceof ModularLoadManagerWrapper wrapper) {
-                wrapper.writeBundleDataAsync().whenComplete((ignored, error) -> {
+                wrapper.writeBundleDataOnZooKeeperAsync().whenComplete((ignored, error) -> {
                     if (error != null) {
                         log.warn().exception(error).log("Failed to persist load data");
                     }

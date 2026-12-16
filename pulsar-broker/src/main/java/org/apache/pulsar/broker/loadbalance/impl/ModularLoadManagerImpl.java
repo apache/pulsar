@@ -1463,7 +1463,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     // Start a write round without waiting for it. The round runs on the update worker.
     CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
-        return loadDataWriter.write(() -> !executors.isShutdown() && isLeader(), () -> {
+        // Pass the callbacks per call, not at construction, so they act on the instance this is called on,
+        // such as a Mockito spy that stubs isLeader().
+        return loadDataWriter.write(this::isLeader, () -> {
             updateBundleData();
             int count = selectTopKBundle();
             return bundleArr.subList(0, count).stream().map(Map.Entry::getKey).toList();
