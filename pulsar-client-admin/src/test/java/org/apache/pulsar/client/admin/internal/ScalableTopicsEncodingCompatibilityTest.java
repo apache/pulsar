@@ -19,12 +19,26 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.any;
+import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
 import static com.github.tomakehurst.wiremock.client.WireMock.put;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
+import static org.assertj.core.api.Assertions.assertThat;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.ScalableTopics;
+import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -50,6 +64,98 @@ public class ScalableTopicsEncodingCompatibilityTest {
             PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(server.baseUrl()).build();
             admin.scalableTopics().createScalableTopic("topic://t/ns/" + localName, 1);
             admin.scalableTopics().createSegment("segment://t/ns/" + localName + "/0000-ffff-0", null);
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test(dataProvider = "topicPaths")
+    public void testEveryTopicOperationEncodesTheLocalName(String localName, String expectedPath) throws Exception {
+        String topic = "topic://t/ns/" + localName;
+        String segment = "segment://t/ns/" + localName + "/0000-ffff-0";
+        String topicPath = "/admin/v2/scalable/t/ns/" + expectedPath;
+        String segmentPath = "/admin/v2/segments/t/ns/" + expectedPath + "/0000-ffff-0";
+        List<Function<ScalableTopics, CompletableFuture<?>>> calls = new ArrayList<>();
+        List<String> expectedPaths = new ArrayList<>();
+        // Topic operations
+        calls.add(a -> a.createScalableTopicAsync(topic, 1));
+        expectedPaths.add(topicPath);
+        calls.add(a -> a.createScalableTopicAsync(topic, 1, Map.of("k", "v")));
+        expectedPaths.add(topicPath);
+        calls.add(a -> a.migrateToScalableAsync(topic, false));
+        expectedPaths.add(topicPath + "/migrate");
+        calls.add(a -> a.getMetadataAsync(topic));
+        expectedPaths.add(topicPath);
+        calls.add(a -> a.setAutoScalePolicyAsync(topic, AutoScalePolicyOverride.builder().enabled(false).build()));
+        expectedPaths.add(topicPath + "/autoScalePolicy");
+        calls.add(a -> a.getAutoScalePolicyAsync(topic));
+        expectedPaths.add(topicPath + "/autoScalePolicy");
+        calls.add(a -> a.removeAutoScalePolicyAsync(topic));
+        expectedPaths.add(topicPath + "/autoScalePolicy");
+        calls.add(a -> a.getPermissionsAsync(topic));
+        expectedPaths.add(topicPath + "/permissions");
+        calls.add(a -> a.grantPermissionAsync(topic, "role", Set.of(AuthAction.consume)));
+        expectedPaths.add(topicPath + "/permissions/role");
+        calls.add(a -> a.revokePermissionsAsync(topic, "role"));
+        expectedPaths.add(topicPath + "/permissions/role");
+        calls.add(a -> a.deleteScalableTopicAsync(topic, true));
+        expectedPaths.add(topicPath);
+        calls.add(a -> a.getStatsAsync(topic));
+        expectedPaths.add(topicPath + "/stats");
+        calls.add(a -> a.getSegmentStatsAsync(topic, 0));
+        expectedPaths.add(topicPath + "/segments/0/stats");
+        calls.add(a -> a.getSegmentStatsAsync(segment));
+        expectedPaths.add(topicPath + "/segments/0/stats");
+        calls.add(a -> a.createSubscriptionAsync(topic, "sub", ScalableSubscriptionType.QUEUE));
+        expectedPaths.add(topicPath + "/subscriptions/sub");
+        calls.add(a -> a.deleteSubscriptionAsync(topic, "sub"));
+        expectedPaths.add(topicPath + "/subscriptions/sub");
+        calls.add(a -> a.seekSubscriptionAsync(topic, "sub", 1L));
+        expectedPaths.add(topicPath + "/subscriptions/sub/seek");
+        calls.add(a -> a.clearBacklogAsync(topic, "sub"));
+        expectedPaths.add(topicPath + "/subscriptions/sub/skip-all");
+        calls.add(a -> a.splitSegmentAsync(topic, 0));
+        expectedPaths.add(topicPath + "/split/0");
+        calls.add(a -> a.rebucketSegmentAsync(topic, 0, 4));
+        expectedPaths.add(topicPath + "/rebucket/0");
+        calls.add(a -> a.mergeSegmentsAsync(topic, 1, 2));
+        expectedPaths.add(topicPath + "/merge/1/2");
+        // Segment operations
+        calls.add(a -> a.createSegmentAsync(segment, List.of()));
+        expectedPaths.add(segmentPath);
+        calls.add(a -> a.terminateSegmentAsync(segment));
+        expectedPaths.add(segmentPath + "/terminate");
+        calls.add(a -> a.deleteSegmentAsync(segment, true));
+        expectedPaths.add(segmentPath);
+        calls.add(a -> a.createSegmentSubscriptionAsync(segment, "sub"));
+        expectedPaths.add(segmentPath + "/subscription/sub");
+        calls.add(a -> a.createSegmentSubscriptionAsync(segment, "sub", Map.of("k", "v")));
+        expectedPaths.add(segmentPath + "/subscription/sub");
+        calls.add(a -> a.deleteSegmentSubscriptionAsync(segment, "sub"));
+        expectedPaths.add(segmentPath + "/subscription/sub");
+        calls.add(a -> a.getSegmentSubscriptionBacklogAsync(segment, "sub"));
+        expectedPaths.add(segmentPath + "/subscription/sub/backlog");
+        calls.add(a -> a.seekSegmentSubscriptionAsync(segment, "sub", 1L));
+        expectedPaths.add(segmentPath + "/subscription/sub/seek");
+        calls.add(a -> a.clearSegmentSubscriptionBacklogAsync(segment, "sub"));
+        expectedPaths.add(segmentPath + "/subscription/sub/skip-all");
+
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
+        server.start();
+        try {
+            server.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(204)));
+            @Cleanup
+            PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(server.baseUrl()).build();
+            List<String> actualPaths = new ArrayList<>();
+            for (var call : calls) {
+                server.resetRequests();
+                // Only the request path matters: a response body the client can't read is fine.
+                call.apply(admin.scalableTopics()).handle((r, e) -> null).join();
+                List<ServeEvent> events = server.getAllServeEvents();
+                actualPaths.add(events.size() == 1 ? events.get(0).getRequest().getUrl().split("\\?", 2)[0]
+                        : events.size() + " requests");
+            }
+            assertThat(actualPaths).containsExactlyElementsOf(expectedPaths);
         } finally {
             server.stop();
         }
