@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.commons.lang3.reflect.FieldUtils.writeField;
+import static org.testng.Assert.assertEquals;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -26,10 +27,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.FilterContext;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
@@ -142,6 +145,74 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
                 Awaitility.await()
                         .atMost(20, TimeUnit.SECONDS)
                         .untilAsserted(() -> org.testng.Assert.assertEquals(
+                                subscription.getNumberOfEntriesInBacklog(true), 0,
+                                "the rejected entry was not acknowledged"));
+            }
+        }
+    }
+
+    /**
+     * The same recovery as {@link #recoveredDispatchAfterEntryFilterException}, but the read contains a
+     * chunked message, so it is dispatched through sendChunkedMessagesToConsumers
+     * (https://github.com/apache/pulsar/issues/28165): an exception from the entry filter there must
+     * not stop the subscription from delivering the rest of the read and further messages.
+     */
+    @Test(timeOut = 60000)
+    public void recoveredDispatchAfterEntryFilterExceptionOnChunkedRead() throws Exception {
+        conf.setAllowOverrideEntryFilters(true);
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        String subName = "sub";
+        // Larger than chunkMaxMessageSize, so it is published as several chunk entries
+        String chunkedValue = "X".repeat(4 * 1024);
+
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(1024)
+                .topic(topic).create()) {
+            producer.newMessage().value("m1").send();
+            producer.newMessage().value("m2").send();
+            producer.newMessage().value("m3").property("filter", "reject").send();
+            producer.newMessage().value("m4").send();
+            producer.newMessage().value("m5").property("filter", "throw-once").send();
+            producer.newMessage().value("m6").send();
+            producer.newMessage().value("m7").send();
+            producer.newMessage().value("m8").send();
+            // The chunk entries are in the same read as m1..m8, which routes the whole read through
+            // sendChunkedMessagesToConsumers
+            producer.newMessage().value(chunkedValue).send();
+
+            PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).get();
+            writeField(topicRef, "entryFilters", Pair.of(null,
+                    List.of(new ThrowOnceEntryFilter())), true);
+
+            List<String> received = new ArrayList<>();
+            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                    .topic(topic)
+                    .subscriptionName(subName)
+                    .subscriptionType(SubscriptionType.Shared)
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                    .messageListener((c, msg) -> {
+                        received.add(msg.getValue());
+                        try {
+                            c.acknowledge(msg);
+                        } catch (PulsarClientException e) {
+                            log.warn("Failed to acknowledge message in test", e);
+                        }
+                    })
+                    .subscribe()) {
+
+                producer.newMessage().value("m9").send();
+
+                List<String> expected = List.of("m1", "m2", "m4", "m5", "m6", "m7", "m8", chunkedValue, "m9");
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertEquals(received, expected));
+                // The REJECT settlement must survive the exception thrown on a later entry of the same read: the
+                // rejected entry must be individually acknowledged, i.e. the subscription backlog drains to zero.
+                PersistentSubscription subscription = topicRef.getSubscription(subName);
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .untilAsserted(() -> assertEquals(
                                 subscription.getNumberOfEntriesInBacklog(true), 0,
                                 "the rejected entry was not acknowledged"));
             }
