@@ -126,6 +126,36 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     }
 
     /**
+     * Run {@link #filterEntriesForConsumer} for a dispatcher that has no cursor to rewind, such as a non-persistent
+     * dispatcher. When the filtering fails, for example because an {@link EntryFilter} or a
+     * {@link BrokerInterceptor} throws, the failure is contained to this dispatch: the entries that are still held
+     * are released, the batch sizes are recycled and {@code false} is returned instead of letting the exception
+     * reach the caller, which runs on the connection of the producer.
+     *
+     * @return true if the entries were filtered and the caller must dispatch them, false if they were dropped
+     */
+    protected boolean tryFilterEntriesForConsumer(List<Entry> entries, EntryBatchSizes batchSizes,
+                                                  SendMessageInfo sendMessageInfo, Consumer consumer) {
+        try {
+            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, null, null, false, consumer);
+            return true;
+        } catch (Throwable t) {
+            log.warn()
+                    .attr("consumer", consumer)
+                    .exception(t)
+                    .log("Failed to filter the entries, dropping them");
+            // The entries that the filtering already handled were set to null in the list.
+            for (Entry entry : entries) {
+                if (entry != null) {
+                    entry.release();
+                }
+            }
+            batchSizes.recyle();
+            return false;
+        }
+    }
+
+    /**
      * Filter entries with prefetched message metadata range so that there is no need to peek metadata from Entry.
      *
      * @param metadataArray the optional message metadata array. need check if null pass.
