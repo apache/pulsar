@@ -219,7 +219,7 @@ public class UnAckedMessageTracker implements Closeable {
     public static void addChunkedMessageIdsAndRemoveFromSequenceMap(MessageId messageId, Set<MessageId> messageIds,
                                                                     ConsumerBase<?> consumerBase) {
         // The DLQ send must decide the fate of all chunks before we expand the message for redelivery.
-        if (consumerBase instanceof ConsumerImpl<?> consumer && consumer.isDeadLetterCandidate(messageId)) {
+        if (consumerBase instanceof ConsumerImpl<?> consumer && consumer.deferChunkSequenceRemoval(messageId)) {
             messageIds.add(messageId);
             return;
         }

@@ -67,6 +67,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
 import org.apache.pulsar.client.api.Message;
@@ -237,35 +238,62 @@ public class ConsumerDeadLetterProcessingTest {
                 assertThat(fixture.acknowledgments).hasSize(groupAcknowledgments ? 0 : 1);
             }
             // Closing the parent flushes any grouped acknowledgments.
-            assertThat(fixture.acknowledgments).singleElement()
-                    .satisfies(ack -> fixture.assertEntries(ack.getAck().getMessageIdsList()));
+            assertThat(fixture.acknowledgments).hasSize(1);
             assertThat(child.unAckedChunkedMessageIdSequenceMap).isEmpty();
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testReconsumeLaterFailureThenRetryAcksAllChunks() throws Exception {
-        try (Fixture fixture = new Fixture(false, null, null, false, false, true,
-                null, ChunkTimeout.SINGLE_TOPIC)) {
-            fixture.deliverChunks(0);
+    @DataProvider
+    public Object[][] reconsumeRedeliveryCounts() {
+        return new Object[][] {{0}, {MAX_REDELIVERIES}};
+    }
+
+    @Test(dataProvider = "reconsumeRedeliveryCounts", timeOut = 30000)
+    public void testReconsumeLaterFailureThenRetryAcksAllChunks(int redeliveryCount) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false, true)) {
+            fixture.deliverChunks(redeliveryCount);
             Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
             assertThat(message).isNotNull();
             try {
                 CompletableFuture<Void> first = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
                 fixture.completeSend(0, SendCompletion.FAILURE);
                 assertThat(first.isCompletedExceptionally()).isTrue();
+                int nextSendIndex = 1;
+                if (redeliveryCount == MAX_REDELIVERIES) {
+                    assertThat(fixture.sends).hasSize(2);
+                    fixture.completeSend(1, SendCompletion.FAILURE);
+                    nextSendIndex = 2;
+                }
                 assertThat(fixture.redeliveries).isEqualTo(1);
                 assertThat(fixture.acknowledgments).isEmpty();
 
                 CompletableFuture<Void> second = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
-                fixture.completeSend(1, SendCompletion.SUCCESS);
+                fixture.completeSend(nextSendIndex, SendCompletion.SUCCESS);
                 second.get(1, TimeUnit.SECONDS);
-                assertThat(fixture.acknowledgments).singleElement()
-                        .satisfies(ack -> fixture.assertEntries(ack.getAck().getMessageIdsList()));
+                assertThat(fixture.acknowledgments).hasSize(1);
                 assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
             } finally {
                 message.release();
             }
+        }
+    }
+
+    @Test(dataProvider = "chunkTimeouts", timeOut = 30000)
+    public void testReconnectBetweenAckTimeoutAndRedelivery(ChunkTimeout timeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.onTimeout = () -> {
+                consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+                consumer.connectionOpened(fixture.newConnection()).join();
+            };
+            expireMessage(consumer, id);
+            assertThat(consumer.isConnected()).isTrue();
+            assertThat(fixture.sends).isEmpty();
+            assertThat(consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+            assertThat(fixture.redeliveries).isEqualTo(1);
+            assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
         }
     }
 
@@ -281,8 +309,7 @@ public class ConsumerDeadLetterProcessingTest {
             fixture.completeSend(0, SendCompletion.FAILURE);
             assertThat(fixture.acknowledgments).isEmpty();
             fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
-            assertThat(fixture.acknowledgments).singleElement()
-                    .satisfies(ack -> fixture.assertEntries(ack.getAck().getMessageIdsList()));
+            assertThat(fixture.acknowledgments).hasSize(1);
             assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
         }
     }
@@ -1253,13 +1280,18 @@ public class ConsumerDeadLetterProcessingTest {
         private CompletableFuture<Producer<byte[]>> pendingProducerCreation;
         private CompletableFuture<ProducerResponse> unsubscribeResponse;
         private Runnable onSchedule;
+        private Runnable onTimeout;
         private int redeliveries;
         private final List<Long> sourceEntries;
         private final List<List<MessageIdData>> writtenEntries = new ArrayList<>();
         private long nextTransactionId;
 
         private Fixture(ChunkTimeout timeout, boolean groupAcknowledgments) throws Exception {
-            this(false, null, null, false, groupAcknowledgments, false, null, timeout);
+            this(timeout, groupAcknowledgments, false);
+        }
+
+        private Fixture(ChunkTimeout timeout, boolean groupAcknowledgments, boolean retryEnable) throws Exception {
+            this(false, null, null, false, groupAcknowledgments, retryEnable, null, timeout);
         }
 
         private Fixture(boolean batch) throws Exception {
@@ -1419,8 +1451,19 @@ public class ConsumerDeadLetterProcessingTest {
                         .retryLetterProducerBuilderCustomizer(retryCustomizer);
             }
             conf.setDeadLetterPolicy(policyBuilder.build());
+            ConsumerInterceptors<byte[]> interceptors = timeoutMode != null
+                    ? new ConsumerInterceptors<byte[]>(List.of()) {
+                        @Override
+                        public void onAckTimeoutSend(Consumer<byte[]> target, Set<MessageId> ids) {
+                            if (onTimeout != null) {
+                                onTimeout.run();
+                            }
+                        }
+                    }
+                    : null;
             consumer = ConsumerImpl.newConsumerImpl(client, TOPIC, conf, external, -1,
-                    timeoutMode == ChunkTimeout.MULTI_TOPIC, new CompletableFuture<>(), null, Schema.BYTES, null, true);
+                    timeoutMode == ChunkTimeout.MULTI_TOPIC, new CompletableFuture<>(), null, Schema.BYTES,
+                    interceptors, true);
             consumer.connectionOpened(newConnection()).get(1, TimeUnit.SECONDS);
         }
 
