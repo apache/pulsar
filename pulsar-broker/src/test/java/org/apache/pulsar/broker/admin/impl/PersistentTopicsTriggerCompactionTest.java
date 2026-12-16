@@ -86,6 +86,8 @@ public class PersistentTopicsTriggerCompactionTest {
 
         RestException error = resumedError(topics.response);
         assertThat(error.getResponse().getStatus()).isEqualTo(500);
+        // The caller can tell what failed even though there is no HTTP error message.
+        assertThat(error.getMessage()).contains("connection refused");
         assertThat(compactionFailureErrors(appender)).hasSize(1);
     }
 

@@ -4818,7 +4818,10 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .exception(exception)
                                                 .log("Failed to trigger compaction on topic");
                                     }
-                                    asyncResponse.resume(new RestException(pae));
+                                    // Without an HTTP response (e.g. connection refused) there is no http error,
+                                    // so fall back to the exception message to tell the caller what failed.
+                                    asyncResponse.resume(new RestException(pae.getStatusCode(),
+                                            pae.getHttpError() != null ? pae.getHttpError() : pae.getMessage()));
                                     return null;
                                 } else {
                                     log.error()
