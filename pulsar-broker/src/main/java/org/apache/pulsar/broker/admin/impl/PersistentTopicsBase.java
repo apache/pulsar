@@ -97,6 +97,7 @@ import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.OffloadProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.api.MessageId;
@@ -5134,7 +5135,7 @@ public class PersistentTopicsBase extends AdminResource {
 
                             FutureUtil.waitForAll(futures).handle((result, exception) -> {
                                 if (exception != null) {
-                                    Throwable t = exception.getCause();
+                                    Throwable t = FutureUtil.unwrapCompletionException(exception);
                                     if (t instanceof NotFoundException) {
                                         asyncResponse
                                                 .resume(new RestException(Status.NOT_FOUND,
@@ -5143,6 +5144,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     } else if (t instanceof PreconditionFailedException) {
                                         asyncResponse.resume(new RestException(Status.PRECONDITION_FAILED,
                                                 "Cannot enable/disable replicated subscriptions on non-global topics"));
+                                        return null;
+                                    } else if (t instanceof NotAllowedException notAllowed) {
+                                        asyncResponse.resume(new RestException(notAllowed));
                                         return null;
                                     } else {
                                         log.warn("[{}] Failed to change replicated subscription status to {} - {} {}",
@@ -5193,6 +5197,11 @@ public class PersistentTopicsBase extends AdminResource {
                             }
 
                             if (topic instanceof PersistentTopic && sub instanceof PersistentSubscription) {
+                                if (enabled && !((PersistentSubscription) sub).getCursor().isDurable()) {
+                                    asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
+                                            "Cannot enable replicated subscriptions on non-durable subscriptions"));
+                                    return;
+                                }
                                 if (!((PersistentSubscription) sub).setReplicated(enabled)) {
                                     asyncResponse.resume(
                                             new RestException(Status.INTERNAL_SERVER_ERROR,

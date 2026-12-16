@@ -214,7 +214,16 @@ public class PersistentSubscription extends AbstractSubscription {
         return replicatedSubscriptionSnapshotCache != null;
     }
 
+    /**
+     * A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for it,
+     * which stays after this one is gone.
+     *
+     * @return true if the replicated property of the cursor was updated
+     */
     public boolean setReplicated(boolean replicated) {
+        if (replicated && cursor != null && !cursor.isDurable()) {
+            return false;
+        }
         replicatedControlled = replicated;
 
         if (!replicated || !config.isEnableReplicatedSubscriptions()) {
