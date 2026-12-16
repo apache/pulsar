@@ -34,6 +34,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.bookkeeper.client.AsyncCallback.AddCallback;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.LedgerHandle;
@@ -110,10 +112,13 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
                 assertThat(cursor.getPendingReadOpsCount()).isEqualTo(1);
             }
 
-            CompletableFuture<Void> resetCompletion = rejectDeleteDuringReset(cursor, ackPosition, ackCallbacks)
+            Position secondAck = positions.get(7);
+            CompletableFuture<Void> resetCompletion = rejectDeleteDuringReset(
+                    callback -> cursor.asyncDelete(List.of(ackPosition, secondAck), callback, null), ackCallbacks)
                     .getResetCompletion().toCompletableFuture();
             assertThat(resetCompletion).isNotDone();
             assertThat(cursor.isMessageDeleted(ackPosition)).isFalse();
+            assertThat(cursor.isMessageDeleted(secondAck)).isFalse();
 
             releaseReset.complete(null);
             reset.get(5, TimeUnit.SECONDS);
@@ -128,6 +133,7 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
             assertThat(checkpoint.getIndividualDeletedMessagesCount()).isZero();
             assertThat(cursor.getMarkDeletedPosition()).isEqualTo(resetMarkDelete);
             assertThat(cursor.isMessageDeleted(ackPosition)).isFalse();
+            assertThat(cursor.isMessageDeleted(secondAck)).isFalse();
 
             cursor.delete(ackPosition);
             assertThat(cursor.getMarkDeletedPosition()).isEqualTo(resetMarkDelete);
@@ -563,7 +569,8 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
             assertThat(reset).isNotDone();
 
             AtomicInteger ackCallbacks = new AtomicInteger();
-            CompletableFuture<Void> resetCompletion = rejectDeleteDuringReset(cursor, ackPosition, ackCallbacks)
+            CompletableFuture<Void> resetCompletion = rejectDeleteDuringReset(
+                    callback -> cursor.asyncDelete(ackPosition, callback, null), ackCallbacks)
                     .getResetCompletion().toCompletableFuture();
             assertThat(resetCompletion).isNotDone();
 
@@ -675,7 +682,8 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
             assertThat(reset).isNotDone();
 
             AtomicInteger ackCallbacks = new AtomicInteger();
-            var resetCompletion = rejectDeleteDuringReset(cursor, third, ackCallbacks).getResetCompletion();
+            var resetCompletion = rejectDeleteDuringReset(
+                    callback -> cursor.asyncDelete(third, callback, null), ackCallbacks).getResetCompletion();
             assertThat(resetCompletion.toCompletableFuture()).isNotDone();
 
             if (deleteCursor) {
@@ -938,10 +946,11 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
         }
     }
 
-    private static CursorResetInProgressException rejectDeleteDuringReset(ManagedCursorImpl cursor, Position position,
+    private static CursorResetInProgressException rejectDeleteDuringReset(Consumer<DeleteCallback> submit,
             AtomicInteger ackCallbacks) {
         CompletableFuture<ManagedLedgerException> ack = new CompletableFuture<>();
-        cursor.asyncDelete(position, new DeleteCallback() {
+        AtomicReference<Thread> callbackThread = new AtomicReference<>();
+        submit.accept(new DeleteCallback() {
             @Override
             public void deleteComplete(Object ctx) {
                 ackCallbacks.incrementAndGet();
@@ -951,10 +960,12 @@ public class ManagedCursorResetAcknowledgmentTest extends MockedBookKeeperTestCa
             @Override
             public void deleteFailed(ManagedLedgerException exception, Object ctx) {
                 ackCallbacks.incrementAndGet();
+                callbackThread.set(Thread.currentThread());
                 ack.complete(exception);
             }
-        }, null);
+        });
         assertThat(ack).isDone();
+        assertThat(callbackThread.get()).isSameAs(Thread.currentThread());
         assertThat(ackCallbacks).hasValue(1);
         ManagedLedgerException result = ack.join();
         assertThat(result).isInstanceOf(CursorResetInProgressException.class);

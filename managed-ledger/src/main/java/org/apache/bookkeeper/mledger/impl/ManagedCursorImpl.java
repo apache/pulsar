@@ -2979,7 +2979,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean durable = isDurable();
         Position checkpointPosition;
         try {
-            // Order changes to ACK state and their persistence together with reset admission and queue flushing.
+            // Take the queue monitor before the cursor write lock in applyAck. This orders ACK state changes
+            // and checkpoint submission with reset admission and queue flushing.
             synchronized (pendingMarkDeleteOps) {
                 if (isClosed()) {
                     throw new CursorAlreadyClosedException("Cursor was already closed");
