@@ -549,6 +549,7 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
                     .enableHostnameVerification(base.enableHostnameVerification())
                     .protocols(base.protocols())
                     .ciphers(base.ciphers())
+                    .namedGroups(base.namedGroups())
                     // Preserve the pinned JSSE (SSLContext) provider across the fold. A FIPS deployment
                     // pins it via tlsPolicy(...); dropping it here would let the transport fall back to
                     // the default JDK engine, silently defeating the pin.

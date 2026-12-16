@@ -437,6 +437,17 @@ tlsProvider:
 # (broker-hosted) worker inherits the broker's value when this is unset.
 # brokerClientJsseProvider:
 
+# TLS key exchange groups that the function worker offers on its connections to brokers during the TLS handshake
+# (a comma-separated list, in preference order).
+# An embedded (broker-hosted) worker inherits the broker's value when this is empty.
+# Empty (the default) keeps the TLS engine defaults, which prefer the post-quantum hybrid
+# X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs. Listing only post-quantum
+# groups requires post-quantum key exchange and rejects peers without support for it.
+# Groups the TLS engine does not support are skipped with a warning. Hybrid groups need TLS 1.3.
+# Examples:
+# brokerClientTlsNamedGroups: [X25519MLKEM768, x25519, secp256r1]
+brokerClientTlsNamedGroups:
+
 # PIP-478: the JCA (material) provider for this component's OWN OUTBOUND client connections — the
 # outbound counterpart of jcaProvider, on the same axis. Unset uses the JVM provider search order.
 # brokerClientJcaProvider:
@@ -471,6 +482,16 @@ webServiceTlsProtocols:
 # (a comma-separated list of ciphers).
 # Examples:- [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]
 webServiceTlsCiphers:
+
+# TLS key exchange groups that the function worker's web service offers and accepts during the TLS handshake
+# (a comma-separated list, in preference order).
+# Empty (the default) keeps the TLS engine defaults, which prefer the post-quantum hybrid
+# X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs. Listing only post-quantum
+# groups requires post-quantum key exchange and rejects peers without support for it.
+# Groups the TLS engine does not support are skipped with a warning. Hybrid groups need TLS 1.3.
+# Examples:
+# webServiceTlsNamedGroups: [X25519MLKEM768, x25519, secp256r1]
+webServiceTlsNamedGroups:
 
 ### --- SASL Authentication Provider --- ###
 

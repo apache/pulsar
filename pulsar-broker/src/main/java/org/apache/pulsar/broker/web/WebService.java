@@ -609,7 +609,8 @@ public class WebService implements AutoCloseable {
             this.reloadableServerTls = JettyTlsFactory.createReloadingServerFactory(this.tlsFactory, TlsPurpose.WEB,
                     pulsar.getExecutor(),
                     config.getWebServiceTlsProvider(), config.resolveTlsClientAuthMode(),
-                    config.isTlsAllowInsecureConnection(), config.getTlsCiphers(), config.getTlsProtocols());
+                    config.isTlsAllowInsecureConnection(), config.getTlsCiphers(), config.getTlsProtocols(),
+                    DefaultBrokerTlsFactory.webNamedGroups(config));
             return this.reloadableServerTls.sslContextFactory();
         } catch (Exception e) {
             if (this.reloadableServerTls != null) {

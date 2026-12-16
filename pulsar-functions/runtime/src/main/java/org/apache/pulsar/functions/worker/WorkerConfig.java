@@ -645,6 +645,20 @@ public class WorkerConfig implements Serializable, PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_SECURITY,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the function worker offers on its connections to brokers"
+                    + " (an embedded worker inherits the broker's value when empty)"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> brokerClientTlsNamedGroups = new ArrayList<>();
+
+    @FieldContext(
+            category = CATEGORY_SECURITY,
             doc = "PIP-478: the name of a JCA (material) provider — a java.security.Provider supplying the "
                     + "KeyStore, CertificateFactory and KeyFactory engines that parse the TLS material (e.g. "
                     + "BCFIPS for FIPS, alongside jsseProvider=BCJSSE). A distinct axis from jsseProvider, "
@@ -712,6 +726,19 @@ public class WorkerConfig implements Serializable, PulsarConfiguration {
                     + "Example:- [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]"
     )
     private Set<String> webServiceTlsCiphers = new TreeSet<>();
+
+    @FieldContext(
+            category = CATEGORY_WORKER_SECURITY,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the function worker's web service offers and accepts"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> webServiceTlsNamedGroups = new ArrayList<>();
 
     @FieldContext(
         category = CATEGORY_WORKER_SECURITY,

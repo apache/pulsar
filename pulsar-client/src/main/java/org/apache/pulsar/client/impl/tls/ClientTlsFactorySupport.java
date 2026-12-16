@@ -178,6 +178,7 @@ public final class ClientTlsFactorySupport {
                 .enableHostnameVerification(conf.isTlsHostnameVerificationEnable())
                 .protocols(toList(conf.getTlsProtocols()))
                 .ciphers(toList(conf.getTlsCiphers()))
+                .namedGroups(conf.getTlsNamedGroups())
                 .jsseProvider(resolveClientJsseProvider(conf))
                 .jcaProvider(conf.getJcaProvider());
         if (conf.isUseKeyStoreTls()) {

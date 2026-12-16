@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.websocket.service;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -311,6 +313,18 @@ public class WebSocketProxyConfiguration implements PulsarConfiguration {
     private String brokerClientJsseProvider = null;
 
     @FieldContext(
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the WebSocket proxy offers on its connections to brokers"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> brokerClientTlsNamedGroups = new ArrayList<>();
+
+    @FieldContext(
             doc = "PIP-478: the name of a JCA (material) provider — a java.security.Provider supplying the "
                     + "KeyStore, CertificateFactory and KeyFactory engines that parse the TLS material (e.g. "
                     + "BCFIPS for FIPS, alongside jsseProvider=BCJSSE). A distinct axis from jsseProvider, "
@@ -368,6 +382,18 @@ public class WebSocketProxyConfiguration implements PulsarConfiguration {
                     + "Example:- [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]"
     )
     private Set<String> webServiceTlsCiphers = new TreeSet<>();
+
+    @FieldContext(
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the WebSocket service offers and accepts"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> webServiceTlsNamedGroups = new ArrayList<>();
 
     @FieldContext(
             doc = "CryptoKeyReader factory classname to support encryption at websocket."

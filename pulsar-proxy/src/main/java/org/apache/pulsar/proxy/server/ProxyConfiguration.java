@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.proxy.server;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -360,6 +361,20 @@ public class ProxyConfiguration implements PulsarConfiguration {
     private Set<String> webServiceTlsCiphers = new TreeSet<>();
 
     @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the proxy's web service offers and accepts"
+                    + " (falls back to tlsNamedGroups when empty)"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> webServiceTlsNamedGroups = new ArrayList<>();
+
+    @FieldContext(
             category = CATEGORY_SERVER,
             doc = "The directory where nar packages are extracted. Default is java.io.tmpdir. Outside of Kubernetes,"
                 + " OS cleanup of /tmp (for example, by systemd-tmpfiles) can delete extracted files while the proxy is"
@@ -626,6 +641,18 @@ public class ProxyConfiguration implements PulsarConfiguration {
     )
     private Set<String> tlsCiphers = new TreeSet<>();
     @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the proxy offers and accepts"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> tlsNamedGroups = new ArrayList<>();
+    @FieldContext(
         category = CATEGORY_TLS,
         deprecated = true,
         doc = "Deprecated: use tlsClientAuthMode=REQUIRE instead. Whether a trusted client certificate "
@@ -836,6 +863,19 @@ public class ProxyConfiguration implements PulsarConfiguration {
                   + " used by the Pulsar proxy to authenticate with Pulsar brokers"
     )
     private Set<String> brokerClientTlsProtocols = new TreeSet<>();
+
+    @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the proxy offers on its connections to brokers"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it. Groups the TLS engine does not support"
+                    + " are skipped with a warning. Hybrid groups need TLS 1.3.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> brokerClientTlsNamedGroups = new ArrayList<>();
 
     @FieldContext(
             category = CATEGORY_TLS,

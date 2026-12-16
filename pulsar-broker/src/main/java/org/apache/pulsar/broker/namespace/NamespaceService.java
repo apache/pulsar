@@ -1918,6 +1918,9 @@ public class NamespaceService implements AutoCloseable {
                     if (isNotBlank(brokerConf.getBrokerClientJcaProvider())) {
                         peerConf.setJcaProvider(brokerConf.getBrokerClientJcaProvider());
                     }
+                    if (!brokerConf.getBrokerClientTlsNamedGroups().isEmpty()) {
+                        peerConf.setTlsNamedGroups(brokerConf.getBrokerClientTlsNamedGroups());
+                    }
                 } else {
                     clientBuilder.serviceUrl(isNotBlank(cluster.getBrokerServiceUrl())
                         ? cluster.getBrokerServiceUrl() : cluster.getServiceUrl());

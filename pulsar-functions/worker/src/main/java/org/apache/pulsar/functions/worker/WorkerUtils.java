@@ -375,6 +375,11 @@ public final class WorkerUtils {
         if (isNotBlank(workerConfig.getBrokerClientJcaProvider())) {
             conf.setJcaProvider(workerConfig.getBrokerClientJcaProvider());
         }
+        // An empty key in functions_worker.yml deserializes to null.
+        if (workerConfig.getBrokerClientTlsNamedGroups() != null
+                && !workerConfig.getBrokerClientTlsNamedGroups().isEmpty()) {
+            conf.setTlsNamedGroups(workerConfig.getBrokerClientTlsNamedGroups());
+        }
     }
 
     private static void applyBrokerClientTlsFactory(ClientBuilder clientBuilder, WorkerConfig workerConfig) {
