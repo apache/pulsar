@@ -1084,17 +1084,154 @@ public class JettyTlsFactoryTest {
         }
     }
 
-    /** A group list the JSSE provider supports none of fails the listener start, not each handshake. */
+    /** A group list the JSSE provider supports none of fails the build, not each handshake. */
     @Test
-    public void unsupportedNamedGroupsFailServerStart() throws Exception {
+    public void unsupportedNamedGroupsFailTheBuild() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
         FileBasedTlsFactory factory = webFactory(null);
-        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
-                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null,
-                List.of("NoSuchGroup"));
         try {
-            assertThatThrownBy(() -> reloadable.sslContextFactory().start())
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingServerFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("NoSuchGroup")))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("NoSuchGroup");
+            assertThatThrownBy(() -> JettyTlsFactory.createReloadingClientFactory(factory, TlsPurpose.WEB,
+                    SAME_THREAD, null, true, List.of("NoSuchGroup")))
+                    .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("NoSuchGroup");
         } finally {
+            factory.close();
+        }
+    }
+
+    private static SSLParameters namedGroupsCompanion(String... namedGroups) {
+        SSLParameters companion = new SSLParameters();
+        TlsNamedGroups.setNamedGroups(companion, namedGroups);
+        return companion;
+    }
+
+    private static String[] engineNamedGroups(SslContextFactory sslContextFactory) {
+        return TlsNamedGroups.getNamedGroups(sslContextFactory.newSSLEngine().getSSLParameters());
+    }
+
+    /**
+     * A rotation may change the named groups through the companion, or drop the companion: the new groups, or
+     * the consumer's, then apply to new engines together with the rotated context.
+     */
+    @Test
+    public void serverRotationAppliesChangedAndDroppedCompanionNamedGroups() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rotated = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext rotatedAgain = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, namedGroupsCompanion("secp384r1"));
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null, List.of("x25519"));
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            assertThat(engineNamedGroups(sslContextFactory)).as("the build-time companion wins")
+                    .containsExactly("secp384r1");
+
+            factory.deferCompanions();
+            factory.deliver(rotated);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup", "secp521r1"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(rotated);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("the rotation's companion changed the groups; the unsupported one is skipped")
+                    .containsExactly("secp521r1");
+
+            factory.deliver(rotatedAgain);
+            factory.completeCompanion(1, null);
+            assertThat(sslContextFactory.getSslContext()).isSameAs(rotatedAgain);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("a rotation without a companion reverts to the consumer's groups")
+                    .containsExactly("x25519");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /**
+     * A rotation whose companion names only groups the JSSE provider does not support must not replace the
+     * working configuration: Jetty's reload validates nothing, so the listener would fail every handshake.
+     * The running context and groups stay, and so does the retained baseline a later rotation falls back to.
+     */
+    @Test
+    public void serverRotationWithUnsupportedNamedGroupsKeepsTheRunningConfiguration() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext next = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, namedGroupsCompanion("secp384r1"));
+
+        JettyTlsFactory.ReloadableServerTls reloadable = JettyTlsFactory.createReloadingServerFactory(factory,
+                TlsPurpose.WEB, SAME_THREAD, null, TlsClientAuthMode.NONE, false, null, null);
+        SslContextFactory.Server sslContextFactory = reloadable.sslContextFactory();
+        sslContextFactory.start();
+        try {
+            factory.deferCompanions();
+            factory.deliver(rejected);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup"));
+
+            assertThat(sslContextFactory.getSslContext())
+                    .as("the rejected rotation's context is not published")
+                    .isSameAs(initial);
+            assertThat(engineNamedGroups(sslContextFactory))
+                    .as("new engines keep the running groups")
+                    .containsExactly("secp384r1");
+
+            // The next rotation cannot fetch its companion and falls back to the retained baseline, which
+            // must still be the last one that was applied, not the rejected one.
+            factory.deliver(next);
+            factory.failCompanion(1, new IllegalStateException("companion temporarily unavailable"));
+            assertThat(sslContextFactory.getSslContext()).isSameAs(next);
+            assertThat(engineNamedGroups(sslContextFactory)).containsExactly("secp384r1");
+        } finally {
+            sslContextFactory.stop();
+            reloadable.subscription().dispose();
+            factory.close();
+        }
+    }
+
+    /** The same on the client factory, whose rotations go through the same coordinator. */
+    @Test
+    public void clientRotationValidatesNamedGroupsBeforeApplyingThem() throws Exception {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+        SSLContext initial = JdkSslContexts.createSslContext(false, CA, BROKER_CERT, BROKER_KEY, null);
+        SSLContext rejected = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        SSLContext accepted = JdkSslContexts.createSslContext(false, CA, PROXY_CERT, PROXY_KEY, null);
+        ScriptableFactory factory = new ScriptableFactory(initial, null);
+
+        JettyTlsFactory.ReloadableClientTls reloadable = JettyTlsFactory.createReloadingClientFactory(factory,
+                TlsPurpose.BROKER_CLIENT, SAME_THREAD, null, true, List.of("secp384r1"));
+        SslContextFactory.Client client = reloadable.sslContextFactory();
+        client.start();
+        try {
+            assertThat(engineNamedGroups(client)).containsExactly("secp384r1");
+
+            factory.deferCompanions();
+            factory.deliver(rejected);
+            factory.completeCompanion(0, namedGroupsCompanion("NoSuchGroup"));
+            assertThat(client.getSslContext()).isSameAs(initial);
+            assertThat(engineNamedGroups(client)).containsExactly("secp384r1");
+
+            factory.deliver(accepted);
+            factory.completeCompanion(1, namedGroupsCompanion("secp521r1"));
+            assertThat(client.getSslContext()).isSameAs(accepted);
+            assertThat(engineNamedGroups(client)).containsExactly("secp521r1");
+        } finally {
+            client.stop();
             reloadable.subscription().dispose();
             factory.close();
         }
