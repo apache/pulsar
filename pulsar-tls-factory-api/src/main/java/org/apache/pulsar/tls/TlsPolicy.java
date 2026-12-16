@@ -63,6 +63,7 @@ public final class TlsPolicy {
     private final boolean enableHostnameVerification;
     private final List<String> protocols;
     private final List<String> ciphers;
+    private final List<String> namedGroups;
     // optional JSSE (SSLContext) provider (a java.security.Provider name)
     private final String jsseProvider;
     // optional JCA (KeyStore/CertificateFactory/KeyFactory) provider (a java.security.Provider name)
@@ -83,6 +84,7 @@ public final class TlsPolicy {
         this.enableHostnameVerification = b.enableHostnameVerification;
         this.protocols = List.copyOf(b.protocols);
         this.ciphers = List.copyOf(b.ciphers);
+        this.namedGroups = List.copyOf(b.namedGroups);
         this.jsseProvider = b.jsseProvider;
         this.jcaProvider = b.jcaProvider;
     }
@@ -185,6 +187,23 @@ public final class TlsPolicy {
      */
     public List<String> ciphers() {
         return ciphers;
+    }
+
+    /**
+     * The TLS key exchange groups ({@code supported_groups}) to offer or accept, in preference order, using
+     * the JSSE standard names (for example {@code X25519MLKEM768}, {@code x25519}, {@code secp256r1}).
+     *
+     * <p>An empty list keeps the TLS engine's own default, which prefers the post-quantum hybrid
+     * {@code X25519MLKEM768} on Netty's OpenSSL engine (BoringSSL), on Conscrypt and on JDK releases that
+     * implement it. Setting the list restricts the handshake to these groups, so
+     * listing only post-quantum groups requires post-quantum key exchange and rejects peers that cannot do it.
+     * Groups the TLS engine does not support are skipped with a warning; when none of the groups is
+     * supported, building the TLS context fails. Hybrid groups exist only in TLS 1.3.
+     *
+     * @return the TLS named groups, or an empty list to use the TLS engine's defaults
+     */
+    public List<String> namedGroups() {
+        return namedGroups;
     }
 
     /**
@@ -323,6 +342,7 @@ public final class TlsPolicy {
                 && Objects.equals(trustStoreType, that.trustStoreType)
                 && protocols.equals(that.protocols)
                 && ciphers.equals(that.ciphers)
+                && namedGroups.equals(that.namedGroups)
                 && Objects.equals(jsseProvider, that.jsseProvider)
                 && Objects.equals(jcaProvider, that.jcaProvider);
     }
@@ -332,7 +352,7 @@ public final class TlsPolicy {
         return Objects.hash(format, trustCertsFilePath, certificateFilePath, keyFilePath,
                 trustStorePath, trustStorePassword, keyStorePath, keyStorePassword, keyStoreType,
                 trustStoreType, allowInsecureConnection, enableHostnameVerification, protocols, ciphers,
-                jsseProvider, jcaProvider);
+                namedGroups, jsseProvider, jcaProvider);
     }
 
     @Override
@@ -352,6 +372,7 @@ public final class TlsPolicy {
                 + ", enableHostnameVerification=" + enableHostnameVerification
                 + ", protocols=" + protocols
                 + ", ciphers=" + ciphers
+                + ", namedGroups=" + namedGroups
                 + ", jsseProvider=" + jsseProvider
                 + ", jcaProvider=" + jcaProvider
                 + '}';
@@ -376,6 +397,7 @@ public final class TlsPolicy {
         private boolean enableHostnameVerification = true;
         private List<String> protocols = List.of();
         private List<String> ciphers = List.of();
+        private List<String> namedGroups = List.of();
         private String jsseProvider;
         private String jcaProvider;
 
@@ -507,6 +529,16 @@ public final class TlsPolicy {
          */
         public Builder ciphers(List<String> ciphers) {
             this.ciphers = ciphers == null ? List.of() : List.copyOf(ciphers);
+            return this;
+        }
+
+        /**
+         * @param namedGroups the TLS key exchange groups in preference order, or {@code null}/empty for the
+         *                    TLS engine's defaults; see {@link TlsPolicy#namedGroups()}
+         * @return this builder
+         */
+        public Builder namedGroups(List<String> namedGroups) {
+            this.namedGroups = namedGroups == null ? List.of() : List.copyOf(namedGroups);
             return this;
         }
 

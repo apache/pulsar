@@ -20,8 +20,10 @@ package org.apache.pulsar.common.tls.impl;
 
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.DelegatingSslContext;
 import io.netty.handler.ssl.IdentityCipherSuiteFilter;
 import io.netty.handler.ssl.JdkSslContext;
+import io.netty.handler.ssl.OpenSslContextOption;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
@@ -37,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -44,6 +47,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.common.util.tls.JdkSslContexts;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 import org.apache.pulsar.tls.TlsPolicy;
 
 /**
@@ -152,12 +156,13 @@ public final class TlsContexts {
         applyTrust(builder, material, policy);
         applyKeyManager(builder, material, policy);
         applyCiphersAndProtocols(builder, policy);
+        applyOpenSslNamedGroups(builder, policy, provider);
         // Netty 4.2 defaults client contexts to "HTTPS" endpoint identification, so the algorithm must be
         // set explicitly both ways: hostname verification is the policy's decision alone, and an engine
         // default must not verify hostnames when the policy disabled it.
         builder.endpointIdentificationAlgorithm(policy.enableHostnameVerification() ? "HTTPS" : null);
         warnHostnameVerificationOffOnce(policy);
-        return builder.build();
+        return applyJdkNamedGroups(builder.build(), policy, provider);
     }
 
     /**
@@ -179,10 +184,66 @@ public final class TlsContexts {
         applyEngineProvider(builder, policy, provider);
         applyTrust(builder, material, policy);
         applyCiphersAndProtocols(builder, policy);
+        applyOpenSslNamedGroups(builder, policy, provider);
         // Insecure trust does not imply ClientAuth.NONE: a captured client cert powers TLS auth, so NONE is
         // used only when explicitly configured.
         builder.clientAuth(toNettyClientAuth(clientAuthMode));
-        return builder.build();
+        return applyJdkNamedGroups(builder.build(), policy, provider);
+    }
+
+    /**
+     * Whether contexts for this policy run on Netty's OpenSSL engine: a pinned {@code jsseProvider} always
+     * selects the JDK engine (see {@link #applyEngineProvider}).
+     */
+    private static boolean usesOpenSslEngine(TlsPolicy policy, SslProvider engineProvider) {
+        return resolveJsseProvider(policy) == null
+                && (engineProvider == SslProvider.OPENSSL || engineProvider == SslProvider.OPENSSL_REFCNT);
+    }
+
+    /**
+     * Restrict the key exchange groups of an OpenSSL-engine context. OpenSSL fixes the groups per context, so
+     * they are set on the builder; groups the native library rejects are skipped with a warning.
+     */
+    private static void applyOpenSslNamedGroups(SslContextBuilder builder, TlsPolicy policy,
+                                                SslProvider engineProvider) {
+        if (policy.namedGroups().isEmpty() || !usesOpenSslEngine(policy, engineProvider)) {
+            return;
+        }
+        List<String> groups = TlsNamedGroups.filterSupportedByOpenSsl(policy.namedGroups());
+        builder.option(OpenSslContextOption.GROUPS, groups.toArray(new String[0]));
+    }
+
+    /**
+     * Restrict the key exchange groups of a JDK-engine context (the platform JSSE provider or a pinned one
+     * such as Conscrypt or BCJSSE). A JDK {@code SSLContext} has no per-context setting for them, so they
+     * are applied to every engine the context creates; groups the provider does not support are skipped with
+     * a warning.
+     */
+    private static SslContext applyJdkNamedGroups(SslContext context, TlsPolicy policy,
+                                                  SslProvider engineProvider) {
+        if (policy.namedGroups().isEmpty() || usesOpenSslEngine(policy, engineProvider)
+                || !(context instanceof JdkSslContext jdkContext)) {
+            return context;
+        }
+        List<String> groups = TlsNamedGroups.filterSupported(jdkContext.context(), policy.namedGroups());
+        return new NamedGroupsSslContext(context, groups.toArray(new String[0]));
+    }
+
+    /** Applies fixed key exchange groups to each engine of a JDK-backed Netty context. */
+    private static final class NamedGroupsSslContext extends DelegatingSslContext {
+        private final String[] namedGroups;
+
+        NamedGroupsSslContext(SslContext delegate, String[] namedGroups) {
+            super(delegate);
+            this.namedGroups = namedGroups;
+        }
+
+        @Override
+        protected void initEngine(SSLEngine engine) {
+            SSLParameters parameters = engine.getSSLParameters();
+            TlsNamedGroups.setNamedGroups(parameters, namedGroups);
+            engine.setSSLParameters(parameters);
+        }
     }
 
     /**
@@ -413,6 +474,10 @@ public final class TlsContexts {
         }
         if (source.getEndpointIdentificationAlgorithm() != null) {
             overlay.setEndpointIdentificationAlgorithm(source.getEndpointIdentificationAlgorithm());
+        }
+        String[] namedGroups = TlsNamedGroups.getNamedGroups(source);
+        if (namedGroups != null) {
+            TlsNamedGroups.setNamedGroups(overlay, namedGroups.clone());
         }
         // Client-auth mode is carried on the overlay for server purposes (applied by
         // SynthesizedEngineSslContext when applyClientAuth is set); needClientAuth wins over wantClientAuth.
