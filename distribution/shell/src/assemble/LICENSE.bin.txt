@@ -361,13 +361,13 @@ The Apache Software License, Version 2.0
     - netty-transport-native-epoll-4.1.142.Final-linux-aarch_64.jar
     - netty-transport-native-epoll-4.1.142.Final-linux-x86_64.jar
     - netty-transport-native-unix-common-4.1.142.Final.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final-linux-aarch_64.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final-linux-x86_64.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final-osx-aarch_64.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final-osx-x86_64.jar
-    - netty-tcnative-boringssl-static-2.0.86.Final-windows-x86_64.jar
-    - netty-tcnative-classes-2.0.86.Final.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final-linux-aarch_64.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final-linux-x86_64.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final-osx-aarch_64.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final-osx-x86_64.jar
+    - netty-tcnative-boringssl-static-2.0.87.Final-windows-x86_64.jar
+    - netty-tcnative-classes-2.0.87.Final.jar
     - netty-incubator-transport-classes-io_uring-0.0.26.Final.jar
     - netty-incubator-transport-native-io_uring-0.0.26.Final-linux-aarch_64.jar
     - netty-incubator-transport-native-io_uring-0.0.26.Final-linux-x86_64.jar
