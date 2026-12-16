@@ -35,7 +35,10 @@ import org.apache.pulsar.common.policies.data.PublishTraceResponse;
  */
 public interface Brokers {
 
-    /** Start temporary publish tracing on the requested target. */
+    /**
+     * Start temporary publish tracing. Retry transient failures up to three times, returning the first
+     * confirmed success for each target and the outstanding failures in first-seen target order.
+     */
     default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));
     }

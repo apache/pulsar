@@ -40,8 +40,7 @@ public class BrokersImpl extends BaseResource implements Brokers {
 
     @Override
     public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
-        return asyncPostRequest(publishTrace.path("brokers"), Entity.json(request),
-                new FutureCallback<PublishTraceResponse>() { });
+        return PublishTraceStart.execute(this, publishTrace.path("brokers"), request);
     }
 
     private final WebTarget adminBrokers;

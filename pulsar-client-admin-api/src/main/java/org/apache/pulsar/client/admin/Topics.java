@@ -58,7 +58,10 @@ import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
  */
 public interface Topics {
 
-    /** Start temporary publish tracing on the requested target. */
+    /**
+     * Start temporary publish tracing. Retry transient failures up to three times, returning the first
+     * confirmed success for each target and the outstanding failures in first-seen target order.
+     */
     default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));
     }

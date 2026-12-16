@@ -135,8 +135,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
     @Override
     public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
-        return asyncPostRequest(publishTrace.path("topics"), Entity.json(request),
-                new FutureCallback<PublishTraceResponse>() { });
+        return PublishTraceStart.execute(this, publishTrace.path("topics"), request);
     }
 
     private final WebTarget adminV2Topics;

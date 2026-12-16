@@ -44,6 +44,8 @@ import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.authentication.AuthenticationDataAnonymous;
 import org.apache.pulsar.broker.lookup.LookupResult;
 import org.apache.pulsar.broker.namespace.LookupOptions;
+import org.apache.pulsar.broker.namespace.NamespaceService.BundleUnloadingException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.PublishTraceRule;
 import org.apache.pulsar.broker.service.PublishTraceRule.Scope;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -227,6 +229,12 @@ public class PublishTrace extends AdminResource {
                         || pulsar().getBrokerService().getTopicReference(name.toString()).orElse(null) != pt
                         ? unloaded(name) : CompletableFuture.completedFuture(one(result));
             });
+        }).exceptionallyCompose(error -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(error);
+            if (cause instanceof BundleUnloadingException || cause instanceof ServiceUnitNotReadyException) {
+                return unloaded(name);
+            }
+            return CompletableFuture.failedFuture(error);
         });
     }
 

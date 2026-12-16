@@ -37,6 +37,29 @@ import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 public class PublishTraceTest extends SharedPulsarBaseTest {
+    @Test(timeOut = 30000)
+    public void unloadingBundleReturnsRetryableFailureWithoutInstallingRule() throws Exception {
+        String name = newTopicName();
+        var topic = loadPersistentTopic(name);
+        var namespaces = getPulsar().getNamespaceService();
+        var bundle = namespaces.getBundleAsync(TopicName.get(name)).get();
+        var ownership = namespaces.getOwnershipCache();
+        var request = new PublishTraceRequest(name, 1, 0, 60);
+        ownership.updateBundleState(bundle, false).get();
+        try {
+            var response = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
+            assertThat(response.results()).singleElement().satisfies(row -> {
+                assertThat(row.target()).isEqualTo(name);
+                assertThat(row.status()).isEqualTo("failed");
+                assertThat(row.retryable()).isTrue();
+            });
+            assertThat(topic.activePublishTraceRule()).isNull();
+        } finally {
+            ownership.updateBundleState(bundle, true).get();
+        }
+        assertThat(admin.topics().startPublishTraceAsync(request).get().results().get(0).status()).isEqualTo("started");
+    }
+
     @Test
     public void nativeReceiptsIncludeOnlyStagesTraversed() throws Exception {
         String topic = newTopicName();

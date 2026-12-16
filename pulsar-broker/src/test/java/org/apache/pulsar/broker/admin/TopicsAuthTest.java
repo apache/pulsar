@@ -28,6 +28,8 @@ import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.net.ConnectException;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -155,9 +157,13 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
     @Test
     public void retryAfterLostFanoutReplyRetainsTheInstalledDeadline() throws Exception {
         String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
-        admin.topics().createPartitionedTopic(topic, 2);
+        admin.topics().createPartitionedTopic(topic, 3);
         String first = topic + "-partition-0";
-        pulsar.getBrokerService().getOrCreateTopic(first).get(10, TimeUnit.SECONDS);
+        String second = topic + "-partition-1";
+        String third = topic + "-partition-2";
+        for (String partition : List.of(first, second, third)) {
+            pulsar.getBrokerService().getOrCreateTopic(partition).get(10, TimeUnit.SECONDS);
+        }
         var original = pulsar.getAdminClient();
         var real = (TopicsImpl) original.topics();
         var client = Mockito.spy(real);
@@ -173,14 +179,21 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
                 return CompletableFuture.failedFuture(new TimeoutException("reply lost after apply"));
             });
         }).doCallRealMethod().when(client).startLogicalPublishTraceAsync(
-                Mockito.argThat(r -> r.target().equals(first)), Mockito.anyLong());
+                Mockito.argThat(r -> r.target().equals(second)), Mockito.anyLong());
+        Mockito.doReturn(CompletableFuture.failedFuture(new ConnectException("owner unavailable")))
+                .doCallRealMethod().when(client).startLogicalPublishTraceAsync(
+                        Mockito.argThat(r -> r.target().equals(third)), Mockito.anyLong());
         try {
-            var lost = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
-            Assert.assertEquals(lost.results().get(0).status(), "unconfirmed");
-            Assert.assertEquals(lost.results().get(0).retryable(), Boolean.TRUE);
-            var retry = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
-            Assert.assertEquals(retry.results().get(0).status(), "retained");
-            Assert.assertEquals(retry.results().get(0).expiresAt(), applied.get(10, TimeUnit.SECONDS));
+            var rows = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS).results();
+            Assert.assertEquals(rows.size(), 3);
+            Assert.assertEquals(rows.get(0).status(), "started");
+            Assert.assertEquals(rows.get(1).status(), "retained");
+            Assert.assertEquals(rows.get(2).status(), "started");
+            String originalDeadline = applied.get(10, TimeUnit.SECONDS);
+            Assert.assertEquals(rows.get(0).expiresAt(), originalDeadline);
+            Assert.assertEquals(rows.get(1).expiresAt(), originalDeadline);
+            Assert.assertTrue(Instant.parse(rows.get(2).expiresAt()).isAfter(Instant.parse(originalDeadline)));
+            Mockito.verify(client, Mockito.times(2)).checkPublishTraceFanoutAsync();
         } finally {
             Mockito.doReturn(original).when(pulsar).getAdminClient();
         }
