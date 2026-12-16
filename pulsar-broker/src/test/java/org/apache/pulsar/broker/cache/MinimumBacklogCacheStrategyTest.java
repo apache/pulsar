@@ -18,20 +18,13 @@
  */
 package org.apache.pulsar.broker.cache;
 
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
-import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
-import org.apache.bookkeeper.mledger.impl.cache.PendingReadsManager;
-import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheImpl;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
@@ -106,17 +99,6 @@ public class MinimumBacklogCacheStrategyTest extends ProducerConsumerBase {
 
         PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) topicRef.getManagedLedger();
-        Field cacheField = ManagedLedgerImpl.class.getDeclaredField("entryCache");
-        cacheField.setAccessible(true);
-        RangeEntryCacheImpl entryCache = spy((RangeEntryCacheImpl) cacheField.get(ledger));
-        cacheField.set(ledger, entryCache);
-
-        Field pendingReadsManagerField = RangeEntryCacheImpl.class.getDeclaredField("pendingReadsManager");
-        pendingReadsManagerField.setAccessible(true);
-        PendingReadsManager pendingReadsManager = (PendingReadsManager) pendingReadsManagerField.get(entryCache);
-        Field cacheFieldInManager = PendingReadsManager.class.getDeclaredField("rangeEntryCache");
-        cacheFieldInManager.setAccessible(true);
-        cacheFieldInManager.set(pendingReadsManager, entryCache);
 
         // 2. Produce messages
         for (int i = 0; i < totalMessages; i++) {
@@ -128,6 +110,13 @@ public class MinimumBacklogCacheStrategyTest extends ProducerConsumerBase {
         ledger.getCursors().forEach(cursor -> {
             assertTrue(((ManagedCursorImpl) cursor).isCacheReadEntry());
         });
+
+        // Start with a cold topic cache so that only storage reads can populate it.
+        var factory = pulsar.getDefaultManagedLedgerFactory();
+        factory.getEntryCacheManager().getEntryCache(ledger).clear();
+        var cacheStats = factory.getCacheStats();
+        long insertedBefore = cacheStats.getCacheInsertedEntriesCount();
+        long hitsBefore = cacheStats.getCacheHitsTotal();
 
         // 3. Consume messages
         CountDownLatch latch = new CountDownLatch((int) (totalSub * totalMessages));
@@ -147,8 +136,9 @@ public class MinimumBacklogCacheStrategyTest extends ProducerConsumerBase {
 
         latch.await();
 
-        // Verify: EntryCache has been invalidated
-        verify(entryCache, atLeastOnce()).insert(any());
+        assertTrue(cacheStats.getCacheInsertedEntriesCount() > insertedBefore,
+                "Backlog reads should populate the cache");
+        assertTrue(cacheStats.getCacheHitsTotal() > hitsBefore, "Backlog consumers should reuse cached entries");
 
         for (int i = 0; i < totalSub; i++) {
             consumers[i].close();
