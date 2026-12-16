@@ -257,6 +257,23 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
     }
 
     @Test(dataProvider = "impl")
+    public void getChildrenOfPathWithRegexMetacharactersTest(String provider, Supplier<String> urlSupplier)
+            throws Exception {
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().fsyncEnable(false).build());
+
+        String key = newKey();
+        for (String parent : List.of("a+b", "x(1)", "p$q", "s*t", "[r]", "d.e", "u\\v")) {
+            String parentPath = key + "/" + parent;
+            store.put(parentPath + "/c-0", new byte[0], Optional.empty()).join();
+            store.put(parentPath + "/c-1/cc-0", new byte[0], Optional.empty()).join();
+
+            assertEquals(store.getChildren(parentPath).join(), List.of("c-0", "c-1"), parent);
+        }
+    }
+
+    @Test(dataProvider = "impl")
     public void navigateChildrenTest(String provider, Supplier<String> urlSupplier) throws Exception {
         @Cleanup
         MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(), MetadataStoreConfig.builder().build());
