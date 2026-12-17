@@ -50,6 +50,7 @@ import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -213,6 +214,77 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
                     .topic(topic)
                     .subscriptionName(subName)
                     .subscriptionType(SubscriptionType.Shared)
+                    .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                    .messageListener((c, msg) -> {
+                        received.add(msg.getValue());
+                        try {
+                            c.acknowledge(msg);
+                        } catch (PulsarClientException e) {
+                            log.warn("Failed to acknowledge message in test", e);
+                        }
+                    })
+                    .subscribe()) {
+
+                producer.newMessage().value("m9").send();
+
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .untilAsserted(() -> org.testng.Assert.assertEquals(received,
+                                List.of("m1", "m2", "m4", "m5", "m6", "m7", "m8", "m9")));
+                // The REJECT settlement must survive the exception thrown on a later entry of the same read: the
+                // rejected entry must be individually acknowledged, i.e. the subscription backlog drains to zero.
+                PersistentSubscription subscription = topicRef.getSubscription(subName);
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .untilAsserted(() -> org.testng.Assert.assertEquals(
+                                subscription.getNumberOfEntriesInBacklog(true), 0,
+                                "the rejected entry was not acknowledged"));
+            }
+        }
+    }
+
+    @DataProvider(name = "singleActiveConsumerSubscriptionTypes")
+    public Object[][] singleActiveConsumerSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Exclusive}, {SubscriptionType.Failover}};
+    }
+
+    /**
+     * The same reproduction on the Exclusive and Failover subscriptions
+     * (https://github.com/apache/pulsar/issues/28165): the SingleActiveConsumer dispatch path
+     * has no recovery for an entry filter exception, so the entries of the
+     * interrupted read are never dispatched and no further read is scheduled. The subscription must still receive
+     * the remaining entries of that read and everything published afterwards.
+     */
+    @Test(timeOut = 60000, dataProvider = "singleActiveConsumerSubscriptionTypes")
+    public void recoveredDispatchAfterEntryFilterExceptionSingleActiveConsumer(SubscriptionType subscriptionType)
+            throws Exception {
+        conf.setAllowOverrideEntryFilters(true);
+        // the read after the failed filtering waits for the read failure backoff
+        conf.setDispatcherReadFailureBackoffInitialTimeInMs(10);
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        String subName = "sub";
+
+        try (org.apache.pulsar.client.api.Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .enableBatching(false).topic(topic).create()) {
+            producer.newMessage().value("m1").send();
+            producer.newMessage().value("m2").send();
+            producer.newMessage().value("m3").property("filter", "reject").send();
+            producer.newMessage().value("m4").send();
+            producer.newMessage().value("m5").property("filter", "throw-once").send();
+            producer.newMessage().value("m6").send();
+            producer.newMessage().value("m7").send();
+            producer.newMessage().value("m8").send();
+
+            PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).get();
+            writeField(topicRef, "entryFilters", org.apache.commons.lang3.tuple.Pair.of(null,
+                    List.of(new ThrowOnceEntryFilter())), true);
+
+            List<String> received = new ArrayList<>();
+            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                    .topic(topic)
+                    .subscriptionName(subName)
+                    .subscriptionType(subscriptionType)
                     .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                     .messageListener((c, msg) -> {
                         received.add(msg.getValue());

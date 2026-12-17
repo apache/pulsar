@@ -87,7 +87,8 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         try {
             TlsFactoryInitContext initContext = TlsFactorySupport.initContext(
                     TlsFactorySupport.parseFactoryConfig(serviceConfig.getTlsFactoryConfig()),
-                    pulsar.getExecutor(), pulsar.getExecutor(), pulsar.getOpenTelemetry().getOpenTelemetry());
+                    pulsar.getExecutor(), pulsar.getExecutor(),
+                    pulsar.getOpenTelemetry().getTelemetryWithBrokerMetrics());
             TlsFactorySupport.initializeBlocking(this.tlsFactory, initContext);
             this.tlsSubscription = TlsContextAcquisition.acquireNettyContext(this.tlsFactory, TlsPurpose.BROKER,
                             TlsSynthesisSpec.server(serviceConfig.resolveTlsClientAuthMode()),
