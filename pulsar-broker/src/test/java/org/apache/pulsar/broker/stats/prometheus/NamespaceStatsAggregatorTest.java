@@ -169,7 +169,7 @@ public class NamespaceStatsAggregatorTest {
                         "pulsar_storage_backlog_size" + topicLabels + "} " + expectedBacklogSize,
                         "pulsar_subscription_blocked_on_unacked_messages" + subscriptionLabels + "} 1",
                         "pulsar_consumer_blocked_on_unacked_messages" + subscriptionLabels
-                                + ",consumer_name=\"\",consumer_id=\"0\"} 0",
+                                + ",consumer_name=\"\",consumer_id=\"0\",consumer_address=\"\"} 0",
                         "pulsar_subscription_msg_rate_redeliver" + subscriptionLabels + "} 0.700",
                         "pulsar_subscription_unacked_messages" + subscriptionLabels + "} 1",
                         "pulsar_subscription_storage_backlog_age_seconds" + subscriptionLabels + "} 123");
