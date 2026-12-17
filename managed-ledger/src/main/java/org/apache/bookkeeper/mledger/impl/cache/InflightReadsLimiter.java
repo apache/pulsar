@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.pulsar.common.stats.BrokerMetrics;
 import org.apache.pulsar.opentelemetry.Constants;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes.InflightReadLimiterUtilization;
 import org.apache.pulsar.opentelemetry.annotations.PulsarDeprecatedMetric;
@@ -69,6 +70,7 @@ public class InflightReadsLimiter implements AutoCloseable {
             "pulsar.broker.managed_ledger.inflight.read.release.count";
     private final LongCounter inflightReadsReleaseCountCounter;
 
+    private final BrokerMetrics brokerMetrics;
     private final int maxReadsInFlightAcquireQueueSize;
 
     @PulsarDeprecatedMetric(newMetricName = INFLIGHT_READS_LIMITER_USAGE_METRIC_NAME)
@@ -116,6 +118,7 @@ public class InflightReadsLimiter implements AutoCloseable {
             PULSAR_ML_READS_BUFFER_SIZE.set(-1);
             PULSAR_ML_READS_AVAILABLE_BUFFER_SIZE.set(-1);
         }
+        this.brokerMetrics = BrokerMetrics.from(openTelemetry);
         var meter = openTelemetry.getMeter(Constants.BROKER_INSTRUMENTATION_SCOPE_NAME);
         inflightReadsLimitCounter = meter.counterBuilder(INFLIGHT_READS_LIMITER_LIMIT_METRIC_NAME)
                 .setDescription("Maximum number of bytes that can be retained by managed ledger data read from storage "
@@ -149,6 +152,11 @@ public class InflightReadsLimiter implements AutoCloseable {
                         + "increasing the remaining bytes.")
                 .setUnit("{event}")
                 .build();
+    }
+
+    private void recordAcquire() {
+        inflightReadsAcquireCountCounter.add(1);
+        brokerMetrics.readPermitsAcquired();
     }
 
     @VisibleForTesting
@@ -228,7 +236,7 @@ public class InflightReadsLimiter implements AutoCloseable {
             return Optional.empty();
         }
         remainingBytes -= permits;
-        inflightReadsAcquireCountCounter.add(1);
+        recordAcquire();
         updateMetrics();
         return Optional.of(new Handle(permits, System.currentTimeMillis(), true));
     }
@@ -249,7 +257,7 @@ public class InflightReadsLimiter implements AutoCloseable {
         Handle handle = new Handle(permits, System.currentTimeMillis(), true);
         if (remainingBytes >= permits) {
             remainingBytes -= permits;
-            inflightReadsAcquireCountCounter.add(1);
+            recordAcquire();
             log.debug().attr("permits", permits)
                     .attr("creationTime", handle.creationTime)
                     .attr("remainingBytes", remainingBytes).log(acquiredLogMessage);
@@ -257,7 +265,7 @@ public class InflightReadsLimiter implements AutoCloseable {
             return Optional.of(handle);
         } else if (permits > maxReadsInFlightSize && remainingBytes == maxReadsInFlightSize) {
             remainingBytes = 0;
-            inflightReadsAcquireCountCounter.add(1);
+            recordAcquire();
             log.info().attr("permits", permits)
                     .attr("maxReadsInFlightSize", maxReadsInFlightSize)
                     .attr("creationTime", handle.creationTime)
@@ -377,6 +385,7 @@ public class InflightReadsLimiter implements AutoCloseable {
                 .log("Release permits");
         remainingBytes += handle.permits;
         inflightReadsReleaseCountCounter.add(1);
+        brokerMetrics.readPermitsReleased();
         while (true) {
             QueuedHandle queuedHandle = queuedHandles.peek();
             if (queuedHandle != null) {
@@ -407,7 +416,7 @@ public class InflightReadsLimiter implements AutoCloseable {
         Handle handleForCallback = queuedHandle.handle;
         if (permits > maxReadsInFlightSize && remainingBytes == maxReadsInFlightSize) {
             remainingBytes = 0;
-            inflightReadsAcquireCountCounter.add(1);
+            recordAcquire();
             log.info().attr("permits", permits)
                     .attr("maxReadsInFlightSize", maxReadsInFlightSize)
                     .attr("creationTime", queuedHandle.handle.creationTime)
@@ -418,7 +427,7 @@ public class InflightReadsLimiter implements AutoCloseable {
             handleForCallback = new Handle(maxReadsInFlightSize, queuedHandle.handle.creationTime, true);
         } else {
             remainingBytes -= permits;
-            inflightReadsAcquireCountCounter.add(1);
+            recordAcquire();
             log.debug().attr("permits", permits)
                     .attr("creationTime", queuedHandle.handle.creationTime)
                     .attr("remainingBytes", remainingBytes)

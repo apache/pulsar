@@ -54,8 +54,12 @@ public class PrometheusMetricsGeneratorUtils {
     }
 
     public static void generateSystemMetrics(SimpleTextOutputStream stream, String cluster) {
-        Enumeration<Collector.MetricFamilySamples> metricFamilySamples =
-                CollectorRegistry.defaultRegistry.metricFamilySamples();
+        writeMetrics(stream, cluster, CollectorRegistry.defaultRegistry.metricFamilySamples());
+    }
+
+    /** Write a component's private registry with the same formatting and cluster label as the system metrics. */
+    public static void writeMetrics(SimpleTextOutputStream stream, String cluster,
+                                    Enumeration<Collector.MetricFamilySamples> metricFamilySamples) {
         while (metricFamilySamples.hasMoreElements()) {
             Collector.MetricFamilySamples metricFamily = metricFamilySamples.nextElement();
 
