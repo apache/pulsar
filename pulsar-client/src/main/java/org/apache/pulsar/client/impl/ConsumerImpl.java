@@ -2677,21 +2677,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+        List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            final MessageIdImpl[] chunkMessageIds = unAckedChunkedMessageIdSequenceMap.get(messageId);
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
             return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
+                if (sendToDLQ) {
+                    return Collections.<MessageIdData>emptyList();
                 }
-                return null;
+                if (chunkMessageIds == null || chunkMessageIds.length == 0) {
+                    return Collections.singletonList(toRedeliveryMessageIdData(messageId));
+                }
+                return Arrays.stream(chunkMessageIds)
+                        .map(ConsumerImpl::toRedeliveryMessageIdData)
+                        .collect(Collectors.toList());
             });
         }).collect(Collectors.toList());
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().flatMap(f -> f.join().stream()).collect(Collectors.toList()));
+    }
+
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData()
+                .setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId())
+                .setEntryId(messageId.getEntryId());
     }
 
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
