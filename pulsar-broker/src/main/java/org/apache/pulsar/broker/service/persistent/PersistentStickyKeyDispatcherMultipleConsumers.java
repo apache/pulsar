@@ -399,6 +399,7 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
                 filterAndGroupEntriesForDispatching(entries, readType, triggerLookAhead, replayAdditions);
 
         AtomicInteger remainingConsumersToFinishSending = new AtomicInteger(entriesByConsumerForDispatching.size());
+        boolean filteringFailed = false;
         for (Map.Entry<Consumer, List<Entry>> current : entriesByConsumerForDispatching.entrySet()) {
             Consumer consumer = current.getKey();
             List<Entry> entriesForConsumer = current.getValue();
@@ -416,8 +417,30 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForConsumer.size());
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entriesForConsumer.size());
-            totalEntries += filterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo,
-                    batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            try {
+                totalEntries += filterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo,
+                        batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            } catch (Throwable t) {
+                log.error("[{}] Filtering entries for consumer {} failed, replaying the undispatched entries "
+                                + "of the read",
+                        name, consumer.consumerName(), t);
+                // The read completion only logs this failure: without handling it here, the entries of this
+                // consumer would never be dispatched and no new read would be scheduled. The entries the filter
+                // loop already settled (they are null in the list) were acknowledged or scheduled for redelivery
+                // by the filter handling itself; replay the entries that still hold memory. The other consumers
+                // are still served by this read: their groups hold disjoint sticky-key hashes, so dispatching
+                // them does not change the order within a key, and a message that keeps failing the filter must
+                // not hold their keys back. The consumer handoff that recycles the pooled batch metadata never
+                // happened, so return both objects to their recyclers here.
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                replayUndispatchedEntries(entriesForConsumer);
+                filteringFailed = true;
+                // nothing is sent to this consumer: don't let it hold back the read that is triggered when the sends
+                // to the other consumers have finished
+                remainingConsumersToFinishSending.decrementAndGet();
+                continue;
+            }
             totalEntriesProcessed += entriesForConsumer.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
@@ -441,6 +464,14 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
         // acquire message-dispatch permits for already delivered messages
         acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+
+        // The failed entries were put back to the replay queue: read again so that they are replayed. The read is
+        // immediate when other consumers were served in this round; a round that processes no entry goes through
+        // the growing read backoff. Every retry needs a replay read, so a filter that keeps failing does not turn
+        // into a hot loop.
+        if (filteringFailed) {
+            return true;
+        }
 
         // trigger read more messages if necessary
         if (triggerLookAhead.booleanValue() && cursor.hasMoreEntries()) {
