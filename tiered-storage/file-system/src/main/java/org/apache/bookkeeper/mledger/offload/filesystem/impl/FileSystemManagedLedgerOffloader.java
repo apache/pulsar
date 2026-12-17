@@ -45,7 +45,6 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.io.BytesWritable;
-import org.apache.hadoop.io.IOUtils;
 import org.apache.hadoop.io.LongWritable;
 import org.apache.hadoop.io.MapFile;
 import org.apache.pulsar.common.naming.TopicName;
@@ -214,11 +213,14 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
             final String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
             LongWritable key = new LongWritable();
             BytesWritable value = new BytesWritable();
-            try {
-                MapFile.Writer dataWriter = new MapFile.Writer(configuration,
-                        new Path(dataFilePath),
-                        MapFile.Writer.keyClass(LongWritable.class),
-                        MapFile.Writer.valueClass(BytesWritable.class));
+            // Set once all entries are written, right before the try-with-resources closes the writer. Used in
+            // the catch below to record a close failure as a write-to-storage error without counting an append
+            // failure twice, since the writer task already records that one.
+            boolean allEntriesWritten = false;
+            try (MapFile.Writer dataWriter = new MapFile.Writer(configuration,
+                    new Path(dataFilePath),
+                    MapFile.Writer.keyClass(LongWritable.class),
+                    MapFile.Writer.valueClass(BytesWritable.class))) {
                 //store the ledgerMetadata in -1 index
                 key.set(METADATA_KEY_INDEX);
                 byte[] ledgerMetadata = buildLedgerMetadataFormat(readHandle.getLedgerMetadata());
@@ -250,9 +252,14 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 if (fileSystemWriteException != null) {
                     throw fileSystemWriteException;
                 }
-                IOUtils.closeStream(dataWriter);
-                promise.complete(null);
+                allEntriesWritten = true;
             } catch (Exception e) {
+                // Closing the writer (try-with-resources) flushes the rest of the data and index files, so a
+                // close failure is a write-to-storage error. Recording it only here avoids counting an append
+                // failure twice, since the writer task already recorded that one.
+                if (allEntriesWritten && e instanceof IOException) {
+                    this.offloaderStats.recordWriteToStorageError(topicName);
+                }
                 log.error().attr("managedLedgerName", managedLedgerName)
                         .attr("ledgerId", ledgerId).attr("uuid", uuid).exception(e)
                         .log("Exception when getting LedgerEntries");
@@ -261,7 +268,9 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 }
                 this.offloaderStats.recordOffloadError(topicName);
                 promise.completeExceptionally(e);
+                return;
             }
+            promise.complete(null);
         }
     }
 
@@ -319,34 +328,51 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
 
         @Override
         public void run() {
-            String managedLedgerName = ledgerReader.extraMetadata.get(MANAGED_LEDGER_NAME);
-            String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
-            if (ledgerReader.fileSystemWriteException == null) {
-                Iterator<LedgerEntry> iterator = ledgerEntriesOnce.iterator();
-                while (iterator.hasNext()) {
-                    LedgerEntry entry = iterator.next();
-                    long entryId = entry.getEntryId();
-                    key.set(entryId);
-                    byte[] currentEntryBytes;
-                    int currentEntrySize;
-                    try {
-                        currentEntryBytes = entry.getEntryBytes();
-                        currentEntrySize = currentEntryBytes.length;
-                        value.set(currentEntryBytes, 0, currentEntrySize);
-                        dataWriter.append(key, value);
-                    } catch (IOException e) {
-                        ledgerReader.fileSystemWriteException = e;
-                        ledgerReader.offloaderStats.recordWriteToStorageError(topicName);
-                        break;
+            // Release the entries, the permit and the latch whatever happens: the ledger reader waits for this
+            // latch before closing the writer, and a failure that is not an IOException, such as appending to an
+            // already closed writer, would otherwise skip the count down and hang the offload forever.
+            try {
+                String managedLedgerName = ledgerReader.extraMetadata.get(MANAGED_LEDGER_NAME);
+                String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
+                if (ledgerReader.fileSystemWriteException == null) {
+                    Iterator<LedgerEntry> iterator = ledgerEntriesOnce.iterator();
+                    while (iterator.hasNext()) {
+                        LedgerEntry entry = iterator.next();
+                        long entryId = entry.getEntryId();
+                        key.set(entryId);
+                        byte[] currentEntryBytes;
+                        int currentEntrySize;
+                        try {
+                            currentEntryBytes = entry.getEntryBytes();
+                            currentEntrySize = currentEntryBytes.length;
+                            value.set(currentEntryBytes, 0, currentEntrySize);
+                            dataWriter.append(key, value);
+                        } catch (IOException e) {
+                            ledgerReader.fileSystemWriteException = e;
+                            ledgerReader.offloaderStats.recordWriteToStorageError(topicName);
+                            break;
+                        }
+                        haveOffloadEntryNumber.incrementAndGet();
+                        ledgerReader.offloaderStats.recordOffloadBytes(topicName, currentEntrySize);
                     }
-                    haveOffloadEntryNumber.incrementAndGet();
-                    ledgerReader.offloaderStats.recordOffloadBytes(topicName, currentEntrySize);
                 }
+            } catch (Exception e) {
+                // Catch failures that are not an IOException, mainly the NullPointerException Hadoop throws when
+                // append() runs on an already closed writer. That happens when LedgerReader.run() fails early
+                // (e.g. readAsync().get() throws or semaphore.acquire() is interrupted) and its
+                // try-with-resources closes the writer while a write task previously submitted to the assignment
+                // scheduler is still queued or in flight. Without this, the failure would be lost in the
+                // scheduler thread and the offload could complete successfully. It is not recorded as a
+                // write-to-storage error, since it is not a storage write failure.
+                if (ledgerReader.fileSystemWriteException == null) {
+                    ledgerReader.fileSystemWriteException = e;
+                }
+            } finally {
+                countDownLatch.countDown();
+                ledgerEntriesOnce.close();
+                semaphore.release();
+                this.recycle();
             }
-            countDownLatch.countDown();
-            ledgerEntriesOnce.close();
-            semaphore.release();
-            this.recycle();
         }
     }
 
