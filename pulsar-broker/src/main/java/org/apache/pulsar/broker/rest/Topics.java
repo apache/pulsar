@@ -52,7 +52,8 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200", description = "Produce message to a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
-            @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
+            @ApiResponse(responseCode = "404",
+                    description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnPersistentTopic(@Suspended final AsyncResponse asyncResponse,
@@ -69,10 +70,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -84,7 +88,8 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200", description = "Produce message to a partition of a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
-            @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
+            @ApiResponse(responseCode = "404",
+                    description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
@@ -103,10 +108,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -118,7 +126,8 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200", description = "Produce message to a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
-            @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
+            @ApiResponse(responseCode = "404",
+                    description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnNonPersistentTopic(@Suspended final AsyncResponse asyncResponse,
@@ -136,10 +145,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -152,7 +164,8 @@ public class Topics extends TopicsBase {
                     description = "Produce message to a partition of a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
-            @ApiResponse(responseCode = "404", description = "tenant/namespace/topic doesn't exist"),
+            @ApiResponse(responseCode = "404",
+                    description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnNonPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
@@ -172,10 +185,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }

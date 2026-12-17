@@ -102,6 +102,7 @@ import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.OffloadProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.api.MessageId;
@@ -356,10 +357,12 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenAccept(unused -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("topic", topicName)
-                            .exceptionMessage(realCause)
-                            .log("Failed to get permissions for topic");
+                    if (isNot307And4xxException(realCause)) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exceptionMessage(realCause)
+                                .log("Failed to get permissions for topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, realCause);
                     return null;
                 });
@@ -395,10 +398,12 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 ).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    log.error()
-                            .attr("topic", topicName)
-                            .exceptionMessage(realCause)
-                            .log("Failed to revoke permissions for topic");
+                    if (isNot307And4xxException(realCause)) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exceptionMessage(realCause)
+                                .log("Failed to revoke permissions for topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, realCause);
                     return null;
                 });
@@ -435,29 +440,41 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     /**
-     * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to
-     * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
-     * number of partitions requires deletion of topic which is not supported.
+     * Updates the partition count of an existing partitioned topic. The requested count must be at least the current
+     * count. Repeating the current count creates missing partitions and copies missing durable subscriptions from
+     * partition 0.
      *
-     * @exception RestException Unprocessable entity, status code: 422. throw it when some pre-check failed.
-     * @exception RestException Internal Server Error, status code: 500. throw it when get unknown Exception
+     * @throws RestException HTTP 409 for an unpartitioned topic, a deletion marker, unexpected existing partitions
+     *                       with force disabled, a lower partition count during repair, or a conflicting count
+     *                       change while rechecking a deletion marker
+     * @throws RestException HTTP 422 if the requested count is below the current count, exceeds the configured
+     *                       maximum when enabled, or the local cluster is outside the replication cluster list
+     * @throws RestException HTTP 500 if an unexpected error occurs
      */
     protected @NonNull CompletableFuture<Void> internalUpdatePartitionedTopicAsync(int expectPartitions,
                                                                                    boolean updateLocal,
                                                                                    boolean force) {
         PulsarService pulsarService = pulsar();
-        return pulsarService.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+        var brokerService = pulsarService.getBrokerService();
+        return brokerService.fetchPartitionedTopicMetadataAsync(topicName)
+            .thenCompose(metadata -> {
+                if (!metadata.deleted) {
+                    return CompletableFuture.completedFuture(metadata);
+                }
+                // A failed delete may have cleared the marker since the cached read.
+                return brokerService.fetchPartitionedTopicMetadataAsync(topicName, true).thenApply(currentMetadata -> {
+                    if (currentMetadata.partitions != metadata.partitions) {
+                        validatePartitionedTopicUpdate(currentMetadata, expectPartitions);
+                        throw new RestException(Status.CONFLICT, String.format(
+                                "Topic %s changed from %s to %s partitions while rechecking its deletion marker.",
+                                topicName, metadata.partitions, currentMetadata.partitions));
+                    }
+                    return currentMetadata;
+                });
+            })
             .thenCompose(partitionedTopicMetadata -> {
                 int currentMetadataPartitions = partitionedTopicMetadata.partitions;
-                if (currentMetadataPartitions <= 0) {
-                    throw new RestException(Status.CONFLICT /* Unprocessable entity*/,
-                            String.format("Topic %s is not the partitioned topic.", topicName));
-                }
-                if (expectPartitions < currentMetadataPartitions) {
-                    throw new RestException(422 /* Unprocessable entity*/,
-                            String.format("Desired partitions %s can't be less than the current partitions %s.",
-                                    expectPartitions, currentMetadataPartitions));
-                }
+                validatePartitionedTopicUpdate(partitionedTopicMetadata, expectPartitions);
                 int brokerMaximumPartitionsPerTopic = pulsarService.getConfiguration()
                         .getMaxNumPartitionsPerPartitionedTopic();
                 if (brokerMaximumPartitionsPerTopic > 0 && expectPartitions > brokerMaximumPartitionsPerTopic) {
@@ -475,50 +492,59 @@ public class PersistentTopicsBase extends AdminResource {
                 final CompletableFuture<Void> checkFuture;
                 if (!force) {
                     checkFuture = admin.topics().getListAsync(topicName.getNamespace(), topicName.getDomain())
-                            .thenAccept(topics -> {
-                                final List<TopicName> existingPartitions = topics.stream()
+                            .thenCompose(topics -> {
+                                List<TopicName> existingPartitions = topics.stream()
                                         .map(TopicName::get)
-                                        .filter(candidateTopicName -> candidateTopicName.getPartitionedTopicName()
+                                        .filter(partition -> partition.getPartitionedTopicName()
                                                 .equals(topicName.getPartitionedTopicName()))
-                                        .collect(Collectors.toList());
-                                    // Check whether exist unexpected partition
-                                    Optional<Integer> maximumPartitionIndex = existingPartitions.stream()
-                                            .map(TopicName::getPartitionIndex)
-                                            .max(Integer::compareTo);
-                                    if (maximumPartitionIndex.isPresent()
-                                            && maximumPartitionIndex.get() >= currentMetadataPartitions) {
-                                        List<String> unexpectedPartitions = existingPartitions.stream()
-                                                .filter(candidateTopicName ->
-                                                        candidateTopicName
-                                                                .getPartitionIndex() > currentMetadataPartitions)
-                                                .map(TopicName::toString)
-                                                .collect(Collectors.toList());
-                                        throw new RestException(Status.CONFLICT,
-                                                String.format(
-                                                        "Exist unexpected topic partition(partition index grater than"
-                                                                + " current metadata maximum index %s) %s ",
-                                                        currentMetadataPartitions,
-                                                        StringUtils.join(unexpectedPartitions, ",")));
-                                    }
+                                        .toList();
+                                if (existingPartitions.stream().noneMatch(
+                                        partition -> partition.getPartitionIndex() >= currentMetadataPartitions)) {
+                                    return CompletableFuture.completedFuture(null);
+                                }
+                                // A concurrent expansion may have provisioned partitions since the initial read.
+                                return brokerService.fetchPartitionedTopicMetadataAsync(topicName, true)
+                                        .thenAccept(metadata -> {
+                                            validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                            List<TopicName> unexpectedPartitions = existingPartitions.stream()
+                                                    .filter(partition -> partition.getPartitionIndex()
+                                                            >= metadata.partitions)
+                                                    .toList();
+                                            if (!unexpectedPartitions.isEmpty()) {
+                                                throw new RestException(Status.CONFLICT, String.format(
+                                                        "Unexpected partitions %s for topic %s with %s partitions.",
+                                                        unexpectedPartitions, topicName, metadata.partitions));
+                                            }
+                                        });
                             });
                 } else {
                     checkFuture = CompletableFuture.completedFuture(null);
                 }
-                return checkFuture.thenCompose(topics -> {
-                    final CompletableFuture<Void> updateMetadataFuture = (expectPartitions == currentMetadataPartitions)
-                            // current metadata partitions is equals to expect partitions
-                            ? CompletableFuture.completedFuture(null)
-                            // update current cluster topic metadata
-                            : namespaceResources().getPartitionedTopicResources()
-                            .updatePartitionedTopicAsync(topicName, m ->
-                                    new PartitionedTopicMetadata(expectPartitions, m.properties));
-                return updateMetadataFuture
-                    // create missing partitions
-                    .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
-                    // because we should consider the compatibility.
-                    // Copy subscriptions from partition 0 instead of being created by the customer
-                    .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
-                            IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
+                return checkFuture.thenCompose(ignored -> {
+                    CompletableFuture<Void> metadataFuture;
+                    if (expectPartitions == currentMetadataPartitions) {
+                        // Repair uses a fresh read and leaves the parent metadata untouched.
+                        metadataFuture = brokerService.fetchPartitionedTopicMetadataAsync(topicName, true)
+                                .thenAccept(metadata -> {
+                                    validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                    if (metadata.partitions != expectPartitions) {
+                                        throw new RestException(Status.CONFLICT, String.format(
+                                                "Topic %s changed from %s to %s partitions while preparing to repair.",
+                                                topicName, expectPartitions, metadata.partitions));
+                                    }
+                                });
+                    } else {
+                        metadataFuture = namespaceResources().getPartitionedTopicResources()
+                                .updatePartitionedTopicAsync(topicName, metadata -> {
+                                    validatePartitionedTopicUpdate(metadata, expectPartitions);
+                                    metadata.partitions = expectPartitions;
+                                    return metadata;
+                                });
+                    }
+                    return metadataFuture
+                            .thenCompose(__ -> tryCreatePartitionsAsync(expectPartitions))
+                            .thenCompose(__ -> copySubscriptionsAsync(admin, topicName.getPartition(0),
+                                    IntStream.range(0, expectPartitions).mapToObj(topicName::getPartition).toList()));
                 }).thenCompose(__ -> {
                     if (updateLocal) {
                         return CompletableFuture.completedFuture(null);
@@ -563,6 +589,21 @@ public class PersistentTopicsBase extends AdminResource {
                             });
                 });
             });
+    }
+
+    private void validatePartitionedTopicUpdate(PartitionedTopicMetadata metadata, int expectPartitions) {
+        if (metadata.partitions <= 0) {
+            throw new RestException(Status.CONFLICT,
+                    String.format("Topic %s is not the partitioned topic.", topicName));
+        }
+        if (metadata.deleted) {
+            throw new RestException(Status.CONFLICT, String.format("Topic %s is being deleted.", topicName));
+        }
+        if (expectPartitions < metadata.partitions) {
+            throw new RestException(422 /* Unprocessable entity*/,
+                    String.format("Desired partitions %s can't be less than the current partitions %s.",
+                            expectPartitions, metadata.partitions));
+        }
     }
 
     /**
@@ -642,8 +683,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected void internalCreateMissedPartitions(AsyncResponse asyncResponse) {
         Consumer<Throwable> errorHandler = ex -> {
-            // If the exception is not redirect exception we need to log it.
-            if (!isRedirectException(ex)) {
+            // Redirects and client errors (e.g. 401, 403) are answers to the caller, not broker failures.
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .log("Failed to create partitions for topic");
@@ -657,31 +698,40 @@ public class PersistentTopicsBase extends AdminResource {
                         + " up on the current cluster, please recheck replication polices.", topicName)));
                 return;
             }
-            getPartitionedTopicMetadataAsync(topicName, false, false).thenAccept(metadata -> {
-                if (metadata != null && metadata.partitions > 0) {
-                    validateNamespaceOperationAsync(topicName.getNamespaceObject(),
-                        NamespaceOperation.CREATE_TOPIC)
-                        .thenCompose(__ -> getMissedPartitionsAsync(metadata.partitions))
-                        .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
-                                .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
-                                        missedPartitions)))
-                        .thenAccept(v -> {
-                            asyncResponse.resume(Response.noContent().build());
-                        }).exceptionally(e -> {
-                            log.error()
-                                    .attr("topic", topicName)
-                                    .log("Failed to create partitions for topic");
-                            resumeAsyncResponseExceptionally(asyncResponse, e);
-                            return null;
-                        });
-                } else {
-                    resumeAsyncResponseExceptionally(asyncResponse,
-                            new RestException(Status.NOT_FOUND, String.format("Topic %s does not exist", topicName)));
-                }
-            }).exceptionally(ex -> {
-                errorHandler.accept(ex);
-                return null;
-            });
+            validateTopicOperationAsync(topicName, TopicOperation.LOOKUP)
+                .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(topicName.getNamespaceObject()))
+                .thenCompose(__ -> pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true))
+                .thenAccept(metadata -> {
+                    if (metadata != null && metadata.partitions > 0) {
+                        validateNamespaceOperationAsync(topicName.getNamespaceObject(),
+                            NamespaceOperation.CREATE_TOPIC)
+                            .thenCompose(__ -> {
+                                validatePartitionedTopicNotBeingDeleted(metadata);
+                                return getMissedPartitionsAsync(metadata.partitions);
+                            })
+                            .thenCompose(missedPartitions -> tryCreatePartitionsAsync(metadata.partitions)
+                                    .thenCompose(__ -> copySubscriptionsToMissedPartitionsAsync(metadata.partitions,
+                                            missedPartitions)))
+                            .thenAccept(v -> {
+                                asyncResponse.resume(Response.noContent().build());
+                            }).exceptionally(e -> {
+                                if (isNot307And4xxException(e)) {
+                                    log.error()
+                                            .attr("topic", topicName)
+                                            .log("Failed to create partitions for topic");
+                                }
+                                resumeAsyncResponseExceptionally(asyncResponse, e);
+                                return null;
+                            });
+                    } else {
+                        resumeAsyncResponseExceptionally(asyncResponse,
+                                new RestException(Status.NOT_FOUND,
+                                        String.format("Topic %s does not exist", topicName)));
+                    }
+                }).exceptionally(ex -> {
+                    errorHandler.accept(ex);
+                    return null;
+                });
         }).exceptionally(ex -> {
             errorHandler.accept(ex);
             return null;
@@ -829,18 +879,23 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalUpdateNonPartitionedTopicProperties(properties);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                             .thenCompose(metadata -> {
                                 if (metadata.partitions == 0) {
                                     return internalUpdateNonPartitionedTopicProperties(properties);
                                 }
+                                validatePartitionedTopicNotBeingDeleted(metadata);
                                 return namespaceResources()
                                     .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                         p -> {
+                                            validatePartitionedTopicNotBeingDeleted(p);
                                             validateShadowSourcePropertyUpdate(p.properties, properties);
-                                            return new PartitionedTopicMetadata(p.partitions,
-                                                p.properties == null ? properties
-                                                    : MapUtils.putAll(p.properties, properties.entrySet().toArray()));
+                                            if (p.properties == null) {
+                                                p.properties = new HashMap<>(properties);
+                                            } else {
+                                                p.properties.putAll(properties);
+                                            }
+                                            return p;
                                         });
                             });
                     }
@@ -849,6 +904,13 @@ public class PersistentTopicsBase extends AdminResource {
                             .attr("topic", topicName)
                             .attr("properties", properties)
                             .log("update properties success with properties"));
+    }
+
+    private void validatePartitionedTopicNotBeingDeleted(PartitionedTopicMetadata metadata) {
+        if (metadata.deleted) {
+            throw new RestException(Status.CONFLICT,
+                    String.format("Partitioned topic %s is being deleted", topicName));
+        }
     }
 
     private static void validateShadowSourcePropertyUpdate(Map<String, String> currentProperties,
@@ -911,18 +973,20 @@ public class PersistentTopicsBase extends AdminResource {
                     if (topicName.isPartitioned()) {
                         return internalRemoveNonPartitionedTopicProperties(key);
                     } else {
-                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName)
+                        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topicName, true)
                                 .thenCompose(metadata -> {
                                     if (metadata.partitions == 0) {
                                         return internalRemoveNonPartitionedTopicProperties(key);
                                     }
+                                    validatePartitionedTopicNotBeingDeleted(metadata);
                                     return namespaceResources()
                                             .getPartitionedTopicResources().updatePartitionedTopicAsync(topicName,
                                                     p -> {
+                                                        validatePartitionedTopicNotBeingDeleted(p);
                                                         if (p.properties != null) {
                                                             p.properties.remove(key);
                                                         }
-                                                        return new PartitionedTopicMetadata(p.partitions, p.properties);
+                                                        return p;
                                                     });
                                 });
                     }
@@ -1195,7 +1259,7 @@ public class PersistentTopicsBase extends AdminResource {
                            }
                        }).exceptionally(ex -> {
                            // If the exception is not redirect exception we need to log it.
-                           if (isNot307And404Exception(ex)) {
+                           if (isNot307And4xxException(ex)) {
                                log.error()
                                        .attr("topic", topicName)
                                        .exception(ex)
@@ -1207,7 +1271,7 @@ public class PersistentTopicsBase extends AdminResource {
            }
        }).exceptionally(ex -> {
            // If the exception is not redirect exception we need to log it.
-           if (isNot307And404Exception(ex)) {
+           if (isNot307And4xxException(ex)) {
                log.error()
                        .attr("topic", topicName)
                        .exception(ex)
@@ -1377,7 +1441,7 @@ public class PersistentTopicsBase extends AdminResource {
                         })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
@@ -1402,7 +1466,7 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("tc", topicName.getPartitionIndex())
                                 .exceptionMessage(ex)
@@ -1500,7 +1564,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1512,7 +1576,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1557,7 +1621,7 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenAccept(topic -> asyncResponse.resume(topic.getSubscriptions().keySet()))
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1658,7 +1722,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1670,7 +1734,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1815,7 +1879,7 @@ public class PersistentTopicsBase extends AdminResource {
             });
         }).thenAccept(asyncResponse::resume).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -1869,7 +1933,7 @@ public class PersistentTopicsBase extends AdminResource {
             });
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -2006,7 +2070,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("backlog", topicName)
                                 .attr("subscription", subName)
@@ -2039,7 +2103,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -2071,7 +2135,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }).exceptionally(ex -> {
                     Throwable cause = ex.getCause();
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -2143,7 +2207,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -2197,7 +2261,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subName)
                                 .attr("topic", topicName)
@@ -2270,7 +2334,7 @@ public class PersistentTopicsBase extends AdminResource {
          }
         ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("skip", numMessages)
                         .attr("messages", topicName)
@@ -2354,7 +2418,7 @@ public class PersistentTopicsBase extends AdminResource {
         }
         ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -2419,7 +2483,7 @@ public class PersistentTopicsBase extends AdminResource {
                         })
                 ).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("expireTimeInSeconds", expireTimeInSeconds)
                         .attr("topic", topicName)
@@ -2704,7 +2768,7 @@ public class PersistentTopicsBase extends AdminResource {
 
                         })).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subscriptionName)
                                 .attr("topic", topicName)
@@ -2717,7 +2781,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subscriptionName)
                         .attr("topic", topicName)
@@ -2866,7 +2930,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -2904,7 +2968,7 @@ public class PersistentTopicsBase extends AdminResource {
                 })
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("subscription", subName)
                                 .attr("topic", topicName)
@@ -2995,7 +3059,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("subscription", subName)
                         .attr("topic", topicName)
@@ -3672,15 +3736,12 @@ public class PersistentTopicsBase extends AdminResource {
                             map.forEach((key, value) -> hashMap.put(BacklogQuota.BacklogQuotaType.valueOf(key), value));
                             return hashMap;
                         }).orElse(new HashMap<>());
-                if (applied && quotaMap.isEmpty()) {
-                    quotaMap = getNamespacePolicies(namespaceName).backlog_quota_map;
-                    if (quotaMap.isEmpty()) {
-                        for (BacklogQuota.BacklogQuotaType backlogQuotaType : BacklogQuota.BacklogQuotaType.values()) {
-                            quotaMap.put(
-                                    backlogQuotaType,
-                                    namespaceBacklogQuota(namespaceName, backlogQuotaType)
-                            );
-                        }
+                if (applied) {
+                    // The broker resolves each quota type on its own: the topic value, else the namespace value,
+                    // else the broker default. Fill in every type the topic policy does not set.
+                    for (BacklogQuota.BacklogQuotaType backlogQuotaType : BacklogQuota.BacklogQuotaType.values()) {
+                        quotaMap.computeIfAbsent(backlogQuotaType,
+                                type -> namespaceBacklogQuota(namespaceName, type));
                     }
                 }
                 return quotaMap;
@@ -3699,8 +3760,9 @@ public class PersistentTopicsBase extends AdminResource {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Not supported calculate backlog size operation on partitioned-topic");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
-                                        "calculate backlog size is not allowed for partitioned-topic"));
+                                // Fail the chain so it stops here; the handler below answers with the 405.
+                                throw new RestException(Status.METHOD_NOT_ALLOWED,
+                                        "calculate backlog size is not allowed for partitioned-topic");
                             }
                             return CompletableFuture.completedFuture(null);
                         });
@@ -3727,11 +3789,11 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (!isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
-                        .log("Failed to validate global namespace ownership to get backlog size for topic");
+                        .log("Failed to get backlog size for topic");
             }
             resumeAsyncResponseExceptionally(asyncResponse, ex);
             return null;
@@ -4327,9 +4389,9 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("topic", topicNamePartition)
                                                 .exception(throwable)
                                                 .log("Failed to terminate topic");
-                                        asyncResponse.resume(new RestException(throwable));
+                                    } else {
+                                        messageIds.put(finalI, messageId);
                                     }
-                                    messageIds.put(finalI, messageId);
                                 }));
                     } catch (Exception e) {
                         log.error()
@@ -4341,7 +4403,7 @@ public class PersistentTopicsBase extends AdminResource {
                 }
                 FutureUtil.waitForAll(futures).handle((result, exception) -> {
                     if (exception != null) {
-                        Throwable t = exception.getCause();
+                        Throwable t = FutureUtil.unwrapCompletionException(exception);
                         if (t instanceof NotFoundException) {
                             asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                     getTopicNotFoundErrorMessage(topicName.toString())));
@@ -4350,8 +4412,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     .attr("topic", topicName)
                                     .exception(t)
                                     .log("Failed to terminate topic");
-                            asyncResponse.resume(new RestException(t));
+                            resumeAsyncResponseExceptionally(asyncResponse, t);
                         }
+                        return null;
                     }
                     asyncResponse.resume(messageIds);
                     return null;
@@ -4359,7 +4422,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -4562,7 +4625,7 @@ public class PersistentTopicsBase extends AdminResource {
                                         .attr("messageId", messageId)
                                         .attr("subscription", subName)
                                         .log("");
-                                asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED, msg));
+                                throw new RestException(Status.METHOD_NOT_ALLOWED, msg);
                             }
                             return CompletableFuture.completedFuture(null);
                         });
@@ -4581,7 +4644,7 @@ public class PersistentTopicsBase extends AdminResource {
                     messageId, isExcluded, batchIndex);
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .attr("subscription", subName)
@@ -4745,6 +4808,19 @@ public class PersistentTopicsBase extends AdminResource {
                                 } else if (th instanceof WebApplicationException) {
                                     asyncResponse.resume(th);
                                     return null;
+                                } else if (th instanceof PulsarAdminException pae) {
+                                    // Keep the status of the partition, e.g. 409 when it is already compacting.
+                                    if (pae.getStatusCode() >= Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+                                        log.error()
+                                                .attr("topic", topicName)
+                                                .exception(exception)
+                                                .log("Failed to trigger compaction on topic");
+                                    }
+                                    // Without an HTTP response (e.g. connection refused) there is no http error,
+                                    // so fall back to the exception message to tell the caller what failed.
+                                    asyncResponse.resume(new RestException(pae.getStatusCode(),
+                                            pae.getHttpError() != null ? pae.getHttpError() : pae.getMessage()));
+                                    return null;
                                 } else {
                                     log.error()
                                             .attr("topic", topicName)
@@ -4762,7 +4838,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4774,7 +4850,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
         }).exceptionally(ex -> {
             // If the exception is not redirect exception we need to log it.
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .exception(ex)
@@ -4808,7 +4884,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 })).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4846,7 +4922,7 @@ public class PersistentTopicsBase extends AdminResource {
                     }
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -4866,7 +4942,7 @@ public class PersistentTopicsBase extends AdminResource {
                     asyncResponse.resume(offloadProcessStatus);
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -5191,7 +5267,7 @@ public class PersistentTopicsBase extends AdminResource {
                     });
                 }).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -5601,7 +5677,7 @@ public class PersistentTopicsBase extends AdminResource {
 
                             FutureUtil.waitForAll(futures).handle((result, exception) -> {
                                 if (exception != null) {
-                                    Throwable t = exception.getCause();
+                                    Throwable t = FutureUtil.unwrapCompletionException(exception);
                                     if (t instanceof NotFoundException) {
                                         asyncResponse
                                                 .resume(new RestException(Status.NOT_FOUND,
@@ -5610,6 +5686,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     } else if (t instanceof PreconditionFailedException) {
                                         asyncResponse.resume(new RestException(Status.PRECONDITION_FAILED,
                                                 "Cannot enable/disable replicated subscriptions on non-global topics"));
+                                        return null;
+                                    } else if (t instanceof NotAllowedException notAllowed) {
+                                        asyncResponse.resume(new RestException(notAllowed));
                                         return null;
                                     } else {
                                         log.warn()
@@ -5668,6 +5747,11 @@ public class PersistentTopicsBase extends AdminResource {
                             }
 
                             if (topic instanceof PersistentTopic && sub instanceof PersistentSubscription) {
+                                if (enabled && !((PersistentSubscription) sub).getCursor().isDurable()) {
+                                    asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
+                                            "Cannot enable replicated subscriptions on non-durable subscriptions"));
+                                    return;
+                                }
                                 if (!((PersistentSubscription) sub).setReplicated(enabled)) {
                                     asyncResponse.resume(
                                             new RestException(Status.INTERNAL_SERVER_ERROR,
@@ -5689,7 +5773,7 @@ public class PersistentTopicsBase extends AdminResource {
                         }
                 ).exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .attr("subscription", subName)
@@ -5797,7 +5881,7 @@ public class PersistentTopicsBase extends AdminResource {
         }
 
         resultFuture.exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("topic", topicName)
                         .attr("subscription", subName)
@@ -5838,7 +5922,7 @@ public class PersistentTopicsBase extends AdminResource {
                 .whenComplete((res, e) -> {
                     if (e != null) {
                         Throwable cause = FutureUtil.unwrapCompletionException(e);
-                        if (isNot307And404Exception(cause)) {
+                        if (isNot307And4xxException(cause)) {
                             log.error()
                                     .attr("topic", topicName)
                                     .attr("subscription", subName)

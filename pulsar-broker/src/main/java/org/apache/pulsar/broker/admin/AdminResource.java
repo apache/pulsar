@@ -253,6 +253,30 @@ public abstract class AdminResource extends PulsarWebResource {
     }
 
     /**
+     * Parses a topic name from request parameters, answering {@code 412 Precondition Failed} when the name is not
+     * valid.
+     */
+    protected static TopicName parseTopicName(String domain, NamespaceName namespaceName, String localName) {
+        try {
+            return TopicName.get(domain, namespaceName, localName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
+     * Parses a complete topic name built from request parameters, answering {@code 412 Precondition Failed} when the
+     * name is not valid.
+     */
+    protected static TopicName parseTopicName(String completeTopicName) {
+        try {
+            return TopicName.get(completeTopicName);
+        } catch (IllegalArgumentException e) {
+            throw new RestException(Status.PRECONDITION_FAILED, e.getMessage());
+        }
+    }
+
+    /**
      * Validates that a topic can be created.
      *
      * <p>This is the single source of truth for topic-creation name validation shared by every admin create
@@ -638,7 +662,7 @@ public abstract class AdminResource extends PulsarWebResource {
                                 .attr("topic", topicName)
                                 .exceptionMessage(ex)
                                 .log("Failed to create partitioned topic");
-                    } else {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -1059,7 +1083,8 @@ public abstract class AdminResource extends PulsarWebResource {
     protected static boolean is4xxRestException(Throwable ex) {
         Throwable realCause = FutureUtil.unwrapCompletionException(ex);
         return realCause instanceof WebApplicationException
-                && (((WebApplicationException) realCause).getResponse().getStatus() % 100 == 4);
+                && Status.Family.familyOf(((WebApplicationException) realCause).getResponse().getStatus())
+                == Status.Family.CLIENT_ERROR;
     }
 
     protected static boolean isConflictException(Throwable ex) {
@@ -1084,7 +1109,7 @@ public abstract class AdminResource extends PulsarWebResource {
         return !isRedirectException(ex) && !isNotFoundException(ex) && !isBadRequest(ex);
     }
 
-    protected static boolean isNot307And4xxException(Throwable ex) {
+    public static boolean isNot307And4xxException(Throwable ex) {
         return !isRedirectException(ex) && !is4xxRestException(ex);
     }
 
@@ -1159,7 +1184,7 @@ public abstract class AdminResource extends PulsarWebResource {
         });
     }
 
-    protected static String getTopicNotFoundErrorMessage(String topic) {
+    public static String getTopicNotFoundErrorMessage(String topic) {
         return String.format("Topic %s not found", topic);
     }
 

@@ -72,18 +72,13 @@ public class TopicListTest {
                 "persistent://tenant/ns/雪-😀",
                 "topic://tenant/ns/plain",
                 "topic://tenant/ns/plain/child",
-                "topic://tenant/ns/a://b",
-                "topic://tenant/ns/a://b://c",
-                "topic://tenant/ns/a://",
-                "topic://tenant/ns/a://://b",
-                "topic://tenant/ns/://",
-                "topic://tenant/ns/雪://😀",
+                "topic://tenant/ns/a:/b",
+                "topic://tenant/ns/雪:/😀",
                 "topic://tenant/ns/local-partition-1",
                 "segment://tenant/ns/plain/0000-ffff-1",
-                "segment://tenant/ns/a://b/0000-ffff-1",
-                "segment://tenant/ns/a://b://c/0000-7fff-2",
+                "segment://tenant/ns/a:/b/0000-ffff-1",
+                "segment://tenant/ns/雪:/😀/0000-ffff-1",
                 "segment://tenant/ns/local-partition-1/0000-ffff-2",
-                "segment://tenant/ns/雪://😀/0000-ffff-1",
                 "segment://tenant/ns/plain/00AF-FFFF-01");
     }
 
@@ -112,9 +107,6 @@ public class TopicListTest {
 
         assertThat(TopicList.filterTopics(projectionTopics(), recording)).containsExactlyElementsOf(expectedTopics);
         assertThat(actualProjections).containsExactlyElementsOf(expectedProjections);
-        // The second literal separator is intentionally preserved as a boundary, rather than changing semantics.
-        assertThat(actualProjections.get(14)).isEqualTo("tenant/ns/a");
-        assertThat(actualProjections.get(23)).isEqualTo("tenant/ns/a");
     }
 
     @DataProvider
@@ -142,6 +134,7 @@ public class TopicListTest {
     public Object[][] invalidProjectionTopics() {
         return new Object[][] {{"unknown://tenant/ns/topic"}, {"persistent://tenant/cluster/ns/topic"},
                 {"persistent://tenant/ns/"}, {"persistent://tenant/ns/a://b"},
+                {"topic://tenant/ns/a://b"}, {"segment://tenant/ns/a://b/0000-ffff-1"},
                 {"segment://tenant/ns/topic/invalid-descriptor"}, {""}, {null}};
     }
 

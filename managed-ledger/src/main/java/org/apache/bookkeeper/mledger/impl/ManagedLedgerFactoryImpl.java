@@ -1021,7 +1021,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                     ledgerInfo.entries = pbLedgerInfo.hasEntries() ? pbLedgerInfo.getEntries() : null;
                     ledgerInfo.size = pbLedgerInfo.hasSize() ? pbLedgerInfo.getSize() : null;
                     ledgerInfo.timestamp = pbLedgerInfo.hasTimestamp() ? pbLedgerInfo.getTimestamp() : null;
-                    ledgerInfo.isOffloaded = pbLedgerInfo.hasOffloadContext();
+                    ledgerInfo.isOffloaded = pbLedgerInfo.hasOffloadContext()
+                            && pbLedgerInfo.getOffloadContext().isComplete();
                     if (pbLedgerInfo.hasOffloadContext()) {
                         OffloadContext offloadContext = pbLedgerInfo.getOffloadContext();
                         UUID uuid = new UUID(offloadContext.getUidMsb(), offloadContext.getUidLsb());
@@ -1268,7 +1269,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         Futures.waitForAll(info.ledgers.stream()
                 .map(li -> {
                     final CompletableFuture<Void> res;
-                    if (li.isOffloaded) {
+                    // a running or failed offload attempt is not offloaded, but its objects must be deleted too
+                    if (li.offloadedContextUuid != null) {
                         res = mlConfigFuture
                                 .thenCombine(ledgerInfosFuture, Pair::of)
                                 .thenCompose(pair -> {

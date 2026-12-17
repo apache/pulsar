@@ -82,11 +82,11 @@ public class TopicListProjectionBenchmark {
             local += switch (names) {
                 case "plain" -> "";
                 case "partitioned" -> "-partition-0";
-                case "embedded" -> "://tail";
+                case "nested" -> "/tail";
                 case "unicode" -> "-雪";
                 default -> throw new IllegalArgumentException("Unknown name set: " + names);
             };
-            String domain = names.equals("embedded") ? "topic" : "persistent";
+            String domain = names.equals("nested") ? "topic" : "persistent";
             String topic = domain + "://public/bench/" + local;
             TopicName canonical = TopicName.get(topic); // Warm the shared name cache outside measured operations.
             topics.add(topic);
@@ -98,7 +98,11 @@ public class TopicListProjectionBenchmark {
         }
         String expression = switch (selection) {
             // Matches the overlapping pattern of one subscription: 40/80 results per 100k/200k topics.
-            case "sparse" -> "public/bench/t[0-9]{2}[05]00[01]" + (names.equals("unicode") ? "-雪" : "");
+            case "sparse" -> "public/bench/t[0-9]{2}[05]00[01]" + switch (names) {
+                case "unicode" -> "-雪";
+                case "nested" -> "/tail";
+                default -> "";
+            };
             case "all" -> ".*";
             case "none" -> "public/bench/absent-.+";
             default -> throw new IllegalArgumentException("Unknown selection: " + selection);
@@ -141,8 +145,6 @@ public class TopicListProjectionBenchmark {
     }
 
     private static String literalProjection(String base) {
-        int start = base.indexOf(SEPARATOR) + SEPARATOR.length();
-        int end = base.indexOf(SEPARATOR, start);
-        return end < 0 ? base.substring(start) : base.substring(start, end);
+        return base.substring(base.indexOf(SEPARATOR) + SEPARATOR.length());
     }
 }

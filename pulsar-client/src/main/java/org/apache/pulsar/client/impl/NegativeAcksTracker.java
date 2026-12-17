@@ -165,7 +165,7 @@ class NegativeAcksTracker implements Closeable {
     private synchronized void add(MessageId messageId, int redeliveryCount) {
         if (messageId instanceof TraceableMessageId) {
             Span span = ((TraceableMessageId) messageId).getTracingSpan();
-            if (span != null || messageId instanceof ChunkMessageIdImpl) {
+            if (span != null || ((MessageIdAdv) messageId).getFirstChunkMessageId() != null) {
                 MessageIdAdv msgId = (MessageIdAdv) messageId;
                 nackedMessageIds.computeIfAbsent(msgId.getLedgerId(), k -> new Long2ObjectOpenHashMap<>())
                         .put(msgId.getEntryId(), messageId);
@@ -205,20 +205,6 @@ class NegativeAcksTracker implements Closeable {
     private void scheduleRedelivery(long delayMs) {
         this.timeoutDeadlineMs = System.currentTimeMillis() + delayMs;
         this.timeout = timer.newTimeout(this::triggerRedelivery, delayMs, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Discard the batch index and partition index from the message id.
-     *
-     * @param messageId
-     * @return
-     */
-    public static MessageIdAdv discardBatchAndPartitionIndex(MessageId messageId) {
-        if (messageId instanceof ChunkMessageIdImpl) {
-            return (MessageIdAdv) messageId;
-        }
-        MessageIdAdv msgId = (MessageIdAdv) messageId;
-        return new MessageIdImpl(msgId.getLedgerId(), msgId.getEntryId(), DUMMY_PARTITION_INDEX);
     }
 
     @VisibleForTesting

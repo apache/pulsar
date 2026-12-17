@@ -31,6 +31,8 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.module.jsonSchema.JsonSchemaGenerator;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry.SchemaAndMetadata;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
@@ -161,6 +163,59 @@ public class SchemaRegistryServiceWithSchemaDataValidatorTest {
         }
         verify(underlyingService, times(0))
             .putSchemaIfAbsent(eq(schemaId), same(schemaData), eq(strategy));
+    }
+
+    @Test
+    public void testPutSchemaIfAbsentWithBadKeyValueSchemaData() {
+        String schemaId = "test-schema-id";
+        SchemaCompatibilityStrategy strategy = SchemaCompatibilityStrategy.FULL;
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.KEY_VALUE)
+            .data(new byte[0])
+            .build();
+        CompletableFuture<SchemaVersion> result = service.putSchemaIfAbsent(schemaId, schemaData, strategy);
+        try {
+            result.get();
+            fail("Should fail putSchemaIfAbsent");
+        } catch (Exception e) {
+            assertTrue(e.getCause() instanceof InvalidSchemaDataException);
+        }
+        verify(underlyingService, times(0))
+            .putSchemaIfAbsent(any(), any(SchemaData.class), any(SchemaCompatibilityStrategy.class));
+    }
+
+    @Test
+    public void testGetSchemaVersionBySchemaDataWithGoodSchemaData() {
+        List<SchemaAndMetadata> schemaAndMetadataList = Collections.emptyList();
+        CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
+        when(underlyingService.getSchemaVersionBySchemaData(any(), any(SchemaData.class)))
+            .thenReturn(future);
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.BOOLEAN)
+            .data(new byte[0])
+            .build();
+        assertSame(future, service.getSchemaVersionBySchemaData(schemaAndMetadataList, schemaData));
+        verify(underlyingService, times(1))
+            .getSchemaVersionBySchemaData(same(schemaAndMetadataList), same(schemaData));
+    }
+
+    @Test
+    public void testGetSchemaVersionBySchemaDataWithBadSchemaData() {
+        List<SchemaAndMetadata> schemaAndMetadataList = Collections.emptyList();
+        when(underlyingService.getSchemaVersionBySchemaData(any(), any(SchemaData.class)))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        SchemaData schemaData = SchemaData.builder()
+            .type(SchemaType.AVRO)
+            .data("this is not an avro schema".getBytes(UTF_8))
+            .build();
+        try {
+            service.getSchemaVersionBySchemaData(schemaAndMetadataList, schemaData).get();
+            fail("Should fail getSchemaVersionBySchemaData");
+        } catch (Exception e) {
+            assertTrue(e.getCause() instanceof InvalidSchemaDataException);
+        }
+        verify(underlyingService, times(0))
+            .getSchemaVersionBySchemaData(any(), any(SchemaData.class));
     }
 
     // PIP-464: Tests for legacy Jackson format handling
