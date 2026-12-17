@@ -163,8 +163,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    post(functions.path(functionConfig.getTenant()).path(functionConfig.getNamespace())
-                            .path(functionConfig.getName()).getUri().toASCIIString())
+                    post(requestUrl(functions.path(functionConfig.getTenant()).path(functionConfig.getNamespace())
+                            .path(functionConfig.getName())))
                     .addBodyPart(new StringPart("functionConfig", objectWriter()
                             .writeValueAsString(functionConfig), MediaType.APPLICATION_JSON));
 
@@ -247,9 +247,9 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    put(functions.path(functionConfig.getTenant())
+                    put(requestUrl(functions.path(functionConfig.getTenant())
                             .path(functionConfig.getNamespace())
-                            .path(functionConfig.getName()).getUri().toASCIIString())
+                            .path(functionConfig.getName())))
                     .addBodyPart(new StringPart("functionConfig", objectWriter()
                             .writeValueAsString(functionConfig), MediaType.APPLICATION_JSON));
 
@@ -459,7 +459,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
     public CompletableFuture<Void> uploadFunctionAsync(String sourceFile, String path) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            RequestBuilder builder = post(functions.path("upload").getUri().toASCIIString())
+            RequestBuilder builder = post(requestUrl(functions.path("upload")))
                     .addBodyPart(new FilePart("data", new File(sourceFile), MediaType.APPLICATION_OCTET_STREAM))
                     .addBodyPart(new StringPart("path", path, MediaType.TEXT_PLAIN));
 
@@ -532,6 +532,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
     private CompletableFuture<Void> downloadFileAsync(String destinationPath, WebTarget target) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
+            String url = requestUrl(target);
             File file = new File(destinationPath);
             if (!file.exists()) {
                 if (file.getParentFile() != null && !file.getParentFile().exists()) {
@@ -541,7 +542,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
             }
             FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
 
-            RequestBuilder builder = get(target.getUri().toASCIIString());
+            RequestBuilder builder = get(url);
 
             CompletableFuture<org.asynchttpclient.Response> responseFuture =
                     addAuthHeaders(functions, builder).thenCompose(
@@ -677,8 +678,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    post(functions.path(tenant).path(namespace).path(function)
-                            .path("state").path(state.getKey()).getUri().toASCIIString());
+                    post(requestUrl(functions.path(tenant).path(namespace).path(function)
+                            .path("state").path(state.getKey())));
             builder.addBodyPart(new StringPart("state", objectWriter()
                     .writeValueAsString(state), MediaType.APPLICATION_JSON));
             addAuthHeaders(functions, builder)
@@ -716,8 +717,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    put(functions.path("leader").path(tenant).path(namespace)
-                            .path(function).getUri().toASCIIString())
+                    put(requestUrl(functions.path("leader").path(tenant).path(namespace)
+                            .path(function)))
                             .addBodyPart(new ByteArrayPart("functionMetaData", functionMetaData))
                     .addBodyPart(new StringPart("delete", Boolean.toString(delete)));
 

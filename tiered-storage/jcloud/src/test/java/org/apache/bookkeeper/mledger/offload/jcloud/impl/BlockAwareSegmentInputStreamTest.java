@@ -18,6 +18,12 @@
  */
 package org.apache.bookkeeper.mledger.offload.jcloud.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.fail;
@@ -31,11 +37,13 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import lombok.Cleanup;
@@ -46,6 +54,7 @@ import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.ReadHandle;
+import org.apache.bookkeeper.mledger.LedgerOffloaderStats;
 import org.apache.bookkeeper.mledger.offload.jcloud.DataBlockHeader;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -817,5 +826,30 @@ public class BlockAwareSegmentInputStreamTest {
         assertEquals(1, paddingBuf.refCnt());
         inputStream.close();
         assertEquals(0, paddingBuf.refCnt());
+    }
+
+    @Test
+    public void testReadLedgerLengthSumsPayloadSizesWhenEntryLengthIsLedgerLength() throws Exception {
+        // As for an entry that the BookKeeper client read, LedgerEntry#getLength() is the length of the ledger up
+        // to the entry, and not the size of its payload
+        List<LedgerEntry> entryList = new ArrayList<>();
+        long ledgerLength = 0;
+        for (int payloadSize : new int[] {30, 70, 100}) {
+            ledgerLength += payloadSize;
+            LedgerEntry entry = mock(LedgerEntry.class);
+            when(entry.getLength()).thenReturn(ledgerLength);
+            when(entry.getEntryBuffer()).thenReturn(Unpooled.wrappedBuffer(new byte[payloadSize]));
+            entryList.add(entry);
+        }
+        LedgerEntries entries = mock(LedgerEntries.class);
+        when(entries.iterator()).thenReturn(entryList.iterator());
+        ReadHandle readHandle = mock(ReadHandle.class);
+        when(readHandle.getLastAddConfirmed()).thenReturn(2L);
+        when(readHandle.readAsync(0, 2)).thenReturn(CompletableFuture.completedFuture(entries));
+        LedgerOffloaderStats offloaderStats = mock(LedgerOffloaderStats.class);
+
+        assertThat(BlockAwareSegmentInputStreamImpl.readLedgerLength(readHandle, offloaderStats, "topic"))
+                .as("ledger length").isEqualTo(200);
+        verify(offloaderStats).recordReadLedgerLatency(eq("topic"), anyLong(), eq(TimeUnit.NANOSECONDS));
     }
 }

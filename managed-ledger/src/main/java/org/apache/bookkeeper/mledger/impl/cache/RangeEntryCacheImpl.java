@@ -75,6 +75,7 @@ public class RangeEntryCacheImpl implements EntryCache {
     private final Logger log;
     private ManagedLedgerInterceptor interceptor;
     private final RangeCache entries;
+    private final boolean cacheEntries;
     // inserts the managed ledger's added entries, which come in order on the managed ledger's executor
     private final RangeCache.Inserter addedEntriesInserter;
     private final PendingReadsManager pendingReadsManager;
@@ -93,6 +94,20 @@ public class RangeEntryCacheImpl implements EntryCache {
     RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
                         RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction,
                         PendingReadsManager pendingReadsManager) {
+        this(manager, ml, rangeCacheRemovalQueue, entryLengthFunction, pendingReadsManager, true);
+    }
+
+    static RangeEntryCacheImpl forReadOnlyLedger(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
+                                                RangeCacheRemovalQueue rangeCacheRemovalQueue,
+                                                EntryLengthFunction entryLengthFunction) {
+        // Keep storage retry and limiting for the reader. Pending reads may finish after close, so this
+        // unregistered cache does not retain entries or contribute to the factory's entry cache size.
+        return new RangeEntryCacheImpl(manager, ml, rangeCacheRemovalQueue, entryLengthFunction, null, false);
+    }
+
+    private RangeEntryCacheImpl(RangeEntryCacheManagerImpl manager, ManagedLedgerImpl ml,
+                                RangeCacheRemovalQueue rangeCacheRemovalQueue, EntryLengthFunction entryLengthFunction,
+                                PendingReadsManager pendingReadsManager, boolean cacheEntries) {
         this.manager = manager;
         this.ml = ml;
         Logger mlLogger = ml.getLogger();
@@ -102,6 +117,7 @@ public class RangeEntryCacheImpl implements EntryCache {
         this.pendingReadsManager = pendingReadsManager == null ? new PendingReadsManager(this) : pendingReadsManager;
         this.entryLengthFunction = entryLengthFunction;
         this.interceptor = ml.getManagedLedgerInterceptor();
+        this.cacheEntries = cacheEntries;
         this.entries = new RangeCache(rangeCacheRemovalQueue);
         this.addedEntriesInserter = entries.newInserter();
 
@@ -135,7 +151,8 @@ public class RangeEntryCacheImpl implements EntryCache {
 
     @Override
     public boolean insert(Entry entry) {
-        return insert(entry, manager.isCopyEntriesInCache(), addedEntriesInserter);
+        return insert(entry, manager.isCopyEntriesInCache(), manager.isMarkSharedPublishEntries(),
+                addedEntriesInserter);
     }
 
     /**
@@ -155,7 +172,7 @@ public class RangeEntryCacheImpl implements EntryCache {
         int inserted = 0;
         for (Entry entry : entriesToInsert) {
             if (!inserter.updateIfCached(entry.getPosition(), cached -> takeExpectedReadCount(cached, entry))
-                    && insert(entry, shouldCopy, inserter)) {
+                    && insert(entry, shouldCopy, false, inserter)) {
                 inserted++;
             }
         }
@@ -170,10 +187,14 @@ public class RangeEntryCacheImpl implements EntryCache {
      * @param entry the entry to cache
      * @param copy whether to copy the entry data into a cache owned buffer, always the case when the cache is
      *             configured to copy entries
+     * @param markIfShared whether a shared entry is eligible for publish-pressure cleanup
      * @param inserter the inserter of the entries that this entry is inserted in order with
      * @return whether the entry was inserted
      */
-    private boolean insert(Entry entry, boolean copy, RangeCache.Inserter inserter) {
+    private boolean insert(Entry entry, boolean copy, boolean markIfShared, RangeCache.Inserter inserter) {
+        if (!cacheEntries) {
+            return false;
+        }
         int entryLength = entryLengthFunction.getEntryLength(ml, entry);
 
         log.debug().attr("position", entry.getPosition())
@@ -199,6 +220,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                 EntryImpl.createWithRetainedDuplicate(position, cachedData, entry.getReadCountHandler(),
                             copy ? null : entry.getMessageMetadata());
         cachedData.release();
+        cacheEntry.setSharedPublishCacheEntry(!copy && markIfShared);
         if (inserter.put(position, cacheEntry, entryLength)) {
             totalAddedEntriesSize.add(entryLength);
             totalAddedEntriesCount.increment();
@@ -268,6 +290,11 @@ public class RangeEntryCacheImpl implements EntryCache {
                 .log("Invalidating all entries on ledger");
         removeRangeAndNotify(firstPosition, lastPosition);
         pendingReadsManager.invalidateLedger(ledgerId);
+    }
+
+    void clearSharedPublishEntries() {
+        var removed = entries.removeSharedPublishEntries();
+        manager.entriesRemoved(removed.getRight(), removed.getLeft());
     }
 
     private void removeRangeAndNotify(Position firstPosition, Position lastPosition) {
@@ -665,7 +692,7 @@ public class RangeEntryCacheImpl implements EntryCache {
     @Override
     public boolean readAhead(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
                              BooleanSupplier cacheKeepsEntries, IntSupplier expectedReadCount, Runnable onComplete) {
-        if (entries.exists(lh.getId(), firstEntry) || manager.isAtEvictionWatermark()) {
+        if (!cacheEntries || entries.exists(lh.getId(), firstEntry) || manager.isAtEvictionWatermark()) {
             return false;
         }
         long estimatedEntrySize = Math.max(1, getEstimatedEntrySize(lh));
@@ -923,7 +950,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                                     entriesToReturn.add(entry);
                                     totalSize += entry.getLength();
                                 }
-                                if (expectedReadCountVal >= 0) {
+                                if (cacheEntries && expectedReadCountVal >= 0) {
                                     insert(entriesToReturn, batchRead);
                                 }
 

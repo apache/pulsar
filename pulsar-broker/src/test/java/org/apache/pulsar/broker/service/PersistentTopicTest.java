@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
@@ -38,6 +39,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -46,6 +48,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -242,7 +245,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(LocalIoHandler.newFactory());
         doReturn(eventLoopGroup.next()).when(channel).eventLoop();
         doReturn(channel).when(ctx).channel();
-        doReturn(ctx).when(serverCnx).ctx();
+        stubServerCnxEventLoop(serverCnx);
         doReturn(CompletableFuture.completedFuture(Optional.of(true))).when(serverCnx).checkConnectionLiveness();
 
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
@@ -392,6 +395,35 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertTrue(latch.await(1, TimeUnit.SECONDS));
         assertEquals(topic.getLastMaxReadPositionMovedForwardTimestamp(), lastMaxReadPositionMovedForwardTimestamp,
                 "Topics without a replicated-subscription controller should not maintain the snapshot timestamp");
+    }
+
+    @Test
+    public void testMarkerPublishDoesNotDriveNonMarkerCounterNegativeWhenContextIsRecycled() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A replicated marker's pooled publish context can be recycled and re-obtained for a non-marker message
+        // once completed() runs, so the decrement must use the marker flag captured at publish time.
+        final AtomicBoolean marker = new AtomicBoolean(true);
+        Topic.PublishContext publishContext = new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                marker.set(false);
+            }
+
+            @Override
+            public boolean isMarkerMessage() {
+                return marker.get();
+            }
+        };
+        ByteBuf payload = Unpooled.wrappedBuffer("content".getBytes());
+        try {
+            topic.publishMessage(payload, publishContext);
+        } finally {
+            payload.release();
+        }
+
+        assertEquals(topic.getPendingWriteOps().get(), 0L);
+        assertEquals(topic.getPendingNonMarkerWriteOps().get(), 0L);
     }
 
     @Test
@@ -644,6 +676,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         topic.getProducers().values().forEach(producer -> Assert.assertEquals(producer.getEpoch(), 3));
     }
 
+    private void stubServerCnxEventLoop(ServerCnx cnx) {
+        doReturn(ctx).when(cnx).ctx();
+    }
+
     private Producer getMockedProducerWithSpecificAddress(Topic topic, long producerId, InetAddress address) {
         final String producerNameBase = "producer";
         final String role = "appid1";
@@ -654,6 +690,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Producer(topic, cnx, producerId, producerNameBase + producerId, role, false, null,
                 SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
@@ -814,12 +851,14 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedPublishStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         // For example, a custom bundle assignment strategy throws while the gate resolves the topic's bundle.
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("publish observed fencing");
         List<Runnable> pendingAddFailures = new ArrayList<>();
         doAnswer(invocation -> {
@@ -842,11 +881,13 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedCursorOpenStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("cursor open observed fencing");
         List<Runnable> pendingCursorFailures = new ArrayList<>();
         doAnswer(invocation -> {
@@ -863,6 +904,105 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertThatThrownBy(() -> subscription.getNow(null)).hasRootCause(fenced);
         Awaitility.await().untilAsserted(() ->
                 assertThat(brokerService.getTopicReference(successTopicName)).isEmpty());
+    }
+
+    @Test
+    public void testManagedLedgerVersionConflictOnLoadRequiresFreshOwnership() throws Exception {
+        final String topic = "persistent://prop/ns-abc/versionConflictTopic";
+        // Another broker updated the managed-ledger metadata while this broker was initializing it.
+        ManagedLedgerException.BadVersionException conflict =
+                new ManagedLedgerException.BadVersionException("another writer updated the managed ledger");
+        failManagedLedgerOpen(topic, new ManagedLedgerException(conflict));
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(topic).get(30, TimeUnit.SECONDS))
+                .hasRootCause(conflict);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
+    }
+
+    @Test
+    public void testUnrelatedManagedLedgerFailureOnLoadKeepsCachedOwnership() throws Exception {
+        final String topic = "persistent://prop/ns-abc/bookiesUnavailableTopic";
+        ManagedLedgerException unavailable = new ManagedLedgerException("bookies are unavailable");
+        failManagedLedgerOpen(topic, unavailable);
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(topic).get(30, TimeUnit.SECONDS))
+                .hasRootCause(unavailable);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService(), never())
+                .requireFreshOwnershipBeforeReadmission(any());
+    }
+
+    @Test
+    public void testCompactionCursorFenceDuringLoadRequiresFreshOwnership() throws Exception {
+        pulsarTestContext.getConfig().setBrokerServiceCompactionThresholdInBytes(1);
+        ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("compaction cursor observed fencing");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(4);
+            callback.openCursorFailed(fenced, invocation.getArgument(5));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(Codec.encode(Compactor.COMPACTION_SUBSCRIPTION)),
+                any(InitialPosition.class), any(), any(), any(), any());
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(successTopicName).get(30, TimeUnit.SECONDS))
+                .hasRootCause(fenced);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService(), atLeastOnce())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    @Test
+    public void testDeduplicationCursorFenceDuringLoadRequiresFreshOwnership() throws Exception {
+        pulsarTestContext.getConfig().setBrokerDeduplicationEnabled(true);
+        ManagedLedgerFencedException fenced =
+                new ManagedLedgerFencedException("deduplication cursor observed fencing");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(1);
+            callback.openCursorFailed(fenced, invocation.getArgument(2));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(PersistentTopic.DEDUPLICATION_CURSOR_NAME),
+                any(OpenCursorCallback.class), any());
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(successTopicName).get(30, TimeUnit.SECONDS))
+                .hasRootCause(fenced);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    @Test
+    public void testReplicatorCursorFenceHiddenByAnotherReplicatorRequiresFreshOwnership() throws Exception {
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName).get();
+        String localCluster = pulsarTestContext.getConfig().getClusterName();
+        ManagedLedgerException unavailable = new ManagedLedgerException("first replicator cursor is unavailable");
+        ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("second replicator cursor is fenced");
+        failReplicatorCursorOpen(topic, "remote-1", unavailable);
+        failReplicatorCursorOpen(topic, "remote-2", fenced);
+        topic.topicPolicies.getReplicationClusters()
+                .updateNamespaceValue(Arrays.asList(localCluster, "remote-1", "remote-2"));
+
+        // The replication check reports only the first replicator's failure, which hides the fence.
+        assertThatThrownBy(() -> topic.checkReplication().get(30, TimeUnit.SECONDS))
+                .hasRootCause(unavailable);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    private void failReplicatorCursorOpen(PersistentTopic topic, String remoteCluster,
+                                          ManagedLedgerException failure) {
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(2);
+            callback.openCursorFailed(failure, invocation.getArgument(3));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(
+                eq(PersistentReplicator.getReplicatorName(topic.getReplicatorPrefix(), remoteCluster)),
+                any(InitialPosition.class), any(OpenCursorCallback.class), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void failManagedLedgerOpen(String topic, ManagedLedgerException failure) {
+        doAnswer(invocation -> {
+            ((OpenLedgerCallback) invocation.getArgument(2)).openLedgerFailed(failure, null);
+            return null;
+        }).when(managedLedgerFactory).asyncOpen(eq(TopicName.get(topic).getPersistenceNamingEncoding()),
+                any(ManagedLedgerConfig.class), any(OpenLedgerCallback.class), any(Supplier.class), any());
     }
 
     @Test
@@ -942,6 +1082,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
             consumer.close();
             previousSubType = subType;
         }
+    }
+
+    @Test
+    public void testConsumerCloseSchedulesCloseNotificationWhenRemoveFails() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
+        Consumer consumer = new Consumer(sub, SubType.Exclusive, topic.getName(), 1 /* consumer id */, 0,
+                "Cons1"/* consumer name */,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false /* read compacted */, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
+        sub.addConsumer(consumer);
+        sub.removeConsumer(consumer);
+
+        // The Exclusive dispatcher no longer has the consumer, so removeConsumer throws inside close()
+        assertThrows(BrokerServiceException.ServerMetadataException.class, consumer::close);
+        verify(serverCnx).scheduleNotifyConsumerClosed(consumer);
     }
 
     @Test
@@ -1191,6 +1347,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Consumer(sub, SubType.Shared, topic.getName(), consumerId, 0, consumerNameBase + consumerId, true,
                 cnx, role, Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
@@ -2064,6 +2221,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
         // Disabling still works, so a replicated status that was set before can be removed
         assertTrue(sub.setReplicated(false));
+    }
+
+    @Test
+    public void testNonDurableSubscriptionCannotBeReplicated() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, successSubName, cursorMock, false);
+        doReturn(false).when(cursorMock).isDurable();
+        doReturn(true).when(cursorMock).putProperty(anyString(), anyLong());
+        doReturn(true).when(cursorMock).removeProperty(anyString());
+
+        assertThat(sub.setReplicated(true)).as("result of enabling the replicated status").isFalse();
+        assertThat(sub.isReplicated()).as("replicated status").isFalse();
+        assertThat(sub.getReplicatedControlled()).as("requested replicated status").isFalse();
+        verify(cursorMock, Mockito.never()).putProperty(anyString(), anyLong());
+
+        assertThat(sub.setReplicated(false)).as("result of disabling the replicated status").isTrue();
     }
 
     @Test

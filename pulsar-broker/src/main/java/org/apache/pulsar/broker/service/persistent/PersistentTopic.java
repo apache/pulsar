@@ -299,6 +299,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             };
 
     private final AtomicLong pendingWriteOps = new AtomicLong(0);
+    private final AtomicLong pendingNonMarkerWriteOps = new AtomicLong(0);
     private volatile double lastUpdatedAvgPublishRateInMsg = 0;
     private volatile double lastUpdatedAvgPublishRateInByte = 0;
 
@@ -585,6 +586,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return pendingWriteOps;
     }
 
+    @VisibleForTesting
+    public AtomicLong getPendingNonMarkerWriteOps() {
+        return pendingNonMarkerWriteOps;
+    }
+
     private void createPersistentSubscriptions() {
         for (ManagedCursor cursor : ledger.getCursors()) {
                 if (cursor.getName().equals(DEDUPLICATION_CURSOR_NAME)
@@ -697,15 +703,22 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void publishMessage(ByteBuf headersAndPayload, PublishContext publishContext) {
+        // Capture the marker flag once: the publish context is pooled and may be recycled (and re-obtained for a
+        // different message) as soon as completed() runs, so reading isMarkerMessage() again at decrement time can
+        // observe another message's flag and drive the non-marker counter negative.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         pendingWriteOps.incrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.incrementAndGet();
+        }
         if (isFenced) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
             publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
@@ -713,7 +726,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     new NotAllowedException(
                             String.format("Exceeds max allowed delivery delay of %s milliseconds",
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
@@ -726,13 +739,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             case Dup:
                 // Immediately acknowledge duplicated message
                 publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 break;
             default:
                 publishContext.completed(
                         new MessageDeduplication.MessageDupUnknownException(
                                 topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
 
         }
     }
@@ -781,8 +794,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return ledger.getNumberOfEntries();
     }
 
-    private void decrementPendingWriteOpsAndCheck() {
+    // Takes the marker flag captured at publish time: the publish context may already be recycled by the time this
+    // runs, so it must not be read here.
+    private void decrementPendingWriteOpsAndCheck(boolean isMarkerMessage) {
         long pending = pendingWriteOps.decrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.decrementAndGet();
+        }
         if (pending == 0 && isFenced && !isClosingOrDeleting) {
             synchronized (this) {
                 if (isFenced && !isClosingOrDeleting) {
@@ -827,6 +845,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Override
     public void addComplete(Position pos, ByteBuf entryData, Object ctx) {
         PublishContext publishContext = (PublishContext) ctx;
+        // See publishMessage: capture the flag before completed() hands the (pooled) context back.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         Position position = pos;
 
         // Message has been successfully persisted
@@ -835,10 +855,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         // in order to sync the max position when cursor read entries
         transactionBuffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(),
-                publishContext.isMarkerMessage());
+                isMarkerMessage);
         publishContext.setMetadataFromEntryData(entryData);
         publishContext.completed(null, position.getLedgerId(), position.getEntryId());
-        decrementPendingWriteOpsAndCheck();
+        decrementPendingWriteOpsAndCheck(isMarkerMessage);
     }
 
     @Override
@@ -849,12 +869,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
          At the end of the transfer protocol, at Owned state, the source broker should close the topic properly.
          */
         PublishContext callback = (PublishContext) ctx;
+        // See publishMessage: capture the flag before completed() hands the (pooled) context back. The deferred
+        // decrement below runs after the producers are disconnected, long after completed() was invoked.
+        boolean isMarkerMessage = callback.isMarkerMessage();
         if (transferring) {
             log.debug()
                     .exception(exception)
                     .log("Failed to persist msg in store while transferring");
             callback.completed(new TopicClosedException(exception), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
@@ -876,7 +899,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // If the managed ledger has been fenced, we cannot continue using it. We need to close and reopen
             close();
             callback.completed(new TopicFencedException(exception.getMessage()), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
         } else {
             // fence topic when failed to write a message to BK
             fence();
@@ -904,7 +927,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 disconnectProducersFuture = CompletableFuture.completedFuture(null);
             }
             disconnectProducersFuture.handle((BiFunction<Void, Throwable, Void>) (aVoid, throwable) -> {
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 return null;
             });
 
@@ -1001,7 +1024,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 option.getInitialPosition(), option.getStartMessageRollbackDurationSec(),
                 option.getReplicatedSubscriptionStateArg(), option.getKeySharedMeta(),
                 option.getSubscriptionProperties().orElse(Collections.emptyMap()),
-                option.getConsumerEpoch(), option.getSchemaType());
+                option.getConsumerEpoch(), option.getSchemaType(), option.getConsumerInstanceId());
     }
 
     @SuppressWarnings("deprecation")
@@ -1016,7 +1039,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                           KeySharedMeta keySharedMeta,
                                                           Map<String, String> subscriptionProperties,
                                                           long consumerEpoch,
-                                                          SchemaType schemaType) {
+                                                          SchemaType schemaType, String consumerInstanceId) {
         if (readCompacted && !(subType == SubType.Failover || subType == SubType.Exclusive)) {
             return FutureUtil.failedFuture(new NotAllowedException(
                     "readCompacted only allowed on failover or exclusive subscriptions"));
@@ -1113,7 +1136,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
-                        readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType);
+                        readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
+                        consumerInstanceId);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
                     if (subscription instanceof PersistentSubscription persistentSubscription) {
@@ -1235,7 +1259,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                  KeySharedMeta keySharedMeta) {
         return internalSubscribe(cnx, subscriptionName, consumerId, subType, priorityLevel, consumerName,
                 isDurable, startMessageId, metadata, readCompacted, initialPosition, startMessageRollbackDurationSec,
-                replicatedSubscriptionStateArg, keySharedMeta, null, DEFAULT_CONSUMER_EPOCH, null);
+                replicatedSubscriptionStateArg, keySharedMeta, null, DEFAULT_CONSUMER_EPOCH, null, null);
     }
 
     private CompletableFuture<Subscription> getDurableSubscription(String subscriptionName,
@@ -2732,9 +2756,20 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 .getConfig().getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
                 brokerService.getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.EXPIRY);
         // Find the target position.
-        long expiredMessageTimestamp = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(messageTtlInSeconds);
+        long expiredMessageTimestamp = clock.millis() - TimeUnit.SECONDS.toMillis(messageTtlInSeconds);
         CompletableFuture<Position> positionToMarkDelete = new CompletableFuture<>();
-        finder.findMessages(expiredMessageTimestamp, new AsyncCallbacks.FindEntryCallback() {
+        // The expiry only moves mark-delete positions forward, so the find does not read the entries up to the
+        // oldest mark-delete position of the cursors that it moves. The cursor container orders only the durable
+        // cursors, and a shadow replicator has a non-durable cursor.
+        Position searchAfter = cursorWithOldestPosition.getPosition();
+        for (Replicator shadowReplicator : shadowReplicators.values()) {
+            Position shadowMarkDelete =
+                    ((PersistentReplicator) shadowReplicator).getCursor().getMarkDeletedPosition();
+            if (shadowMarkDelete.compareTo(searchAfter) < 0) {
+                searchAfter = shadowMarkDelete;
+            }
+        }
+        finder.findMessages(expiredMessageTimestamp, searchAfter, new AsyncCallbacks.FindEntryCallback() {
             @Override
             public void findEntryComplete(Position position, Object ctx) {
                 positionToMarkDelete.complete(position);
@@ -2877,6 +2912,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             @Override
             public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                if (exception instanceof ManagedLedgerFencedException) {
+                    // The load's error reports only the first failing replicator, which may hide this fence.
+                    brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
+                }
                 future.completeExceptionally(new PersistenceException(exception));
             }
 
@@ -3243,7 +3282,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     ++bundleStats.consumerCount;
                     consumer.updateRates();
 
-                    ConsumerStatsImpl consumerStats = consumer.getStats();
+                    ConsumerStatsImpl consumerStats = consumer.getStatsWithoutDrainingHashes();
                     subMsgRateOut += consumerStats.msgRateOut;
                     subMsgAckRate += consumerStats.messageAckRate;
                     subMsgThroughputOut += consumerStats.msgThroughputOut;
@@ -4971,15 +5010,18 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return future;
     }
 
+    private boolean isPastExpiryThreshold(int messageTTLInSeconds, long entryTimestamp) {
+        int thresholdSeconds = (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD);
+        return thresholdSeconds != 0 && entryTimestamp < clock.millis() - TimeUnit.SECONDS.toMillis(thresholdSeconds);
+    }
+
     public boolean isOldestMessageExpired(ManagedCursor cursor, int messageTTLInSeconds) {
         Entry entry = null;
         boolean isOldestMessageExpired = false;
         try {
             entry = cursor.getNthEntry(1, IndividualDeletedEntries.Include);
             if (entry != null) {
-                long entryTimestamp = entry.getEntryTimestamp();
-                isOldestMessageExpired = MessageImpl.isEntryExpired(
-                        (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD), entryTimestamp);
+                isOldestMessageExpired = isPastExpiryThreshold(messageTTLInSeconds, entry.getEntryTimestamp());
             }
         } catch (Exception e) {
             if (brokerService.pulsar().getConfiguration().isAutoSkipNonRecoverableData()
@@ -5008,11 +5050,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             @Override
             public void readEntryComplete(Entry entry, Object ctx) {
-                long entryTimestamp = 0;
                 try {
-                    entryTimestamp = entry.getEntryTimestamp();
-                    res.complete(MessageImpl.isEntryExpired(
-                            (int) (messageTTLInSeconds * MESSAGE_EXPIRY_THRESHOLD), entryTimestamp));
+                    res.complete(isPastExpiryThreshold(messageTTLInSeconds, entry.getEntryTimestamp()));
                 } catch (Exception e) {
                     log.warn()
                             .attr("value", cursor.toString())
@@ -5532,16 +5571,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void publishTxnMessage(TxnID txnID, ByteBuf headersAndPayload, PublishContext publishContext) {
+        // See publishMessage: capture the flag once, the (pooled) context may be recycled after completed() runs.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         pendingWriteOps.incrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.incrementAndGet();
+        }
 
         if (isFenced) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
             publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
@@ -5549,7 +5593,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     new NotAllowedException(
                             String.format("Exceeds max allowed delivery delay of %s milliseconds",
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
@@ -5565,7 +5609,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 throwable = FutureUtil.unwrapCompletionException(throwable);
                                 if (throwable instanceof NotAllowedException) {
                                     publishContext.completed((NotAllowedException) throwable, -1, -1);
-                                    decrementPendingWriteOpsAndCheck();
+                                    decrementPendingWriteOpsAndCheck(isMarkerMessage);
                                 } else {
                                     addFailed(ManagedLedgerException.getManagedLedgerException(throwable),
                                             publishContext);
@@ -5587,7 +5631,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 publishContext.completed(null, position.getLedgerId(),
                                         position.getEntryId());
                             } finally {
-                                decrementPendingWriteOpsAndCheck();
+                                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                             }
                             return null;
                         })
@@ -5602,12 +5646,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             case Dup:
                 // Immediately acknowledge duplicated message
                 publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 break;
             default:
                 publishContext.completed(new MessageDeduplication.MessageDupUnknownException(
                         topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
 
         }
 

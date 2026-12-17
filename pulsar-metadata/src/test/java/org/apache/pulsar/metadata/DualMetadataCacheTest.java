@@ -33,6 +33,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -488,10 +490,12 @@ public class DualMetadataCacheTest extends BaseMetadataStoreTest {
             }
             return invocation.callRealMethod();
         }).when(opts).contains(any());
+        @Cleanup("shutdownNow")
+        ExecutorService writerExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> write = CompletableFuture.supplyAsync(() -> {
             writer.set(Thread.currentThread());
             return cache.put(path, new TestObject("test", 1), opts);
-        }).thenCompose(future -> future);
+        }, writerExecutor).thenCompose(future -> future);
         assertTrue(writePaused.await(10, TimeUnit.SECONDS),
                 "The write didn't check its options on the caller's thread");
 
@@ -885,8 +889,10 @@ public class DualMetadataCacheTest extends BaseMetadataStoreTest {
         Awaitility.await().untilAsserted(() ->
                 assertTrue(sourceStore.getChildren(MigrationState.PARTICIPANTS_PATH).join().isEmpty()));
 
-        CompletableFuture<MetadataCache<TestObject>> cacheFuture =
-                CompletableFuture.supplyAsync(() -> dualStore.getMetadataCache(TestObject.class));
+        @Cleanup("shutdownNow")
+        ExecutorService cacheCreationExecutor = Executors.newSingleThreadExecutor();
+        CompletableFuture<MetadataCache<TestObject>> cacheFuture = CompletableFuture.supplyAsync(
+                () -> dualStore.getMetadataCache(TestObject.class), cacheCreationExecutor);
         assertTrue(cacheCreationPaused.await(10, TimeUnit.SECONDS));
 
         // The completion switches the registered caches before reestablishing the session, so it misses this one
