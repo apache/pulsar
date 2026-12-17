@@ -765,6 +765,146 @@ public class ScalableTopicControllerTest {
                 List.of("c2"));
     }
 
+    // Model the empty parent records created on ZooKeeper and Oxia. The memory store creates only the leaf.
+    private String createGroupDirectories(String group) throws Exception {
+        String path = resources.subscriptionPath(topicName, group);
+        store.put(path, new byte[0], Optional.of(-1L)).get();
+        store.put(path + "/consumers", new byte[0], Optional.of(-1L)).get();
+        return path;
+    }
+
+    @Test
+    public void testLastCheckpointExpiryReleasesSealedSegment() throws Exception {
+        installGcMocks(0);
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setScalableTopicConsumerSessionGracePeriodSeconds(0);
+        when(pulsar.getConfig()).thenReturn(config);
+        controller.initialize().get();
+        String path = createGroupDirectories("group");
+        TransportCnx cnx = mock(TransportCnx.class);
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        controller.registerConsumer("group", "b", 2L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        clearInvocations(scalableTopics);
+        controller.splitSegment(0).get();
+        verify(scalableTopics, times(2)).createSegmentAsync(anyString(), argThat(List::isEmpty));
+        controller.unregisterConsumer("group", "a", 1L).get();
+        assertThat(resources.listConsumersAsync(topicName, "group").get()).containsExactly("b");
+        controller.runGcTickAsync().get();
+        assertThat(controller.getLayout().get().getAllSegments()).containsKey(0L);
+
+        controller.onConsumerDisconnect("group", "b", cnx);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(store.get(path + "/consumers/b").get()).isEmpty();
+            assertThat(store.get(path + "/consumers").get()).isEmpty();
+            assertThat(store.get(path).get()).isEmpty();
+        });
+        controller.runGcTickAsync().get();
+        assertThat(controller.getLayout().get().getAllSegments()).doesNotContainKey(0L);
+    }
+
+    @Test
+    public void testCheckpointLeaveDuringSplitPreservesExplicitSubscriptionsAndSourceCursors() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("explicit", SubscriptionType.STREAM).get();
+        managedLedgers.put(managedLedgerOf(0), List.of("durable"));
+        for (String name : List.of("explicit", "durable", "group")) {
+            controller.registerConsumer(name, "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+        }
+        clearInvocations(scalableTopics);
+        CompletableFuture<Void> sealing = new CompletableFuture<>();
+        CompletableFuture<Void> seal = new CompletableFuture<>();
+        when(scalableTopics.terminateSegmentAsync(anyString())).thenAnswer(inv -> {
+            sealing.complete(null);
+            return seal;
+        });
+        CompletableFuture<SegmentLayout> split = controller.splitSegment(0);
+        CompletableFuture.anyOf(sealing, split).get(5, TimeUnit.SECONDS);
+        verify(scalableTopics, times(2)).createSegmentAsync(anyString(),
+                argThat(subs -> subs.size() == 2 && subs.containsAll(List.of("explicit", "durable"))));
+        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L);
+        assertThat(leave).isNotDone();
+        seal.complete(null);
+        CompletableFuture.allOf(split, leave).get(5, TimeUnit.SECONDS);
+        assertThat(resources.listSubscriptionsAsync(topicName).get()).containsExactlyInAnyOrder("explicit", "durable");
+    }
+
+    @Test
+    public void testMergeDuringLastCheckpointLeave() throws Exception {
+        controller.close().get();
+        ScalableTopicResources original = resources;
+        resources = spy(resources);
+        CompletableFuture<Void> cleaning = new CompletableFuture<>();
+        CompletableFuture<Void> cleanup = new CompletableFuture<>();
+        doAnswer(inv -> {
+            cleaning.complete(null);
+            return cleanup.thenCompose(__ -> original.removeEmptySubscriptionParentsAsync(topicName, "group"));
+        }).when(resources).removeEmptySubscriptionParentsAsync(topicName, "group");
+        controller = newController(topicName);
+        controller.initialize().get();
+        String path = createGroupDirectories("group");
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+        CompletableFuture<Void> leave = controller.unregisterConsumer("group", "a", 1L);
+        CompletableFuture.anyOf(cleaning, leave).get(5, TimeUnit.SECONDS);
+        clearInvocations(scalableTopics);
+        CompletableFuture<SegmentLayout> merge = controller.mergeSegments(0, 1);
+        assertThat(merge).isNotDone();
+        cleanup.complete(null);
+        CompletableFuture.allOf(leave, merge).get(5, TimeUnit.SECONDS);
+        assertThat(store.get(path + "/consumers").get()).isEmpty();
+        assertThat(store.get(path).get()).isEmpty();
+        verify(scalableTopics).createSegmentAsync(anyString(), argThat(List::isEmpty));
+    }
+
+    @Test
+    public void testSameNameRejoinDuringLastSessionExpiry() throws Exception {
+        controller.close().get();
+        ScalableTopicResources original = resources;
+        resources = spy(resources);
+        CompletableFuture<Void> deleting = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        doAnswer(inv -> {
+            deleting.complete(null);
+            return resume.thenCompose(__ -> original.unregisterConsumerAsync(topicName, "group", "a"));
+        }).when(resources).unregisterConsumerAsync(topicName, "group", "a");
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setScalableTopicConsumerSessionGracePeriodSeconds(0);
+        when(pulsar.getConfig()).thenReturn(config);
+        controller = newController(topicName);
+        controller.initialize().get();
+        createGroupDirectories("group");
+        TransportCnx cnx = mock(TransportCnx.class);
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        controller.onConsumerDisconnect("group", "a", cnx);
+        deleting.get(5, TimeUnit.SECONDS);
+        var rejoin = controller.registerConsumer("group", "a", 2L, ScalableConsumerType.CHECKPOINT,
+                mock(TransportCnx.class));
+        assertThat(rejoin).isNotDone();
+        resume.complete(null);
+        assertThat(rejoin.get(5, TimeUnit.SECONDS).assignedSegments()).hasSize(INITIAL_SEGMENTS);
+        assertThat(resources.listConsumersAsync(topicName, "group").get()).containsExactly("a");
+        assertThat(resources.listSubscriptionsAsync(topicName).get()).containsExactly("group");
+    }
+
+    @Test
+    public void testNewCheckpointRegistrationDuringPrune() throws Exception {
+        installGcMocks(0);
+        controller.initialize().get();
+        controller.splitSegment(0).get();
+        CompletableFuture<Void> checking = new CompletableFuture<>();
+        CompletableFuture<SegmentTopicStats> stats = new CompletableFuture<>();
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 0L)).thenAnswer(inv -> {
+            checking.complete(null);
+            return stats;
+        });
+        CompletableFuture<Void> gc = controller.runGcTickAsync();
+        CompletableFuture.anyOf(checking, gc).get(5, TimeUnit.SECONDS);
+        controller.registerConsumer("group", "a", 1L, ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+        stats.complete(segmentTopicStats());
+        gc.get();
+        assertThat(controller.getLayout().get().getAllSegments()).containsKey(0L);
+        verify(metrics, never()).recordOperation(eq("prune"), anyString(), anyString(), anyDouble());
+    }
+
     @Test
     public void testUnregisterConsumerUnknownSubscriptionIsNoop() throws Exception {
         controller.initialize().get();

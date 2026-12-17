@@ -90,6 +90,50 @@ public class ScalableTopicSubscriptionDeleteTest extends BaseMetadataStoreTest {
         return filterImplementations("Memory", "ZooKeeper", "Oxia");
     }
 
+    @Test(dataProvider = "memoryAndDistributedImpl")
+    public void testCleanUpLastRegistration(String provider, Supplier<String> urlSupplier) throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().build());
+        ScalableTopicResources resources = new ScalableTopicResources(store, 30);
+        TopicName topic = newTopic();
+        String path = resources.subscriptionPath(topic, "group");
+        resources.registerConsumerAsync(topic, "group", "a").get();
+        resources.registerConsumerAsync(topic, "group", "b").get();
+        resources.unregisterConsumerAsync(topic, "group", "a").get();
+        resources.removeEmptySubscriptionParentsAsync(topic, "group").get();
+        assertThat(resources.listConsumersAsync(topic, "group").get()).containsExactly("b");
+        assertThat(resources.listSubscriptionsAsync(topic).get()).containsExactly("group");
+
+        resources.unregisterConsumerAsync(topic, "group", "b").get();
+        resources.removeEmptySubscriptionParentsAsync(topic, "group").get();
+        assertThat(store.get(path + "/consumers").get()).isEmpty();
+        assertThat(store.get(path).get()).isEmpty();
+        assertThat(resources.listSubscriptionsAsync(topic).get()).isEmpty();
+        resources.removeEmptySubscriptionParentsAsync(topic, "group").get();
+    }
+
+    @Test(dataProvider = "memoryAndDistributedImpl")
+    public void testCleanUpKeepsSubscriptionRecords(String provider, Supplier<String> urlSupplier) throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().build());
+        ScalableTopicResources resources = new ScalableTopicResources(store, 30);
+        TopicName topic = newTopic();
+        resources.createSubscriptionAsync(topic, "stream", SubscriptionType.STREAM).get();
+        resources.createSubscriptionAsync(topic, "group/consumers", SubscriptionType.STREAM).get();
+        for (String name : new String[]{"stream", "group"}) {
+            resources.registerConsumerAsync(topic, name, "a").get();
+            resources.unregisterConsumerAsync(topic, name, "a").get();
+            resources.removeEmptySubscriptionParentsAsync(topic, name).get();
+        }
+        assertThat(store.get(resources.subscriptionPath(topic, "stream") + "/consumers").get()).isEmpty();
+        assertThat(resources.getSubscriptionAsync(topic, "stream").get().orElseThrow().type())
+                .isEqualTo(SubscriptionType.STREAM);
+        assertThat(resources.getSubscriptionAsync(topic, "group/consumers").get().orElseThrow().type())
+                .isEqualTo(SubscriptionType.STREAM);
+    }
+
     /**
      * Subscription names aren't escaped in the paths, so the records of a subscription named {@code parent/child} are
      * under the record of {@code parent}, and the record of one named {@code parent/consumers} is the parent of the
