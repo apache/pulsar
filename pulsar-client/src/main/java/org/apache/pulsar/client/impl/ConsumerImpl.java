@@ -528,6 +528,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("[{}][{}] Successfully unsubscribed from topic", topic, subscription);
             setState(State.Closed);
+            closeInterceptors();
             // fail all pending-receive futures to notify application, as the close path does
             failPendingReceive().whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
