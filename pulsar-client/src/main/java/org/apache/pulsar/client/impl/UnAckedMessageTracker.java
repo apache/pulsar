@@ -192,14 +192,11 @@ public class UnAckedMessageTracker implements Closeable {
 
     public static void addChunkedMessageIdsAndRemoveFromSequenceMap(MessageId messageId, Set<MessageId> messageIds,
                                                                     ConsumerBase<?> consumerBase) {
-        if (messageId instanceof MessageIdImpl) {
-            MessageIdImpl[] chunkedMsgIds = consumerBase.unAckedChunkedMessageIdSequenceMap
-                    .get((MessageIdImpl) messageId);
-            if (chunkedMsgIds != null && chunkedMsgIds.length > 0) {
-                Collections.addAll(messageIds, chunkedMsgIds);
-            }
-            consumerBase.unAckedChunkedMessageIdSequenceMap.remove((MessageIdImpl) messageId);
+        MessageIdImpl[] chunkedMsgIds = consumerBase.unAckedChunkedMessageIdSequenceMap.get(messageId);
+        if (chunkedMsgIds != null && chunkedMsgIds.length > 0) {
+            Collections.addAll(messageIds, chunkedMsgIds);
         }
+        consumerBase.unAckedChunkedMessageIdSequenceMap.remove(messageId);
     }
 
     public void clear() {
