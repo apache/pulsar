@@ -1,0 +1,101 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# First-pass triage of pull requests and issues. The rules, the scripts and the workflow that runs them are in
+# apache/pulsar-test-infra: .github/workflows/triage.yaml and skills/pulsar-triage (see its
+# references/design.md).
+#
+# Runs on a schedule, not on pull request events. Pull requests are read as text through the API: nothing from
+# a pull request is checked out, built or run, and nothing from this repository is checked out either.
+#
+# Repository settings it reads:
+#   secret   LLMAO_KEY                       key for the ASF LLM gateway; without it only the hard signals are used
+#   variable TRIAGE_ENABLED                  "true" turns the workflow on; with any other value no run does anything,
+#                                            scheduled or manual
+#   variable TRIAGE_APPLY                    "true" lets scheduled runs write labels and comments (default: dry run)
+#   variable TRIAGE_ENFORCE_CLOSE            "true" lets a run close pull requests instead of proposing it
+#   variable TRIAGE_ENFORCE_REQUEST_CHANGES  "true" lets a run submit "request changes" reviews
+name: Triage
+
+on:
+  schedule:
+    # Every hour. A run with nothing new costs a few searches and no model call: an item that has a triage
+    # label is read again only when its author responds or a committer adds triage/retriage.
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Write labels and comments (unchecked: dry run, results in the job summary)'
+        type: boolean
+        default: false
+      pr:
+        description: 'Triage only this pull request number'
+        required: false
+      issue:
+        description: 'Triage only this issue number'
+        required: false
+      limit:
+        description: 'At most this many pull requests and this many issues'
+        default: '10'
+      llm:
+        description: 'Use the LLM judge (unchecked: hard signals only)'
+        type: boolean
+        default: true
+      reset-state:
+        description: 'Drop the stored state of the previous run (use when it looks wrong; the run then reads everything again)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time: a run that starts while another is in progress waits for it instead of cancelling it. GitHub
+# keeps one waiting run per group, so a waiting run is dropped when a newer one arrives (a manual run that waits
+# behind a long scheduled run can be replaced by the next scheduled one). The called workflow has its own groups
+# as well (other names: the same one here and there would block the run).
+concurrency:
+  group: triage
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    if: github.repository == 'apache/pulsar' && vars.TRIAGE_ENABLED == 'true'
+    # Follows master of apache/pulsar-test-infra on purpose, so that improvements to the triage rules and scripts
+    # are taken into use without a change here. Only Pulsar committers can change that branch.
+    uses: apache/pulsar-test-infra/.github/workflows/triage.yaml@master
+    # The most the called workflow may use. Its dry-run job narrows all of these to read.
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read  # the state of the previous run, stored as a workflow artifact
+    with:
+      apply: ${{ (github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.apply == true }}
+      pr: ${{ inputs.pr }}
+      issue: ${{ inputs.issue }}
+      limit: ${{ inputs.limit || '10' }}
+      # A scheduled dry run labels nothing, so it would judge the same items every hour: it uses hard signals only.
+      llm: ${{ (github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.llm == true }}
+      reset-state: ${{ inputs.reset-state == true }}
+      enforce-close: ${{ vars.TRIAGE_ENFORCE_CLOSE == 'true' }}
+      enforce-request-changes: ${{ vars.TRIAGE_ENFORCE_REQUEST_CHANGES == 'true' }}
+    secrets:
+      LLMAO_KEY: ${{ secrets.LLMAO_KEY }}
