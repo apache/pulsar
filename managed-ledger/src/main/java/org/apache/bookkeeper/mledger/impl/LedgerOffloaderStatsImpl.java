@@ -310,6 +310,11 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     }
 
     @VisibleForTesting
+    void setLastAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
+    }
+
+    @VisibleForTesting
     public long getOffloadBytes(String topic) {
         if (this.exposeTopicLevelMetrics) {
             Pair<LongAdder, LongAdder> pair = this.offloadAndReadOffloadBytesMap.get(topic);

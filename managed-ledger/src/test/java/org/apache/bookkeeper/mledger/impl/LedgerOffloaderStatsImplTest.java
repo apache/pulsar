@@ -22,8 +22,6 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
-import java.lang.reflect.Field;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -63,11 +61,7 @@ public class LedgerOffloaderStatsImplTest {
         assertEquals(offloaderStats.getReadOffloadError(activeTopic), 3);
 
         // Age the idle topic past the two-minute cleanup timeout, keep the active topic fresh.
-        Field topicAccessField = LedgerOffloaderStatsImpl.class.getDeclaredField("topicAccess");
-        topicAccessField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<String, Long> topicAccess = (Map<String, Long>) topicAccessField.get(offloaderStats);
-        topicAccess.put(idleTopic, System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(3));
+        offloaderStats.setLastAccessTime(idleTopic, System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(3));
 
         // Run the periodic job that removes the metrics of expired topics.
         offloaderStats.run();
@@ -88,13 +82,9 @@ public class LedgerOffloaderStatsImplTest {
         offloaderStats.recordOffloadError(idleTopic2);
         assertTrue(hasOffloadErrorSeries());
 
-        Field topicAccessField = LedgerOffloaderStatsImpl.class.getDeclaredField("topicAccess");
-        topicAccessField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<String, Long> topicAccess = (Map<String, Long>) topicAccessField.get(offloaderStats);
         long expired = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(3);
-        topicAccess.put(idleTopic1, expired);
-        topicAccess.put(idleTopic2, expired);
+        offloaderStats.setLastAccessTime(idleTopic1, expired);
+        offloaderStats.setLastAccessTime(idleTopic2, expired);
 
         offloaderStats.run();
 
