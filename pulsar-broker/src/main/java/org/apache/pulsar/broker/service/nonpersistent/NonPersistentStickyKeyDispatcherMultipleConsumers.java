@@ -174,7 +174,8 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
 
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entriesForConsumer.size());
-            if (!tryFilterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo, consumer)) {
+            if (!tryFilterEntriesForConsumer(entriesForConsumer, batchSizes, sendMessageInfo, consumer,
+                    msgDrop)) {
                 continue;
             }
 
