@@ -82,6 +82,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
@@ -554,6 +555,42 @@ public class PulsarClientImplTest {
         } finally {
             client.close();
         }
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenSubscribeConfigurationIsRejected() throws Exception {
+        ClientConfigurationData conf = newClientConfigurationData();
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topic("persistent://public/default/rejected-configuration")
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .readCompacted(true)
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        verify(interceptor, times(1)).close();
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenSubscribeOnClosedClient() throws Exception {
+        ClientConfigurationData conf = newClientConfigurationData();
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+        client.close();
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topic("persistent://public/default/closed-client")
+                .subscriptionName("sub")
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        verify(interceptor, times(1)).close();
     }
 
     private ClientConfigurationData newClientConfigurationData() {
