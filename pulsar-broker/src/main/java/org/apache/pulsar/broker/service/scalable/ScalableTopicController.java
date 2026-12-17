@@ -44,6 +44,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -161,7 +162,7 @@ public class ScalableTopicController {
     private volatile LastLayoutOperation lastLayoutOperation;
 
     /**
-     * Manual operations, automatic operations and GC share an asynchronous mutation lane per term.
+     * Layout changes, subscription mutations and session changes share an asynchronous queue per term.
      * A new term must not wait behind an old term's physical request whose response may never arrive.
      */
     private volatile FutureUtil.Sequencer<SegmentLayout> layoutMutations = FutureUtil.Sequencer.create();
@@ -1100,6 +1101,13 @@ public class ScalableTopicController {
             ScalableConsumerType consumerType) {
         SubscriptionCoordinator coordinator = newCoordinator(subscription, consumerType);
         coordinator.setRebalanceListener(rebalanceListener);
+        coordinator.setEvictionScheduler(evict -> serializeSessionChange(() ->
+                evict.get().thenCompose(__ -> retireEmptyCoordinator(subscription, coordinator)))
+                .exceptionally(ex -> {
+                    log.warn().attr("subscription", subscription).exceptionMessage(ex)
+                            .log("Failed to expire a consumer session");
+                    return null;
+                }));
         return coordinator;
     }
 
@@ -1147,6 +1155,7 @@ public class ScalableTopicController {
         }
         Duration gracePeriod = Duration.ofSeconds(
                 config.getScalableTopicConsumerSessionGracePeriodSeconds());
+        var drainInterval = config.resolveScalableTopicDrainPollIntervalSeconds();
         return new SubscriptionCoordinator(
                 subscription,
                 topicName,
@@ -1155,8 +1164,8 @@ public class ScalableTopicController {
                 brokerService.getPulsar().getExecutor(),
                 gracePeriod,
                 checker,
-                SubscriptionCoordinator.DEFAULT_DRAIN_INITIAL_DELAY,
-                SubscriptionCoordinator.DEFAULT_DRAIN_MAX_DELAY);
+                Duration.ofSeconds(drainInterval.lowerEndpoint()),
+                Duration.ofSeconds(drainInterval.upperEndpoint()));
     }
 
     /**
@@ -1595,6 +1604,26 @@ public class ScalableTopicController {
     }
 
     /**
+     * A checkpoint group uses non-durable readers. If a transition wins the race with its last
+     * session's expiry, its directory must not seed a durable cursor on the successors. Keep explicit
+     * subscriptions here. Durable cursors on the sources are collected independently below.
+     */
+    private CompletableFuture<List<String>> subscriptionsWithCursors(List<String> names) {
+        Map<String, CompletableFuture<Boolean>> records = new HashMap<>();
+        for (String name : names) {
+            SubscriptionCoordinator coordinator = subscriptions.get(name);
+            if (coordinator != null && coordinator.isCheckpointGroup()) {
+                records.put(name, resources.hasSubscriptionRecordAsync(topicName, name));
+            }
+        }
+        if (records.isEmpty()) {
+            return CompletableFuture.completedFuture(names);
+        }
+        return FutureUtil.waitForAll(records.values()).thenApply(__ -> names.stream()
+                .filter(name -> !records.containsKey(name) || records.get(name).join()).toList());
+    }
+
+    /**
      * The subscriptions to create on the successors of {@code pending}, each with its properties: those registered
      * on the scalable topic, and every durable subscription of the sources' topics: the cursor names in their
      * managed-ledger metadata, read from the metadata store (see {@link #segmentDurableSubscriptions}). The latter
@@ -1613,7 +1642,8 @@ public class ScalableTopicController {
      */
     private CompletableFuture<Map<String, Map<String, String>>> successorSubscriptions(
             PendingLayoutTransition pending) {
-        CompletableFuture<List<String>> registered = resources.listSubscriptionsAsync(topicName);
+        CompletableFuture<List<String>> registered = resources.listSubscriptionsAsync(topicName)
+                .thenCompose(this::subscriptionsWithCursors);
         if (pending.sealing()) {
             return registered.thenApply(names -> {
                 Map<String, Map<String, String>> subscriptions = new LinkedHashMap<>();
@@ -1907,7 +1937,7 @@ public class ScalableTopicController {
                 if (!startedAsLeader) {
                     return;
                 }
-                if ("prune".equals(operation) && committed && !layoutChanged) {
+                if ("prune".equals(operation) && !layoutChanged && (committed || ex == null)) {
                     return;
                 }
                 boolean partial = "prune".equals(operation)
@@ -1951,6 +1981,17 @@ public class ScalableTopicController {
                                                                    ScalableConsumerType
                                                                            consumerType,
                                                                    TransportCnx cnx) {
+        checkLeader();
+        return serializeSessionChange(() -> registerConsumerInOrder(subscription, consumerName, consumerId,
+                consumerType, cnx)).thenApply(assignment -> {
+                    onConsumerCountChanged();
+                    return assignment;
+                });
+    }
+
+    private CompletableFuture<ConsumerAssignment> registerConsumerInOrder(
+            String subscription, String consumerName, long consumerId, ScalableConsumerType consumerType,
+            TransportCnx cnx) {
         SubscriptionCoordinator coordinator;
         synchronized (this) {
             // Under the monitor: stopping to serve in between would miss the coordinator.
@@ -1971,9 +2012,6 @@ public class ScalableTopicController {
         }
         return coordinator.registerConsumer(consumerName, consumerId, cnx)
                 .thenApply(assignments -> {
-                    // A new consumer may now outnumber the segments — evaluate the
-                    // consumer-count split rule promptly rather than waiting for the tick.
-                    onConsumerCountChanged();
                     // Look up by name since the key may have been an existing session
                     return assignments.entrySet().stream()
                             .filter(e -> consumerName.equals(e.getKey().getConsumerName()))
@@ -1990,15 +2028,45 @@ public class ScalableTopicController {
     public CompletableFuture<Void> unregisterConsumer(String subscription, String consumerName,
                                                       long consumerId) {
         checkLeader();
-        SubscriptionCoordinator coordinator = subscriptions.get(subscription);
-        if (coordinator == null) {
+        return serializeSessionChange(() -> {
+            SubscriptionCoordinator coordinator = subscriptions.get(subscription);
+            if (coordinator == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return coordinator.unregisterConsumer(consumerName, consumerId)
+                    .thenCompose(__ -> retireEmptyCoordinator(subscription, coordinator));
+        });
+    }
+
+    // A last leave, its parent deletes and a fresh registration must be ordered with each other and with
+    // the layout operations that read the registered subscriptions. Do not enqueue from inside a mutation.
+    private <T> CompletableFuture<T> serializeSessionChange(Supplier<CompletableFuture<T>> action) {
+        long operationTerm;
+        synchronized (this) {
+            operationTerm = term;
+        }
+        AtomicReference<T> result = new AtomicReference<>();
+        return layoutMutations.sequential(() -> {
+            if (!isCurrentTerm(operationTerm)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Lost leadership: " + topicName));
+            }
+            return action.get().thenApply(value -> {
+                result.set(value);
+                return currentLayout;
+            });
+        }).thenApply(__ -> result.get());
+    }
+
+    private CompletableFuture<Void> retireEmptyCoordinator(String subscription, SubscriptionCoordinator coordinator) {
+        if (!coordinator.getConsumers().isEmpty() || !subscriptions.remove(subscription, coordinator)) {
             return CompletableFuture.completedFuture(null);
         }
-        return coordinator.unregisterConsumer(consumerName, consumerId)
-                .thenAccept(__ -> {
-                    if (coordinator.getConsumers().isEmpty()) {
-                        subscriptions.remove(subscription);
-                    }
+        coordinator.close();
+        return resources.removeEmptySubscriptionParentsAsync(topicName, subscription)
+                .exceptionally(ex -> {
+                    log.warn().attr("subscription", subscription).exceptionMessage(ex)
+                            .log("Failed to clean up empty consumer registration parents");
+                    return null;
                 });
     }
 
@@ -2522,9 +2590,8 @@ public class ScalableTopicController {
                                     }
                                 }
                                 return drained;
-                            });
-                })
-                .thenCompose(this::pruneAllAsync);
+                            }).thenCompose(drained -> pruneAllAsync(drained, Set.copyOf(subs)));
+                });
     }
 
     /**
@@ -2534,7 +2601,7 @@ public class ScalableTopicController {
      * can take seconds, leadership may have flipped in the meantime, and we don't
      * want a deposed leader writing layout updates.
      */
-    private CompletableFuture<Void> pruneAllAsync(List<SegmentInfo> drained) {
+    private CompletableFuture<Void> pruneAllAsync(List<SegmentInfo> drained, Set<String> checked) {
         if (drained.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -2546,7 +2613,13 @@ public class ScalableTopicController {
         operation.pendingStorageDeletes.set(drained.size());
         return operation.track(() -> layoutMutations.sequential(() -> {
             checkLeader();
-            return pruneAllAsync(drained, operation).thenApply(__ -> currentLayout);
+            // Drain probes run outside the mutation queue. A new group may now need the sealed data.
+            return resources.listSubscriptionsAsync(topicName).thenCompose(latest -> {
+                if (!checked.containsAll(latest)) {
+                    return CompletableFuture.completedFuture(currentLayout);
+                }
+                return pruneAllAsync(drained, operation).thenApply(__ -> currentLayout);
+            });
         }).thenApply(__ -> null));
     }
 
