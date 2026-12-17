@@ -1080,7 +1080,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      * them. Null entries were already settled by the entry filter handling: they were released and their outcome
      * (acknowledge or redelivery) was recorded, so only their settlement must survive, not a replay.
      */
-    private void replayUndispatchedEntries(List<? extends Entry> entries) {
+    protected void replayUndispatchedEntries(List<? extends Entry> entries) {
         for (Entry entry : entries) {
             if (entry != null) {
                 addEntryToReplay(entry);
