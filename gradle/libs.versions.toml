@@ -209,7 +209,7 @@ kubernetesclient = "27.0.0"
 aws-sdk = "1.12.797"
 hadoop3 = "3.5.0"
 jclouds = "2.7.0"
-thrift = "0.24.0"
+thrift = "0.25.0"
 datasketches-memory = "4.1.0"
 datasketches-java = "7.0.1"
 # Shading
