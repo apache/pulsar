@@ -1145,7 +1145,31 @@ public class PulsarClientImpl implements PulsarClient {
                                                                          Schema<T> schema,
                                                                          ConsumerInterceptors<T> interceptors) {
         return preProcessSchemaBeforeSubscribe(this, schema, conf.getSingleTopic())
+                .whenComplete((schemaClone, ex) -> {
+                    if (ex != null) {
+                        // No consumer is created, so nobody else closes the interceptors.
+                        closeInterceptors(interceptors);
+                    }
+                })
                 .thenCompose(schemaClone -> doSingleTopicSubscribeAsync(conf, schemaClone, interceptors));
+    }
+
+    private static <T> void closeInterceptors(ConsumerInterceptors<T> interceptors) {
+        if (interceptors != null) {
+            interceptors.close();
+        }
+    }
+
+    /**
+     * Fail the subscribe future after a failure that happened before a consumer took over the interceptors.
+     * If a consumer already completed the future, it also owns and closes the interceptors.
+     */
+    private static <T> void failSubscribeBeforeConsumerCreated(CompletableFuture<Consumer<T>> consumerSubscribedFuture,
+                                                               Throwable ex, ConsumerInterceptors<T> interceptors) {
+        if (!consumerSubscribedFuture.isDone()) {
+            closeInterceptors(interceptors);
+        }
+        consumerSubscribedFuture.completeExceptionally(ex);
     }
 
     private <T> CompletableFuture<Consumer<T>> doSingleTopicSubscribeAsync(ConsumerConfigurationData<T> conf,
@@ -1173,7 +1197,7 @@ public class PulsarClientImpl implements PulsarClient {
             addConsumer(consumer);
         }).exceptionally(ex -> {
             log.warn().attr("topic", topic).exception(ex).log("Failed to get partitioned topic metadata");
-            consumerSubscribedFuture.completeExceptionally(ex);
+            failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
             return null;
         });
 
@@ -1250,7 +1274,7 @@ public class PulsarClientImpl implements PulsarClient {
             })
             .exceptionally(ex -> {
                 log.warn().attr("namespaceName", namespaceName).log("Failed to get topics under namespace");
-                consumerSubscribedFuture.completeExceptionally(ex);
+                failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
                 return null;
             });
 
