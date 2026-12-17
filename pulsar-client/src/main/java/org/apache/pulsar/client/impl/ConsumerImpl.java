@@ -583,6 +583,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
+            closeInterceptors();
             // fail all pending-receive futures to notify application, as the close path does
             CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
                     .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));

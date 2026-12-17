@@ -871,6 +871,25 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testUnsubscribeThenCloseClosesConsumerInterceptors() throws Exception {
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        createConsumer(new ConsumerConfigurationData<>(), topic, interceptor, Schema.BYTES);
+
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.connectionOpened(cnx).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.isConnected()).isTrue();
+
+        consumer.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+        // unsubscribe() leaves the consumer Closed, and the already-Closed branch of closeAsync() must
+        // still close the interceptors, otherwise the interceptor resources leak after an unsubscribe.
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+
+        consumer.closeAsync().get(5, TimeUnit.SECONDS);
+
+        verify(interceptor).close();
+    }
+
+    @Test
     public void testCloseRetainsSharedSchema() throws Exception {
         Schema<byte[]> schema = mock();
         when(schema.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
