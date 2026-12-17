@@ -2999,17 +2999,37 @@ public class ManagedCursorImpl implements ManagedCursor {
                 .orElse(position);
     }
 
+    // Resolve inherited properties under pendingMarkDeleteOps, on both the throttled and the write paths.
+    private MarkDeleteEntry newMarkDeleteEntry(Position position, Map<String, Long> properties,
+            MarkDeleteCallback callback, Object ctx, Runnable alignAcknowledgeStatusAfterPersisted) {
+        if (properties == null) {
+            MarkDeleteEntry pending = pendingMarkDeleteOps.peekLast();
+            if (pending == null) {
+                properties = getProperties();
+            } else if (pending.resetsCursor || alignAcknowledgeStatusAfterPersisted != null) {
+                properties = pending.properties;
+            } else {
+                // A throttled ACK can be ahead of the queue. On a tie, the tail has the latest properties.
+                MarkDeleteEntry last = lastMarkDeleteEntry;
+                MarkDeleteEntry latest = last != null && last.newPosition.compareTo(pending.newPosition) > 0
+                        ? last : pending;
+                properties = latest.properties;
+                // The ACK may have advanced while a flush was waiting to enter the queue.
+                if (position.compareTo(latest.newPosition) < 0) {
+                    position = latest.newPosition;
+                }
+            }
+        }
+        return new MarkDeleteEntry(position, properties, callback, ctx, alignAcknowledgeStatusAfterPersisted);
+    }
+
     protected void internalAsyncMarkDelete(final Position newPosition, Map<String, Long> properties,
             final MarkDeleteCallback callback, final Object ctx, Runnable alignAcknowledgeStatusAfterPersisted) {
         ledger.mbean.addMarkDeleteOp();
 
         // We cannot write to the ledger during the switch, need to wait until the new metadata ledger is available
         synchronized (pendingMarkDeleteOps) {
-            // use given properties or when missing, use the properties from the previous field value
-            MarkDeleteEntry last = pendingMarkDeleteOps.peekLast();
-            Map<String, Long> propertiesToUse =
-                    properties != null ? properties : (last != null ? last.properties : getProperties());
-            MarkDeleteEntry mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, ctx,
+            MarkDeleteEntry mdEntry = newMarkDeleteEntry(newPosition, properties, callback, ctx,
                     alignAcknowledgeStatusAfterPersisted);
 
             // The state might have changed while we were waiting on the queue mutex
@@ -3427,22 +3447,21 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    // update lastMarkDeleteEntry field if newPosition is later than the current lastMarkDeleteEntry.newPosition
     private void updateLastMarkDeleteEntryToLatest(final Position newPosition,
                                                    final Map<String, Long> properties) {
         synchronized (pendingMarkDeleteOps) {
-            // use given properties or when missing, use the properties from the previous field value
-            MarkDeleteEntry lastPending = pendingMarkDeleteOps.peekLast();
-            Map<String, Long> propertiesToUse =
-                    properties != null ? properties : (lastPending != null ? lastPending.properties : getProperties());
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                if (last != null && last.newPosition.compareTo(newPosition) > 0) {
-                    // keep current value, don't update
-                    return last;
-                } else {
-                    return new MarkDeleteEntry(newPosition, propertiesToUse, null, null);
-                }
-            });
+            MarkDeleteEntry update = newMarkDeleteEntry(newPosition, properties, null, null, null);
+            MarkDeleteEntry latest = LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this,
+                    last -> last != null && last.newPosition.compareTo(update.newPosition) > 0 ? last : update);
+            // At the same position the tail must carry the latest properties, even when the newer ACK
+            // was throttled. Keep the queued callback and never replace a reset.
+            MarkDeleteEntry pending = pendingMarkDeleteOps.peekLast();
+            if (latest == update && properties != null && pending != null && !pending.resetsCursor
+                    && pending.newPosition.compareTo(newPosition) == 0) {
+                pendingMarkDeleteOps.removeLast();
+                pendingMarkDeleteOps.addLast(new MarkDeleteEntry(pending.newPosition, properties,
+                        pending.callback, pending.ctx));
+            }
         }
     }
 
@@ -5254,7 +5273,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         isDirty = false;
-        asyncMarkDelete(lastMarkDeleteEntry.newPosition, lastMarkDeleteEntry.properties, new MarkDeleteCallback() {
+        // Flush inherits properties at admission, after any newer mark-delete queued during a ledger switch.
+        asyncMarkDelete(lastMarkDeleteEntry.newPosition, null, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 log.debug("Flushed dirty mark-delete position");
