@@ -436,6 +436,58 @@ public class PendingAckPersistentTest extends TransactionTestBase {
     }
 
     @Test
+    public void testPendingAckMetricsRemovedWhenSubscriptionDeleted() throws Exception {
+        String subName = "testMetricRemoved" + UUID.randomUUID();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .create();
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .subscribe();
+
+        for (int i = 0; i < 2; i++) {
+            producer.send(UUID.randomUUID().toString());
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message);
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(10, TimeUnit.SECONDS).build().get();
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+            if (i == 0) {
+                txn.abort().get();
+            } else {
+                txn.commit().get();
+            }
+        }
+
+        List<String> seriesNames = List.of("pulsar_txn_tp_committed_count_total", "pulsar_txn_tp_aborted_count_total",
+                "pulsar_txn_tp_commit_latency_count");
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 1, name);
+        }
+
+        consumer.close();
+        admin.topics().deleteSubscription(PENDING_ACK_REPLAY_TOPIC, subName);
+
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 0,
+                    name + " must not be exported for a deleted subscription");
+        }
+    }
+
+    private List<Metric> pendingAckSeriesOf(String metricName, String subName) throws Exception {
+        @Cleanup
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsarServiceList.get(0), true, false, false, out);
+        return parseMetrics(out.toString()).get(metricName).stream()
+                .filter(m -> subName.equals(m.tags.get("subscription")))
+                .toList();
+    }
+
+    @Test
     public void cumulativePendingAckReplayTest() throws Exception {
         int messageCount = 1000;
         getPulsarServiceList().get(0).getConfig().setTransactionPendingAckLogIndexMinLag(4 * messageCount + 2);
