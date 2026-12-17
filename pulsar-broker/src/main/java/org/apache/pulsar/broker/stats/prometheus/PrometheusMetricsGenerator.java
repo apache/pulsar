@@ -149,8 +149,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
                 executor.execute(() -> {
                     try {
                         compressedBuffer.complete(compress(retainedDuplicate));
-                    } catch (Exception e) {
-                        compressedBuffer.completeExceptionally(e);
+                    } catch (Throwable t) {
+                        // also catch Errors (such as OutOfMemoryError), the executor would swallow them
+                        // and leave the cached future pending forever
+                        compressedBuffer.completeExceptionally(t);
                     } finally {
                         retainedDuplicate.release();
                     }
