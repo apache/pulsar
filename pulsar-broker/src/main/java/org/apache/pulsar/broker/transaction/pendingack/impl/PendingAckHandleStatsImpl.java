@@ -50,6 +50,15 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     private final LongAdder abortTxnSucceedCounter = new LongAdder();
     private final LongAdder abortTxnFailedCounter = new LongAdder();
 
+    /**
+     * Set when the topic and subscription series of this handle were removed, so that a late record does not
+     * create them again. It stays false with the namespace-level layout, whose series are shared by all handles.
+     * It is read and written only while holding {@link #closeLock}, so that a record never re-creates a series
+     * that {@link #close()} is removing.
+     */
+    private boolean closed;
+    private final Object closeLock = new Object();
+
     private volatile PendingAckHandleAttributes attributes = null;
     private static final AtomicReferenceFieldUpdater<PendingAckHandleStatsImpl, PendingAckHandleAttributes>
             ATTRIBUTES_UPDATER = AtomicReferenceFieldUpdater.newUpdater(
@@ -87,18 +96,28 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
         if (success) {
             labels = labelSucceed;
             counter = commitTxnSucceedCounter;
-            commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
         } else {
             labels = labelFailed;
             counter = commitTxnFailedCounter;
         }
-        commitTxnCounter.labelValues(labels).inc();
+        synchronized (closeLock) {
+            if (!closed) {
+                if (success) {
+                    commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
+                }
+                commitTxnCounter.labelValues(labels).inc();
+            }
+        }
         counter.increment();
     }
 
     @Override
     public void recordAbortTxn(boolean success) {
-        abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
+        synchronized (closeLock) {
+            if (!closed) {
+                abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
+            }
+        }
         var counter = success ? abortTxnSucceedCounter : abortTxnFailedCounter;
         counter.increment();
     }
@@ -106,10 +125,14 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     @Override
     public void close() {
         if (exposeTopicLevelMetrics0) {
-            commitTxnCounter.remove(this.labelSucceed);
-            commitTxnCounter.remove(this.labelFailed);
-            abortTxnCounter.remove(this.labelSucceed);
-            abortTxnCounter.remove(this.labelFailed);
+            synchronized (closeLock) {
+                closed = true;
+                commitTxnCounter.remove(this.labelSucceed);
+                commitTxnCounter.remove(this.labelFailed);
+                abortTxnCounter.remove(this.labelSucceed);
+                abortTxnCounter.remove(this.labelFailed);
+                commitTxnLatency.remove(this.commitLatencyLabel);
+            }
         }
     }
 
