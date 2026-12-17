@@ -58,7 +58,7 @@ import lombok.CustomLog;
  * {@code prime256v1}) are accepted on every engine: a configured name that an engine does not accept as written
  * is tried in its JSSE standard spelling ({@code secp256r1}, {@code X25519MLKEM768}) and in lower case, since
  * the engines differ in the spellings they know. The groups in force for a TLS context are logged when the
- * context is built.
+ * context is built: at INFO level, or as a warning when configured groups were skipped.
  *
  * <p>Configured groups that a TLS engine does not support are skipped with a warning, matching how the JDK
  * treats unknown names in {@code jdk.tls.namedGroups}. When none of the configured groups is supported, the
@@ -273,7 +273,7 @@ public final class TlsNamedGroups {
             return configured ? List.copyOf(configuredProtocols) : defaultProtocols;
         }
         if (!configured) {
-            log.debug().attr("namedGroups", namedGroups)
+            log.info().attr("namedGroups", namedGroups)
                     .log("The TLS named groups exist only in TLS 1.3; enabling TLS 1.3 only");
             return List.of(TLS13);
         }
@@ -568,9 +568,15 @@ public final class TlsNamedGroups {
             throw new IllegalArgumentException("None of the configured TLS named groups " + namedGroups
                     + " is supported by the " + engine + " TLS engine");
         }
+        // One line for each TLS context that is built with configured groups, so that the groups in force can
+        // be confirmed from the logs: a skipped group can leave a context with classical groups only.
         if (!skipped.isEmpty()) {
-            log.warn().attr("engine", engine).attr("skipped", skipped).attr("used", accepted)
+            log.warn().attr("engine", engine).attr("configured", namedGroups).attr("skipped", skipped)
+                    .attr("used", accepted)
                     .log("Skipping TLS named groups that the TLS engine does not support");
+        } else {
+            log.info().attr("engine", engine).attr("configured", namedGroups).attr("used", accepted)
+                    .log("TLS named groups in force");
         }
         return List.copyOf(accepted);
     }
