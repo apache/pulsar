@@ -116,12 +116,27 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
 
         admin.scalableTopics().createSubscription(topic, subscription, ScalableSubscriptionType.QUEUE);
         assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isPresent();
+        assertThat(subscriptions.listSubscriptionsAsync(TopicName.get(topic)).get()).containsExactly(subscription);
         var backingTopic = getTopicIfExists(segment).get().orElseThrow();
         assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNotNull();
         assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
                 .isZero();
         admin.scalableTopics().seekSubscription(topic, subscription, System.currentTimeMillis());
         admin.scalableTopics().clearBacklog(topic, subscription);
+
+        // The segments created by a split inherit the subscription under its own name, and no other cursor
+        admin.scalableTopics().setAutoScalePolicy(topic, AutoScalePolicyOverride.builder().enabled(false).build());
+        admin.scalableTopics().splitSegment(topic, 0);
+        var metadata = admin.scalableTopics().getMetadata(topic);
+        for (long child : List.of(1L, 2L)) {
+            var range = metadata.getSegments().get(child).getHashRange();
+            String childSegment = SegmentTopicName.fromParent(TopicName.get(topic),
+                    HashRange.of(range.getStart(), range.getEnd()), child).toString();
+            assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(childSegment, subscription).get())
+                    .as("backlog of " + childSegment).isZero();
+            assertThat(getTopicIfExists(childSegment).get().orElseThrow().getSubscriptions().keySet())
+                    .as("cursors of " + childSegment).containsExactly(subscription);
+        }
 
         admin.scalableTopics().deleteSubscription(topic, subscription);
         assertThat(subscriptions.getSubscriptionAsync(TopicName.get(topic), subscription).get()).isEmpty();
