@@ -1071,6 +1071,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     @Override
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
+        handleStats.close();
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
                 CompletableFuture<Void> closeFuture = new CompletableFuture<>();
@@ -1129,7 +1130,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             if (batchIndex == null) {
                 return new PositionInPendingAckStats(PositionInPendingAckStats.State.PendingAck);
             } else {
-                if (batchIndex >= positionIntegerMutablePair.right) {
+                if (batchIndex < 0 || batchIndex >= positionIntegerMutablePair.right) {
                     return new PositionInPendingAckStats(PositionInPendingAckStats.State.InvalidPosition);
                 }
                 BitSetRecyclable bitSetRecyclable = BitSetRecyclable

@@ -786,6 +786,11 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         return subscriptionCache.get(subscriptionPath(tn, subscription));
     }
 
+    /** An explicit subscription has data, unlike the parent created by a consumer registration. */
+    public CompletableFuture<Boolean> hasSubscriptionRecordAsync(TopicName tn, String subscription) {
+        return hasRecordAsync(subscriptionPath(tn, subscription));
+    }
+
     public CompletableFuture<Boolean> subscriptionExistsAsync(TopicName tn, String subscription) {
         return subscriptionCache.exists(subscriptionPath(tn, subscription));
     }
@@ -812,29 +817,41 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
                             .toArray(CompletableFuture[]::new);
                     return CompletableFuture.allOf(futs);
                 })
-                .thenCompose(__ -> deleteConsumersDirAsync(consumersPath))
+                .thenCompose(__ -> deleteEmptyParent(consumersPath))
                 .thenCompose(__ -> subscriptionCache.delete(subPath)
                         .exceptionally(ignoreMissing()));
     }
 
     /**
-     * Delete the consumers dir of a subscription: the empty record that ZooKeeper and Oxia create
-     * as the parent of its first consumer registration. A record with data at that path is the
-     * subscription named "<subscription>/consumers", which stays.
+     * Retire only the empty parents created for a consumer registration. Never recursively delete a
+     * child or remove a subscription record, including one whose name ends in "/consumers".
      */
-    private CompletableFuture<Void> deleteConsumersDirAsync(String consumersPath) {
-        return getStore().get(consumersPath).thenCompose(dir -> {
-            if (dir.isEmpty() || dir.get().getValue().length > 0) {
+    public CompletableFuture<Void> removeEmptySubscriptionParentsAsync(TopicName tn, String subscription) {
+        String path = subscriptionPath(tn, subscription);
+        return deleteEmptyParent(joinPath(path, CONSUMERS_SEGMENT))
+                .thenCompose(__ -> deleteEmptyParent(path));
+    }
+
+    private CompletableFuture<Void> deleteEmptyParent(String path) {
+        return getStore().get(path).thenCompose(record -> {
+            if (record.isEmpty() || record.get().getValue().length != 0) {
                 return CompletableFuture.completedFuture(null);
             }
-            return getStore().delete(consumersPath, Optional.of(dir.get().getStat().getVersion()))
-                    .exceptionally(ignoreMissing());
+            // Bypass the children cache: the last registration may have been replaced on another broker.
+            return getStore().getChildrenFromStore(path).thenCompose(children -> {
+                if (!children.isEmpty()) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                return getStore().delete(path, Optional.of(record.get().getStat().getVersion()))
+                        .exceptionally(ignoreMissing());
+            });
         });
     }
 
     public CompletableFuture<List<String>> listSubscriptionsAsync(TopicName tn) {
-        return subscriptionCache.getChildren(joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT))
-                .thenApply(list -> list == null ? List.of() : list);
+        // Stores with implicit parents can still cache a group after its last leaf has gone.
+        // A layout transition must never copy such a stale entry onto its successors.
+        return getStore().getChildrenFromStore(joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT));
     }
 
     // --- Consumer registrations ---

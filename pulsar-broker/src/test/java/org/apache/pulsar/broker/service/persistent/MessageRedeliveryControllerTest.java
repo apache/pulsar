@@ -121,6 +121,9 @@ public class MessageRedeliveryControllerTest {
 
         assertFalse(controller.isEmpty());
         assertEquals(controller.size(), 2);
+        assertTrue(controller.contains(1, 1));
+        assertTrue(controller.contains(1, 2));
+        assertFalse(controller.contains(1, 3));
         assertNull(controller.getHash(1, 1));
         assertNull(controller.getHash(1, 2));
         assertEquals(controller.isPositionToStickyKeyHashInitialized(), !allowOutOfOrderDelivery);
@@ -130,6 +133,7 @@ public class MessageRedeliveryControllerTest {
 
         assertTrue(controller.isEmpty());
         assertEquals(controller.size(), 0);
+        assertFalse(controller.contains(1, 1));
 
         controller.add(2, 1, 100);
         controller.add(2, 2, 101);
@@ -161,6 +165,7 @@ public class MessageRedeliveryControllerTest {
         controller.clear();
         assertTrue(controller.isEmpty());
         assertEquals(controller.size(), 0);
+        assertFalse(controller.contains(2, 3));
         assertNull(controller.getHash(2, 3));
         if (!allowOutOfOrderDelivery) {
             assertFalse(controller.containsStickyKeyHash(101));
