@@ -22,7 +22,6 @@ package org.apache.pulsar.broker.service.persistent;
 import static org.apache.pulsar.client.impl.GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
-import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
@@ -65,26 +64,22 @@ public class ShadowReplicator extends PersistentReplicator {
         boolean skipRemainingMessages = false;
         for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
+            MessageImpl msg = null;
             boolean handedToProducer = false;
             try {
                 // Skip the messages since the replicator need to fetch the schema info to replicate the schema to the
                 // remote cluster. Rewind the cursor first and continue the message read after fetched the schema.
                 if (skipRemainingMessages) {
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
                     continue;
                 }
                 int length = entry.getLength();
                 ByteBuf headersAndPayload = entry.getDataBuffer();
-                MessageImpl msg;
                 try {
                     msg = MessageImpl.deserializeMetadataWithEmptyPayload(headersAndPayload);
                 } catch (Throwable t) {
                     log.error("[{}] Failed to deserialize message at {} (buffer size: {}): {}", replicatorId,
                             entry.getPosition(), length, t.getMessage(), t);
                     cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
                     continue;
                 }
 
@@ -95,13 +90,12 @@ public class ShadowReplicator extends PersistentReplicator {
                                 replicatorId, entry.getPosition(), msg.getReplicateTo());
                     }
                     cursor.asyncDelete(entry.getPosition(), this, entry.getPosition());
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
-                    msg.recycle();
                     continue;
                 }
 
-                if (STATE_UPDATER.get(this) != State.Started || inFlightTask.isSkipReadResultDueToCursorRewind()) {
+                ProducerImpl producer = this.producer;
+                if (STATE_UPDATER.get(this) != State.Started || producer == null
+                        || inFlightTask.isSkipReadResultDueToCursorRewind()) {
                     // The producer is not ready yet after having stopped/restarted. Drop the message because it will
                     // recovered when the producer is ready
                     if (log.isDebugEnabled()) {
@@ -109,9 +103,11 @@ public class ShadowReplicator extends PersistentReplicator {
                                 replicatorId, entry.getPosition());
                     }
                     skipRemainingMessages = true;
-                    inFlightTask.incCompletedEntries();
-                    entry.release();
-                    msg.recycle();
+                    if (producer == null && !inFlightTask.isSkipReadResultDueToCursorRewind()) {
+                        // A disconnect completed after the state check, so nothing else rewinds the cursor.
+                        beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Disconnecting);
+                        doRewindCursorAndDelayReadRetry();
+                    }
                     continue;
                 }
 
@@ -128,7 +124,6 @@ public class ShadowReplicator extends PersistentReplicator {
                 msg.getMessageBuilder().addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION)
                         .setValue(String.format("%s:%s", entry.getLedgerId(), entry.getEntryId()));
 
-                ProducerImpl producer = Objects.requireNonNull(this.producer);
                 headersAndPayload.retain();
 
                 // From here on, the send callback gives back the permit and releases the entry. It can do so
@@ -145,9 +140,13 @@ public class ShadowReplicator extends PersistentReplicator {
                 // the unsent entries again after the rewind.
                 beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Failed_Publishing);
                 doRewindCursorAndDelayReadRetry();
+            } finally {
                 if (!handedToProducer) {
                     inFlightTask.incCompletedEntries();
                     entry.release();
+                    if (msg != null) {
+                        msg.recycle();
+                    }
                 }
             }
         }
