@@ -41,6 +41,7 @@ import org.apache.bookkeeper.client.BookKeeper.DigestType;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
@@ -223,6 +224,62 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         Awaitility.await().untilAsserted(() -> assertThat(addsCompletedAtFailure).isCompletedWithValue(1));
         assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
         assertThat(failed).hasSize(1);
+    }
+
+    @DataProvider
+    public Object[][] terminalTransitions() {
+        return new Object[][]{
+            {ManagedLedgerImpl.State.Fenced, false},
+            {ManagedLedgerImpl.State.Fenced, true},
+            {ManagedLedgerImpl.State.FencedForDeletion, false},
+            {ManagedLedgerImpl.State.FencedForDeletion, true},
+            {ManagedLedgerImpl.State.Terminated, false}
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "terminalTransitions")
+    public void addsAfterTerminalStateFailAfterTheRolloverAdd(ManagedLedgerImpl.State terminalState,
+                                                              boolean addPendingBeforeTransition) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+        if (addPendingBeforeTransition) {
+            ledger.asyncAddEntry("before".getBytes(), recordResult(() -> { }), null);
+            awaitAddsInFlight(ledger, 1);
+        }
+
+        CompletableFuture<Void> terminated = null;
+        if (terminalState == ManagedLedgerImpl.State.Fenced) {
+            ledger.setFenced();
+        } else if (terminalState == ManagedLedgerImpl.State.FencedForDeletion) {
+            ledger.setFencedForDeletion();
+        } else {
+            assertThat(terminalState).isEqualTo(ManagedLedgerImpl.State.Terminated);
+            terminated = terminateAsync(ledger);
+            assertThat(closeCallbacks).hasSize(2);
+        }
+
+        CompletableFuture<Integer> addsCompletedAtFailure = new CompletableFuture<>();
+        ledger.asyncAddEntry("after".getBytes(), recordResult(() -> addsCompletedAtFailure.complete(completed.size())),
+                null);
+        // Make sure the handover has processed the add before checking whether it completed before the rollover.
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        boolean failedBeforeRollover = addsCompletedAtFailure.isDone();
+
+        closeCallbacks.getFirst().run();
+        if (terminated != null) {
+            closeCallbacks.get(1).run();
+            terminated.get(10, TimeUnit.SECONDS);
+        }
+
+        Awaitility.await().until(addsCompletedAtFailure::isDone);
+        assertThat(failedBeforeRollover)
+                .as("add after the terminal transition failed before the rollover add")
+                .isFalse();
+        assertThat(addsCompletedAtFailure).isCompletedWithValue(1);
+        assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(failed).hasSize(addPendingBeforeTransition ? 2 : 1);
     }
 
     /**
@@ -472,6 +529,22 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
             }
         }, null);
         return closed;
+    }
+
+    private static CompletableFuture<Void> terminateAsync(ManagedLedgerImpl ledger) {
+        CompletableFuture<Void> terminated = new CompletableFuture<>();
+        ledger.asyncTerminate(new TerminateCallback() {
+            @Override
+            public void terminateComplete(Position lastCommittedPosition, Object ctx) {
+                terminated.complete(null);
+            }
+
+            @Override
+            public void terminateFailed(ManagedLedgerException exception, Object ctx) {
+                terminated.completeExceptionally(exception);
+            }
+        }, null);
+        return terminated;
     }
 
     private void assertAllAddsCompleted(ManagedLedgerImpl ledger) {

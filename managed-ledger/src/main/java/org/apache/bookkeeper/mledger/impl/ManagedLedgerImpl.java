@@ -1156,10 +1156,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
         final State state = STATE_UPDATER.get(this);
         if (state.isFenced()) {
+            if (!pendingAddEntries.isEmpty() || !addsClosingTheirLedger.isDone()) {
+                // The fence deferred the earlier adds until their rollover completion: fail this one after them.
+                pendingAddEntries.add(addOperation);
+                return;
+            }
             addOperation.failed(new ManagedLedgerFencedException());
             return;
         } else if (state == State.Terminated) {
-            if (!pendingAddEntries.isEmpty()) {
+            if (!pendingAddEntries.isEmpty() || !addsClosingTheirLedger.isDone()) {
                 // Adds still in flight to the ledger being closed may yet succeed: fail this one after them, so that
                 // a writer never sees an add rejected before the earlier ones are confirmed. A producer drops the
                 // receipts that arrive after a rejection, and fails the messages they are for.
