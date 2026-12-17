@@ -1155,6 +1155,7 @@ public class ScalableTopicController {
         }
         Duration gracePeriod = Duration.ofSeconds(
                 config.getScalableTopicConsumerSessionGracePeriodSeconds());
+        var drainInterval = config.resolveScalableTopicDrainPollIntervalSeconds();
         return new SubscriptionCoordinator(
                 subscription,
                 topicName,
@@ -1163,8 +1164,8 @@ public class ScalableTopicController {
                 brokerService.getPulsar().getExecutor(),
                 gracePeriod,
                 checker,
-                SubscriptionCoordinator.DEFAULT_DRAIN_INITIAL_DELAY,
-                SubscriptionCoordinator.DEFAULT_DRAIN_MAX_DELAY);
+                Duration.ofSeconds(drainInterval.lowerEndpoint()),
+                Duration.ofSeconds(drainInterval.upperEndpoint()));
     }
 
     /**
