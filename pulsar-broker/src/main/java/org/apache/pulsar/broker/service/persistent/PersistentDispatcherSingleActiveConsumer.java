@@ -230,10 +230,44 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
-            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
-                    currentConsumer);
+            try {
+                filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
+                        currentConsumer);
+            } catch (Throwable t) {
+                log.error("[{}-{}] Filtering entries for consumer failed, reading the undispatched entries again",
+                        name, currentConsumer, t);
+                // This callback runs in whenCompleteAsync, which swallows the exception: without handling it here,
+                // no new read would be scheduled and the undispatched entries would never reach the consumer.
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                recoverFromFilterFailure(entries, currentConsumer);
+                return;
+            }
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
+    }
+
+    /**
+     * Release the entries of a read that failed while filtering, and read them again after the read failure
+     * backoff. The entries the filter handling already settled (they are null in the list) were acknowledged or
+     * scheduled for redelivery by the filter handling itself, so only the entries that still hold memory are read
+     * again: the cursor goes back to the first of them. Nothing of this read was sent to the consumer, because the
+     * entries are sent only after the filtering completed.
+     */
+    private void recoverFromFilterFailure(List<Entry> entries, Consumer currentConsumer) {
+        Position firstUndispatchedPosition = null;
+        for (Entry entry : entries) {
+            if (entry != null) {
+                if (firstUndispatchedPosition == null) {
+                    firstUndispatchedPosition = entry.getPosition();
+                }
+                entry.release();
+            }
+        }
+        if (firstUndispatchedPosition != null) {
+            cursor.seek(firstUndispatchedPosition);
+        }
+        scheduleReadEntriesWithDelay(currentConsumer, readFailureBackoff.next());
     }
 
     protected void dispatchEntriesToConsumer(Consumer currentConsumer, List<Entry> entries,
