@@ -20,7 +20,6 @@ package org.apache.pulsar.broker.service;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -100,9 +100,7 @@ public class ChunkedMessageEntryFilterRescheduleTest extends ProducerConsumerBas
         // The filter reschedules the last chunk of a chunked message the first time it is seen, and
         // accepts it on every later read, so the redelivered chunk can be dispatched.
         final RescheduleLastChunkFilter filter = new RescheduleLastChunkFilter();
-        final Field entryFiltersField = AbstractTopic.class.getDeclaredField("entryFilters");
-        entryFiltersField.setAccessible(true);
-        entryFiltersField.set(topicRef, Pair.of("reschedule-last-chunk", List.of(filter)));
+        FieldUtils.writeField(topicRef, "entryFilters", Pair.of("reschedule-last-chunk", List.of(filter)), true);
 
         // Two Shared consumers: the message is only lost when the redelivered last chunk can be
         // dispatched to a consumer that does not hold the earlier chunks.
