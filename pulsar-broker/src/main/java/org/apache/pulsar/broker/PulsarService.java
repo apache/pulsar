@@ -1293,7 +1293,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected ManagedLedgerStorage newManagedLedgerStorage() throws Exception {
         return ManagedLedgerStorage.create(
                 config, localMetadataStore,
-                bkClientFactory, ioEventLoopGroup, openTelemetry.getOpenTelemetryService().getOpenTelemetry()
+                bkClientFactory, ioEventLoopGroup, openTelemetry.getTelemetryWithBrokerMetrics()
         );
     }
 
@@ -1317,6 +1317,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     private synchronized void createMetricsServlet() {
         this.metricsServlet = new PulsarPrometheusMetricsServlet(this);
+        metricsServlet.addRawMetricsProvider(openTelemetry.getPrometheusMetrics());
         if (pendingMetricsProviders != null) {
             pendingMetricsProviders.forEach(provider -> metricsServlet.addRawMetricsProvider(provider));
             this.pendingMetricsProviders = null;
@@ -1954,6 +1955,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         // PIP-478: route the broker's own outbound clients (replication + cluster-internal lookup)
         // onto the new TLS SPI (BROKER_CLIENT) when opted in via brokerClientTlsFactoryClassName.
         maybeApplyBrokerClientTlsFactory(clientConf);
+        clientConf.setBrokerMetrics(openTelemetry.getPrometheusMetrics());
         PulsarClientImpl.PulsarClientImplBuilder pulsarClientImplBuilder = PulsarClientImpl.builder()
                 .conf(clientConf)
                 .eventLoopGroup(ioEventLoopGroup)
@@ -2055,6 +2057,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             return;
         }
         ClientConfigurationData conf = adminBuilder.getConf();
+        conf.setBrokerMetrics(openTelemetry.getPrometheusMetrics());
         String factoryClassName = brokerClientTlsFactorySelection(conf);
         if (!isNotBlank(factoryClassName)) {
             return;
