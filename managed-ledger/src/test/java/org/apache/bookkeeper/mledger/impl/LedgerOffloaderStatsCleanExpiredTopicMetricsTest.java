@@ -22,8 +22,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import io.prometheus.metrics.model.snapshots.DataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
-import java.lang.reflect.Field;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
@@ -52,7 +50,7 @@ public class LedgerOffloaderStatsCleanExpiredTopicMetricsTest {
                 .isTrue();
 
         // Make the topic look like it was not accessed for more than the two-minute timeout.
-        backdateTopicAccess(TOPIC);
+        stats.setTopicAccessTime(TOPIC, System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(3));
 
         // The scheduled task that cleans expired topic metrics.
         stats.run();
@@ -61,14 +59,6 @@ public class LedgerOffloaderStatsCleanExpiredTopicMetricsTest {
         assertThat(exportsReadBytesSeries(TOPIC))
                 .as("read bytes series of a topic that was not accessed for more than two minutes")
                 .isFalse();
-    }
-
-    @SuppressWarnings("unchecked")
-    private void backdateTopicAccess(String topic) throws Exception {
-        Field field = LedgerOffloaderStatsImpl.class.getDeclaredField("topicAccess");
-        field.setAccessible(true);
-        Map<String, Long> topicAccess = (Map<String, Long>) field.get(stats);
-        topicAccess.put(topic, System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(3));
     }
 
     private static boolean exportsReadBytesSeries(String topic) {

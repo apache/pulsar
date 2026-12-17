@@ -365,4 +365,9 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         String[] labels = this.labelValues(topic);
         return this.readOffloadDataLatency.labelValues(labels);
     }
+
+    @VisibleForTesting
+    void setTopicAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
+    }
 }
