@@ -2340,27 +2340,27 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Fails the adds that are still pending when the managed ledger closes, and then finishes the close. The caller
-     * has closed the current ledger, if there is one, so BookKeeper has answered every add of it. This runs on the
-     * managed ledger executor unless the executor is shut down: the adds that BookKeeper acknowledged complete first,
-     * and nothing takes an add out of the queue while {@link OpAddEntry#run()} completes the one at its head. An add
-     * that filled its ledger before the close is not in the queue. The close then finishes when that add got its
-     * callback, on the thread of that callback.
+     * After BookKeeper answers all adds to the closed ledger, wait for their completions on the ledger executor.
+     * An add that filled its ledger has left the queue and may still be waiting for its rollover close callback.
      */
     private void failPendingAddsThenFinishClose(Runnable finishClose) {
-        Runnable failPendingAdds = () -> {
+        Runnable finishAfterAdds = () -> afterRolloverAdd(() -> {
             clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
-            CompletableFuture<Void> addsClosingTheirLedger = this.addsClosingTheirLedger;
-            if (addsClosingTheirLedger.isDone()) {
-                finishClose.run();
-            } else {
-                addsClosingTheirLedger.thenRun(finishClose);
-            }
-        };
+            finishClose.run();
+        });
         try {
-            executor.execute(failPendingAdds);
+            executor.execute(finishAfterAdds);
         } catch (RejectedExecutionException e) {
-            failPendingAdds.run();
+            finishAfterAdds.run();
+        }
+    }
+
+    private void afterRolloverAdd(Runnable task) {
+        CompletableFuture<Void> rollover = addsClosingTheirLedger;
+        if (rollover.isDone()) {
+            task.run();
+        } else {
+            rollover.thenRun(task);
         }
     }
 
@@ -2877,16 +2877,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (currentLedger == lh && (state == State.ClosingLedger || state == State.LedgerOpened)) {
             STATE_UPDATER.set(this, State.ClosedLedger);
         } else if (state == State.Closed) {
-            // The managed ledger was closed during the write operation
-            clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger was already closed"));
+            // The managed ledger close drains pending adds after the rollover callback.
             return;
         } else if (state.isFenced()) {
-            clearPendingAddEntries(new ManagedLedgerFencedException("Managed ledger is fenced"));
+            afterRolloverAdd(() -> clearPendingAddEntries(
+                    new ManagedLedgerFencedException("Managed ledger is fenced")));
             return;
         } else if (state == State.Terminated) {
             // The managed ledger was terminated during the write operation: the ledger got closed under the in-flight
             // adds, and no new ledger will be created to retry them
-            clearPendingAddEntries(new ManagedLedgerTerminatedException("Managed ledger was terminated"));
+            afterRolloverAdd(() -> clearPendingAddEntries(
+                    new ManagedLedgerTerminatedException("Managed ledger was terminated")));
             return;
         } else {
             // In case we get multiple write errors for different outstanding write request, we should close the ledger
