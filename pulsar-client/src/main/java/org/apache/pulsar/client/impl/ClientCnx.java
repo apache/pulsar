@@ -2111,6 +2111,8 @@ public class ClientCnx extends PulsarHandler {
             return new PulsarClientException.ProducerBusyException(errorMsg);
         case ConsumerBusy:
             return new PulsarClientException.ConsumerBusyException(errorMsg);
+        case InvalidTopicName:
+            return new PulsarClientException.InvalidTopicNameException(errorMsg);
         case MetadataError:
             return new PulsarClientException.BrokerMetadataException(errorMsg);
         case PersistenceError:
@@ -2154,6 +2156,8 @@ public class ClientCnx extends PulsarHandler {
             return ServerError.ProducerBusy;
         } else if (ex instanceof PulsarClientException.ConsumerBusyException) {
             return ServerError.ConsumerBusy;
+        } else if (ex instanceof PulsarClientException.InvalidTopicNameException) {
+            return ServerError.InvalidTopicName;
         } else if (ex instanceof PulsarClientException.BrokerMetadataException) {
             return ServerError.MetadataError;
         } else if (ex instanceof PulsarClientException.BrokerPersistenceException) {
