@@ -162,8 +162,8 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
         boolean proxy = this.useProxy;
         for (Map.Entry<Long, String[]> e : leaders.entrySet()) {
             long tcId = e.getKey();
-            URI leaderUri = selectLeaderUri(e.getValue()[0], e.getValue()[1]);
             try {
+                URI leaderUri = selectLeaderUri(e.getValue()[0], e.getValue()[1]);
                 handlers.compute(tcId, (id, existing) -> {
                     if (existing == null) {
                         TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(
