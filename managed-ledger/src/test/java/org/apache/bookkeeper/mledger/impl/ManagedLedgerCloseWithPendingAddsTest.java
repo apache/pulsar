@@ -193,6 +193,38 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         });
     }
 
+    @DataProvider
+    public Object[][] fenceOperations() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "fenceOperations")
+    public void fenceFailsLaterAddsAfterTheRolloverAdd(boolean forDeletion) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+        CompletableFuture<Integer> addsCompletedAtFailure = new CompletableFuture<>();
+        ledger.asyncAddEntry("next".getBytes(), recordResult(() -> addsCompletedAtFailure.complete(completed.size())),
+                null);
+        awaitAddsInFlight(ledger, 1);
+
+        try {
+            if (forDeletion) {
+                ledger.setFencedForDeletion();
+            } else {
+                ledger.setFenced();
+            }
+            assertThat(addsCompletedAtFailure).as("later add failed before the rollover add").isNotDone();
+        } finally {
+            closeCallbacks.getFirst().run();
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(addsCompletedAtFailure).isCompletedWithValue(1));
+        assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(failed).hasSize(1);
+    }
+
     /**
      * The add filled its ledger and closes it when the close of the managed ledger starts, so both wait for
      * BookKeeper to close the same ledger.

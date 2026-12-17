@@ -6652,7 +6652,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         log.info().log("Moving to Fenced state");
         State prev = STATE_UPDATER.getAndSet(this, State.Fenced);
         if (prev != State.Fenced) {
-            clearPendingAddEntries(pendingAddsException);
+            afterRolloverAdd(() -> clearPendingAddEntries(pendingAddsException));
         }
     }
 
@@ -6665,8 +6665,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             cursorsRecoveredWhileFenced = null;
         }
         if (prev != State.FencedForDeletion) {
-            clearPendingAddEntries(new ManagedLedgerFencedException("ManagedLedger "
-                + name + " is fenced"));
+            afterRolloverAdd(() -> clearPendingAddEntries(new ManagedLedgerFencedException("ManagedLedger "
+                + name + " is fenced")));
         }
     }
 
