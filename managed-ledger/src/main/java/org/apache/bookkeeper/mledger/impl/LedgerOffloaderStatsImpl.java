@@ -245,6 +245,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 this.writeStorageError.remove(labelValues);
                 this.readOffloadError.remove(labelValues);
                 this.readOffloadRate.remove(labelValues);
+                this.readOffloadBytes.remove(labelValues);
                 this.readOffloadIndexLatency.remove(labelValues);
                 this.readOffloadDataLatency.remove(labelValues);
 
@@ -362,5 +363,10 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     public Summary.Child.Value getReadOffloadDataLatency(String topic) {
         String[] labels = this.labelValues(topic);
         return this.readOffloadDataLatency.labels(labels).get();
+    }
+
+    @VisibleForTesting
+    void setTopicAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 }
