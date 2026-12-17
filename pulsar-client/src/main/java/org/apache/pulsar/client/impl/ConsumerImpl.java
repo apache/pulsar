@@ -626,7 +626,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeWithTerminationSignal();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {
@@ -1223,6 +1228,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1378,6 +1384,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("Consumer creation failed for consumer after timeout");
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;

@@ -54,12 +54,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -85,6 +87,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
+import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
@@ -107,6 +110,7 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -711,6 +715,48 @@ public class ScalableTopicControllerTest {
         var persisted = resources.listConsumersAsync(topicName, "sub-a").get();
         assertEquals(persisted.size(), 1);
         assertEquals(persisted.get(0), "c1");
+    }
+
+    @DataProvider
+    public Object[][] drainPollRegistrations() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "drainPollRegistrations")
+    public void testConfiguredDrainPollBackoff(boolean restore) throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("scalableTopicDrainPollIntervalSeconds", "3,8");
+        ServiceConfiguration config = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+        when(pulsar.getConfig()).thenReturn(config);
+        var executor = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(executor);
+        if (restore) {
+            resources.createSubscriptionAsync(topicName, "sub", SubscriptionType.STREAM).get();
+            resources.registerConsumerAsync(topicName, "sub", "c1").get();
+        }
+        controller.initialize().get();
+        controller.splitSegment(0).get();
+
+        var poll = ArgumentCaptor.forClass(Runnable.class);
+        var delay = ArgumentCaptor.forClass(Long.class);
+        doReturn(mock(ScheduledFuture.class)).when(executor)
+                .schedule(poll.capture(), delay.capture(), eq(TimeUnit.MILLISECONDS));
+        when(scalableTopics.getSegmentSubscriptionBacklogAsync(anyString(), eq("sub")))
+                .thenReturn(CompletableFuture.completedFuture(100L))
+                .thenReturn(CompletableFuture.completedFuture(10L))
+                .thenReturn(CompletableFuture.completedFuture(1L))
+                .thenReturn(CompletableFuture.completedFuture(0L));
+
+        controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+        // Falling backlog still backs off to the cap. Observing zero resets the next delay.
+        long[] expectedDelaysMs = {3000, 6000, 8000, 8000, 3000};
+        for (int i = 0; i < expectedDelaysMs.length; i++) {
+            assertThat(poll.getAllValues()).hasSize(i + 1);
+            long expectedMs = expectedDelaysMs[i];
+            assertThat(delay.getValue()).isBetween(expectedMs * 95 / 100, expectedMs * 105 / 100);
+            poll.getValue().run();
+        }
+        verify(scalableTopics, times(4)).getSegmentSubscriptionBacklogAsync(anyString(), eq("sub"));
     }
 
     @Test

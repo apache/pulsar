@@ -99,9 +99,16 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             subscribeFuture.whenComplete((__, exception) -> {
                 if (!closed && exception == null) {
                     long watcherId = client.newTopicListWatcherId();
-                    topicListWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern, watcherId,
-                            namespaceName, this::getLocalStateTopicsHash, watcherFuture,
+                    TopicListWatcher newWatcher = new TopicListWatcher(updateTaskQueue, client, topicsPattern,
+                            watcherId, namespaceName, this::getLocalStateTopicsHash, watcherFuture,
                             this::getNextRecheckPatternEpoch);
+                    topicListWatcher = newWatcher;
+                    if (closed) {
+                        // closeAsync() may have read the field before the assignment above and missed this
+                        // watcher; it sets closed before reading the field, so one of the two sees the other.
+                        // Closing a watcher twice is harmless.
+                        newWatcher.closeAsync();
+                    }
                     watcherFuture.whenComplete((watcher, ex) -> {
                         if (closed) {
                             log.warn().exception(ex)
