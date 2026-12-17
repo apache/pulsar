@@ -358,6 +358,33 @@ public class ResourceGroup {
         return retStats;
     }
 
+    // Drop the usage of the remote brokers that have not reported for longer than expiryMillis, so that the usage
+    // they last reported does not count forever, and remove their RemoteBroker series of the remote usage counters.
+    protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
+        final PerMonitoringClassFields monEntity = this.monitoringClassFields[monClass.ordinal()];
+        final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
+        monEntity.usageFromOtherBrokersLock.lock();
+        try {
+            monEntity.usageFromOtherBrokers.entrySet().removeIf(entry -> {
+                final PerBrokerUsageStats brokerUsage = entry.getValue();
+                if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
+                    return false;
+                }
+                final String broker = entry.getKey();
+                rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                if (log.isDebugEnabled()) {
+                    log.debug("removeStaleRemoteBrokerUsage for RG={}: removed the usage of broker={} for monClass={}, "
+                                    + "it has not reported for more than {} ms",
+                            this.resourceGroupName, broker, monClass, expiryMillis);
+                }
+                return true;
+            });
+        } finally {
+            monEntity.usageFromOtherBrokersLock.unlock();
+        }
+    }
+
     protected BytesAndMessagesCount updateLocalQuota(ResourceGroupMonitoringClass monClass,
                                                      BytesAndMessagesCount newQuota) throws PulsarAdminException {
         // Only the Publish side is functional now; add the Dispatch side code when the consume side is ready.
@@ -680,7 +707,8 @@ public class ResourceGroup {
 
     // Usage stats for this RG obtained from other brokers.
     protected static class PerBrokerUsageStats {
-        // Time when we last read about the <RG, broker> in resourceUsageListener; for debugging.
+        // Time when we last read about the <RG, broker> in resourceUsageListener; used to expire the entries of the
+        // brokers that stopped reporting.
         public long lastResourceUsageReadTimeMSecsSinceEpoch;
 
         // Usage stats about the <RG, broker>.
