@@ -376,7 +376,7 @@ public class ResourceGroup {
                 final String broker = entry.getKey();
                 rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
                 rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
-                log.info()
+                log.debug()
                         .attr("resourceGroup", this.resourceGroupName)
                         .attr("monClass", monClass)
                         .attr("broker", broker)
