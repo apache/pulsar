@@ -553,8 +553,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
                     executor.execute(() -> {
                         try {
                             bufferFuture.complete(new ResponseBuffer(generateMetrics(metricsProviders)));
-                        } catch (Exception e) {
-                            bufferFuture.completeExceptionally(e);
+                        } catch (Throwable t) {
+                            // also catch Errors (such as OutOfMemoryError), the executor would swallow them
+                            // and leave the cached future pending forever
+                            bufferFuture.completeExceptionally(t);
                         } finally {
                             if (currentTimeSlot == 0) {
                                 // if the buffer is not cached, release it after the future is completed

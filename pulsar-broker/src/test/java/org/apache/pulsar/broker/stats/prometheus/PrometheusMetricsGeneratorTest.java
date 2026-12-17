@@ -21,16 +21,25 @@ package org.apache.pulsar.broker.stats.prometheus;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPInputStream;
 import org.apache.commons.io.IOUtils;
 import org.apache.pulsar.broker.PulsarService;
@@ -80,6 +89,73 @@ public class PrometheusMetricsGeneratorTest {
             }
         } finally {
             metricsBuffer.release();
+        }
+    }
+
+    // an Error thrown while the metrics are generated must complete the cached buffer future exceptionally
+    // instead of leaving it pending forever
+    @Test
+    public void testErrorInMetricsGenerationCompletesBufferFutureExceptionally() throws Exception {
+        PulsarService pulsar = mock(PulsarService.class);
+        ServiceConfiguration serviceConfiguration = new ServiceConfiguration();
+        // cache the metrics response, so that a broken buffer stays in the metricsBuffer field
+        serviceConfiguration.setMetricsBufferResponse(true);
+        when(pulsar.getConfiguration()).thenReturn(serviceConfiguration);
+
+        CountDownLatch errorInjected = new CountDownLatch(1);
+        AtomicInteger generateCalls = new AtomicInteger();
+        PrometheusMetricsGenerator generator =
+                new PrometheusMetricsGenerator(pulsar, false, false, false, false, Clock.systemUTC()) {
+                    @Override
+                    protected ByteBuf generateMetrics(List<PrometheusRawMetricsProvider> metricsProviders) {
+                        if (generateCalls.incrementAndGet() == 1) {
+                            errorInjected.countDown();
+                            // an Error, e.g. an OutOfMemoryError, is not caught by the task in renderToBuffer
+                            throw new AssertionError("injected error in generateMetrics");
+                        }
+                        return Unpooled.wrappedBuffer("pulsar".getBytes(StandardCharsets.UTF_8));
+                    }
+                };
+
+        // the same executor type as the one used by PrometheusMetricsServlet#init
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(1);
+        PrometheusMetricsGenerator.MetricsBuffer firstBuffer = null;
+        PrometheusMetricsGenerator.MetricsBuffer secondBuffer = null;
+        try {
+            firstBuffer = generator.renderToBuffer(executor, Collections.emptyList());
+            assertNotNull(firstBuffer);
+            assertTrue(errorInjected.await(30, TimeUnit.SECONDS), "the generation task never ran");
+
+            // the task must complete the buffer future exceptionally, so that the /metrics request fails fast
+            // and the next scrape can replace the cached buffer
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!firstBuffer.getBufferFuture().isDone() && System.nanoTime() < deadline) {
+                Thread.sleep(50);
+            }
+            assertTrue(firstBuffer.getBufferFuture().isCompletedExceptionally(),
+                    "bufferFuture should be completed exceptionally when generateMetrics throws an Error,"
+                            + " but it is left pending");
+
+            // the next scrape must not return the same broken buffer; it should generate metrics again
+            secondBuffer = generator.renderToBuffer(executor, Collections.emptyList());
+            assertNotNull(secondBuffer);
+            assertNotSame(firstBuffer, secondBuffer,
+                    "the next scrape should not return the same buffer whose future failed");
+            PrometheusMetricsGenerator.ResponseBuffer responseBuffer =
+                    secondBuffer.getBufferFuture().get(30, TimeUnit.SECONDS);
+            ByteBuf uncompressed = responseBuffer.getUncompressedBuffer();
+            byte[] bytes = new byte[uncompressed.readableBytes()];
+            uncompressed.readBytes(bytes);
+            assertEquals(new String(bytes, StandardCharsets.UTF_8), "pulsar");
+        } finally {
+            if (firstBuffer != null) {
+                firstBuffer.release();
+            }
+            if (secondBuffer != null) {
+                secondBuffer.release();
+            }
+            executor.shutdownNow();
+            generator.close();
         }
     }
 }
