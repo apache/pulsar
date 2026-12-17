@@ -314,13 +314,13 @@ The Apache Software License, Version 2.0
     - io.netty-netty-transport-native-epoll-4.2.22.Final-linux-aarch_64.jar
     - io.netty-netty-transport-native-epoll-4.2.22.Final-linux-x86_64.jar
     - io.netty-netty-transport-native-unix-common-4.2.22.Final.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-linux-aarch_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-linux-x86_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-osx-aarch_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-osx-x86_64.jar
-    - io.netty-netty-tcnative-boringssl-static-2.0.86.Final-windows-x86_64.jar
-    - io.netty-netty-tcnative-classes-2.0.86.Final.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-linux-aarch_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-linux-x86_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-osx-aarch_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-osx-x86_64.jar
+    - io.netty-netty-tcnative-boringssl-static-2.0.87.Final-windows-x86_64.jar
+    - io.netty-netty-tcnative-classes-2.0.87.Final.jar
     - io.netty-netty-transport-classes-io_uring-4.2.22.Final.jar
     - io.netty-netty-transport-native-io_uring-4.2.22.Final-linux-x86_64.jar
     - io.netty-netty-transport-native-io_uring-4.2.22.Final-linux-aarch_64.jar
@@ -505,11 +505,11 @@ The Apache Software License, Version 2.0
     - org.jctools-jctools-core-4.0.7.jar
     - org.jctools-jctools-core-jdk11-4.0.7.jar
   * Vertx
-    - io.vertx-vertx-auth-common-4.5.36.jar
-    - io.vertx-vertx-bridge-common-4.5.36.jar
-    - io.vertx-vertx-core-4.5.36.jar
-    - io.vertx-vertx-web-4.5.36.jar
-    - io.vertx-vertx-web-common-4.5.36.jar
+    - io.vertx-vertx-auth-common-4.5.37.jar
+    - io.vertx-vertx-bridge-common-4.5.37.jar
+    - io.vertx-vertx-core-4.5.37.jar
+    - io.vertx-vertx-web-4.5.37.jar
+    - io.vertx-vertx-web-common-4.5.37.jar
   * Apache ZooKeeper
     - org.apache.zookeeper-zookeeper-jute-3.9.7.jar
   * Snappy Java
@@ -524,7 +524,7 @@ The Apache Software License, Version 2.0
   * RxJava
     - io.reactivex.rxjava3-rxjava-3.0.1.jar
   * RoaringBitmap
-    - org.roaringbitmap-RoaringBitmap-1.6.30.jar
+    - org.roaringbitmap-RoaringBitmap-1.6.32.jar
   * OpenTelemetry
     - io.opentelemetry-opentelemetry-api-1.67.0.jar
     - io.opentelemetry-opentelemetry-api-incubator-1.67.0-alpha.jar
@@ -613,7 +613,7 @@ Eclipse Distribution License 1.0 -- ../licenses/LICENSE-EDL-1.0.txt
  * Jakarta Activation
     - jakarta.activation-jakarta.activation-api-2.1.4.jar
     - org.eclipse.angus-angus-activation-2.0.3.jar
- * Jakarta XML Binding -- jakarta.xml.bind-jakarta.xml.bind-api-4.0.5.jar
+ * Jakarta XML Binding -- jakarta.xml.bind-jakarta.xml.bind-api-4.0.6.jar
 
 Eclipse Public License - v2.0 -- ../licenses/LICENSE-EPL-2.0.txt
  * Jakarta Annotations API -- jakarta.annotation-jakarta.annotation-api-2.1.1.jar
