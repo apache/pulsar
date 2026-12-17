@@ -1229,6 +1229,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 // Failed before it leaves the client, so that the client doesn't keep it if it registers it later
                 consumer.setState(State.Failed);
                 consumer.cleanupMultiConsumer();
+                consumer.closeInterceptors();
                 subscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(((Throwable) e).getCause(),
                             String.format("Failed to subscribe %s with %d partitions", topicName, numPartitions)));

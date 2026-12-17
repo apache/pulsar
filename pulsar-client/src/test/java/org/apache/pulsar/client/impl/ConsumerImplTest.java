@@ -870,6 +870,47 @@ public class ConsumerImplTest {
         verify(interceptor).close();
     }
 
+    /**
+     * When the connection fails with a non-retriable error while the subscribe future is still pending, the consumer
+     * moves to State.Failed and is abandoned without ever being handed to the application, so the application can
+     * never close it. The interceptors must be closed on this path, as they are on the close paths.
+     */
+    @Test
+    public void testConnectionFailedWithNonRetriableErrorClosesInterceptors() {
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        createConsumer(new ConsumerConfigurationData<>(), topic, interceptor);
+
+        consumer.connectionFailed(new PulsarClientException.NotAllowedException("subscription not allowed"));
+
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Failed);
+        assertThat(consumer.subscribeFuture()).isCompletedExceptionally();
+        verify(interceptor).close();
+    }
+
+    /**
+     * When the broker rejects the subscribe request with a non-retriable error, the consumer moves to State.Failed
+     * and is abandoned without being handed to the application, so the interceptors must be closed.
+     */
+    @Test
+    public void testSubscribeRejectedByBrokerClosesInterceptors() {
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client,
+                "persistent://tenant/ns1/my-topic", consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)), true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.failedFuture(new PulsarClientException.NotAllowedException("not allowed"));
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        subscriber.connectionOpened(cnx).join();
+
+        assertThat(subscriber.getState()).isEqualTo(HandlerState.State.Failed);
+        assertThat(subscriber.subscribeFuture()).isCompletedExceptionally();
+        verify(interceptor).close();
+    }
+
     @Test
     public void testUnsubscribeThenCloseClosesConsumerInterceptors() throws Exception {
         ConsumerInterceptor<byte[]> interceptor = mock();
