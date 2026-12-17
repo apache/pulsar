@@ -44,7 +44,7 @@ public class MockedPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> writeAsync(String path, InputStream inputStream) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
+        runOnIoThread(() -> {
             try {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 byte[] buffer = new byte[8192];
@@ -65,7 +65,7 @@ public class MockedPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> readAsync(String path, OutputStream outputStream) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
+        runOnIoThread(() -> {
             byte[] bytes = storage.get(path);
             if (bytes == null) {
                 future.completeExceptionally(
@@ -81,6 +81,16 @@ public class MockedPackagesStorage implements PackagesStorage {
             }
         });
         return future;
+    }
+
+    /**
+     * Runs a task that does blocking stream I/O on a thread of its own, and not on the common pool, where it could
+     * hold the only worker.
+     */
+    private static void runOnIoThread(Runnable task) {
+        Thread thread = new Thread(task, "mocked-packages-storage-io");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override

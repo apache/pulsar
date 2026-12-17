@@ -102,12 +102,14 @@ import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.impl.NonAppendableLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheManagerImpl;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
@@ -115,6 +117,7 @@ import org.apache.pulsar.bookie.rackawareness.IsolatedBookieEnsemblePlacementPol
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -399,6 +402,9 @@ public class BrokerService implements Closeable {
     private final List<PulsarChannelInitializer> pulsarChannelInitializers = new ArrayList<>(2);
     private Channel listenChannel;
     private Channel listenChannelTls;
+
+    @Getter(AccessLevel.PACKAGE)
+    private volatile RequestFrameMemoryController requestFrameMemoryController;
 
     private BrokerInterceptor interceptor;
     private final EntryFilterProvider entryFilterProvider;
@@ -753,6 +759,19 @@ public class BrokerService implements Closeable {
         if (bindAddresses.size() == 0) {
             throw new IllegalArgumentException("At least one broker bind address must be configured");
         }
+        if (serviceConfig.getInProgressRequestFrameMemoryLimitEnabled() != RequestFrameMemoryMode.DISABLED) {
+            var managers = managedLedgerStorage.getStorageClasses().stream()
+                    .map(storage -> storage.getManagedLedgerFactory().getEntryCacheManager())
+                    .filter(RangeEntryCacheManagerImpl.class::isInstance)
+                    .map(RangeEntryCacheManagerImpl.class::cast).distinct().toList();
+            requestFrameMemoryController = RequestFrameMemoryController.create(
+                    serviceConfig.getInProgressRequestFrameMemoryLimitEnabled(),
+                    serviceConfig::getMaxMessagePublishBufferSizeInMB, pulsar.getOpenTelemetry().getMeter(),
+                    this::notifyRequestMemoryChanged,
+                    () -> managers.forEach(RangeEntryCacheManagerImpl::clearSharedPublishEntries));
+            managers.forEach(manager -> manager.setMarkSharedPublishEntries(true));
+            requestFrameMemoryController.start();
+        }
         for (BindAddress a : bindAddresses) {
             InetSocketAddress addr = new InetSocketAddress(a.getAddress().getHost(), a.getAddress().getPort());
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
@@ -1081,6 +1100,9 @@ public class BrokerService implements Closeable {
     public CompletableFuture<Void> closeAsync() {
         try {
             log.info("Shutting down Pulsar Broker service");
+            var requestMemoryStopped = requestFrameMemoryController == null
+                    ? CompletableFuture.<Void>completedFuture(null)
+                    : requestFrameMemoryController.closeAsync();
             consumedLedgersCheckScheduler.close();
 
             // shutdown executor for ledger deletion
@@ -1130,7 +1152,7 @@ public class BrokerService implements Closeable {
 
             CompletableFuture<CompletableFuture<Void>> cancellableDownstreamFutureReference = new CompletableFuture<>();
             CompletableFuture<Void> shutdownFuture =
-                    closeListenersAndConnections()
+                    requestMemoryStopped.thenCompose(__ -> closeListenersAndConnections())
                             .thenCompose(__ -> {
                                 // The worker event loops belong to PulsarService, which shuts them down once all the
                                 // components using them have closed their channels
@@ -1331,6 +1353,18 @@ public class BrokerService implements Closeable {
                 }
             }
         };
+    }
+
+    private void notifyRequestMemoryChanged() {
+        for (var loop : workerGroup) {
+            try {
+                loop.execute(() -> ServerCnx.requestMemoryChanged(requestFrameMemoryController));
+            } catch (RejectedExecutionException e) {
+                if (!loop.isShuttingDown()) {
+                    log.warn().exception(e).log("Failed to notify connections of request memory pressure");
+                }
+            }
+        }
     }
 
     private CompletableFuture<Void> closeChannel(Channel channel) {
@@ -1642,8 +1676,18 @@ public class BrokerService implements Closeable {
                     }
                 });
                 context.trace(TopicLoadingTracePoints.TOPIC_EXISTS, checkNonPartitionedTopicExists(topicName))
-                        .thenAccept(exists -> {
-                    if (!exists && !createIfMissing) {
+                        .thenCompose(exists -> {
+                            if (!exists && !createIfMissing) {
+                                return CompletableFuture.completedFuture(false);
+                            }
+                            // On a non-owner, the topic policy wait would start the policy cache initialization of
+                            // the namespace, which can take as long as topicPoliciesCacheInitTimeoutSeconds. The
+                            // ownership checker of the load checks again, because the bundle can move during the wait.
+                            return context.trace(TopicLoadingTracePoints.OWNERSHIP_BEFORE_TOPIC_POLICIES,
+                                    checkTopicNsOwnership(topicName.toString())).thenApply(__ -> true);
+                        })
+                        .thenAccept(load -> {
+                    if (!load) {
                         topicFuture.complete(Optional.empty());
                         return;
                     }
@@ -1758,7 +1802,7 @@ public class BrokerService implements Closeable {
 
     public CompletableFuture<Void> deleteTopic(String topic, boolean forceDelete) {
         topicEventsDispatcher.notify(topic, TopicEvent.DELETE, EventStage.BEFORE);
-        CompletableFuture<Void> result =  deleteTopicInternal(topic, forceDelete);
+        CompletableFuture<Void> result =  deleteTopicInternal(topic, forceDelete, null);
         topicEventsDispatcher.notifyOnCompletion(result, topic, TopicEvent.DELETE);
         return result;
     }
@@ -1767,7 +1811,15 @@ public class BrokerService implements Closeable {
         private final CompletableFuture<Void> deletion = new CompletableFuture<>();
     }
 
-    private CompletableFuture<Void> deleteTopicInternal(String topic, boolean forceDelete) {
+    /**
+     * @param errorUnlessOwner the error of a delete that retries after the topic's close, see
+     *                         {@link #deleteAfterClose}, and null for any other delete. A delete of an unloaded
+     *                         topic that {@link #deleteUnloadedTopicMetadataIfOwner} does not allow fails with this
+     *                         error, or with a {@link ServiceUnitNotReadyException} if it is null. Any other failure
+     *                         of that method fails the delete with its own error.
+     */
+    private CompletableFuture<Void> deleteTopicInternal(String topic, boolean forceDelete,
+                                                        Throwable errorUnlessOwner) {
         CompletableFuture<Optional<Topic>> cachedFuture = topics.get(topic);
         if (cachedFuture instanceof TopicDeletionFuture deletionFuture) {
             return deletionFuture.deletion;
@@ -1776,11 +1828,11 @@ public class BrokerService implements Closeable {
             // The managed ledger can be initialized before its broker Topic. Deleting metadata in that gap
             // would fence the ledger while initialization can still publish the deleted Topic into the cache.
             return cachedFuture.handle((ignored, error) -> null)
-                    .thenCompose(ignored -> deleteTopicInternal(topic, forceDelete));
+                    .thenCompose(ignored -> deleteTopicInternal(topic, forceDelete, errorUnlessOwner));
         }
         if (cachedFuture != null && cachedFuture.isCompletedExceptionally()) {
             if (topics.get(topic) != cachedFuture) {
-                return deleteTopicInternal(topic, forceDelete);
+                return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
             }
             // A timeout completes the public future before initialization and its managed-ledger cleanup finish.
             // Only the loader may remove this entry, otherwise a replacement can reuse the ledger it will close.
@@ -1790,11 +1842,11 @@ public class BrokerService implements Closeable {
         Optional<Topic> optTopic = cachedFuture == null ? Optional.empty() : extractTopic(cachedFuture);
         if (cachedFuture != null && optTopic.isEmpty()) {
             topics.remove(topic, cachedFuture);
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
         if (topics.get(topic) != cachedFuture) {
             // Loading or ownership may have installed a newer generation while the previous future completed.
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
 
         if (optTopic.isPresent()) {
@@ -1834,9 +1886,10 @@ public class BrokerService implements Closeable {
         // never publishes a Topic; the existing load and delete events continue to drive segment-owner observers.
         TopicDeletionFuture deletionFuture = new TopicDeletionFuture();
         if (topics.putIfAbsent(topic, deletionFuture) != null) {
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
-        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadata(topic)).whenComplete((ignored, error) -> {
+        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadataIfOwner(topic, errorUnlessOwner))
+                .whenComplete((ignored, error) -> {
             topics.remove(topic, deletionFuture);
             // A concurrent create must retry rather than treat an empty Optional as successful creation.
             deletionFuture.completeExceptionally(new ServiceUnitNotReadyException(
@@ -1853,6 +1906,7 @@ public class BrokerService implements Closeable {
     /**
      * A topic stays fenced in the cache while it is being closed (by an unload, say) or deleted, and fails a deletion
      * meanwhile. Wait for that close or deletion then, and delete whatever it left, as if this deletion came after it.
+     * A close that gave up the topic's bundle fails the deletion instead, as the fenced topic did.
      */
     private CompletableFuture<Void> deleteAfterClose(String topic, boolean forceDelete,
                                                      CompletableFuture<Optional<Topic>> cachedFuture, Topic loaded,
@@ -1868,9 +1922,57 @@ public class BrokerService implements Closeable {
             }
             return persistentTopic.getCloseFuture().handle((ignored, closeError) -> null)
                     .thenCompose(ignored -> topics.get(topic) != cachedFuture
-                            ? deleteTopicInternal(topic, forceDelete)
+                            ? deleteTopicInternal(topic, forceDelete, error)
                             // A failed close, or one handing the topic over to another broker, keeps it cached.
                             : CompletableFuture.failedFuture(error));
+        });
+    }
+
+    /**
+     * Deletes an unloaded topic's metadata if this broker owns the topic's bundle. The broker may have given the
+     * bundle up since the delete was accepted, and another broker may serve the topic by then. The caller holds the
+     * topic's reservation in the cache, which a bundle unload that starts from now on waits for, up to
+     * {@code namespaceBundleUnloadingTimeoutMs}. A bundle unload that started earlier made the ownership check fail
+     * before it looked at the cache.
+     *
+     * <p>The broker's own heartbeat namespace counts as owned. Lookups assign a heartbeat namespace to the broker that
+     * it is named after, so no other broker serves it, and the broker deletes its heartbeat topic at shutdown, after
+     * it released its bundles.
+     *
+     * @param errorUnlessOwner the error of a delete that retries after the topic's close, see
+     *                         {@link #deleteAfterClose}, and null for any other delete
+     */
+    private CompletableFuture<Void> deleteUnloadedTopicMetadataIfOwner(String topic, Throwable errorUnlessOwner) {
+        TopicName topicName = TopicName.get(topic);
+        // The same test as the lookups use, not the namespace's name: only a namespace that they assign to this
+        // broker alone is safe to delete from without owning the bundle.
+        String heartbeatBroker = NamespaceService.checkHeartbeatNamespace(topicName);
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        CompletableFuture<Boolean> ownsBundle;
+        if (heartbeatBroker != null && heartbeatBroker.equals(pulsar.getBrokerId())) {
+            ownsBundle = CompletableFuture.completedFuture(true);
+        } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
+            // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
+            // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
+            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
+            ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
+        } else {
+            // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
+            // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
+            // over. Checking once more is then the plain bundle check. The reservation keeps the topic from being
+            // loaded, and so from being fenced again, in between.
+            ownsBundle = namespaceService.checkTopicOwnership(topicName)
+                    .thenCompose(owned -> owned ? CompletableFuture.completedFuture(true)
+                            : namespaceService.checkTopicOwnership(topicName));
+        }
+        return ownsBundle.thenCompose(owned -> {
+            if (owned) {
+                return deleteUnloadedTopicMetadata(topic);
+            }
+            return CompletableFuture.failedFuture(errorUnlessOwner != null ? errorUnlessOwner
+                    : new ServiceUnitNotReadyException(
+                            "This broker does not own the topic " + topic + ". Please redo the lookup."));
         });
     }
 
@@ -2019,8 +2121,17 @@ public class BrokerService implements Closeable {
                 log.warn()
                         .attr("topic", topic)
                         .exceptionMessage(ex.getCause())
-                        .log("Replication check failed. Removing topic from topics list");
-                nonPersistentTopic.stopReplProducers().whenComplete((v, exception) -> {
+                        .log("Non-persistent topic initialization failed. Closing topic");
+                // A retry uses the same remote producer names. Wait before close evicts the failed load.
+                nonPersistentTopic.stopReplProducers().exceptionally(stopException -> {
+                    log.warn().attr("topic", topic).exception(stopException)
+                            .log("Failed to stop replicators for partially initialized non-persistent topic");
+                    return null;
+                }).thenCompose(__ -> nonPersistentTopic.close(true, true)).whenComplete((v, closeException) -> {
+                    if (closeException != null) {
+                        log.warn().attr("topic", topic).exception(closeException)
+                                .log("Failed to close partially initialized non-persistent topic");
+                    }
                     topicFuture.completeExceptionally(ex);
                 });
                 return null;
@@ -2711,6 +2822,7 @@ public class BrokerService implements Closeable {
                                                         .attr("topic", topic)
                                                         .exceptionMessage(ex)
                                                         .log("Topic initialization failed. Removing topic from cache");
+                                                requireFreshOwnershipAfterFailedLoad(topic, topicFuture, ex);
                                                 executor().submit(() -> {
                                                     persistentTopic.close().whenComplete((ignore, closeEx) -> {
                                                         topics.remove(topic, topicFuture);
@@ -2739,6 +2851,7 @@ public class BrokerService implements Closeable {
                                     topicFuture.complete(Optional.empty());
                                 } else {
                                     context.finishTrace(openMlTracePoint, exception);
+                                    requireFreshOwnershipAfterFailedLoad(topic, topicFuture, exception);
                                     failTopicFuture(topic, topicFuture, new PersistenceException(exception));
                                 }
                             }
@@ -3098,19 +3211,46 @@ public class BrokerService implements Closeable {
 
     /** Install the reload gate before the fenced topic can remove its cache entry. */
     public void requireFreshOwnershipBeforeTopicReadmission(PersistentTopic failedTopic) {
+        // The topic may still be loading: a fence seen while it initializes also closes it and removes its load.
+        requireFreshOwnershipBeforeReload(failedTopic.getName(), future -> future == failedTopic.getCreateFuture()
+                || (future.isDone() && !future.isCompletedExceptionally()
+                    && future.join().orElse(null) == failedTopic));
+    }
+
+    /**
+     * A load that failed because another broker opened the topic's managed ledger must not be retried on the cached
+     * ownership. Install the reload gate while the failed load is still cached.
+     */
+    private void requireFreshOwnershipAfterFailedLoad(String topic, CompletableFuture<Optional<Topic>> topicFuture,
+                                                     Throwable error) {
+        if (isOwnershipConflict(error)) {
+            requireFreshOwnershipBeforeReload(topic, future -> future == topicFuture);
+        }
+    }
+
+    private void requireFreshOwnershipBeforeReload(String topic,
+                                                   Predicate<CompletableFuture<Optional<Topic>>> isFailedEntry) {
         try {
-            topics.computeIfPresent(failedTopic.getName(), (topic, future) -> {
-                if (future.isDone() && !future.isCompletedExceptionally()
-                        && future.join().orElse(null) == failedTopic) {
-                    pulsar.getNamespaceService().requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
+            topics.computeIfPresent(topic, (name, future) -> {
+                if (isFailedEntry.test(future)) {
+                    pulsar.getNamespaceService().requireFreshOwnershipBeforeReadmission(TopicName.get(name));
                 }
                 return future;
             });
         } catch (RuntimeException e) {
-            // The caller must still close the fenced topic. Without the gate, a reload uses the cached ownership.
-            log.warn().attr("topic", failedTopic.getName()).exception(e)
-                    .log("Failed to require fresh namespace ownership before reloading the fenced topic");
+            // The caller still removes the failed topic or load. Without the gate, a reload uses the cached ownership.
+            log.warn().attr("topic", topic).exception(e)
+                    .log("Failed to require fresh namespace ownership before reloading the topic after an ownership"
+                            + " conflict");
         }
+    }
+
+    // A fence, or a version conflict anywhere in the cause chain, shows that another broker opened the ledger. This
+    // includes a cursor-metadata conflict during initialization: the cursor lets it escape only after its own
+    // ownership check fails, so gating that case is intended.
+    private static boolean isOwnershipConflict(Throwable error) {
+        return ExceptionUtils.indexOfType(error, ManagedLedgerFencedException.class) >= 0
+                || ExceptionUtils.indexOfType(error, ManagedLedgerException.BadVersionException.class) >= 0;
     }
 
     private void onTopicCacheEntryAdded(String name, CompletableFuture<Optional<Topic>> future) {
@@ -3914,16 +4054,23 @@ public class BrokerService implements Closeable {
                 pulsar.getNamespaceService().isNamespaceBundleOwned(bundle).thenAccept(isExist -> {
                     if (isExist) {
                         this.pulsar().getExecutor().execute(() -> {
+                            // Don't block the executor while the bundle unloads: the unload needs this executor
+                            // to close the bundle's topics, and it may have a single thread.
+                            CompletableFuture<Void> unloadFuture;
                             try {
-                                pulsar().getAdminClient().namespaces().unloadNamespaceBundle(namespace.toString(),
-                                        bundle.getBundleRange());
+                                unloadFuture = pulsar().getAdminClient().namespaces()
+                                        .unloadNamespaceBundleAsync(namespace.toString(), bundle.getBundleRange());
                             } catch (Exception e) {
+                                unloadFuture = CompletableFuture.failedFuture(e);
+                            }
+                            unloadFuture.exceptionally(e -> {
                                 log.error()
                                         .attr("value", bundle.toString())
                                         .attr("localCluster", localCluster)
                                         .exceptionMessage(e)
                                         .log("Failed to unload namespace-bundle that not owned by");
-                            }
+                                return null;
+                            });
                         });
                     }
                 });
@@ -4014,6 +4161,17 @@ public class BrokerService implements Closeable {
                 return false;
             }
         });
+        addDynamicConfigValidator("subscriptionPatternMaxLength", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
+            try {
+                Integer parsed = FieldParser.stringToInteger(value);
+                return parsed == null || parsed >= 0;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        });
 
         // (2) Listener Registration
         // add listener on "maxConcurrentLookupRequest" value change
@@ -4059,6 +4217,13 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("managedLedgerCacheSizeMB", (managedLedgerCacheSizeMB) -> {
             defaultManagedLedgerFactory.getEntryCacheManager()
                     .updateCacheSizeAndThreshold(((int) managedLedgerCacheSizeMB) * 1024L * 1024L);
+        });
+
+        registerConfigurationListener("maxMessagePublishBufferSizeInMB", ignored -> {
+            var controller = requestFrameMemoryController;
+            if (controller != null) {
+                controller.limitChanged();
+            }
         });
 
         registerConfigurationListener("managedLedgerCacheCopyEntries", copyEntries -> {

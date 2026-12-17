@@ -235,7 +235,15 @@ public class TopicName implements ServiceUnitId {
                 throw new IllegalArgumentException(String.format("Invalid topic name: %s. Topic local name must not"
                         + " be blank.", completeTopicName));
             }
+            // Only topic:// and segment:// local names may contain '/'
+            boolean scalableDomain = domain == TopicDomain.topic || domain == TopicDomain.segment;
             this.partitionIndex = getPartitionIndex(localName);
+            if (hasEmptyOrDotPart(localName, scalableDomain)
+                    || (partitionIndex >= 0 && hasInvalidPartitionedTopicBase(localName))) {
+                throw new IllegalArgumentException(String.format("Invalid topic name: %s. The topic local name, its"
+                        + " '/' separated parts and the local name of its partitioned topic must not be empty, '.' or"
+                        + " '..'.", completeTopicName));
+            }
             this.namespaceName = NamespaceName.get(tenant, namespacePortion);
         } catch (NullPointerException e) {
             throw new IllegalArgumentException("Invalid topic name: " + completeTopicName, e);
@@ -604,6 +612,73 @@ public class TopicName implements ServiceUnitId {
                 return "persistent://" + topic;
             }
         }
+    }
+
+    /**
+     * Checks whether the name, or any of its '/' separated parts if it may contain '/', is empty, "." or "..".
+     */
+    private static boolean hasEmptyOrDotPart(String name, boolean mayContainSlash) {
+        if (!mayContainSlash) {
+            return NamedEntity.isEmptyOrDotName(name, 0, name.length());
+        }
+        int partStart = 0;
+        while (true) {
+            int separatorIndex = name.indexOf('/', partStart);
+            int partEnd = separatorIndex < 0 ? name.length() : separatorIndex;
+            if (NamedEntity.isEmptyOrDotName(name, partStart, partEnd)) {
+                return true;
+            }
+            if (separatorIndex < 0) {
+                return false;
+            }
+            partStart = separatorIndex + 1;
+        }
+    }
+
+    /**
+     * Checks whether the last '/' separated part of the local name of the partitioned topic of a partition is empty,
+     * "." or "..". For a partition of a partition, such as "a-partition-0-partition-1", this checks the name left
+     * after removing all partition suffixes. The other parts are the same as those of the partition's local name.
+     * A partition of a topic with an empty local name, such as "-partition-0", is not rejected here.
+     */
+    private static boolean hasInvalidPartitionedTopicBase(String partitionLocalName) {
+        int baseEnd = partitionLocalName.length();
+        int suffixIndex;
+        while ((suffixIndex = partitionSuffixIndex(partitionLocalName, baseEnd)) >= 0) {
+            baseEnd = suffixIndex;
+        }
+        if (baseEnd == 0 || baseEnd == partitionLocalName.length()) {
+            return false;
+        }
+        int partStart = partitionLocalName.lastIndexOf('/', baseEnd - 1) + 1;
+        return NamedEntity.isEmptyOrDotName(partitionLocalName, partStart, baseEnd);
+    }
+
+    /**
+     * Returns the index of the partition suffix that {@code name.substring(0, end)} ends with, or -1 if it doesn't
+     * end with one. Follows the rules of {@link #getPartitionIndex(String)}: the index is a non-negative int
+     * without a sign or leading zeros.
+     */
+    private static int partitionSuffixIndex(String name, int end) {
+        int suffixIndex = name.lastIndexOf(PARTITIONED_TOPIC_SUFFIX, end - PARTITIONED_TOPIC_SUFFIX.length() - 1);
+        if (suffixIndex < 0) {
+            return -1;
+        }
+        int digitsStart = suffixIndex + PARTITIONED_TOPIC_SUFFIX.length();
+        int digitCount = end - digitsStart;
+        if (digitCount > 10) {
+            return -1;
+        }
+        // Character.digit accepts the same digits as Integer.parseInt
+        long index = 0;
+        for (int i = digitsStart; i < end; i++) {
+            int digit = Character.digit(name.charAt(i), 10);
+            if (digit < 0 || (digit == 0 && i == digitsStart && digitCount > 1)) {
+                return -1;
+            }
+            index = index * 10 + digit;
+        }
+        return index <= Integer.MAX_VALUE ? suffixIndex : -1;
     }
 
     private static List<String> splitBySlash(String topic, int limit) {

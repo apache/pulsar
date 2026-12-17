@@ -54,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
@@ -730,12 +731,37 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashes()).isEmpty();
 
         // Validate counters
+        assertThat(subscriptionStats.getDrainingHashesCount()).isEqualTo(c2HashesByStats.size());
+        assertThat(subscriptionStats.getDrainingHashesUnackedMessages()).isEqualTo(expectedDrainingHashesUnackMessages);
+        assertThat(subscriptionStats.getDrainingHashesClearedTotal()).isZero();
         assertThat(c1Stats.getDrainingHashesCount()).isEqualTo(c2HashesByStats.size());
         assertThat(c1Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c1Stats.getDrainingHashesUnackedMessages()).isEqualTo(expectedDrainingHashesUnackMessages);
         assertThat(c2Stats.getDrainingHashesCount()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
+
+        var brokerConsumer = dispatcher.getConsumers().get(0);
+        var scalarStats = brokerConsumer.getStatsWithoutDrainingHashes();
+        var initialFullStats = brokerConsumer.getStats();
+        assertThat(initialFullStats.getDrainingHashes()).isNotEmpty();
+        assertThat(scalarStats.getDrainingHashes()).as("draining hashes retained by the scalar cache").isNullOrEmpty();
+        var detailsUpdater = brokerConsumer.getDrainingHashesConsumerStatsUpdater();
+        AtomicInteger detailReads = new AtomicInteger();
+        brokerConsumer.setDrainingHashesConsumerStatsUpdater((consumer, stats) -> {
+            detailReads.incrementAndGet();
+            detailsUpdater.accept(consumer, stats);
+        });
+        assertThat(c1DrainingHashesExpected).isNotEmpty();
+        pulsar.getBrokerService().updateRates();
+        assertThat(detailReads.get()).as("periodic broker stats").isZero();
+        for (boolean includeConsumerMetrics : new boolean[]{false, true}) {
+            assertKeySharedPrometheusMetrics(topic, includeConsumerMetrics);
+            assertThat(detailReads.get()).as("scrape with consumer metrics %s", includeConsumerMetrics).isZero();
+        }
+        assertSubscriptionDrainingHashTotals(topic, subscriptionName, c1DrainingHashesExpected.size(),
+                expectedDrainingHashesUnackMessages, 0);
+        assertThat(detailReads.get()).as("subscription totals").isZero();
 
         // Send another 20 messages
         for (int i = 0; i < 20; i++) {
@@ -754,6 +780,8 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
                         .isGreaterThan(0);
             });
         });
+        assertThat(detailReads.get()).as("full admin stats").isPositive();
+        brokerConsumer.setDrainingHashesConsumerStatsUpdater(detailsUpdater);
 
         // Acknowledge messages that were sent before c2 joined, to clear all draining hashes
         for (int i = 0; i < 20; i++) {
@@ -804,6 +832,38 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
 
+        assertSubscriptionDrainingHashTotals(topic, subscriptionName, 0, 0, c2HashesByStats.size());
+        assertThat(initialFullStats.getDrainingHashes()).extracting(DrainingHash::getHash)
+                .containsExactlyInAnyOrderElementsOf(c2HashesByStats);
+    }
+
+    private void assertSubscriptionDrainingHashTotals(String topic, String subscription, int count,
+                                                      int unackedMessages, long clearedTotal) throws Exception {
+        var options = GetStatsOptions.builder().excludeConsumers(true).build();
+        SubscriptionStats stats = admin.topics().getStats(topic, options).getSubscriptions().get(subscription);
+        assertThat(stats.getConsumers()).isEmpty();
+        assertThat(stats.getDrainingHashesCount()).isEqualTo(count);
+        assertThat(stats.getDrainingHashesUnackedMessages()).isEqualTo(unackedMessages);
+        assertThat(stats.getDrainingHashesClearedTotal()).isEqualTo(clearedTotal);
+    }
+
+    private void assertKeySharedPrometheusMetrics(String topic, boolean includeConsumers) throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsar, true, includeConsumers, false, output);
+        var metrics = parseMetrics(output.toString(StandardCharsets.UTF_8));
+        String topicName = TopicName.get(topic).toString();
+        assertThat(metrics.get("pulsar_subscription_consumers_count"))
+                .filteredOn(m -> topicName.equals(m.tags.get("topic"))).extracting(m -> m.value).containsExactly(2.0);
+        assertThat(metrics.get("pulsar_subscription_unacked_messages"))
+                .filteredOn(m -> topicName.equals(m.tags.get("topic"))).extracting(m -> m.value).containsExactly(20.0);
+        var consumerMetrics = metrics.get("pulsar_consumer_unacked_messages").stream()
+                .filter(m -> topicName.equals(m.tags.get("topic"))).toList();
+        if (includeConsumers) {
+            assertThat(consumerMetrics).extracting(m -> m.tags.get("consumer_name"), m -> m.value)
+                    .containsExactlyInAnyOrder(Tuple.tuple("c1", 20.0), Tuple.tuple("c2", 0.0));
+        } else {
+            assertThat(consumerMetrics).isEmpty();
+        }
     }
 
     @DataProvider(name = "subscriptionTypes")

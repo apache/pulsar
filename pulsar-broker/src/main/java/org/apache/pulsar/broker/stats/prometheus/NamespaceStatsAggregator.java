@@ -252,6 +252,7 @@ public class NamespaceStatsAggregator {
                 .getPreciseBacklog(getPreciseBacklog)
                 .subscriptionBacklogSize(subscriptionBacklogSize)
                 .excludeLastPublishTime(true)
+                .skipDrainingHashStats(true)
                 .build());
         if (reuseTopicBacklogSize) {
             stats.managedLedgerStats.backlogSize = tStatus.backlogSize;
@@ -319,7 +320,7 @@ public class NamespaceStatsAggregator {
                 AggregatedSubscriptionStats subsStats = stats.subscriptionStats
                         .computeIfAbsent(name, k -> new AggregatedSubscriptionStats());
                 subscription.getConsumers().forEach(consumer -> {
-                    ConsumerStatsImpl conStats = consumer.getStats();
+                    ConsumerStatsImpl conStats = consumer.getStatsWithoutDrainingHashes();
 
                     AggregatedConsumerStats consumerStats = subsStats.consumerStat
                             .computeIfAbsent(consumer, k -> new AggregatedConsumerStats());

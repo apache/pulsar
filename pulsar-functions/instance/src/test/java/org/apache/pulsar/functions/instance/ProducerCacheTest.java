@@ -23,7 +23,10 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.Cleanup;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.testng.annotations.Test;
@@ -73,6 +76,9 @@ public class ProducerCacheTest {
         ProducerCache cache = new ProducerCache();
         Producer<?> producer = mock(Producer.class);
         AtomicBoolean flushCompleted = new AtomicBoolean(false);
+        // The flush and the close sleep, so they don't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         when(producer.flushAsync()).thenReturn(CompletableFuture.supplyAsync(() -> {
             try {
                 // add delay to make sure that cache close waits for completion of flushAsync
@@ -82,7 +88,7 @@ public class ProducerCacheTest {
             }
             flushCompleted.set(true);
             return null;
-        }));
+        }, executor));
         AtomicBoolean closeCompleted = new AtomicBoolean(false);
         when(producer.closeAsync()).thenReturn(CompletableFuture.supplyAsync(() -> {
             try {
@@ -93,7 +99,7 @@ public class ProducerCacheTest {
             }
             closeCompleted.set(true);
             return null;
-        }));
+        }, executor));
         cache.getOrCreateProducer(ProducerCache.CacheArea.CONTEXT_CACHE, "topic", "key",
                 () -> (Producer<Object>) producer);
         cache.close();

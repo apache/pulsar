@@ -38,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -692,8 +693,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      *
      * <p>The {@link TopicPolicyListener#onUpdate} calls are dispatched to the per-topic ordered executor
      * rather than run inline. The reader callbacks that drive notifications (the {@link #initPolicesCache}
-     * replay loop and {@link #readMorePoliciesAsync}) run on the single, process-wide shared
-     * {@code broker-client-shared-internal-executor} thread. A listener (e.g.
+     * replay loop and {@link #readMorePoliciesAsync}) run on the broker executor, which is shared with other
+     * broker tasks. A listener (e.g.
      * {@code PersistentTopic.onUpdate} -> {@code applyUpdatedTopicPolicies}) can perform non-trivial and
      * even blocking work, so running it inline serializes and can stall topic-policy loading for every
      * namespace (issue #26037). Keying {@code executeOrdered} by {@code topicName} preserves per-topic
@@ -763,7 +764,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             return CompletableFuture.completedFuture(Optional.empty());
         }
         final CompletableFuture<Boolean> preparedFuture = prepareInitPoliciesCacheAsync(topicName.getNamespaceObject());
-        // switch thread to avoid potential metadata thread cost and recursive deadlock
+        // switch thread to avoid potential metadata thread cost and recursive deadlock. Use the broker executor, not
+        // the common pool, which can have a single worker that blocking tasks of other components would hold up.
         return preparedFuture.thenComposeAsync(inserted -> {
             if (closed.get()) {
                 return CompletableFuture.failedFuture(
@@ -805,7 +807,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 return getTopicPoliciesAsync(topicName, type);
             }
             return CompletableFuture.completedFuture(p.getRight());
-        });
+        }, pulsarService.getExecutor());
     }
 
     public void addOwnedNamespaceBundleAsync(NamespaceBundle namespaceBundle) {
@@ -1153,13 +1155,19 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 return;
             }
             if (hasMore) {
-                reader.readNextAsync().thenAccept(msg -> {
+                // Not on the thread that completed the read: that can be the IO thread of the internal client's
+                // connection to this broker, and msg.getValue() can block on a schema fetch over that same
+                // connection, whose reply that thread then can't read. The broker executor owns no channels.
+                acceptOnExecutor(reader.readNextAsync(), msg -> {
                     TopicPolicyMessageHandlerTracker tracker;
                     try {
                         PulsarEvent value = msg.getValue();
-                        tracker = applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                        boolean ofNamespace = isEventForTopicOfNamespace(namespaceObject, msg.getKey(), value);
+                        tracker = applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value, ofNamespace);
                         if (tracker != null) {
-                            writeTombstoneForLegacyDeleteEvent(value);
+                            if (ofNamespace) {
+                                writeTombstoneForLegacyDeleteEvent(value);
+                            }
                             // Recorded as read, like a live delivery in readMorePoliciesAsync. An update that wrote
                             // its event while the reader was being replaced finds it here: its wait for the
                             // read-back, registered after this pass has applied the event, completes at once instead
@@ -1414,12 +1422,15 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             cleanupFailedPolicyCacheInit(namespaceObject, initFuture);
             return;
         }
-        reader.readNextAsync()
-                .thenAccept(msg -> {
+        // Not on the thread that completed the read, for the reason given in initPolicesCache: msg.getValue() can
+        // block on a schema fetch over the IO thread's own connection.
+        acceptOnExecutor(reader.readNextAsync(),
+                msg -> {
                     try {
                         PulsarEvent value = msg.getValue();
+                        boolean ofNamespace = isEventForTopicOfNamespace(namespaceObject, msg.getKey(), value);
                         TopicPolicyMessageHandlerTracker tracker =
-                                applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value);
+                                applyEventIfCurrent(namespaceObject, initFuture, msg.getKey(), value, ofNamespace);
                         if (tracker == null) {
                             // A reader that was replaced or unloaded can still complete a receive it had handed out
                             // before it was closed. The namespace's state belongs to a newer initialization now (or
@@ -1430,7 +1441,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                     .log("Dropped an event delivered by a superseded system topic reader.");
                             return;
                         }
-                        writeTombstoneForLegacyDeleteEvent(value);
+                        if (ofNamespace) {
+                            writeTombstoneForLegacyDeleteEvent(value);
+                        }
                         try {
                             tracker.handleMessageId((MessageIdAdv) msg.getMessageId());
                         } finally {
@@ -1438,7 +1451,9 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                             // write above and here. The replay the replacement triggers
                             // (queueListenerReplay) goes to the same per-topic executor and, dispatched
                             // after this in practice, brings them up to date.
-                            notifyListener(msg.getKey(), value);
+                            if (ofNamespace) {
+                                notifyListener(msg.getKey(), value);
+                            }
                         }
                     } finally {
                         msg.release();
@@ -1468,6 +1483,22 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 });
     }
 
+    /**
+     * Runs {@code action} on the broker executor once the read completes. The action releases the message; when the
+     * executor rejects it (shutdown) the action never runs, so the message is released here and the future fails.
+     */
+    private CompletableFuture<Void> acceptOnExecutor(CompletableFuture<Message<PulsarEvent>> read,
+                                                     Consumer<Message<PulsarEvent>> action) {
+        return read.thenCompose(msg -> {
+            try {
+                return CompletableFuture.runAsync(() -> action.accept(msg), pulsarService.getExecutor());
+            } catch (RejectedExecutionException e) {
+                msg.release();
+                throw e;
+            }
+        });
+    }
+
     private boolean isAlreadyClosedException(Throwable ex) {
         Throwable cause = FutureUtil.unwrapCompletionException(ex);
         return cause instanceof PulsarClientException.AlreadyClosedException;
@@ -1489,22 +1520,68 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * legacy delete event stay with the caller, and the event is decoded before, since decoding can wait for a schema
      * fetch. The tracker is looked up inside, so that it is the one of the initialization found current.
      *
+     * @param ofNamespace whether the event is for a topic of {@code namespace} (see
+     *                    {@link #isEventForTopicOfNamespace}); an event that is not leaves the caches unchanged, but
+     *                    its delivery is still recorded in the tracker
      * @return the tracker that the delivery is to be recorded in, the one of {@code initFuture}'s initialization, or
      *         {@code null} when the delivery was dropped because the initialization is not the namespace's current one
      */
     @Nullable
     private TopicPolicyMessageHandlerTracker applyEventIfCurrent(@NonNull NamespaceName namespace,
                                                                  @NonNull CompletableFuture<Void> initFuture,
-                                                                 String key, @Nullable PulsarEvent value) {
+                                                                 String key, @Nullable PulsarEvent value,
+                                                                 boolean ofNamespace) {
         MutableObject<TopicPolicyMessageHandlerTracker> tracker = new MutableObject<>();
         policyCacheInitMap.compute(namespace, (__, currentInitFuture) -> {
             if (currentInitFuture == initFuture) {
-                refreshTopicPoliciesCache(key, value);
+                if (ofNamespace) {
+                    refreshTopicPoliciesCache(key, value);
+                }
                 tracker.setValue(getMessageHandlerTracker(namespace));
             }
             return currentInitFuture;
         });
         return tracker.getValue();
+    }
+
+    /**
+     * Whether an event read from the {@code __change_events} topic of {@code namespace} is for a topic of that
+     * namespace. The policies of a topic are written only to the {@code __change_events} topic of the topic's own
+     * namespace, so an event for a topic of another namespace, or one whose topic name cannot be parsed, is not
+     * applied: it changes neither the caches nor the listeners, and no tombstone is written for it. The topic is taken
+     * from the message key for a tombstone and from the event otherwise, as {@link #refreshTopicPoliciesCache} does.
+     */
+    private boolean isEventForTopicOfNamespace(@NonNull NamespaceName namespace, String key,
+                                               @Nullable PulsarEvent value) {
+        if (value != null && !EventType.TOPIC_POLICY.equals(value.getEventType())) {
+            // No topic policy is applied from other event types.
+            return true;
+        }
+        TopicName topicName;
+        try {
+            if (value == null) {
+                topicName = TopicPoliciesService.unwrapEventKey(key);
+            } else {
+                TopicPoliciesEvent event = value.getTopicPoliciesEvent();
+                topicName = TopicName.get(event.getDomain(), event.getTenant(), event.getNamespace(),
+                        event.getTopic());
+            }
+        } catch (RuntimeException e) {
+            log.warn()
+                    .attr("namespace", namespace)
+                    .attr("key", key)
+                    .exceptionMessage(e)
+                    .log("Ignoring a topic policy event whose topic name is not valid");
+            return false;
+        }
+        if (namespace.equals(topicName.getNamespaceObject())) {
+            return true;
+        }
+        log.warn()
+                .attr("namespace", namespace)
+                .attr("topic", topicName)
+                .log("Ignoring a topic policy event for a topic of another namespace");
+        return false;
     }
 
     private void refreshTopicPoliciesCache(String key, @Nullable PulsarEvent value) {

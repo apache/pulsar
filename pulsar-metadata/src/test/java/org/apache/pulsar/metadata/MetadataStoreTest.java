@@ -48,6 +48,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -734,8 +735,11 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
                 }
             }
         };
-        CompletableFuture<Void> t1 = CompletableFuture.completedFuture(null).thenRunAsync(task);
-        CompletableFuture<Void> t2 = CompletableFuture.completedFuture(null).thenRunAsync(task);
+        // The tasks block, so they run on threads of their own, and not on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CompletableFuture<Void> t1 = CompletableFuture.runAsync(task, executor);
+        CompletableFuture<Void> t2 = CompletableFuture.runAsync(task, executor);
         task.run();
         t1.join();
         t2.join();
@@ -753,10 +757,12 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
 
         String k = newKey();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join());
+                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join());
+                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());
@@ -770,10 +776,12 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
 
         String k = newKey();
         store.put(k, new byte[0], Optional.of(-1L)).join();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join());
+                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join());
+                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());

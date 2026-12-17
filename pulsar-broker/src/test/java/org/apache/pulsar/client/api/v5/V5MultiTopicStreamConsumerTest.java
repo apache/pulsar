@@ -20,6 +20,7 @@ package org.apache.pulsar.client.api.v5;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.HashSet;
@@ -28,6 +29,7 @@ import java.util.Set;
 import java.util.UUID;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -226,6 +228,142 @@ public class V5MultiTopicStreamConsumerTest extends V5ClientBaseTest {
         Awaitility.await().untilAsserted(() ->
                 assertEquals(subscriptionBacklog(subscription, topicA, topicB), 2L * n,
                         "close must not acknowledge anything; full backlog must remain"));
+    }
+
+    @Test
+    public void transactionalCumulativeAckSkipsAlreadyAckedPositions() throws Exception {
+        // Regression test: a namespace consumer's position vector names every topic seen so
+        // far, so a transactional cumulative ack re-acks idle topics at their current
+        // mark-delete position. The broker rejects such a pending ack and the whole
+        // transaction then aborts at commit. Only positions that actually advance may be
+        // issued: repeats within one transaction, and idle topics in a later transaction,
+        // must be skipped.
+        String topicA = topicName("a");
+        String topicB = topicName("b");
+        admin.scalableTopics().createScalableTopic(topicA, 1);
+        admin.scalableTopics().createScalableTopic(topicB, 1);
+
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        @Cleanup
+        Producer<String> pa = client.newProducer(Schema.string()).topic(topicA).create();
+        @Cleanup
+        Producer<String> pb = client.newProducer(Schema.string()).topic(topicB).create();
+        String subscription = "multi-stream-txn-cumulative";
+        @Cleanup
+        StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+
+        // Produce and receive b-0 first, then a-0: a message's position vector is a
+        // snapshot at its enqueue time, so a-0's vector is guaranteed to name both
+        // topics. (Acking whichever message happened to be received last would only
+        // exercise the idle-topic skip when b-0 was received last.)
+        pb.newMessage().value("b-0").send();
+        Message<String> b0 = consumer.receive(Duration.ofSeconds(15));
+        assertNotNull(b0, "expected the message from topic B");
+        assertEquals(b0.value(), "b-0");
+        pa.newMessage().value("a-0").send();
+        Message<String> a0 = consumer.receive(Duration.ofSeconds(15));
+        assertNotNull(a0, "expected the message from topic A");
+        assertEquals(a0.value(), "a-0");
+        MessageId last = a0.id();
+
+        // Same transaction, same cumulative ack twice: the second call repeats every
+        // position the first one already acked and must not issue another pending ack.
+        Transaction firstTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(last, firstTxn);
+        consumer.acknowledgeCumulative(last, firstTxn);
+        firstTxn.commit();
+
+        // Wait until the broker has applied the first commit before starting the
+        // second transaction: the coordinator answers commit() once the decision
+        // is published, but the subscription applies it later, and until it does
+        // the pending cumulative ack still rejects a second transaction's ack
+        // (TransactionConflictException at the second commit).
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscriptionBacklog(subscription, topicA, topicB), 0L,
+                        "first transaction's commit must be applied before the second starts"));
+
+        // Second transaction where only topic A has a new message: the vector still names
+        // topic B at its already-acked position, which must be skipped rather than
+        // re-acked inside the transaction.
+        pa.newMessage().value("a-1").send();
+        Message<String> a1 = consumer.receive(Duration.ofSeconds(15));
+        assertNotNull(a1, "expected the new message from topic A");
+        assertEquals(a1.value(), "a-1");
+        Transaction secondTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(a1.id(), secondTxn);
+        secondTxn.commit();
+
+        assertNull(consumer.receive(Duration.ofSeconds(2)),
+                "messages acked in committed transactions must not be redelivered");
+    }
+
+    @Test
+    public void transactionalCumulativeAckAbortedLeavesTheBacklogIntact() throws Exception {
+        // The headline guarantee of acknowledgeCumulative(id, txn) on a namespace
+        // consumer: the fan-out acks are part of the transaction, so aborting must
+        // acknowledge nothing. (When the fan-out dropped the transaction and issued
+        // plain cumulative acks, the abort could not roll them back and the backlog
+        // silently dropped to 0 — messages lost with no error.) Asserted at the
+        // broker via the subscription backlog, and a later committed transaction
+        // acking the same position must still advance it.
+        String topicA = topicName("a");
+        String topicB = topicName("b");
+        admin.scalableTopics().createScalableTopic(topicA, 1);
+        admin.scalableTopics().createScalableTopic(topicB, 1);
+
+        PulsarClient client = track(PulsarClient.builder()
+                .serviceUrl(getBrokerServiceUrl())
+                .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(2)).build())
+                .build());
+        @Cleanup
+        Producer<String> pa = client.newProducer(Schema.string()).topic(topicA).create();
+        @Cleanup
+        Producer<String> pb = client.newProducer(Schema.string()).topic(topicB).create();
+        String subscription = "multi-stream-txn-cumulative-abort";
+        @Cleanup
+        StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName(subscription)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+
+        // Produce and receive one message at a time across both topics, so the last
+        // message's position vector is guaranteed to cover every message.
+        String[] values = {"a-0", "b-0", "a-1", "b-1", "a-2"};
+        MessageId last = null;
+        for (String value : values) {
+            Producer<String> producer = value.startsWith("a-") ? pa : pb;
+            producer.newMessage().value(value).send();
+            Message<String> msg = consumer.receive(Duration.ofSeconds(15));
+            assertNotNull(msg, "expected message " + value);
+            assertEquals(msg.value(), value);
+            last = msg.id();
+        }
+        assertNotNull(last);
+
+        Transaction abortedTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(last, abortedTxn);
+        abortedTxn.abort();
+
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscriptionBacklog(subscription, topicA, topicB), (long) values.length,
+                        "an aborted transactional cumulative ack must not acknowledge anything"));
+
+        // The same position acked in a committed transaction advances the backlog.
+        Transaction committedTxn = client.newTransaction();
+        consumer.acknowledgeCumulative(last, committedTxn);
+        committedTxn.commit();
+
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscriptionBacklog(subscription, topicA, topicB), 0L,
+                        "a committed transactional cumulative ack must acknowledge everything"));
     }
 
     /**

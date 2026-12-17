@@ -54,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -2721,13 +2722,16 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         triggerAndWaitCompaction(topic); // update the compaction horizon
 
         final var topicClosed = new CompletableFuture<Void>();
+        // The close blocks, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        final ExecutorService closeExecutor = Executors.newSingleThreadExecutor();
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {
             // Simulate the case when the topic is closed during compaction phase two
             FutureUtil.completeAfter(topicClosed, CompletableFuture.runAsync(() -> {
                 final var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).join()
                         .orElseThrow();
                 persistentTopic.close().join();
-            }));
+            }, closeExecutor));
         };
         // Send a new message so that the compaction won't be skipped
         send.accept("key-2", "value-0");

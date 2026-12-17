@@ -31,6 +31,8 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -880,10 +882,13 @@ public class CompactedTopicTest extends MockedPulsarServiceBaseTest {
         CompactedTopicImpl compactedTopic = new CompactedTopicImpl(bk);
 
         Position oldHorizon = PositionFactory.create(1, 2);
+        // The ledger opens sleep, so they don't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newSingleThreadExecutor();
         var future = CompletableFuture.supplyAsync(() -> {
             // set the compacted topic ledger
             return compactedTopic.newCompactedLedger(oldHorizon, oldCompactedLedger.getId());
-        });
+        }, executor);
         Thread.sleep(500);
 
         Optional<Position> compactionHorizon = compactedTopic.getCompactionHorizon();
@@ -904,7 +909,7 @@ public class CompactedTopicTest extends MockedPulsarServiceBaseTest {
         var future2 = CompletableFuture.supplyAsync(() -> {
             // update the compacted topic ledger
             return compactedTopic.newCompactedLedger(newHorizon, newCompactedLedger.getId());
-        });
+        }, executor);
         Thread.sleep(500);
 
         compactionHorizon = compactedTopic.getCompactionHorizon();

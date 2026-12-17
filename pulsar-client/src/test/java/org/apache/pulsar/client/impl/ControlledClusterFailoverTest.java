@@ -107,13 +107,15 @@ public class ControlledClusterFailoverTest {
         controlledConfiguration.setAuthPluginClassName(authPluginClassName);
         controlledConfiguration.setAuthParamsString(authParamsString);
 
-        @Cleanup
         ServiceUrlProvider provider = ControlledClusterFailover.builder()
             .defaultServiceUrl(defaultServiceUrl)
             .urlProvider(urlProvider)
             .checkInterval(interval, TimeUnit.MILLISECONDS)
             .build();
 
+        // Close the spy rather than the provider: initialize() below sets the HTTP client on the spy, so closing the
+        // provider would leave it, and its timer thread, running. The spy shares the provider's executor.
+        @Cleanup
         ControlledClusterFailover controlledClusterFailover = Mockito.spy((ControlledClusterFailover) provider);
         PulsarClientImpl pulsarClient = mock(PulsarClientImpl.class);
         ConnectionPool connectionPool = mock(ConnectionPool.class);
