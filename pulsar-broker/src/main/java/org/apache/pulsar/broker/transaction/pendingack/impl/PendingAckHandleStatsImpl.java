@@ -55,7 +55,7 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     private final String topic;
     private final String subscription;
 
-    /** Set when this handle released its namespace-level series, so that a late record does not create them. */
+    /** Set when this handle released its namespace-level series, so that closing it twice releases them only once. */
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private final LongAdder commitTxnSucceedCounter = new LongAdder();
@@ -126,9 +126,10 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     }
 
     /**
-     * Writes to the Prometheus series of this handle. With the namespace-level layout the write is skipped once this
-     * handle is closed and runs under the lock of the namespace entry, which {@link #close()} also holds while it
-     * removes the shared series, so that a record never creates a series that is being removed.
+     * Writes to the Prometheus series of this handle. With the namespace-level layout the write runs under the lock
+     * of the namespace entry, which {@link #close()} also holds while it removes the shared series, and only while
+     * the namespace has an open handle, so that a record never creates a series that was removed. A record of a
+     * closed handle still counts as long as another handle keeps the shared series of the namespace.
      */
     private void recordIfOpen(Runnable record) {
         if (exposeTopicLevelMetrics0) {
@@ -136,9 +137,7 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
             return;
         }
         NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
-            if (!closed.get()) {
-                record.run();
-            }
+            record.run();
             return handles;
         });
     }

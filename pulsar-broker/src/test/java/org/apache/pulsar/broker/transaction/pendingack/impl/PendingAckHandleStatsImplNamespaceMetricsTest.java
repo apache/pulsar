@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import io.prometheus.metrics.model.snapshots.CounterSnapshot;
 import io.prometheus.metrics.model.snapshots.DataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
 import java.util.ArrayList;
@@ -101,6 +102,10 @@ public class PendingAckHandleStatsImplNamespaceMetricsTest {
         a1.close();
         assertThat(namespaceSeries(OTHER_NAMESPACE)).isNotEmpty();
 
+        // A record that completes on the closed handle while another handle keeps the series is still counted.
+        a1.recordAbortTxn(true);
+        assertThat(abortedSucceedCount(OTHER_NAMESPACE)).isEqualTo(1);
+
         // Closing the last handle of a namespace leaves the series of the other namespaces alone.
         a2.close();
         assertThat(namespaceSeries(OTHER_NAMESPACE)).isEmpty();
@@ -163,6 +168,21 @@ public class PendingAckHandleStatsImplNamespaceMetricsTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    /** The value of the succeeded pulsar_txn_tp_aborted_count series of the given namespace. */
+    private static double abortedSucceedCount(String namespace) {
+        double value = 0;
+        for (MetricSnapshot snapshot : PrometheusRegistry.defaultRegistry
+                .scrape(name -> name.startsWith("pulsar_txn_tp_aborted_count"))) {
+            for (DataPointSnapshot dataPoint : snapshot.getDataPoints()) {
+                if (namespace.equals(dataPoint.getLabels().get("namespace"))
+                        && "succeed".equals(dataPoint.getLabels().get("status"))) {
+                    value += ((CounterSnapshot.CounterDataPointSnapshot) dataPoint).getValue();
+                }
+            }
+        }
+        return value;
     }
 
     /** The series (family name plus labels) the default registry exports for the given namespace. */
