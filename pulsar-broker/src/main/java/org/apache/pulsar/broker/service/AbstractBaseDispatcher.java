@@ -54,6 +54,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ReplicatedSubscriptionsSnapshot;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.apache.pulsar.common.stats.Rate;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.Murmur3_32Hash;
 import org.apache.pulsar.compaction.Compactor;
@@ -121,6 +122,45 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         return filterEntriesForConsumer(null, 0, entries, batchSizes,
                 sendMessageInfo, indexesAcks, cursor,
                 isReplayRead, consumer);
+    }
+
+    /**
+     * Run {@link #filterEntriesForConsumer} for a dispatcher that has no cursor to rewind, such as a non-persistent
+     * dispatcher. When the filtering fails, for example because an {@link EntryFilter} or a
+     * {@link BrokerInterceptor} throws, the failure is contained to this dispatch: the entries that are still held
+     * are released and counted in {@code msgDrop}, the batch sizes are recycled and {@code false} is returned
+     * instead of letting the exception reach the caller, which runs on the connection of the producer.
+     *
+     * @param msgDrop the rate of dropped messages of the dispatcher
+     * @return true if the entries were filtered and the caller must dispatch them, false if they were dropped
+     */
+    protected boolean tryFilterEntriesForConsumer(List<Entry> entries, EntryBatchSizes batchSizes,
+                                                  SendMessageInfo sendMessageInfo, Consumer consumer,
+                                                  Rate msgDrop) {
+        try {
+            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, null, null, false, consumer);
+            return true;
+        } catch (Throwable t) {
+            log.warn()
+                    .attr("consumer", consumer)
+                    .exception(t)
+                    .log("Failed to filter the entries, dropping them");
+            // The entries that the filtering already handled were set to null in the list.
+            for (Entry entry : entries) {
+                if (entry != null) {
+                    try {
+                        int totalMsgs = getNumberOfMessagesInBatch(entry);
+                        if (totalMsgs > 0) {
+                            msgDrop.recordEvent(totalMsgs);
+                        }
+                    } finally {
+                        entry.release();
+                    }
+                }
+            }
+            batchSizes.recyle();
+            return false;
+        }
     }
 
     /**
