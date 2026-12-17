@@ -990,7 +990,20 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         if (encodedNames == null) {
             return List.of();
         }
-        return encodedNames.stream().map(Codec::decode).collect(Collectors.toList());
+        return encodedNames.stream().map(ScalableTopicResources::decodeName).collect(Collectors.toList());
+    }
+
+    /**
+     * Decode a subscription or consumer name listed from the store. A record written before the names were encoded
+     * may not be valid percent-encoding (for example {@code 100%off}): it is listed under its raw name, so that it
+     * can't fail the listing of the other names.
+     */
+    private static String decodeName(String encodedName) {
+        try {
+            return Codec.decode(encodedName);
+        } catch (IllegalArgumentException e) {
+            return encodedName;
+        }
     }
 
     private static <T> Function<Throwable, T> ignoreMissing() {

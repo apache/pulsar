@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.pulsar.common.naming.TopicName;
@@ -191,5 +192,30 @@ public class ScalableTopicSubscriptionDeleteTest extends BaseMetadataStoreTest {
         resources.deleteSubscriptionAsync(topic, "a+b").get();
         assertThat(resources.listConsumersAsync(topic, "a/b").get()).doesNotContain("a b").contains("a+b");
         assertThat(resources.listSubscriptionsAsync(topic).get()).doesNotContain("a+b").contains("a b");
+    }
+
+    /**
+     * A record written before the names were encoded may not be valid percent-encoding. It is listed under its raw
+     * name and doesn't fail the listing, which the controller runs when it takes over the topic.
+     */
+    @Test(dataProvider = "memoryAndDistributedImpl")
+    public void testListingKeepsNamesThatAreNotPercentEncoded(String provider, Supplier<String> urlSupplier)
+            throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().build());
+        ScalableTopicResources resources = new ScalableTopicResources(store, 30);
+        TopicName topic = newTopic();
+        resources.createSubscriptionAsync(topic, "x%20y", SubscriptionType.STREAM).get();
+        String legacyPath = resources.topicPath(topic) + "/subscriptions/100%off";
+        store.put(legacyPath, new byte[0], Optional.empty()).get();
+        store.put(legacyPath + "/consumers/c%zz", new byte[0], Optional.empty()).get();
+        resources.registerConsumerAsync(topic, "x%20y", "c%zz").get();
+
+        assertThat(resources.listSubscriptionsAsync(topic).get()).containsExactlyInAnyOrder("x%20y", "100%off");
+        assertThat(resources.listConsumersAsync(topic, "x%20y").get()).containsExactly("c%zz");
+        // The controller then lists the consumers of each subscription: the raw name addresses another path, which
+        // has none, and the listing doesn't fail either
+        assertThat(resources.listConsumersAsync(topic, "100%off").get()).isEmpty();
     }
 }
