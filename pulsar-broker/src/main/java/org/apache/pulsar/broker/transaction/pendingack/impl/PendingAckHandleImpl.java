@@ -1037,6 +1037,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     @Override
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
+        handleStats.close();
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
                 CompletableFuture<Void> closeFuture = new CompletableFuture<>();
