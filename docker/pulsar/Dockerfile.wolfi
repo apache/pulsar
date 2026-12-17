@@ -96,9 +96,9 @@ RUN apk add --no-cache \
 # pulsar-functions/instance/src/main/python/README.md for more details.
 ARG PULSAR_CLIENT_PYTHON_VERSION
 RUN pip3 install --break-system-packages --no-cache-dir \
-    --only-binary \
-    grpcio==1.78.0 \
-    protobuf==6.33.6 \
+    --only-binary=grpcio \
+    grpcio==1.86.1 \
+    protobuf==7.37.0 \
     pulsar-client[all]==${PULSAR_CLIENT_PYTHON_VERSION} \
     kazoo \
     pyyaml

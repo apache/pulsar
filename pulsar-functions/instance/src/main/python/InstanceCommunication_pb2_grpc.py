@@ -6,11 +6,11 @@ import warnings
 import InstanceCommunication_pb2 as InstanceCommunication__pb2
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 
-GRPC_GENERATED_VERSION = '1.78.0'
+GRPC_GENERATED_VERSION = '1.86.1'
 GRPC_VERSION = grpc.__version__
 
 
-class InstanceControlStub(object):
+class InstanceControlStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -46,7 +46,7 @@ class InstanceControlStub(object):
                 _registered_method=True)
 
 
-class InstanceControlServicer(object):
+class InstanceControlServicer:
     """Missing associated documentation comment in .proto file."""
 
     def GetFunctionStatus(self, request, context):
@@ -115,7 +115,7 @@ def add_InstanceControlServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class InstanceControl(object):
+class InstanceControl:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
