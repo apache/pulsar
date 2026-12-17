@@ -990,14 +990,16 @@ public class BrokerService implements Closeable {
 
         ServiceConfiguration config = pulsar().getConfiguration();
         int gcInterval = config.getBrokerDeleteInactiveTopicsFrequencySeconds();
-        if (inactiveTopicGCTask != null) {
-            cancelInactiveMonitorTask(inactiveTopicGCTask);
-        }
-        inactiveTopicGCTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
+        // Preserve the existing task if scheduling the replacement fails.
+        ScheduledFuture<?> replacementTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
             if (isInactiveTopicGCEnabled()) {
                 checkGC();
             }
         }, gcInterval, gcInterval, TimeUnit.SECONDS);
+        if (inactiveTopicGCTask != null) {
+            cancelInactiveMonitorTask(inactiveTopicGCTask);
+        }
+        inactiveTopicGCTask = replacementTask;
     }
 
     private synchronized void updateInactiveReplicationTask() {
@@ -1007,23 +1009,34 @@ public class BrokerService implements Closeable {
 
         ServiceConfiguration config = pulsar().getConfiguration();
         int gcInterval = config.getBrokerDeleteInactiveTopicsFrequencySeconds();
-        if (inactiveReplicationTask != null) {
-            cancelInactiveMonitorTask(inactiveReplicationTask);
-            inactiveReplicationTask = null;
-        }
+        ScheduledFuture<?> replacementTask = null;
         if (config.getBrokerReplicationInactiveThresholdSeconds() > 0) {
-            inactiveReplicationTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
+            replacementTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
                 if (isInactiveTopicGCEnabled()) {
                     checkInactiveReplication();
                 }
             }, gcInterval, gcInterval, TimeUnit.SECONDS);
         }
+        if (inactiveReplicationTask != null) {
+            cancelInactiveMonitorTask(inactiveReplicationTask);
+        }
+        inactiveReplicationTask = replacementTask;
     }
 
     private void cancelInactiveMonitorTask(ScheduledFuture<?> task) {
         task.cancel(false);
         // SingleThreadNonConcurrentFixedRateScheduler keeps canceled tasks queued; dynamic updates can use long delays.
         inactivityMonitor.purge();
+    }
+
+    @VisibleForTesting
+    synchronized ScheduledFuture<?> getInactiveTopicGCTask() {
+        return inactiveTopicGCTask;
+    }
+
+    @VisibleForTesting
+    synchronized ScheduledFuture<?> getInactiveReplicationTask() {
+        return inactiveReplicationTask;
     }
 
     @VisibleForTesting

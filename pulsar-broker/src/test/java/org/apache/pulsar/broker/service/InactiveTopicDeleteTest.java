@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatObject;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -30,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -41,10 +43,12 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -733,6 +737,81 @@ public class InactiveTopicDeleteTest extends BrokerTestBase {
             assertThat(conf.getBrokerReplicationInactiveThresholdSeconds()).isZero();
             assertThat(brokerService.isInactiveReplicationTaskScheduled()).isFalse();
         });
+    }
+
+    @DataProvider
+    public Object[][] nonPositiveInactiveTopicFrequencies() {
+        return new Object[][] {{0}, {-1}};
+    }
+
+    @Test(dataProvider = "nonPositiveInactiveTopicFrequencies")
+    public void testFailedGCReschedulePreservesExistingTask(int frequency) throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(1);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(1);
+        super.baseSetup();
+        BrokerService brokerService = pulsar.getBrokerService();
+        ScheduledFuture<?> originalTask = brokerService.getInactiveTopicGCTask();
+        String topic = "persistent://prop/ns-abc/failed-gc-reschedule";
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+            writeDynamicConfigurationAndAwaitFailure("brokerDeleteInactiveTopicsFrequencySeconds", frequency);
+            assertThatObject(brokerService.getInactiveTopicGCTask()).isSameAs(originalTask);
+            assertThat(originalTask.isDone()).as("The original GC task must remain active").isFalse();
+        }
+        // The old schedule must still perform GC while the invalid dynamic value remains in memory.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(admin.topics().getList("prop/ns-abc")).doesNotContain(topic));
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsFrequencySeconds", "3600");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThatObject(brokerService.getInactiveTopicGCTask()).isNotSameAs(originalTask);
+            assertThat(originalTask.isCancelled()).isTrue();
+            assertThat(brokerService.getInactiveTopicGCTask().isDone()).isFalse();
+        });
+    }
+
+    @Test(dataProvider = "nonPositiveInactiveTopicFrequencies")
+    public void testFailedReplicationReschedulePreservesExistingTask(int frequency) throws Exception {
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerReplicationInactiveThresholdSeconds(1);
+        super.baseSetup();
+        BrokerService brokerService = pulsar.getBrokerService();
+        ScheduledFuture<?> originalTask = brokerService.getInactiveReplicationTask();
+        writeDynamicConfigurationAndAwaitFailure("brokerDeleteInactiveTopicsFrequencySeconds", frequency);
+        // The frequency listener fails on GC first. Updating the threshold separately reaches replication scheduling.
+        writeDynamicConfigurationAndAwaitFailure("brokerReplicationInactiveThresholdSeconds", 2);
+        assertThatObject(brokerService.getInactiveReplicationTask()).isSameAs(originalTask);
+        assertThat(originalTask.isDone()).as("The original replication task must remain active").isFalse();
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsFrequencySeconds", "1");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThatObject(brokerService.getInactiveReplicationTask()).isNotSameAs(originalTask);
+            assertThat(originalTask.isCancelled()).isTrue();
+            assertThat(brokerService.isInactiveReplicationTaskScheduled()).isTrue();
+        });
+
+        // Disabling replication checks must still cancel the replacement task.
+        ScheduledFuture<?> replacementTask = brokerService.getInactiveReplicationTask();
+        admin.brokers().updateDynamicConfiguration("brokerReplicationInactiveThresholdSeconds", "0");
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(brokerService.isInactiveReplicationTaskScheduled()).isFalse();
+            assertThat(replacementTask.isCancelled()).isTrue();
+        });
+    }
+
+    private void writeDynamicConfigurationAndAwaitFailure(String key, int value) throws Exception {
+        try (TestLogAppender logs = TestLogAppender.create(BrokerService.class)) {
+            // Bypass Admin API validation to exercise invalid values received from the configuration store.
+            pulsar.getPulsarResources().getDynamicConfigResources().setDynamicConfigurationWithCreate(optMap -> {
+                Map<String, String> map = new HashMap<>(optMap.orElseGet(HashMap::new));
+                map.put(key, Integer.toString(value));
+                return map;
+            });
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(logs.getEvents()).anySatisfy(event -> {
+                        assertThat(event.getMessage().getFormattedMessage()).contains("Failed to update config");
+                        assertThat(event.getThrown()).isInstanceOf(IllegalArgumentException.class);
+                    }));
+        }
     }
 
     @Test
