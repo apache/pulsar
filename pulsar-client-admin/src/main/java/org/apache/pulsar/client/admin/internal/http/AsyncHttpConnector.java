@@ -396,7 +396,7 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
                 new DefaultThreadFactory("pulsar-admin-tls-factory"));
         try {
             PulsarTlsFactory factory = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor,
-                    executor, conf.getOpenTelemetry());
+                    executor, conf.authAndTlsTelemetry());
             this.tlsFactoryOwnership = TlsFactoryOwnership.owning(factory, executor);
             return factory;
         } catch (Throwable t) {
