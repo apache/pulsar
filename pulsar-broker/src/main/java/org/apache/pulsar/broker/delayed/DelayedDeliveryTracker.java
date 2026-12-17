@@ -19,9 +19,13 @@
 package org.apache.pulsar.broker.delayed;
 
 import com.google.common.annotations.Beta;
+import java.util.Collections;
+import java.util.Map;
 import java.util.NavigableSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.pulsar.common.policies.data.stats.TopicMetricBean;
 
 /**
  * Represent the tracker for the delayed delivery of messages for a particular subscription.
@@ -66,6 +70,32 @@ public interface DelayedDeliveryTracker extends AutoCloseable {
      * more messages available.
      */
     boolean shouldPauseAllDeliveries();
+
+    /** A thread-safe predicate for skipping normal reads, or null when no filtering is needed. */
+    default Predicate<Position> getReadSkipCondition() {
+        return null;
+    }
+
+    /** Called before a cursor rewind; implementations may clear or retain their delayed positions. */
+    default void onRewind(Position readPosition, Position markDeletedPosition) {
+    }
+
+    /** Called before checking delivery pauses; pending normal reads may still reference earlier positions. */
+    default void onReadPositionChanged(Position readPosition, boolean havePendingRead) {
+    }
+
+    /** Called after an explicit cursor reset, which can invalidate previously tracked positions. */
+    default void onCursorReset() {
+    }
+
+    /** Called before scheduling or checking a delivery pause when the delayed-delivery policy may have changed. */
+    default void onDelayedDeliveryPolicyChanged(boolean enabled) {
+    }
+
+    /** Optional metrics provided by implementations with persistent bucket indexes. */
+    default Map<String, TopicMetricBean> getDelayedIndexStats() {
+        return Collections.emptyMap();
+    }
 
     /**
      *  Reset tick time use zk policies cache.

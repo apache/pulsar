@@ -20,7 +20,9 @@ package org.apache.pulsar.broker.delayed;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -52,6 +54,12 @@ import org.testng.annotations.Test;
 @Test(groups = "broker")
 public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
 
+    protected AbstractInMemoryDelayedDeliveryTracker newTracker(
+            AbstractPersistentDispatcherMultipleConsumers dispatcher, Timer timer, long tickTime, Clock clock,
+            boolean strict, long lookahead) {
+        return new InMemoryDelayedDeliveryTracker(dispatcher, timer, tickTime, clock, strict, lookahead);
+    }
+
     @DataProvider(name = "delayedTracker")
     public Object[][] provider(Method method) throws Exception {
         dispatcher = mock(AbstractPersistentDispatcherMultipleConsumers.class);
@@ -62,7 +70,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
         final String methodName = method.getName();
         return switch (methodName) {
             case "test" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
+                    newTracker(dispatcher, timer, 1, clock,
                             false, 0)
             }};
             case "testWithTimer" -> {
@@ -90,38 +98,38 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
                 });
 
                 yield new Object[][]{{
-                        new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
+                        newTracker(dispatcher, timer, 1, clock,
                                 false, 0),
                         tasks
                 }};
             }
             case "testAddWithinTickTime" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 100, clock,
+                    newTracker(dispatcher, timer, 100, clock,
                             false, 0)
             }};
             case "testAddMessageWithStrictDelay" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
+                    newTracker(dispatcher, timer, 1, clock,
                             true, 0)
             }};
             case "testAddMessageWithDeliverAtTimeAfterNowBeforeTickTimeFrequencyWithStrict" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1000, clock,
+                    newTracker(dispatcher, timer, 1000, clock,
                             true, 0)
             }};
             case "testAddMessageWithDeliverAtTimeAfterNowAfterTickTimeFrequencyWithStrict" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
+                    newTracker(dispatcher, timer, 1, clock,
                             true, 0)
             }};
             case "testNonStrictModeDoesNotReplayPositionRepeatedly" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1000, clock,
+                    newTracker(dispatcher, timer, 1000, clock,
                             false, 0)
             }};
             case "testAddMessageWithDeliverAtTimeAfterFullTickTimeWithStrict" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 500, clock,
+                    newTracker(dispatcher, timer, 500, clock,
                             true, 0)
             }};
             case "testWithFixedDelays", "testWithMixedDelays", "testWithNoDelays",
                  "testClearResetsHighestDeliveryTime", "testClearResetsFixedDelayFlag" -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 8, clock,
+                    newTracker(dispatcher, timer, 8, clock,
                             true, 100)
             }};
             case "testStrictModeNeverDeliversEarlyAndKeepsTimerArmed",
@@ -151,21 +159,21 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
                 // tickTimeMillis=1000 -> delivery timestamps are bucketed at 512ms granularity (lower 9 bits),
                 // rounded up in strict mode so that messages are never visible before their deliverAt time.
                 yield new Object[][]{{
-                        new InMemoryDelayedDeliveryTracker(dispatcher, mockTimer, 1000, clock,
+                        newTracker(dispatcher, mockTimer, 1000, clock,
                                 true, 0),
                         tasks,
                         mockTimer
                 }};
             }
             default -> new Object[][]{{
-                    new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
+                    newTracker(dispatcher, timer, 1, clock,
                             true, 0)
             }};
         };
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testWithFixedDelays(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testWithFixedDelays(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         assertFalse(tracker.hasMessageAvailable());
 
         assertTrue(tracker.addMessage(1, 1, 10));
@@ -202,7 +210,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testWithMixedDelays(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testWithMixedDelays(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         assertFalse(tracker.hasMessageAvailable());
 
         assertTrue(tracker.addMessage(1, 1, 10));
@@ -228,7 +236,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testWithNoDelays(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testWithNoDelays(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         assertFalse(tracker.hasMessageAvailable());
 
         assertTrue(tracker.addMessage(1, 1, 10));
@@ -259,7 +267,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
      * lower than the highest one seen before the clear, which must not be taken as out-of-order delivery.
      */
     @Test(dataProvider = "delayedTracker")
-    public void testClearResetsHighestDeliveryTime(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testClearResetsHighestDeliveryTime(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         for (int i = 1; i <= tracker.getFixedDelayDetectionLookahead(); i++) {
             assertTrue(tracker.addMessage(i, i, i * 10));
         }
@@ -284,7 +292,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
      * Out-of-order delivery seen before the tracker was cleared says nothing about the messages added after it.
      */
     @Test(dataProvider = "delayedTracker")
-    public void testClearResetsFixedDelayFlag(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testClearResetsFixedDelayFlag(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         assertTrue(tracker.addMessage(1, 1, 100));
         // Add message with earlier delivery time
         assertTrue(tracker.addMessage(1, 2, 10));
@@ -316,22 +324,20 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
 
         final Exception[] exceptions = new Exception[1];
 
-        InMemoryDelayedDeliveryTracker tracker = new InMemoryDelayedDeliveryTracker(dispatcher, timer, 1, clock,
-                true, 0) {
-            @Override
-            public void run(Timeout timeout) throws Exception {
-                rescheduleTimer(1);
-                if (timeout == null || timeout.isCancelled()) {
-                    return;
-                }
-                try {
-                    this.delayedMessageMap.firstLongKey();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                    exceptions[0] = e;
-                }
+        AbstractInMemoryDelayedDeliveryTracker tracker = spy(newTracker(dispatcher, timer, 1, clock, true, 0));
+        doAnswer(invocation -> {
+            Timeout timeout = invocation.getArgument(0);
+            tracker.rescheduleTimer(1);
+            if (timeout == null || timeout.isCancelled()) {
+                return null;
             }
-        };
+            try {
+                tracker.delayedMessageMap.firstLongKey();
+            } catch (Exception e) {
+                exceptions[0] = e;
+            }
+            return null;
+        }).when(tracker).run(any(Timeout.class));
 
         tracker.addMessage(1, 1, 10);
         clockTime.set(10);
@@ -344,7 +350,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testDelaySequence(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testDelaySequence(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         assertFalse(tracker.hasMessageAvailable());
 
         int messageCount = 5;
@@ -381,7 +387,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
      *   M2 deliverAt=61000 -> bucket 61440
      */
     @Test(dataProvider = "delayedTracker")
-    public void testStrictModeNeverDeliversEarlyAndKeepsTimerArmed(InMemoryDelayedDeliveryTracker tracker,
+    public void testStrictModeNeverDeliversEarlyAndKeepsTimerArmed(AbstractInMemoryDelayedDeliveryTracker tracker,
             NavigableMap<Long, Map.Entry<TimerTask, Timeout>> tasks, Timer mockTimer) throws Exception {
         clockTime.set(0);
 
@@ -426,7 +432,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testNonStrictModeDoesNotReplayPositionRepeatedly(InMemoryDelayedDeliveryTracker tracker)
+    public void testNonStrictModeDoesNotReplayPositionRepeatedly(AbstractInMemoryDelayedDeliveryTracker tracker)
             throws Exception {
         clockTime.set(0);
 
@@ -466,7 +472,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
      * state of the newer armed timer, otherwise the next updateTimer() call would arm a duplicate timer.
      */
     @Test(dataProvider = "delayedTracker")
-    public void testStaleTimerTriggerDoesNotClearNewerTimer(InMemoryDelayedDeliveryTracker tracker,
+    public void testStaleTimerTriggerDoesNotClearNewerTimer(AbstractInMemoryDelayedDeliveryTracker tracker,
             NavigableMap<Long, Map.Entry<TimerTask, Timeout>> tasks, Timer mockTimer) throws Exception {
         clockTime.set(0);
 
@@ -501,7 +507,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
     }
 
     @Test(dataProvider = "delayedTracker")
-    public void testAddMultipleMessagesSameWindow(InMemoryDelayedDeliveryTracker tracker) throws Exception {
+    public void testAddMultipleMessagesSameWindow(AbstractInMemoryDelayedDeliveryTracker tracker) throws Exception {
         tracker.addMessage(1, 1, 50);
         tracker.addMessage(1, 1, 50);
         tracker.addMessage(1, 1, 50);
@@ -517,7 +523,7 @@ public class InMemoryDeliveryTrackerTest extends AbstractDeliveryTrackerTest {
      * ids may be returned and the rest must stay tracked, without duplicates across calls.
      */
     @Test(dataProvider = "delayedTracker")
-    public void testGetScheduledMessagesWithMaxMessagesSmallerThanBucket(InMemoryDelayedDeliveryTracker tracker)
+    public void testGetScheduledMessagesWithMaxMessagesSmallerThanBucket(AbstractInMemoryDelayedDeliveryTracker tracker)
             throws Exception {
         clockTime.set(0);
 
