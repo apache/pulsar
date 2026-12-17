@@ -26,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -1041,6 +1042,76 @@ public class PatternMultiTopicsConsumerImplTest {
         } finally {
             publishTimeout.countDown();
             closer.join(1000);
+            creator.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testCloseAsyncRacingInitialSubscribeClosesLateTopicListWatcher() throws Exception {
+        doReturn(true).when(cnx).isSupportsTopicWatchers();
+        doReturn(true).when(cnx).isSupportsTopicWatcherReconcile();
+        // The TopicListWatcher constructor starts the connection and the broker-side watch inside the
+        // constructor call. Blocking there keeps the subscribe-completion callback between its `closed`
+        // check and the assignment of the `topicListWatcher` field, the window closeAsync() races with.
+        CountDownLatch watcherCreating = new CountDownLatch(1);
+        CountDownLatch allowWatcherCreation = new CountDownLatch(1);
+        CompletableFuture<CommandWatchTopicListSuccess> initialWatchResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            watcherCreating.countDown();
+            assertThat(allowWatcherCreation.await(30, TimeUnit.SECONDS))
+                    .as("the test must release watcher creation").isTrue();
+            return initialWatchResponse;
+        }).when(cnx).newWatchTopicList(anyLong(), anyLong(), any(), any(), any());
+        doReturn(CompletableFuture.completedFuture(new CommandSuccess()))
+                .when(cnx).newWatchTopicListClose(any(), anyLong());
+
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.setAutoUpdatePartitions(false);
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        AtomicReference<PatternMultiTopicsConsumerImpl<byte[]>> consumerRef = new AtomicReference<>();
+        ExecutorService creator = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pattern-close-race"));
+        CompletableFuture<PatternMultiTopicsConsumerImpl<byte[]>> created = CompletableFuture.supplyAsync(() -> {
+            // Capture the consumer while its constructor is still blocked inside the TopicListWatcher
+            // constructor: the callback has already read `closed == false` and the `topicListWatcher`
+            // field is not assigned yet.
+            return new PatternMultiTopicsConsumerImpl<byte[]>(
+                    pattern, clientMock, conf, executorProvider,
+                    new CompletableFuture<>(), Schema.BYTES, CommandGetTopicsOfNamespace.Mode.PERSISTENT, null) {
+                @Override
+                int getNextRecheckPatternEpoch() {
+                    consumerRef.set(this);
+                    return super.getNextRecheckPatternEpoch();
+                }
+            };
+        }, creator);
+
+        try {
+            assertThat(watcherCreating.await(10, TimeUnit.SECONDS)).isTrue();
+            PatternMultiTopicsConsumerImpl<byte[]> consumer = consumerRef.get();
+            assertThat(consumer).isNotNull();
+            assertThat(consumer.getTopicListWatcher())
+                    .as("closeAsync must run before the watcher field is assigned").isNull();
+            // closeAsync() sets `closed` and reads `topicListWatcher` while the callback is still inside
+            // the watcher constructor, so it sees null and closes nothing.
+            consumer.closeAsync().get(10, TimeUnit.SECONDS);
+
+            // The callback now finishes constructing the watcher and assigns the field after
+            // closeAsync() already completed. The watcher must not be left started: it has to be closed.
+            allowWatcherCreation.countDown();
+            Awaitility.await().atMost(Duration.ofSeconds(10))
+                    .until(() -> consumer.getTopicListWatcher() != null);
+            TopicListWatcher watcher = consumer.getTopicListWatcher();
+            assertThat(watcher).isNotNull();
+            Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(watcher.getState())
+                            .as("TopicListWatcher created after closeAsync() returned must be closed, "
+                                    + "not left started and registered")
+                            .isIn(HandlerState.State.Closing, HandlerState.State.Closed));
+            verify(cnx, atLeastOnce()).removeTopicListWatcher(watcher.getWatcherId());
+        } finally {
+            allowWatcherCreation.countDown();
+            initialWatchResponse.complete(new CommandWatchTopicListSuccess());
             creator.shutdownNow();
         }
     }
