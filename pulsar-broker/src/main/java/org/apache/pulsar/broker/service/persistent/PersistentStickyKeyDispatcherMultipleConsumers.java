@@ -522,8 +522,10 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
         // acquire message-dispatch permits for already delivered messages
         acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
 
-        // The failed entries were put back to the replay queue: read again through the normal read backoff, so
-        // a filter that keeps failing does not turn into a hot loop.
+        // The failed entries were put back to the replay queue: read again so that they are replayed. The read is
+        // immediate when other consumers were served in this round; a round that processes no entry goes through
+        // the growing read backoff. Every retry needs a replay read, so a filter that keeps failing does not turn
+        // into a hot loop.
         if (filteringFailed) {
             return true;
         }
