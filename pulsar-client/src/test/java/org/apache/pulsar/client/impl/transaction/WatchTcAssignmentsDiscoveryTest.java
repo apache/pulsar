@@ -30,6 +30,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultChannelPromise;
@@ -51,6 +52,7 @@ import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -88,8 +90,15 @@ public class WatchTcAssignmentsDiscoveryTest {
             Channel controlChannel = mock(Channel.class);
             ChannelHandlerContext context = mock(ChannelHandlerContext.class);
             when(control.ctx()).thenReturn(context);
+            AtomicReference<BaseCommand> watchCommand = new AtomicReference<>();
             when(context.writeAndFlush(any())).thenAnswer(invocation -> {
-                ReferenceCountUtil.release(invocation.getArgument(0));
+                ByteBuf frame = invocation.getArgument(0);
+                frame.skipBytes(4); // total size
+                BaseCommand cmd = new BaseCommand();
+                cmd.parseFrom(frame, (int) frame.readUnsignedInt());
+                cmd.materialize();
+                watchCommand.set(cmd);
+                ReferenceCountUtil.release(frame);
                 return new DefaultChannelPromise(controlChannel, ImmediateEventExecutor.INSTANCE).setSuccess();
             });
             AtomicReference<ClientCnx.TcAssignmentsWatcherSession> session = new AtomicReference<>();
@@ -116,6 +125,13 @@ public class WatchTcAssignmentsDiscoveryTest {
 
             CompletableFuture<Void> started = discovery.start();
             assertThat(session.get()).isNotNull();
+            // The watch carries the client's listener so the broker resolves the leader URLs for it.
+            assertThat(watchCommand.get().getWatchTcAssignments().hasAdvertisedListenerName())
+                    .isEqualTo(listenerName != null);
+            if (listenerName != null) {
+                assertThat(watchCommand.get().getWatchTcAssignments().getAdvertisedListenerName())
+                        .isEqualTo(listenerName);
+            }
             Map<Long, String[]> leaders = new LinkedHashMap<>();
             if (!tls) {
                 // A TLS-only coordinator must not prevent the client from discovering the next coordinator.
