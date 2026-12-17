@@ -804,10 +804,9 @@ public class MLPendingAckStore implements PendingAckStore {
     public static String getTransactionPendingAckStoreSuffix(String originTopicName, String subName) {
         TopicName origin = TopicName.get(originTopicName);
         // URL-encode the subscription name so that any '/' characters it contains do not create
-        // extra path segments when the resulting string is parsed as a topic name.  TopicName
-        // always decodes the local-name component on parse (via Codec.decode) and re-encodes it
-        // on output (via getEncodedLocalName / getPersistenceNamingEncoding), so encoding here
-        // produces a valid round-trip with no double-encoding.
+        // extra path segments when the resulting string is parsed as a topic name. TopicName.get
+        // doesn't decode the local name: the encoded text stays in it literally, and the managed
+        // ledger name encodes it once more (getPersistenceNamingEncoding).
         String encodedSubName = Codec.encode(subName);
         // Segment topics ("segment://tenant/ns/topic/<hexStart>-<hexEnd>-<segmentId>") cannot
         // host a derived pending-ack topic in the segment domain — the descriptor parser would
