@@ -18,8 +18,11 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
+import io.prometheus.metrics.model.registry.Collector;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -190,6 +193,22 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
         }
         return ATTRIBUTES_UPDATER.updateAndGet(PendingAckHandleStatsImpl.this,
                 old -> old != null ? old : new PendingAckHandleAttributes(topic, subscription));
+    }
+
+    /**
+     * Unregisters the static metrics and forgets the open handles, so that the next handle registers them again
+     * with the layout it asks for.
+     */
+    @VisibleForTesting
+    static void resetForTest() {
+        for (var metric : new Collector[]{
+                commitTxnCounter, abortTxnCounter, commitTxnLatency}) {
+            if (metric != null) {
+                PrometheusRegistry.defaultRegistry.unregister(metric);
+            }
+        }
+        NAMESPACE_HANDLES.clear();
+        INITIALIZED.set(false);
     }
 
     static void initialize(boolean exposeTopicLevelMetrics) {

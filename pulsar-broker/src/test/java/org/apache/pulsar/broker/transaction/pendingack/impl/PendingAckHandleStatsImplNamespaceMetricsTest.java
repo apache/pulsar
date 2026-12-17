@@ -19,7 +19,6 @@
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import io.prometheus.metrics.model.registry.Collector;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import io.prometheus.metrics.model.snapshots.DataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
@@ -30,8 +29,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import org.apache.commons.lang3.reflect.FieldUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -54,24 +51,13 @@ public class PendingAckHandleStatsImplNamespaceMetricsTest {
      * share the JVM. Start from a clean state so that the handles of this class use the namespace-level layout.
      */
     @BeforeClass(alwaysRun = true)
-    public void resetMetrics() throws Exception {
-        unregisterMetrics();
+    public void resetMetrics() {
+        PendingAckHandleStatsImpl.resetForTest();
     }
 
     @AfterClass(alwaysRun = true)
-    public void restoreMetrics() throws Exception {
-        unregisterMetrics();
-    }
-
-    private static void unregisterMetrics() throws Exception {
-        for (String field : List.of("commitTxnCounter", "abortTxnCounter", "commitTxnLatency")) {
-            Collector metric = (Collector) FieldUtils.readStaticField(PendingAckHandleStatsImpl.class, field, true);
-            if (metric != null) {
-                PrometheusRegistry.defaultRegistry.unregister(metric);
-            }
-        }
-        ((AtomicBoolean) FieldUtils.readStaticField(PendingAckHandleStatsImpl.class, "INITIALIZED", true))
-                .set(false);
+    public void restoreMetrics() {
+        PendingAckHandleStatsImpl.resetForTest();
     }
 
     @Test
