@@ -976,6 +976,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     @Override
+    protected void onEntryRescheduled(MessageMetadata msgMetadata, Consumer consumer) {
+        // The assignor dropped the uuid of a last chunk when it assigned the chunk. The chunk is replayed, and the
+        // replay must go to the consumer that holds the earlier chunks. Key_Shared does not use the assignor.
+        if (msgMetadata != null && getType() == SubType.Shared) {
+            assignor.pinLastChunk(msgMetadata, consumer);
+        }
+    }
+
+    @Override
     public final synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
         ReadType readType = (ReadType) ctx;
         if (readType == ReadType.Normal) {
