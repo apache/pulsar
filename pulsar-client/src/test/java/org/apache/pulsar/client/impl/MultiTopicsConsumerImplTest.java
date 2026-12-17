@@ -60,6 +60,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -1233,6 +1234,7 @@ public class MultiTopicsConsumerImplTest {
         ConnectionHandler connectionHandler = mock(ConnectionHandler.class);
         when(connectionHandler.cnx()).thenReturn(cnx);
         ConsumerImpl<byte[]> consumer = mock(ConsumerImpl.class);
+        consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
         when(consumer.getTopic()).thenReturn(topic);
         when(consumer.getConnectionHandler()).thenReturn(connectionHandler);
         when(consumer.getCurrentReceiverQueueSize()).thenReturn(receiverQueueSize);
@@ -1308,6 +1310,32 @@ public class MultiTopicsConsumerImplTest {
         verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
         assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
                 .containsExactly(expiredId);
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testRedeliverChunkedMessageRequestsAllChunks() {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Shared);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        // The partition consumer that assembled the message knows the position of each chunk
+        MessageIdImpl[] chunkIds = {
+                new MessageIdImpl(1, 1, 0), new MessageIdImpl(1, 2, 0), new MessageIdImpl(1, 3, 0)};
+        ChunkMessageIdImpl chunkedId = new ChunkMessageIdImpl(chunkIds[0], chunkIds[2]);
+        partitionConsumer.unAckedChunkedMessageIdSequenceMap.put(chunkedId, chunkIds);
+        TopicMessageIdImpl plainId = new TopicMessageIdImpl(topic, new MessageIdImpl(1, 4, 0));
+
+        impl.redeliverUnacknowledgedMessages(
+                new HashSet<>(List.of(new TopicMessageIdImpl(topic, chunkedId), plainId)));
+
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(partitionConsumer).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
+                .containsExactlyInAnyOrder(chunkIds[0], chunkIds[1], chunkIds[2], plainId);
+        assertThat(partitionConsumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(chunkedId);
     }
 
     @Test(timeOut = 10000)
