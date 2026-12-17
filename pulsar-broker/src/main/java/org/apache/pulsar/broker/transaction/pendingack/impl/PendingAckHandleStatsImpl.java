@@ -102,26 +102,42 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
         if (success) {
             labels = labelSucceed;
             counter = commitTxnSucceedCounter;
-            if (!closed.get()) {
-                commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
-            }
         } else {
             labels = labelFailed;
             counter = commitTxnFailedCounter;
         }
-        if (!closed.get()) {
+        recordIfOpen(() -> {
+            if (success) {
+                commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
+            }
             commitTxnCounter.labelValues(labels).inc();
-        }
+        });
         counter.increment();
     }
 
     @Override
     public void recordAbortTxn(boolean success) {
-        if (!closed.get()) {
-            abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
-        }
+        recordIfOpen(() -> abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc());
         var counter = success ? abortTxnSucceedCounter : abortTxnFailedCounter;
         counter.increment();
+    }
+
+    /**
+     * Writes to the Prometheus series of this handle. With the namespace-level layout the write is skipped once this
+     * handle is closed and runs under the lock of the namespace entry, which {@link #close()} also holds while it
+     * removes the shared series, so that a record never creates a series that is being removed.
+     */
+    private void recordIfOpen(Runnable record) {
+        if (exposeTopicLevelMetrics0) {
+            record.run();
+            return;
+        }
+        NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
+            if (!closed.get()) {
+                record.run();
+            }
+            return handles;
+        });
     }
 
     @Override

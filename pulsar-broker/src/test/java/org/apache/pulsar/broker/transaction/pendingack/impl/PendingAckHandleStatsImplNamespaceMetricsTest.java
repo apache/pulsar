@@ -25,6 +25,10 @@ import io.prometheus.metrics.model.snapshots.DataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.MetricSnapshot;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -131,6 +135,48 @@ public class PendingAckHandleStatsImplNamespaceMetricsTest {
         assertThat(namespaceSeries(OTHER_NAMESPACE)).isEmpty();
         b.close();
         assertThat(namespaceSeries(ANOTHER_NAMESPACE)).isEmpty();
+    }
+
+    /**
+     * Records that run while the last handle of a namespace is closed must not export the removed series again.
+     * The interleaving is not deterministic, so the test repeats it; it failed against the check-then-act version.
+     */
+    @Test
+    public void testConcurrentRecordsDoNotRecreateRemovedSeries() throws Exception {
+        String namespace = "public/concurrent";
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            for (int round = 0; round < 200; round++) {
+                PendingAckHandleStatsImpl first = new PendingAckHandleStatsImpl(
+                        "persistent://" + namespace + "/topic-a", "sub-a", false);
+                PendingAckHandleStatsImpl second = new PendingAckHandleStatsImpl(
+                        "persistent://" + namespace + "/topic-b", "sub-b", false);
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<?>> futures = new ArrayList<>();
+                for (PendingAckHandleStatsImpl handle : List.of(first, second)) {
+                    futures.add(executor.submit(() -> {
+                        start.await();
+                        for (int i = 0; i < 50; i++) {
+                            handle.recordCommitTxn(true, TimeUnit.MILLISECONDS.toNanos(1));
+                            handle.recordAbortTxn(false);
+                        }
+                        return null;
+                    }));
+                    futures.add(executor.submit(() -> {
+                        start.await();
+                        handle.close();
+                        return null;
+                    }));
+                }
+                start.countDown();
+                for (Future<?> future : futures) {
+                    future.get(30, TimeUnit.SECONDS);
+                }
+                assertThat(namespaceSeries(namespace)).isEmpty();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     /** The series (family name plus labels) the default registry exports for the given namespace. */
