@@ -29,6 +29,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +53,12 @@ import lombok.CustomLog;
  * {@code SSLParameters.setNamedGroups}, which exists from Java 20. Pulsar's client-side modules are compiled
  * for Java 17, so the accessors are looked up reflectively. Netty's OpenSSL engine takes them per context
  * through {@link OpenSslContextOption#GROUPS}.
+ *
+ * <p>Group names are matched case-insensitively, and the OpenSSL aliases of the NIST curves ({@code P-256},
+ * {@code prime256v1}) are accepted on every engine: a configured name that an engine does not accept as written
+ * is tried in its JSSE standard spelling ({@code secp256r1}, {@code X25519MLKEM768}) and in lower case, since
+ * the engines differ in the spellings they know. The groups in force for a TLS context are logged when the
+ * context is built.
  *
  * <p>Configured groups that a TLS engine does not support are skipped with a warning, matching how the JDK
  * treats unknown names in {@code jdk.tls.namedGroups}. When none of the configured groups is supported, the
@@ -129,6 +136,28 @@ public final class TlsNamedGroups {
             Map.entry("secp256r1mlkem768", 0x11eb),
             Map.entry("x25519mlkem768", 0x11ec),
             Map.entry("secp384r1mlkem1024", 0x11ed));
+
+    /**
+     * The JSSE standard names of the groups Pulsar knows, by their lower-case spelling and by the OpenSSL
+     * aliases of the NIST curves. A configured name is matched against this table case-insensitively, and the
+     * standard name is tried on an engine that does not accept the name as configured (see
+     * {@link #engineSpellings}).
+     */
+    private static final Map<String, String> STANDARD_NAMES;
+
+    static {
+        Map<String, String> standardNames = new HashMap<>();
+        for (String name : List.of("secp256r1", "secp384r1", "secp521r1", "x25519", "x448", "ffdhe2048",
+                "ffdhe3072", "ffdhe4096", "ffdhe6144", "ffdhe8192", "MLKEM512", "MLKEM768", "MLKEM1024",
+                "SecP256r1MLKEM768", "X25519MLKEM768", "SecP384r1MLKEM1024")) {
+            standardNames.put(name.toLowerCase(Locale.ROOT), name);
+        }
+        standardNames.put("p-256", "secp256r1");
+        standardNames.put("prime256v1", "secp256r1");
+        standardNames.put("p-384", "secp384r1");
+        standardNames.put("p-521", "secp521r1");
+        STANDARD_NAMES = Map.copyOf(standardNames);
+    }
 
     /**
      * The names of the groups that TLS 1.2 can use for its key exchange (lower case): the elliptic curves
@@ -391,7 +420,7 @@ public final class TlsNamedGroups {
             }
             clientHello.flip();
             int[] offered = offeredGroups(clientHello);
-            Integer codePoint = KNOWN_CODE_POINTS.get(group.toLowerCase(Locale.ROOT));
+            Integer codePoint = KNOWN_CODE_POINTS.get(standardName(group).toLowerCase(Locale.ROOT));
             if (codePoint == null) {
                 return offered.length == 1;
             }
@@ -498,19 +527,41 @@ public final class TlsNamedGroups {
         boolean isSupported(String group);
     }
 
+    /**
+     * The JSSE standard name of a group, or the name itself when it is not in {@link #STANDARD_NAMES}.
+     */
+    static String standardName(String group) {
+        return STANDARD_NAMES.getOrDefault(group.toLowerCase(Locale.ROOT), group);
+    }
+
+    /**
+     * The spellings of a configured group to try on an engine, in order: as configured, the JSSE standard
+     * name, and lower case. The engines differ in the spellings they accept: the JDK provider matches names
+     * case-insensitively, Conscrypt knows {@code secp256r1} only in lower case, and OpenSSL accepts
+     * {@code X25519MLKEM768} in any case but {@code secp256r1} only in lower case.
+     */
+    static Set<String> engineSpellings(String group) {
+        Set<String> spellings = new LinkedHashSet<>(3);
+        spellings.add(group);
+        spellings.add(standardName(group));
+        spellings.add(group.toLowerCase(Locale.ROOT));
+        return spellings;
+    }
+
     private static List<String> filter(List<String> namedGroups, GroupSupport support, String engine) {
         List<String> accepted = new ArrayList<>(namedGroups.size());
-        Set<String> acceptedLowerCase = new HashSet<>();
+        Set<String> acceptedStandardNames = new HashSet<>();
         Set<String> skipped = new LinkedHashSet<>();
         for (String group : namedGroups) {
-            if (!support.isSupported(group)) {
+            String spelling = engineSpellings(group).stream().filter(support::isSupported).findFirst()
+                    .orElse(null);
+            if (spelling == null) {
                 skipped.add(group);
-            } else if (acceptedLowerCase.add(group.toLowerCase(Locale.ROOT))) {
+            } else if (acceptedStandardNames.add(standardName(spelling).toLowerCase(Locale.ROOT))) {
                 // A group listed twice keeps its first position. A repeated name is an error for
-                // SSLParameters.setNamedGroups, and one differing only in case names the same group on
-                // the engines that match names case-insensitively, so both are dropped here, after the
-                // support check: an engine may know only one of the spellings.
-                accepted.add(group);
+                // SSLParameters.setNamedGroups, and so is the same group under another spelling or alias on
+                // the engines that match names case-insensitively, so both are dropped here.
+                accepted.add(spelling);
             }
         }
         if (accepted.isEmpty()) {

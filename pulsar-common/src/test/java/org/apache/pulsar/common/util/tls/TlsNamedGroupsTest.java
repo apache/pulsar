@@ -79,15 +79,50 @@ public class TlsNamedGroupsTest {
     }
 
     /**
-     * The spelling a provider accepts is the provider's business: the JDK provider matches group names
-     * case-insensitively, Conscrypt knows {@code secp256r1} only in lower case.
+     * Group names are matched case-insensitively: a name the provider does not accept as written is passed in
+     * its JSSE standard spelling. The JDK provider matches names case-insensitively and keeps the configured
+     * spelling, Conscrypt accepts {@code X25519} but knows {@code secp256r1} only in lower case.
      */
     @Test
-    public void groupNameSpellingFollowsTheProvider() throws Exception {
+    public void groupNamesAreMatchedCaseInsensitively() throws Exception {
         assertThat(TlsNamedGroups.filterSupported(context(null), List.of("X25519", "SECP256R1")))
                 .containsExactly("X25519", "SECP256R1");
-        assertThat(TlsNamedGroups.filterSupported(context("Conscrypt"), List.of("SECP256R1", "secp256r1")))
-                .containsExactly("secp256r1");
+        assertThat(TlsNamedGroups.filterSupported(context("Conscrypt"), List.of("SECP256R1", "X25519")))
+                .containsExactly("secp256r1", "X25519");
+    }
+
+    /**
+     * OpenSSL accepts {@code X25519MLKEM768} in any case but {@code secp256r1} only in lower case, so an
+     * upper-case classical group would otherwise be skipped and leave a hybrid-only list limited to TLS 1.3.
+     */
+    @Test
+    public void groupNamesAreMatchedCaseInsensitivelyByOpenSsl() {
+        if (!OpenSsl.isAvailable()) {
+            throw new SkipException("Netty's OpenSSL engine is not available on this platform");
+        }
+        List<String> groups = TlsNamedGroups.filterSupportedByOpenSsl(List.of("X25519MLKEM768", "SECP256R1"));
+        assertThat(groups).containsExactly("X25519MLKEM768", "secp256r1");
+        assertThat(TlsNamedGroups.requiresTls13(groups)).isFalse();
+    }
+
+    /** The OpenSSL aliases of a NIST curve and its standard name in any case are the same group. */
+    @Test
+    public void aliasesOfOneGroupAreUsedOnce() throws Exception {
+        List<String> spellings = List.of("secp256r1", "P-256", "prime256v1", "SECP256R1");
+        assertThat(TlsNamedGroups.filterSupported(context(null), spellings)).containsExactly("secp256r1");
+        if (OpenSsl.isAvailable()) {
+            assertThat(TlsNamedGroups.filterSupportedByOpenSsl(spellings)).containsExactly("secp256r1");
+        }
+    }
+
+    @Test
+    public void standardNamesAreTriedAfterTheConfiguredSpelling() {
+        assertThat(TlsNamedGroups.engineSpellings("SECP256R1")).containsExactly("SECP256R1", "secp256r1");
+        assertThat(TlsNamedGroups.engineSpellings("P-256")).containsExactly("P-256", "secp256r1", "p-256");
+        assertThat(TlsNamedGroups.engineSpellings("x25519mlkem768"))
+                .containsExactly("x25519mlkem768", "X25519MLKEM768");
+        assertThat(TlsNamedGroups.engineSpellings("SomeFutureGroup"))
+                .containsExactly("SomeFutureGroup", "somefuturegroup");
     }
 
     /**
