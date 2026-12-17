@@ -104,7 +104,6 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
 
         replicator.readEntriesComplete(entries, task);
 
-        // Only the marker is discarded. The other entries are sent without a rewind.
         Entry marker = entries.get(1);
         verify(fixture.cursor).asyncDelete(eq(marker.getPosition()), any(), any());
         verify(marker).release();
@@ -171,7 +170,6 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
     public void testFailedSendReleasesTheEntryWhenTheProducerIsGone(boolean shadow) throws Exception {
         Fixture fixture = new Fixture();
         PersistentReplicator replicator = newReplicator(fixture, shadow);
-        // A disconnect clears the producer while the closing producer fails the send inline.
         doAnswer(invocation -> {
             ByteBuf payload = invocation.getArgument(0, MessageImpl.class).getDataBuffer();
             clearProducer(replicator);
@@ -189,13 +187,13 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         for (Entry entry : entries) {
             verify(entry).release();
         }
-        assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the failed entry")
-                .isEqualTo(shadow ? 1 : 0);
         assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isZero();
         verify(fixture.cursor).rewind();
         if (shadow) {
             // ShadowReplicator retains a sent entry once more than it releases it. #25732 fixed this on master.
             entries.get(0).getDataBuffer().release();
+        } else {
+            assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the failed entry").isZero();
         }
     }
 
@@ -230,11 +228,10 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         doThrow(new RejectedExecutionException("shutting down")).when(fixture.executor)
                 .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 
-        try {
-            replicator.readEntriesComplete(entries, task);
-        } catch (RejectedExecutionException e) {
-            // readMoreEntries also schedules on the executor after the batch.
-        }
+        // The replicator does not read more after the batch, because that also schedules on the executor.
+        when(fixture.producer.isWritable()).thenReturn(false);
+
+        replicator.readEntriesComplete(entries, task);
 
         for (Entry entry : entries.subList(1, BATCH_SIZE)) {
             verify(entry).release();

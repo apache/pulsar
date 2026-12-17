@@ -525,7 +525,6 @@ public abstract class PersistentReplicator extends AbstractReplicator
         public void sendComplete(Throwable exception, OpSendMsgStats opSendMsgStats) {
             if (exception != null && !(exception instanceof PulsarClientException.InvalidMessageException)) {
                 replicator.recordPublishFailure(exception);
-                // A disconnect can clear the producer.
                 ProducerImpl producer = replicator.producer;
                 log.error("[{}] Error producing on remote broker， in-flight messages: {}, producer pending queue size:"
                         + " {}",

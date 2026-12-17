@@ -171,7 +171,7 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                     }
                     skipRemainingMessages = true;
                     if (producer == null && !inFlightTask.isSkipReadResultDueToCursorRewind()) {
-                        // A disconnect completed after the state check, so nothing else rewinds the cursor.
+                        // A disconnect cleared the producer during this batch. Nothing else rewinds the cursor.
                         beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Disconnecting);
                         doRewindCursorAndDelayReadRetry();
                     }
