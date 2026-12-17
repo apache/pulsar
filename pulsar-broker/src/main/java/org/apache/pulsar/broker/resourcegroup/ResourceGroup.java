@@ -20,7 +20,9 @@ package org.apache.pulsar.broker.resourcegroup;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.metrics.core.metrics.Counter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
@@ -365,8 +367,23 @@ public class ResourceGroup {
             // so it only goes stale if reporting is broken, and evicting it would push quota to the 1-byte floor.
             final String myBrokerId = this.rgs.getPulsar().getBrokerServiceUrl();
             final long cutoff = System.currentTimeMillis() - usageEntryMaxAgeMs();
-            monEntity.usageFromOtherBrokers.entrySet().removeIf(e -> !e.getKey().equals(myBrokerId)
-                    && e.getValue().lastResourceUsageReadTimeMSecsSinceEpoch < cutoff);
+            final List<String> evictedBrokerIds = new ArrayList<>();
+            monEntity.usageFromOtherBrokers.entrySet().removeIf(e -> {
+                boolean stale = !e.getKey().equals(myBrokerId)
+                        && e.getValue().lastResourceUsageReadTimeMSecsSinceEpoch < cutoff;
+                if (stale) {
+                    evictedBrokerIds.add(e.getKey());
+                }
+                return stale;
+            });
+            if (!evictedBrokerIds.isEmpty()) {
+                log.debug()
+                        .attr("resourceGroup", this.resourceGroupName)
+                        .attr("monClass", monClass)
+                        .attr("evictedCount", evictedBrokerIds.size())
+                        .attr("evictedBrokers", evictedBrokerIds)
+                        .log("getGlobalUsageStats: evicted stale usage entries from other brokers");
+            }
             monEntity.usageFromOtherBrokers.forEach((broker, brokerUsage) -> {
                 retStats.bytes += brokerUsage.usedValues.bytes;
                 retStats.messages += brokerUsage.usedValues.messages;
