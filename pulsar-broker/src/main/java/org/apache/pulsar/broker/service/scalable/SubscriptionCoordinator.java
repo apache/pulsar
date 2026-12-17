@@ -37,6 +37,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.Getter;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.TransportCnx;
@@ -86,6 +87,7 @@ public class SubscriptionCoordinator {
     }
 
     private Consumer<RebalanceReason> rebalanceListener = __ -> { };
+    private Consumer<Supplier<CompletableFuture<Void>>> evictionScheduler = Supplier::get;
     // Updated under this coordinator's monitor; exporters only read the immutable volatile snapshot.
     private volatile ConsumerStats consumerStatsSnapshot = ConsumerStats.EMPTY;
     private Set<String> assignedConsumerNames = Set.of();
@@ -673,6 +675,11 @@ public class SubscriptionCoordinator {
         rebalanceListener = listener;
     }
 
+    /** Installed before publication. The scheduler runs outside this coordinator's monitor. */
+    void setEvictionScheduler(Consumer<Supplier<CompletableFuture<Void>>> scheduler) {
+        evictionScheduler = scheduler;
+    }
+
     /** Collection never acquires coordination locks, computes assignments, or performs IO. */
     ConsumerStats consumerStats() {
         return consumerStatsSnapshot;
@@ -730,14 +737,23 @@ public class SubscriptionCoordinator {
      * Evict a consumer whose grace-period timer has fired. Runs on the scheduler thread.
      */
     private void evictExpiredConsumer(String consumerName) {
+        ScheduledFuture<?> timer;
         synchronized (this) {
             ConsumerSession session = sessions.get(consumerName);
-            if (closed || session == null) {
+            if (closed || session == null || session.isConnected()) {
                 return;
             }
-            if (session.isConnected()) {
-                // Raced with a reconnect — abort the eviction.
-                return;
+            timer = session.getGraceTimer();
+        }
+        // A queued expiry must not evict a rejoined member, even if it has disconnected again.
+        evictionScheduler.accept(() -> evictExpiredConsumer(consumerName, timer));
+    }
+
+    private CompletableFuture<Void> evictExpiredConsumer(String consumerName, ScheduledFuture<?> timer) {
+        synchronized (this) {
+            ConsumerSession session = sessions.get(consumerName);
+            if (closed || session == null || session.isConnected() || session.getGraceTimer() != timer) {
+                return CompletableFuture.completedFuture(null);
             }
             sessions.remove(consumerName);
             publishConsumerStats();
@@ -745,7 +761,7 @@ public class SubscriptionCoordinator {
                     .log("Consumer evicted after grace period");
         }
         // Delete persisted registration outside the lock (async) and then rebalance.
-        resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
+        return resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
                 .exceptionally(ex -> {
                     log.warn().attr("consumer", consumerName).exception(ex)
                             .log("Failed to delete persisted registration");
