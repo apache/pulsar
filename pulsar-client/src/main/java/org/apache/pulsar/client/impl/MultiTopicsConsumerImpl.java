@@ -680,6 +680,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }, internalPinnedExecutor)
             .whenComplete((r, ex) -> {
                 if (ex == null) {
+                    closeInterceptors();
                     unsubscribeFuture.complete(null);
                 } else {
                     setState(State.Failed);

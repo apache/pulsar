@@ -71,6 +71,7 @@ import lombok.Cleanup;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Messages;
@@ -191,6 +192,30 @@ public class MultiTopicsConsumerImplTest {
                 clientMock, consumerConfData, executorProvider,
                 new CompletableFuture<>(), schema, null, true);
         return impl;
+    }
+
+    @Test(timeOut = 10000)
+    public void testUnsubscribeThenCloseClosesConsumerInterceptors() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        MultiTopicsConsumerImpl<byte[]> impl = new MultiTopicsConsumerImpl<>(clientMock, conf, executorProvider,
+                new CompletableFuture<>(), Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)), true);
+        ConsumerImpl<byte[]> partitionConsumer = addPartitionConsumer(impl, topic, null, 10);
+        when(partitionConsumer.unsubscribeAsync(anyBoolean())).thenReturn(CompletableFuture.completedFuture(null));
+        when(partitionConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+
+        impl.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+        // unsubscribe() leaves the consumer Closed, and the later close() returns early, so the interceptors
+        // must be closed by the unsubscribe itself.
+        assertThat(impl.getState()).isEqualTo(HandlerState.State.Closed);
+
+        impl.closeAsync().get(5, TimeUnit.SECONDS);
+
+        verify(interceptor).close();
     }
 
     @Test
