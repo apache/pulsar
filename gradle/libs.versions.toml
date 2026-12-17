@@ -210,6 +210,8 @@ aws-sdk = "1.12.797"
 hadoop3 = "3.5.0"
 # Hadoop's shaded Guava and protobuf (org.apache.hadoop.thirdparty); hadoop-common pulls in an older release
 hadoop-thirdparty = "1.6.0"
+# Maintained fork of com.jcraft:jsch (same com.jcraft.jsch package) used by Hadoop's SFTP filesystem
+jsch = "2.28.9"
 jclouds = "2.7.0"
 thrift = "0.24.0"
 datasketches-memory = "4.1.0"
@@ -510,6 +512,7 @@ hadoop-hdfs-client = { module = "org.apache.hadoop:hadoop-hdfs-client", version.
 hadoop-minicluster = { module = "org.apache.hadoop:hadoop-minicluster", version.ref = "hadoop3" }
 hadoop-shaded-guava = { module = "org.apache.hadoop.thirdparty:hadoop-shaded-guava", version.ref = "hadoop-thirdparty" }
 hadoop-shaded-protobuf = { module = "org.apache.hadoop.thirdparty:hadoop-shaded-protobuf_3_25", version.ref = "hadoop-thirdparty" }
+jsch = { module = "com.github.mwiede:jsch", version.ref = "jsch" }
 failsafe = { module = "dev.failsafe:failsafe", version.ref = "failsafe" }
 docker-java-core = "com.github.docker-java:docker-java-core:3.7.1"
 json-smart = "net.minidev:json-smart:2.6.1"
