@@ -638,44 +638,45 @@ public class PulsarClientImpl implements PulsarClient {
     public <T> CompletableFuture<Consumer<T>> subscribeAsync(ConsumerConfigurationData<T> conf, Schema<T> schema,
                                                              ConsumerInterceptors<T> interceptors) {
         if (state.get() != State.Open) {
-            return FutureUtil.failedFuture(new PulsarClientException.AlreadyClosedException("Client already closed"));
+            return failedSubscribeFuture(interceptors,
+                    new PulsarClientException.AlreadyClosedException("Client already closed"));
         }
 
         if (conf == null) {
-            return FutureUtil.failedFuture(
+            return failedSubscribeFuture(interceptors,
                     new PulsarClientException.InvalidConfigurationException("Consumer configuration undefined"));
         }
 
         for (String topic : conf.getTopicNames()) {
             if (!TopicName.isValid(topic)) {
-                return FutureUtil.failedFuture(
+                return failedSubscribeFuture(interceptors,
                         new PulsarClientException.InvalidTopicNameException("Invalid topic name: '" + topic + "'"));
             }
         }
 
         if (isBlank(conf.getSubscriptionName())) {
-            return FutureUtil
-                    .failedFuture(new PulsarClientException.InvalidConfigurationException("Empty subscription name"));
+            return failedSubscribeFuture(interceptors,
+                    new PulsarClientException.InvalidConfigurationException("Empty subscription name"));
         }
 
         if (conf.isReadCompacted() && (!conf.getTopicNames().stream()
                 .allMatch(topic -> TopicName.get(topic).getDomain() == TopicDomain.persistent)
                 || (conf.getSubscriptionType() != SubscriptionType.Exclusive
                         && conf.getSubscriptionType() != SubscriptionType.Failover))) {
-            return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
+            return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidConfigurationException(
                     "Read compacted can only be used with exclusive or failover persistent subscriptions"));
         }
 
         if (conf.getConsumerEventListener() != null && conf.getSubscriptionType() != SubscriptionType.Failover) {
-            return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
+            return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidConfigurationException(
                     "Active consumer listener is only supported for failover subscription"));
         }
 
         if (conf.getTopicsPattern() != null) {
             // If use topicsPattern, we should not use topic(), and topics() method.
             if (!conf.getTopicNames().isEmpty()){
-                return FutureUtil
-                    .failedFuture(new IllegalArgumentException("Topic names list must be null when use topicsPattern"));
+                return failedSubscribeFuture(interceptors,
+                        new IllegalArgumentException("Topic names list must be null when use topicsPattern"));
             }
             return patternTopicSubscribeAsync(conf, schema, interceptors);
         } else if (conf.getTopicNames().size() == 1) {
@@ -689,7 +690,41 @@ public class PulsarClientImpl implements PulsarClient {
                                                                          Schema<T> schema,
                                                                          ConsumerInterceptors<T> interceptors) {
         return preProcessSchemaBeforeSubscribe(this, schema, conf.getSingleTopic())
+                .whenComplete((schemaClone, ex) -> {
+                    if (ex != null) {
+                        // No consumer is created, so nobody else closes the interceptors.
+                        closeInterceptors(interceptors);
+                    }
+                })
                 .thenCompose(schemaClone -> doSingleTopicSubscribeAsync(conf, schemaClone, interceptors));
+    }
+
+    private static <T> void closeInterceptors(ConsumerInterceptors<T> interceptors) {
+        if (interceptors != null) {
+            interceptors.close();
+        }
+    }
+
+    /**
+     * Fail a subscribe that is rejected before a consumer is created. No consumer takes over the interceptors,
+     * so close them here.
+     */
+    private static <T> CompletableFuture<Consumer<T>> failedSubscribeFuture(ConsumerInterceptors<T> interceptors,
+                                                                            Throwable ex) {
+        closeInterceptors(interceptors);
+        return FutureUtil.failedFuture(ex);
+    }
+
+    /**
+     * Fail the subscribe future after a failure that happened before a consumer took over the interceptors.
+     * If a consumer already completed the future, it also owns and closes the interceptors.
+     */
+    private static <T> void failSubscribeBeforeConsumerCreated(CompletableFuture<Consumer<T>> consumerSubscribedFuture,
+                                                               Throwable ex, ConsumerInterceptors<T> interceptors) {
+        if (!consumerSubscribedFuture.isDone()) {
+            closeInterceptors(interceptors);
+        }
+        consumerSubscribedFuture.completeExceptionally(ex);
     }
 
     private <T> CompletableFuture<Consumer<T>> doSingleTopicSubscribeAsync(ConsumerConfigurationData<T> conf,
@@ -717,7 +752,7 @@ public class PulsarClientImpl implements PulsarClient {
             addConsumer(consumer);
         }).exceptionally(ex -> {
             log.warn("[{}] Failed to get partitioned topic metadata", topic, ex);
-            consumerSubscribedFuture.completeExceptionally(ex);
+            failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
             return null;
         });
 
@@ -792,7 +827,7 @@ public class PulsarClientImpl implements PulsarClient {
             })
             .exceptionally(ex -> {
                 log.warn("[{}] Failed to get topics under namespace", namespaceName);
-                consumerSubscribedFuture.completeExceptionally(ex);
+                failSubscribeBeforeConsumerCreated(consumerSubscribedFuture, ex, interceptors);
                 return null;
             });
 
