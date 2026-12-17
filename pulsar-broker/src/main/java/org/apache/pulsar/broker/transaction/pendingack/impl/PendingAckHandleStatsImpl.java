@@ -56,12 +56,21 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     private final String subscription;
 
     /** Set when this handle released its namespace-level series, so that closing it twice releases them only once. */
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean namespaceReleased = new AtomicBoolean();
 
     private final LongAdder commitTxnSucceedCounter = new LongAdder();
     private final LongAdder commitTxnFailedCounter = new LongAdder();
     private final LongAdder abortTxnSucceedCounter = new LongAdder();
     private final LongAdder abortTxnFailedCounter = new LongAdder();
+
+    /**
+     * Set when the topic and subscription series of this handle were removed, so that a late record does not
+     * create them again. It stays false with the namespace-level layout, whose series are shared by all handles.
+     * It is read and written only while holding {@link #closeLock}, so that a record never re-creates a series
+     * that {@link #close()} is removing.
+     */
+    private boolean closed;
+    private final Object closeLock = new Object();
 
     private volatile PendingAckHandleAttributes attributes = null;
     private static final AtomicReferenceFieldUpdater<PendingAckHandleStatsImpl, PendingAckHandleAttributes>
@@ -126,14 +135,19 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     }
 
     /**
-     * Writes to the Prometheus series of this handle. With the namespace-level layout the write runs under the lock
+     * Writes to the Prometheus series of this handle. With the topic-level layout the write runs under
+     * {@link #closeLock} and only while the handle is open. With the namespace-level layout it runs under the lock
      * of the namespace entry, which {@link #close()} also holds while it removes the shared series, and only while
      * the namespace has an open handle, so that a record never creates a series that was removed. A record of a
      * closed handle still counts as long as another handle keeps the shared series of the namespace.
      */
     private void recordIfOpen(Runnable record) {
         if (exposeTopicLevelMetrics0) {
-            record.run();
+            synchronized (closeLock) {
+                if (!closed) {
+                    record.run();
+                }
+            }
             return;
         }
         NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
@@ -145,11 +159,15 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     @Override
     public void close() {
         if (exposeTopicLevelMetrics0) {
-            commitTxnCounter.remove(this.labelSucceed);
-            commitTxnCounter.remove(this.labelFailed);
-            abortTxnCounter.remove(this.labelSucceed);
-            abortTxnCounter.remove(this.labelFailed);
-        } else if (closed.compareAndSet(false, true)) {
+            synchronized (closeLock) {
+                closed = true;
+                commitTxnCounter.remove(this.labelSucceed);
+                commitTxnCounter.remove(this.labelFailed);
+                abortTxnCounter.remove(this.labelSucceed);
+                abortTxnCounter.remove(this.labelFailed);
+                commitTxnLatency.remove(this.commitLatencyLabel);
+            }
+        } else if (namespaceReleased.compareAndSet(false, true)) {
             // The namespace-level series are shared by all handles of the namespace: remove them with the last one.
             NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
                 if (handles > 1) {
