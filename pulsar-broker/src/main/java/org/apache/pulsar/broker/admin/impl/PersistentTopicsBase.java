@@ -3736,15 +3736,12 @@ public class PersistentTopicsBase extends AdminResource {
                             map.forEach((key, value) -> hashMap.put(BacklogQuota.BacklogQuotaType.valueOf(key), value));
                             return hashMap;
                         }).orElse(new HashMap<>());
-                if (applied && quotaMap.isEmpty()) {
-                    quotaMap = getNamespacePolicies(namespaceName).backlog_quota_map;
-                    if (quotaMap.isEmpty()) {
-                        for (BacklogQuota.BacklogQuotaType backlogQuotaType : BacklogQuota.BacklogQuotaType.values()) {
-                            quotaMap.put(
-                                    backlogQuotaType,
-                                    namespaceBacklogQuota(namespaceName, backlogQuotaType)
-                            );
-                        }
+                if (applied) {
+                    // The broker resolves each quota type on its own: the topic value, else the namespace value,
+                    // else the broker default. Fill in every type the topic policy does not set.
+                    for (BacklogQuota.BacklogQuotaType backlogQuotaType : BacklogQuota.BacklogQuotaType.values()) {
+                        quotaMap.computeIfAbsent(backlogQuotaType,
+                                type -> namespaceBacklogQuota(namespaceName, type));
                     }
                 }
                 return quotaMap;
@@ -4810,6 +4807,19 @@ public class PersistentTopicsBase extends AdminResource {
                                     return null;
                                 } else if (th instanceof WebApplicationException) {
                                     asyncResponse.resume(th);
+                                    return null;
+                                } else if (th instanceof PulsarAdminException pae) {
+                                    // Keep the status of the partition, e.g. 409 when it is already compacting.
+                                    if (pae.getStatusCode() >= Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+                                        log.error()
+                                                .attr("topic", topicName)
+                                                .exception(exception)
+                                                .log("Failed to trigger compaction on topic");
+                                    }
+                                    // Without an HTTP response (e.g. connection refused) there is no http error,
+                                    // so fall back to the exception message to tell the caller what failed.
+                                    asyncResponse.resume(new RestException(pae.getStatusCode(),
+                                            pae.getHttpError() != null ? pae.getHttpError() : pae.getMessage()));
                                     return null;
                                 } else {
                                     log.error()
