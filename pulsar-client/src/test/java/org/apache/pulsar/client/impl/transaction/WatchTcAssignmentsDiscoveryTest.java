@@ -39,6 +39,7 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -115,8 +116,14 @@ public class WatchTcAssignmentsDiscoveryTest {
 
             CompletableFuture<Void> started = discovery.start();
             assertThat(session.get()).isNotNull();
-            session.get().onSnapshot(1, Map.of(0L, new String[] {
-                    "pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"}));
+            Map<Long, String[]> leaders = new LinkedHashMap<>();
+            if (!tls) {
+                // A TLS-only coordinator must not prevent the client from discovering the next coordinator.
+                leaders.put(1L, new String[] {null, "pulsar+ssl://tls-only.invalid:6651"});
+            }
+            leaders.put(0L, new String[] {"pulsar://elected.invalid:6650", "pulsar+ssl://elected.invalid:6651"});
+            session.get().onSnapshot(leaders.size(), leaders);
+            assertThat(discovery.handlerForCoordinator(1L)).isNull();
             started.get(5, TimeUnit.SECONDS);
             Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     verify(client).getConnection(eq(elected), eq(viaServiceUrl ? service : elected), anyInt()));

@@ -696,6 +696,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             }, internalPinnedExecutor)
             .whenComplete((r, ex) -> {
                 if (ex == null) {
+                    closeInterceptors();
                     unsubscribeFuture.complete(null);
                 } else {
                     setState(State.Failed);
@@ -1410,7 +1411,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
                 startMessageId, schema, this.internalConsumerInterceptors,
-                createIfDoesNotExist, startMessageRollbackDurationInSec);
+                createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
     }
 
     // The child must already be published. Sharing the parent transition lock ensures that either

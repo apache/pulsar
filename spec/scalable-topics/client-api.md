@@ -41,7 +41,8 @@ A **producer** publishes messages to one scalable topic.
 
 **Inputs.** A topic name (REQUIRED) and optional configuration: producer name; *access mode* (default
 *shared*); send timeout; queue-full behavior; compression, batching, chunking, and encryption policies;
-initial sequence identifier; user properties.
+initial sequence identifier; user properties. A client MAY also offer the key hash for a partitioned
+topic that is not migrated yet ([Compatibility](compatibility.md) §1).
 
 **Behavior & output.** On success, returns a ready producer. If the topic does not exist, the broker
 MAY *auto-create* it subject to policy (§7); otherwise the operation MUST fail with a *not-found* error.

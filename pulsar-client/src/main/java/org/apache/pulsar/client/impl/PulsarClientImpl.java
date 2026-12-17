@@ -27,7 +27,6 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.resolver.AddressResolver;
 import io.netty.resolver.NameResolver;
 import io.netty.util.Timer;
-import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -416,7 +415,7 @@ public class PulsarClientImpl implements PulsarClient {
                 (ScheduledExecutorService) scheduledExecutorProvider.getExecutor(),
                 blockingAuthExecutor(),
                 clientClock,
-                conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop(),
+                conf.authAndTlsTelemetry(),
                 clientInstanceId);
         this.authServices = services;
         if (authentication instanceof ClientAuthenticationServicesAware aware) {
@@ -512,7 +511,7 @@ public class PulsarClientImpl implements PulsarClient {
         try {
             ScheduledExecutorService executor = (ScheduledExecutorService) scheduledExecutorProvider.getExecutor();
             var factory = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor, executor,
-                    conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop());
+                    conf.authAndTlsTelemetry());
             conf.setTlsFactory(factory);
             // Only now is the factory in the slot this client's to close. Resolution that throws has already
             // closed whatever it initialized (its own failure handler, covering initialization and the
@@ -613,7 +612,7 @@ public class PulsarClientImpl implements PulsarClient {
                 ScheduledExecutorService executor =
                         (ScheduledExecutorService) scheduledExecutorProvider.getExecutor();
                 rebuilt = ClientTlsFactorySupport.resolveClientTlsFactory(conf, executor, executor,
-                        conf.getOpenTelemetry() != null ? conf.getOpenTelemetry() : OpenTelemetry.noop());
+                        conf.authAndTlsTelemetry());
             } catch (Exception e) {
                 // Keep the previous factory so the client stays functional; log loudly.
                 conf.setTlsFactory(previous);
