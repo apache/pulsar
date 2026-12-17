@@ -235,14 +235,20 @@ public abstract class BaseResource {
 
     /**
      * The auth-stage counterpart of {@link #mapInvocationFailure(Throwable)}: an admin exception that
-     * {@link #requestAsync(WebTarget)} already raised is kept, and anything else becomes the subtype the
+     * {@link #requestAsync(WebTarget)} already raised is kept, a rejected request path becomes a plain
+     * {@link PulsarAdminException} as in {@link #request(WebTarget)}, and anything else becomes the subtype the
      * blocking {@link #request(WebTarget)} used to throw, so a caller's {@code catch} still matches.
      */
     private static PulsarAdminException authenticationFailure(Throwable ex) {
         Throwable cause = FutureUtil.unwrapCompletionException(ex);
-        return cause instanceof PulsarAdminException adminException
-                ? adminException
-                : new GettingAuthenticationDataException(cause);
+        if (cause instanceof PulsarAdminException adminException) {
+            return adminException;
+        }
+        // requestAsync fails with an IllegalArgumentException only when it rejects the request path
+        if (cause instanceof IllegalArgumentException invalidPath) {
+            return new PulsarAdminException(invalidPath);
+        }
+        return new GettingAuthenticationDataException(cause);
     }
 
     // do the authentication stage, and once authentication completed return a Builder
