@@ -120,6 +120,8 @@ public class ManagedLedgerDeleteExecutorShutdownCallbackTest extends MockedBookK
         shutdownNowLikeExecutorProvider(executor);
 
         assertDeleteCallbackIsFailed(deletion);
+        // No permit was acquired, so none must be released into the semaphore shared by all managed ledgers.
+        assertThat(semaphore.availablePermits()).as("no permit was acquired, so none must be released").isZero();
     }
 
     /**
