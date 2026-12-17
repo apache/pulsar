@@ -137,6 +137,16 @@ public class PulsarClientToolTest {
     }
 
     @Test
+    public void testNamedGroupsConfKeyIsHonored() {
+        Properties properties = new Properties();
+        properties.setProperty("useTls", "true");
+        properties.setProperty("tlsNamedGroups", "X25519MLKEM768, x25519");
+        TlsPolicy policy = capturePolicy("pulsar://localhost:6650", properties);
+        assertThat(policy.namedGroups()).containsExactly("X25519MLKEM768", "x25519");
+        assertThat(capturePolicy("pulsar+ssl://localhost:6651", new Properties()).namedGroups()).isEmpty();
+    }
+
+    @Test
     public void testJsseProviderConfKeyIsHonored() {
         // A FIPS/provider-specific endpoint relies on the jsseProvider conf key reaching the
         // typed policy; without it the CLI would silently use the platform provider.

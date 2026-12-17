@@ -85,6 +85,15 @@ public class PulsarAdminBuilderImplTest {
         assertThat(builder.getConf().getTlsNamedGroups()).isEmpty();
     }
 
+    /** client.conf values reach loadConf as strings, as the pulsar-admin CLI passes them. */
+    @Test
+    public void testTlsNamedGroupsFromClientConfString() {
+        PulsarAdminBuilderImpl builder = (PulsarAdminBuilderImpl) PulsarAdmin.builder()
+                .loadConf(Map.of("tlsNamedGroups", "X25519MLKEM768,x25519", "tlsProtocols", "TLSv1.3"));
+        assertThat(builder.getConf().getTlsNamedGroups()).containsExactly("X25519MLKEM768", "x25519");
+        assertThat(builder.getConf().getTlsProtocols()).containsExactly("TLSv1.3");
+    }
+
     @Test
     public void testGetPropertiesFromConf() throws Exception {
         Map<String, Object> config = new HashMap<>();
