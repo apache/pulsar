@@ -2832,14 +2832,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            final MessageIdImpl[] chunkMessageIds = unAckedChunkedMessageIdSequenceMap.get(messageId);
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
             return future.thenApply(sendToDLQ -> {
                 if (sendToDLQ) {
                     return Collections.<MessageIdData>emptyList();
                 }
-                // A chunked message id carries the position of its last chunk only, request every chunk of it
-                MessageIdImpl[] chunkMessageIds = messageId instanceof ChunkMessageIdImpl
-                        ? unAckedChunkedMessageIdSequenceMap.get(messageId) : null;
                 if (chunkMessageIds == null || chunkMessageIds.length == 0) {
                     return Collections.singletonList(toRedeliveryMessageIdData(messageId));
                 }
