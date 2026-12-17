@@ -20,9 +20,11 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.commons.lang3.reflect.FieldUtils.writeField;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -134,6 +136,42 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
                     Thread.currentThread().interrupt();
                 }
             } else if (call == 1) {
+                throw new IllegalStateException("simulated entry filter failure");
+            }
+            return FilterResult.ACCEPT;
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    /**
+     * Throws once on the first entry of the last read, which holds the last chunk of a chunked message and a plain
+     * message, if the consumer that is filtered first is not the one that owns the chunked message. The consumer
+     * of the last chunk is then not reached yet when the filter fails.
+     */
+    static class ThrowBeforeOwnerOfChunkedMessageEntryFilter implements EntryFilter {
+        private final Runnable onFirstChunk;
+        private final AtomicBoolean firstEntryOfLastRead = new AtomicBoolean();
+        final AtomicBoolean thrown = new AtomicBoolean();
+        private volatile org.apache.pulsar.broker.service.Consumer owner;
+        private volatile boolean afterFirstChunk;
+
+        ThrowBeforeOwnerOfChunkedMessageEntryFilter(Runnable onFirstChunk) {
+            this.onFirstChunk = onFirstChunk;
+        }
+
+        @Override
+        public FilterResult filterEntry(Entry entry, FilterContext context) {
+            MessageMetadata metadata = context.getMsgMetadata();
+            if (metadata != null && metadata.hasChunkId() && metadata.getChunkId() == 0) {
+                owner = context.getConsumer();
+                afterFirstChunk = true;
+                onFirstChunk.run();
+            } else if (afterFirstChunk && (metadata == null || !metadata.hasChunkId() || metadata.getChunkId() > 1)
+                    && firstEntryOfLastRead.compareAndSet(false, true) && context.getConsumer() != owner) {
+                thrown.set(true);
                 throw new IllegalStateException("simulated entry filter failure");
             }
             return FilterResult.ACCEPT;
@@ -371,6 +409,89 @@ public class PersistentDispatcherFilterExceptionRecoveryTest extends BrokerTestB
                 Awaitility.await()
                         .atMost(30, TimeUnit.SECONDS)
                         .untilAsserted(() -> assertEquals(new HashSet<>(received), new HashSet<>(expected)));
+            }
+        }
+    }
+
+    /**
+     * The last chunk of a chunked message is read together with a plain message, and the filter fails on the entry of
+     * a consumer that is not the owner of the chunked message, before the owner's group of the read is reached. The
+     * replayed last chunk must still go to the owner, which holds the earlier chunks.
+     * The order of the consumer groups within a read is not defined, so the scenario is repeated until the
+     * filter failed before the owner was reached.
+     */
+    @Test(timeOut = 240000)
+    public void recoveredChunkedMessageOfConsumerNotReachedAfterEntryFilterException() throws Exception {
+        conf.setAllowOverrideEntryFilters(true);
+        boolean failedBeforeOwner = false;
+        for (int i = 0; i < 20 && !failedBeforeOwner; i++) {
+            failedBeforeOwner = runLastChunkWithPlainMessageScenario();
+        }
+        assertTrue(failedBeforeOwner, "the filter never failed before the owner of the chunked message was reached");
+    }
+
+    /**
+     * Publishes a chunked message of three chunks and a plain message, then lets four consumers read them with a read
+     * batch size of one, which is raised while the first chunk is filtered. The reads are then [chunk 0], [chunk 1]
+     * and [chunk 2, plain message]: with the round robin of the default consumer, the chunks go to the first consumer
+     * and the plain message to the third one.
+     *
+     * @return whether the filter failed on the first entry of the last read and that entry was not the owner's
+     */
+    private boolean runLastChunkWithPlainMessageScenario() throws Exception {
+        conf.setDispatcherMaxReadBatchSize(1);
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        String chunkedValue = "X".repeat(3 * 1024);
+        // The read batch size grows after a read completes, so the read after the one of chunk 1 holds two entries
+        ThrowBeforeOwnerOfChunkedMessageEntryFilter filter = new ThrowBeforeOwnerOfChunkedMessageEntryFilter(
+                () -> conf.setDispatcherMaxReadBatchSize(2));
+        List<String> received = new CopyOnWriteArrayList<>();
+        ConsumerBuilder<String> consumerBuilder = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .startPaused(true)
+                .messageListener((c, msg) -> {
+                    received.add(msg.getValue());
+                    try {
+                        c.acknowledge(msg);
+                    } catch (PulsarClientException e) {
+                        log.warn("Failed to acknowledge message in test", e);
+                    }
+                });
+        List<Consumer<String>> consumers = new ArrayList<>();
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(1024)
+                .topic(topic).create()) {
+            PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).get();
+            writeField(topicRef, "entryFilters", Pair.of(null, List.of(filter)), true);
+            // The consumers do not request messages yet, so the dispatcher does not read
+            for (int c = 0; c < 4; c++) {
+                consumers.add(consumerBuilder.subscribe());
+            }
+            PersistentDispatcherMultipleConsumers dispatcher = (PersistentDispatcherMultipleConsumers)
+                    topicRef.getSubscription("sub").getDispatcher();
+            // Keep the dispatcher from reading until the consumers have all requested messages and all the entries
+            // are written, so that the reads have the shape described above
+            dispatcher.havePendingRead = true;
+            producer.newMessage().value(chunkedValue).send();
+            producer.newMessage().value("plain").send();
+            for (Consumer<String> consumer : consumers) {
+                consumer.resume();
+            }
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertTrue(
+                    dispatcher.getConsumers().stream().allMatch(c -> c.getAvailablePermits() > 0)));
+            dispatcher.havePendingRead = false;
+            dispatcher.readMoreEntries();
+
+            Awaitility.await()
+                    .atMost(30, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertEquals(new HashSet<>(received), Set.of(chunkedValue, "plain")));
+            return filter.thrown.get();
+        } finally {
+            for (Consumer<String> consumer : consumers) {
+                consumer.close();
             }
         }
     }
