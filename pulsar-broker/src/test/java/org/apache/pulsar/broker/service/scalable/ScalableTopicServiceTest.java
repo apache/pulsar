@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -211,7 +212,8 @@ public class ScalableTopicServiceTest {
     @DataProvider
     public Object[][] controllerOwnerChecks() {
         return new Object[][]{
-                {"absent"}, {"present"}, {"lookupFailure"}, {"reloaded"}, {"unloadedDuringLookup"}
+                {"absent"}, {"present"}, {"lookupFailure"}, {"reloaded"}, {"unloadedDuringLookup"},
+                {"brokerStopping"}, {"segmentClosing"}
         };
     }
 
@@ -242,9 +244,13 @@ public class ScalableTopicServiceTest {
             if (scenario.equals("reloaded")) {
                 when(brokerService.getTopicReference(segment.toString()))
                         .thenReturn(Optional.of(mock(PersistentTopic.class)));
+            } else if (scenario.equals("brokerStopping")) {
+                when(pulsar.isRunning()).thenReturn(false);
+            } else if (scenario.equals("segmentClosing")) {
+                when(loaded.isClosingOrDeleting()).thenReturn(true);
             }
             task.getValue().run();
-            if (scenario.equals("reloaded")) {
+            if (scenario.equals("reloaded") || scenario.equals("brokerStopping") || scenario.equals("segmentClosing")) {
                 verify(metadataStore, never()).get(lockPath);
             } else {
                 verify(metadataStore).get(lockPath);
@@ -266,6 +272,14 @@ public class ScalableTopicServiceTest {
         } finally {
             checker.close();
         }
+    }
+
+    @Test
+    public void testControllerOwnerCheckToleratesSchedulerShutdown() {
+        TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        scheduler.shutdown();
+        assertThatCode(() -> service.scheduleControllerOwnerCheck(segment, loaded)).doesNotThrowAnyException();
     }
 
     @Test
