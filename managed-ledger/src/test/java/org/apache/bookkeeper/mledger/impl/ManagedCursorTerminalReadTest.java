@@ -18,6 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -48,6 +49,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -57,6 +59,55 @@ import org.testng.annotations.Test;
 
 /** Terminal reads own their wait slot only until their one terminal callback. */
 public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
+
+    @Test(timeOut = 20000)
+    public void closingAWaitingReadDoesNotDecrementPendingReads() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setNewEntriesCheckDelayInMillis(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("close-waiting-read", config);
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            Probe probe = new Probe();
+            read(cursor, probe);
+            assertTrue(cursor.hasPendingReadRequest());
+            assertEquals(cursor.getPendingReadOpsCount(), 0);
+
+            cursor.close();
+            assertTrue(probe.failure.get(5, TimeUnit.SECONDS) instanceof CursorAlreadyClosedException);
+            assertEquals(probe.failed.get(), 1);
+            assertFalse(cursor.hasPendingReadRequest());
+            assertEquals(cursor.getPendingReadOpsCount(), 0);
+        } finally {
+            ledger.close();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void delayedCheckAfterCloseCannotFailTheReadAgain() throws Exception {
+        try (Fixture fixture = fixture("close-before-delayed-check", true)) {
+            Probe probe = new Probe();
+            read(fixture.cursor, probe);
+            fixture.cursor.close();
+            assertTrue(probe.failure.get(5, TimeUnit.SECONDS) instanceof CursorAlreadyClosedException);
+            fixture.checks.get(0).run();
+            assertEquals(probe.failed.get(), 1);
+            assertEquals(fixture.cursor.getPendingReadOpsCount(), 0);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void delayedCheckAfterCloseCannotFailACancelledRead() throws Exception {
+        try (Fixture fixture = fixture("cancel-before-close", true)) {
+            Probe probe = new Probe();
+            read(fixture.cursor, probe);
+            assertTrue(fixture.cursor.cancelPendingReadRequest());
+            fixture.cursor.close();
+            fixture.checks.get(0).run();
+            assertEquals(probe.failed.get(), 0);
+            assertEquals(probe.completed.get(), 0);
+            assertEquals(fixture.cursor.getPendingReadOpsCount(), 0);
+        }
+    }
 
     @Test(timeOut = 20000)
     public void consecutiveTerminalReadsReleaseWaitOwnership() throws Exception {
