@@ -3162,6 +3162,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
+                producer.refreshPublishTraceRule();
                 if (producerFuture.complete(producer)) {
                     log.info()
                             .attr("producer", producer)
