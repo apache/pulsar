@@ -98,6 +98,8 @@ public class ScalableTopicsEncodingCompatibilityTest {
         expectedPaths.add(topicPath + "/permissions/role");
         calls.add(a -> a.revokePermissionsAsync(topic, "role"));
         expectedPaths.add(topicPath + "/permissions/role");
+        calls.add(a -> a.deleteScalableTopicAsync(topic));
+        expectedPaths.add(topicPath);
         calls.add(a -> a.deleteScalableTopicAsync(topic, true));
         expectedPaths.add(topicPath);
         calls.add(a -> a.getStatsAsync(topic));

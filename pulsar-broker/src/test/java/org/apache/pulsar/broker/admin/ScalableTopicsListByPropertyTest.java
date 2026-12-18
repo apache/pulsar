@@ -35,6 +35,9 @@ import java.util.UUID;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
+import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
@@ -121,8 +124,20 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
         assertThat(backingTopic.getSubscription(subscription)).as("segment cursor").isNotNull();
         assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
                 .isZero();
-        admin.scalableTopics().seekSubscription(topic, subscription, System.currentTimeMillis());
+
+        // Clear-backlog and seek must move the cursor of this subscription, and not miss it on the segment
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(getBrokerServiceUrl()).build();
+             Producer<String> producer = client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().value("one").send();
+        }
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after publishing").isEqualTo(1);
         admin.scalableTopics().clearBacklog(topic, subscription);
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after clearing it").isZero();
+        admin.scalableTopics().seekSubscription(topic, subscription, 0);
+        assertThat(admin.scalableTopics().getSegmentSubscriptionBacklogAsync(segment, subscription).get())
+                .as("backlog after seeking to the start").isEqualTo(1);
 
         // The segments created by a split inherit the subscription under its own name, and no other cursor
         admin.scalableTopics().setAutoScalePolicy(topic, AutoScalePolicyOverride.builder().enabled(false).build());
