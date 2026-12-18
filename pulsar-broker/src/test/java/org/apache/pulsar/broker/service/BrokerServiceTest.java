@@ -2849,6 +2849,19 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    public void testEntryFilterNamesDynamicConfigRejectsUnknownFilter() throws Exception {
+        String setting = "entryFilterNames";
+        BrokerService brokerService = pulsar.getBrokerService();
+        assertThat(brokerService.isDynamicConfiguration(setting)).isTrue();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "")).isTrue();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "nonexistent")).isFalse();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "nonexistent1,nonexistent2")).isFalse();
+        assertThatThrownBy(() -> admin.brokers().updateDynamicConfiguration(setting, "nonexistent"))
+                .isInstanceOf(PulsarAdminException.class);
+        assertThat(pulsar.getConfiguration().getEntryFilterNames()).doesNotContain("nonexistent");
+    }
+
+    @Test
     public void testManagedLedgerAddEntryHandoverMaxBatchBytesSizeConfiguration() throws Exception {
         String setting = "managedLedgerAddEntryHandoverMaxBatchBytesSize";
         var serviceConfiguration = pulsar.getConfiguration();
