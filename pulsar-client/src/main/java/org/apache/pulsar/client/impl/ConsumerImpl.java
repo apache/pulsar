@@ -4045,9 +4045,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     messageIdData.addAckSet(x);
                 }
                 bitSetRecyclable.recycle();
+                messageIdDataList.add(messageIdData);
+            } else {
+                final MessageIdImpl[] chunkMsgIds = this.unAckedChunkedMessageIdSequenceMap.remove(messageIdAdv);
+                // cumulative ack chunk by the last messageId
+                if (chunkMsgIds == null || ackType == AckType.Cumulative) {
+                    messageIdDataList.add(messageIdData);
+                } else {
+                    for (MessageIdImpl chunkMsgId : chunkMsgIds) {
+                        if (chunkMsgId != null) {
+                            messageIdDataList.add(new MessageIdData()
+                                    .setLedgerId(chunkMsgId.getLedgerId())
+                                    .setEntryId(chunkMsgId.getEntryId()));
+                        }
+                    }
+                }
             }
 
-            messageIdDataList.add(messageIdData);
             if (ackType == AckType.Cumulative) {
                 unAckedMessageTracker.removeMessagesTill(messageId);
             } else {
