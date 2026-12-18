@@ -558,6 +558,40 @@ public class TopicNameTest {
                 () -> TopicName.toFullTopicName("non-persistent://tenant/cluster/ns/topic"));
     }
 
+    @DataProvider
+    public static Object[][] domainSpellings() {
+        return new Object[][] {
+                {"persistent", "persistent"},
+                {"PERSISTENT", "persistent"},
+                {"Persistent", "persistent"},
+                {"NON-PERSISTENT", "non-persistent"},
+                {"Non-Persistent", "non-persistent"},
+                {"TOPIC", "topic"},
+        };
+    }
+
+    @Test(dataProvider = "domainSpellings")
+    public void testDomainIsNormalized(String domain, String normalizedDomain) {
+        // Only the domain is case-insensitive, the rest of the name is kept as it is
+        String name = domain + "://Tenant/Ns/My-Topic";
+        String normalizedName = normalizedDomain + "://Tenant/Ns/My-Topic";
+
+        TopicName topicName = TopicName.get(name);
+        assertThat(topicName).hasToString(normalizedName)
+                .isEqualTo(TopicName.get(normalizedName))
+                .hasSameHashCodeAs(TopicName.get(normalizedName));
+        assertThat(TopicName.get(domain, "Tenant", "Ns", "My-Topic")).isEqualTo(topicName);
+        assertThat(topicName.getPartition(1)).hasToString(normalizedName + "-partition-1");
+        assertThat(TopicName.get(name + "-partition-1").getPartitionedTopicName()).isEqualTo(normalizedName);
+        assertThat(TopicName.toFullTopicName(name)).isEqualTo(normalizedName);
+    }
+
+    @Test
+    public void testSegmentDomainIsNormalized() {
+        assertThat(TopicName.get("SEGMENT://tenant/ns/my-topic/0000-7fff-1"))
+                .hasToString("segment://tenant/ns/my-topic/0000-7fff-1");
+    }
+
     @Test
     public void testToScalableTopic() {
         // topic://... is returned as-is.
