@@ -18,7 +18,7 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
-import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import io.prometheus.client.CollectorRegistry;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -26,7 +26,6 @@ import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCoun
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.ResourceGroupMonitoringClass;
 import org.apache.pulsar.broker.service.resource.usage.ResourceUsage;
-import org.apache.pulsar.broker.service.scalable.PrometheusSamples;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ResourceGroup;
@@ -187,7 +186,7 @@ public class ResourceGroupRemoteBrokerExpiryTest extends MockedPulsarServiceBase
     }
 
     private Double sampleValue(String metricName, String remoteBroker) {
-        return PrometheusSamples.getSampleValue(PrometheusRegistry.defaultRegistry, metricName,
+        return CollectorRegistry.defaultRegistry.getSampleValue(metricName,
                 new String[] {"ResourceGroup", "MonitoringClass", "RemoteBroker"},
                 new String[] {rgName, "Publish", remoteBroker});
     }

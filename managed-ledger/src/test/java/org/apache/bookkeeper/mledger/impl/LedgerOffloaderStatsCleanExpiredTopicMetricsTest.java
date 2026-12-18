@@ -19,9 +19,9 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import io.prometheus.metrics.model.registry.PrometheusRegistry;
-import io.prometheus.metrics.model.snapshots.DataPointSnapshot;
-import io.prometheus.metrics.model.snapshots.MetricSnapshot;
+import io.prometheus.client.Collector;
+import io.prometheus.client.CollectorRegistry;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
@@ -62,10 +62,14 @@ public class LedgerOffloaderStatsCleanExpiredTopicMetricsTest {
     }
 
     private static boolean exportsReadBytesSeries(String topic) {
-        for (MetricSnapshot snapshot : PrometheusRegistry.defaultRegistry.scrape(
-                "brk_ledgeroffloader_read_bytes"::equals)) {
-            for (DataPointSnapshot dataPoint : snapshot.getDataPoints()) {
-                if (topic.equals(dataPoint.getLabels().get("topic"))) {
+        for (Collector.MetricFamilySamples family : Collections.list(
+                CollectorRegistry.defaultRegistry.metricFamilySamples())) {
+            if (!"brk_ledgeroffloader_read_bytes".equals(family.name)) {
+                continue;
+            }
+            for (Collector.MetricFamilySamples.Sample sample : family.samples) {
+                int topicLabel = sample.labelNames.indexOf("topic");
+                if (topicLabel >= 0 && topic.equals(sample.labelValues.get(topicLabel))) {
                     return true;
                 }
             }
