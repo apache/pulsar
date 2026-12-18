@@ -62,9 +62,10 @@ public class ManagedCursorFlushRaceTest extends MockedBookKeeperTestCase {
             ledger.addEntry(("entry-" + i).getBytes(StandardCharsets.UTF_8));
         }
 
-        // Prove that acks are deferred: at this rate the limiter has no permit to grant, so the first ack should
-        // complete with the cursor dirty. The loop only guards against a limiter that does grant a permit: it
-        // keeps mark-deleting the next position until an ack completes with the cursor dirty.
+        // Prove that acks are deferred. Guava's RateLimiter always grants the first tryAcquire(), whatever the
+        // rate, so the first ack consumes that permit and is persisted with the cursor clean. Keep mark-deleting
+        // the next position until an ack completes with the cursor dirty, which only happens when the limiter
+        // refuses it: that deferred ack is what lets the racing flush() below perform its mark-delete.
         Position deferredPosition = firstEntry;
         boolean deferred = false;
         for (int i = 0; i < 10 && !deferred; i++) {
