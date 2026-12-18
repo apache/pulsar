@@ -19,10 +19,13 @@
 package org.apache.pulsar.broker.service;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -30,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -39,10 +43,11 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
-import org.apache.pulsar.client.api.SubscriptionInitialPosition;
-import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -94,7 +99,7 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
         String topic = newTopic();
         Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
         Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
-        assertEquals(onA.get("a-0"), onB.get("b-0"), "the clusters must assign the same IDs");
+        assertThat(onA.get("a-0")).as("the clusters must assign the same IDs").isEqualTo(onB.get("b-0"));
 
         List<CompletableFuture<Void>> receipts = new ArrayList<>();
         try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
@@ -104,7 +109,7 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
                      // Pending: the acks wait for a flush that only comes after the switch.
                      .acknowledgmentGroupTime(ackSent ? 100 : 3600_000, MILLISECONDS).subscribe()) {
             Map<String, Message<String>> fromA = receive(consumer, onA);
-            assertEquals(fromA.keySet(), onA.keySet());
+            assertThat(fromA.keySet()).isEqualTo(onA.keySet());
             if (cumulative) {
                 receipts.add(consumer.acknowledgeCumulativeAsync(fromA.get("a-" + (ACKED - 1))));
             } else {
@@ -119,40 +124,188 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
 
             client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
 
-            assertEquals(receive(consumer, onB).keySet(), onB.keySet(), "messages of B delivered after the switch");
+            assertThat(receive(consumer, onB).keySet()).as("messages of B delivered after the switch")
+                    .isEqualTo(onB.keySet());
             // Only the individual acks: a grouped cumulative ack completes its receipt as soon as it is queued
             if (!ackSent && !cumulative) {
                 for (CompletableFuture<Void> receipt : receipts) {
-                    ExecutionException e = expectThrows(ExecutionException.class,
-                            () -> receipt.get(TIMEOUT.toMillis(), MILLISECONDS));
-                    assertTrue(e.getCause() instanceof PulsarClientException.MessageAcknowledgeException,
-                            e.toString());
+                    assertThat(receipt).failsWithin(TIMEOUT).withThrowableOfType(ExecutionException.class)
+                            .withCauseInstanceOf(PulsarClientException.MessageAcknowledgeException.class);
                 }
             }
         }
-        assertEquals(backlog(admin2, topic), MESSAGES, "backlog of B");
+        assertThat(backlog(admin2, topic)).as("backlog of B").isEqualTo(MESSAGES);
     }
 
     /**
-     * A non-durable consumer restarts on B from its configured initial position, not from the position of the last
-     * message it received from A.
+     * A reader, whose subscription is non-durable, keeps no position of A on B: it neither answers
+     * {@link Reader#hasMessageAvailable} with the last message of A, nor restarts after the last message it read from
+     * A.
      */
     @Test
-    public void testNonDurableConsumerDoesNotStartFromPositionOfPreviousCluster() throws Exception {
+    public void testReaderDoesNotUsePositionsOfPreviousCluster() throws Exception {
+        String topic = newTopic();
+        Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Reader<String> reader = client.newReader(Schema.STRING).topic(topic).subscriptionName("reader")
+                     .startMessageId(MessageId.earliest).create()) {
+            assertThat(receive(reader::readNext, onA).keySet()).isEqualTo(onA.keySet());
+            // Also gets the last message ID of A
+            assertThat(reader.hasMessageAvailable()).as("message available on A after reading all").isFalse();
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+            // The reader subscribes on B once it forgot the state of A
+            await().atMost(TIMEOUT).until(() -> admin2.topics().getStats(topic).getSubscriptions()
+                    .containsKey("reader") && reader.isConnected());
+
+            assertThat(reader.hasMessageAvailable()).as("message available on B, which has none").isFalse();
+            Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
+            assertThat(onA.get("a-0")).as("the clusters must assign the same IDs").isEqualTo(onB.get("b-0"));
+            assertThat(receive(reader::readNext, onB).keySet()).as("messages of B read after the switch")
+                    .isEqualTo(onB.keySet());
+        }
+    }
+
+    /**
+     * The negative acks of A's messages do not redeliver the messages of B with the same IDs.
+     */
+    @Test
+    public void testNegativeAcksOfPreviousClusterAreNotAppliedOnNewCluster() throws Exception {
         String topic = newTopic();
         Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
         Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
-        assertEquals(onA.get("a-0"), onB.get("b-0"), "the clusters must assign the same IDs");
+        assertThat(onA.get("a-0")).as("the clusters must assign the same IDs").isEqualTo(onB.get("b-0"));
 
+        // Long enough for the consumer to be connected to B when the delay elapses: a redelivery request without a
+        // connection is dropped
+        Duration nackDelay = Duration.ofSeconds(3);
         try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
-             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic)
-                     .subscriptionName("non-durable").subscriptionMode(SubscriptionMode.NonDurable)
-                     .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
-            assertEquals(receive(consumer, onA).keySet(), onA.keySet());
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .subscriptionType(SubscriptionType.Shared)
+                     .negativeAckRedeliveryDelay(nackDelay.toMillis(), MILLISECONDS).subscribe()) {
+            Map<String, Message<String>> fromA = receive(consumer, onA);
+            assertThat(fromA.keySet()).isEqualTo(onA.keySet());
+            long redeliveryTime = System.currentTimeMillis() + nackDelay.toMillis();
+            for (int i = 0; i < ACKED; i++) {
+                consumer.negativeAcknowledge(fromA.get("a-" + i));
+            }
 
             client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
 
-            assertEquals(receive(consumer, onB).keySet(), onB.keySet(), "messages of B delivered after the switch");
+            assertThat(receive(consumer, onB).keySet()).as("messages of B delivered after the switch")
+                    .isEqualTo(onB.keySet());
+            // Wait past the time of the redelivery, with a margin
+            long quietMillis = redeliveryTime + 2000 - System.currentTimeMillis();
+            Message<String> redelivered = consumer.receive((int) Math.max(quietMillis, 1), MILLISECONDS);
+            assertThat(redelivered == null ? null : redelivered.getValue()).as("message redelivered on B").isNull();
+        }
+    }
+
+    /**
+     * A seek that waits for a connection when the client switches is interrupted: its position is one of the previous
+     * cluster, so it must not be applied on the new one. The seek fails with a retriable error and the consumer
+     * receives the messages of B from the subscription's position.
+     */
+    @Test
+    public void testSeekInProgressIsNotAppliedOnNewCluster() throws Exception {
+        String topic = newTopic();
+        Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
+        Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
+        assertThat(onA.get("a-0")).as("the clusters must assign the same IDs").isEqualTo(onB.get("b-0"));
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .subscribe()) {
+            // Without a connection, the seek waits for the next one
+            client.updateServiceUrl(unreachableServiceUrl());
+            await().atMost(TIMEOUT).until(() -> !consumer.isConnected());
+            CompletableFuture<Void> seek = consumer.seekAsync(onA.get("a-" + ACKED));
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+
+            assertThat(seek).failsWithin(TIMEOUT).withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.ConnectException.class);
+            assertThat(receive(consumer, onB).keySet()).as("messages of B delivered after the switch")
+                    .isEqualTo(onB.keySet());
+        }
+    }
+
+    /**
+     * A chunked message that A delivered only in part is not completed with a chunk of B. The producer derives the
+     * UUID of a chunked message from its name and sequence ID, so a chunk of B can carry the UUID of a partial message
+     * of A.
+     */
+    @Test
+    public void testPartialChunkedMessageOfPreviousClusterIsNotCompletedOnNewCluster() throws Exception {
+        String topic = newTopic();
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .subscribe()) {
+            publishChunk(pulsar1, topic, 0, "a");
+            send(pulsar1, topic, "a-end");
+            // The consumer receives the messages in order: it holds the first chunk once it received the next message
+            assertThat(consumer.receive((int) TIMEOUT.toMillis(), MILLISECONDS).getValue()).isEqualTo("a-end");
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+            publishChunk(pulsar2, topic, 1, "b");
+            send(pulsar2, topic, "b-end");
+
+            Message<String> message = consumer.receive((int) TIMEOUT.toMillis(), MILLISECONDS);
+            assertThat(message).as("message of B").isNotNull();
+            assertThat(message.getValue()).as("first message of B").isEqualTo("b-end");
+        }
+    }
+
+    /**
+     * Publish one of the 2 chunks of a message, as its producer would, on the cluster of {@code broker} only.
+     */
+    private static void publishChunk(PulsarService broker, String topic, int chunkId, String payload)
+            throws Exception {
+        MessageMetadata metadata = new MessageMetadata();
+        metadata.setProducerName("chunk-producer");
+        metadata.setSequenceId(0);
+        metadata.setPublishTime(System.currentTimeMillis());
+        metadata.setUuid("chunk-producer-0");
+        metadata.setChunkId(chunkId);
+        metadata.setNumChunksFromMsg(2);
+        metadata.setTotalChunkMsgSize(2);
+        metadata.addReplicateTo("__local__");
+        ByteBuf entry = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata,
+                Unpooled.wrappedBuffer(payload.getBytes(StandardCharsets.UTF_8)));
+        try {
+            Topic persistentTopic = broker.getBrokerService().getTopic(topic, false).get().orElseThrow();
+            CompletableFuture<Void> published = new CompletableFuture<>();
+            persistentTopic.publishMessage(entry, new Topic.PublishContext() {
+                @Override
+                public boolean isChunked() {
+                    return true;
+                }
+
+                @Override
+                public void completed(Exception e, long ledgerId, long entryId) {
+                    if (e == null) {
+                        published.complete(null);
+                    } else {
+                        published.completeExceptionally(e);
+                    }
+                }
+            });
+            published.get(TIMEOUT.toMillis(), MILLISECONDS);
+        } finally {
+            entry.release();
+        }
+    }
+
+    private static void send(PulsarService broker, String topic, String value) throws Exception {
+        try (Producer<String> producer = broker.getClient().newProducer(Schema.STRING).topic(topic).create()) {
+            producer.newMessage().value(value).disableReplication().send();
+        }
+    }
+
+    private static String unreachableServiceUrl() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return "pulsar://127.0.0.1:" + socket.getLocalPort();
         }
     }
 
@@ -171,7 +324,7 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
             if (ledgerOnA == ledgerOnB) {
                 return topic;
             }
-            assertTrue(attempt < 200, "could not give the topic the same ledger on both clusters");
+            assertThat(attempt).as("could not give the topic the same ledger on both clusters").isLessThan(200);
             (ledgerOnA < ledgerOnB ? admin1 : admin2).topics().unload(topic);
         }
     }
@@ -207,17 +360,29 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
      */
     private static Map<String, Message<String>> receive(Consumer<String> consumer, Map<String, MessageId> expected)
             throws Exception {
+        return receive(consumer::receive, expected);
+    }
+
+    private static Map<String, Message<String>> receive(Receiver receiver, Map<String, MessageId> expected)
+            throws Exception {
         Map<String, Message<String>> received = new LinkedHashMap<>();
         long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
         while (received.size() < expected.size()) {
             long remaining = deadline - System.currentTimeMillis();
-            Message<String> message = remaining > 0 ? consumer.receive((int) remaining, MILLISECONDS) : null;
+            Message<String> message = remaining > 0 ? receiver.receive((int) remaining, MILLISECONDS) : null;
             if (message == null) {
                 break;
             }
-            assertTrue(expected.containsKey(message.getValue()), "unexpected message " + message.getValue());
+            assertThat(expected).as("unexpected message").containsKey(message.getValue());
             received.putIfAbsent(message.getValue(), message);
         }
         return received;
+    }
+
+    /**
+     * {@link Consumer#receive(int, TimeUnit)} or {@link Reader#readNext(int, TimeUnit)}.
+     */
+    private interface Receiver {
+        Message<String> receive(int timeout, TimeUnit unit) throws PulsarClientException;
     }
 }
