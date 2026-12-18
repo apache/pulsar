@@ -1238,7 +1238,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      */
     private void readEntriesWithSkip(int numOfEntriesToRead, long maxSizeBytes, ReadEntriesCallback callback,
                                      Object ctx, Position maxPosition, Predicate<Position> skipCondition) {
-        PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+        readOperationStarted();
         // Skip deleted entries.
         boolean skipOnlyMessageDeleted = skipCondition == null;
         OpReadEntry op;
@@ -1421,6 +1421,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
             op.skipOnlyMessageDeleted = skipOnlyMessageDeleted;
+            Position waitPosition = op.readPosition;
             WaitingRead waitingRead = new WaitingRead(op);
             if (!WAITING_READ_OP_UPDATER.compareAndSet(this, null, waitingRead)) {
                 op.recycle();
@@ -1428,7 +1429,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            log.debug().attr("readPosition", op.readPosition).log("Deferring retry of read at position");
+            log.debug().attr("readPosition", waitPosition).log("Deferring retry of read at position");
 
             // Check again for new entries after the configured time, then if still no entries are available register
             // to be notified
@@ -1451,7 +1452,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             log.debug().attr("opReadId", opReadId).log("Re-trying the read for op id");
 
             if (isClosed()) {
-                callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
+                failWaitingRead(waitingRead, new CursorAlreadyClosedException("Cursor was already closed"));
                 return;
             }
 
@@ -1474,7 +1475,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     log.debug()
                             .attr("readPosition", op.readPosition)
                             .log("Cancelled notification and scheduled read at");
-                    PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+                    readOperationStarted();
                     ledger.asyncReadEntries(op);
                 } else {
                     log.debug().attr("opReadId", opReadId).log("Notification was already cancelled for op id");
@@ -1498,7 +1499,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
             }
         } catch (Throwable t) {
-            callback.readEntriesFailed(new ManagedLedgerException(t), ctx);
+            failWaitingRead(waitingRead, new ManagedLedgerException(t));
+        }
+    }
+
+    private void failWaitingRead(WaitingRead waitingRead, ManagedLedgerException exception) {
+        // A cancellation, notification or close may already have claimed this registration.
+        if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
+            waitingRead.op.failWaitingRead(exception);
         }
     }
 
@@ -4060,8 +4068,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         WaitingRead waitingRead = WAITING_READ_OP_UPDATER.getAndSet(this, WAITING_READ_FOR_CLOSED_CURSOR);
         if (waitingRead != null && waitingRead != WAITING_READ_FOR_CLOSED_CURSOR) {
-            OpReadEntry opReadEntry = waitingRead.op;
-            opReadEntry.readEntriesFailed(new CursorAlreadyClosedException("Cursor is closing"), opReadEntry.ctx);
+            waitingRead.op.failWaitingRead(new CursorAlreadyClosedException("Cursor is closing"));
         }
     }
 
@@ -4795,11 +4802,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             if (isClosed()) {
                 // If the cursor is closed, we should not read any more entries
                 log.debug("Cursor is already closed, ignoring notification");
-                opReadEntry.readEntriesFailed(new ManagedLedgerException.CursorAlreadyClosedException(
-                        "Cursor was already closed"), opReadEntry.ctx);
+                opReadEntry.failWaitingRead(new CursorAlreadyClosedException("Cursor was already closed"));
                 return;
             }
-            PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+            readOperationStarted();
             opReadEntry.readPosition = getReadPosition();
             ledger.asyncReadEntries(opReadEntry);
         } else {
@@ -4872,6 +4878,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (completedSwitch != null) {
             completedSwitch.complete(null);
         }
+    }
+
+    // Count each dispatched operation once, including each scan batch but excluding waits and continuations.
+    void readOperationStarted() {
+        PENDING_READ_OPS_UPDATER.incrementAndGet(this);
     }
 
     void readOperationCompleted() {
