@@ -234,6 +234,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final String topicNameWithoutPartition;
 
     private final Map<MessageIdAdv, List<MessageImpl<T>>> possibleSendToDeadLetterTopicMessages;
+    private final Map<MessageIdAdv, CompletableFuture<Boolean>> deadLetterSendsInProgress = new ConcurrentHashMap<>();
 
     private final DeadLetterPolicy deadLetterPolicy;
 
@@ -1088,6 +1089,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             clearReceiverQueue(true);
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
 
@@ -1494,6 +1496,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         synchronized (this) {
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
+                deadLetterSendsInProgress.clear();
             }
         }
         acknowledgmentsGroupingTracker.close();
@@ -2871,7 +2874,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .setEntryId(messageId.getEntryId());
     }
 
-    @SuppressWarnings("unchecked")
     private CompletableFuture<Boolean> processPossibleToDLQ(MessageIdAdv messageId) {
         if (possibleSendToDeadLetterTopicMessages == null) {
             return CompletableFuture.completedFuture(false);
@@ -2882,6 +2884,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return CompletableFuture.completedFuture(false);
         }
 
+        CompletableFuture<Boolean> future = deadLetterSendsInProgress.computeIfAbsent(deadLetterKey,
+                ignored -> sendToDeadLetterTopic(messageId, deadLetterKey, cachedMessages));
+        future.whenComplete((ignored, ex) -> deadLetterSendsInProgress.remove(deadLetterKey, future));
+        return future;
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Boolean> sendToDeadLetterTopic(MessageIdAdv messageId, MessageIdAdv deadLetterKey,
+                                                              List<MessageImpl<T>> cachedMessages) {
         // Producer customizers can throw before returning a future; handle them as send failures.
         CompletableFuture<Producer<byte[]>> producerFuture =
                 FutureUtil.supplySafely(this::initDeadLetterProducerIfNeeded);
