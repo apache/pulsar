@@ -61,6 +61,9 @@ public interface Topics {
     /**
      * Start temporary publish tracing. Retry transient failures up to three times, returning the first
      * confirmed success for each target and the outstanding failures in first-seen target order.
+     * Tracing a partitioned or scalable topic by its logical name requires authentication to be enabled
+     * and the internal broker client to have superuser privileges. With authentication disabled, specify
+     * an individual partition or segment instead.
      */
     default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));

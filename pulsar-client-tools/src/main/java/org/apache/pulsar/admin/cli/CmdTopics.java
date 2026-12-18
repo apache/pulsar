@@ -3125,7 +3125,9 @@ public class CmdTopics extends CmdBase {
         }
     }
 
-    @Command(description = "Temporarily trace successful publish receipts")
+    @Command(description = "Temporarily trace successful publish receipts. Tracing a whole partitioned or scalable"
+            + " topic requires authentication and a superuser broker client. With authentication disabled, specify"
+            + " a partition or segment.")
     private class StartPublishTrace extends PublishTraceCommand {
         @Parameters(index = "0", description = "Full persistent topic, partition or segment name")
         String target;

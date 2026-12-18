@@ -20,6 +20,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -28,6 +29,8 @@ import java.util.stream.IntStream;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.service.PublishTraceRule.Scope;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.internal.TopicsImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.PublishTraceRequest;
@@ -37,6 +40,36 @@ import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 public class PublishTraceTest extends SharedPulsarBaseTest {
+    @Test(timeOut = 30000)
+    public void logicalTracingRequiresAuthenticationButExactPartitionStillWorks() throws Exception {
+        assertThat(getConfig().isAuthenticationEnabled()).isFalse();
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        String partition = TopicName.get(topic).getPartition(0).toString();
+        var loaded = loadPersistentTopic(partition);
+        String scalable = "topic://" + getNamespace() + "/scalable";
+        admin.scalableTopics().createScalableTopic(scalable, 1);
+
+        var topics = (TopicsImpl) admin.topics();
+        var exact = new PublishTraceRequest(partition, 1, 0, 60);
+        assertAuthenticationRequired(topics.startPublishTraceAsync(new PublishTraceRequest(topic, 1, 0, 60)));
+        assertAuthenticationRequired(topics.startPublishTraceAsync(new PublishTraceRequest(scalable, 1, 0, 60)));
+        assertAuthenticationRequired(topics.checkPublishTraceFanoutAsync());
+        assertAuthenticationRequired(topics.startLogicalPublishTraceAsync(exact, System.currentTimeMillis() + 60_000));
+        assertThat(loaded.activePublishTraceRule()).isNull();
+
+        var result = topics.startPublishTraceAsync(exact).get(10, TimeUnit.SECONDS);
+        assertThat(result.results().get(0).status()).isEqualTo("started");
+    }
+
+    private static void assertAuthenticationRequired(CompletableFuture<?> request) {
+        assertThatThrownBy(() -> request.get(10, TimeUnit.SECONDS)).cause()
+                .isInstanceOfSatisfying(PulsarAdminException.class, error -> {
+                    assertThat(error.getStatusCode()).isEqualTo(403);
+                    assertThat(error.getHttpError()).contains("authentication to be enabled", "superuser");
+                });
+    }
+
     @Test(timeOut = 30000)
     public void unloadingBundleReturnsRetryableFailureWithoutInstallingRule() throws Exception {
         String name = newTopicName();

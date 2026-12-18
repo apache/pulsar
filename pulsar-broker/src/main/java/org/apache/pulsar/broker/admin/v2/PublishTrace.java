@@ -65,6 +65,9 @@ import org.apache.pulsar.common.util.FutureUtil;
 @Consumes(MediaType.APPLICATION_JSON)
 @CustomLog
 public class PublishTrace extends AdminResource {
+    private static final String FANOUT_AUTH_REQUIRED = "Logical publish tracing requires authentication to be enabled"
+            + " and the internal broker client to have superuser privileges";
+
     @POST
     @Path("/topics")
     public void topics(@Suspended AsyncResponse response, JsonNode body) {
@@ -139,8 +142,7 @@ public class PublishTrace extends AdminResource {
     private CompletableFuture<Void> authorizeFanout() {
         if (!config().isAuthenticationEnabled() || clientAppId() == null
                 || clientAuthData() instanceof AuthenticationDataAnonymous) {
-            return CompletableFuture.failedFuture(new RestException(Status.FORBIDDEN,
-                    "Logical publish tracing requires an authenticated superuser broker client"));
+            return CompletableFuture.failedFuture(new RestException(Status.FORBIDDEN, FANOUT_AUTH_REQUIRED));
         }
         return checkSuperUserAccessAsync();
     }
@@ -251,7 +253,7 @@ public class PublishTrace extends AdminResource {
                 Throwable cause = FutureUtil.unwrapCompletionException(error);
                 if (cause instanceof PulsarAdminException admin
                         && (admin.getStatusCode() == 401 || admin.getStatusCode() == 403)) {
-                    throw new RestException(Status.FORBIDDEN, "Logical tracing requires a superuser broker client");
+                    throw new RestException(Status.FORBIDDEN, FANOUT_AUTH_REQUIRED);
                 }
                 throw new RestException(Status.SERVICE_UNAVAILABLE, "Unable to verify broker client access");
             }).thenCompose(__ -> available(enumerate.get()))
