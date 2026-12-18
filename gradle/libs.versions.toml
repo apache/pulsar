@@ -216,7 +216,7 @@ hadoop-thirdparty = "1.6.0"
 # Maintained fork of com.jcraft:jsch (same com.jcraft.jsch package) used by Hadoop's SFTP filesystem
 jsch = "2.28.9"
 jclouds = "2.7.0"
-thrift = "0.24.0"
+thrift = "0.25.0"
 datasketches-memory = "4.1.0"
 datasketches-java = "7.0.1"
 # Shading
