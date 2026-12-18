@@ -343,17 +343,8 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
     private List<String> addDuringTheCloseOfTheLedgerOfAFullAdd(boolean closeOfManagedLedgerAnswersFirst)
             throws Exception {
         ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
-        ledger.getConfig().setMaxEntriesPerLedger(1);
         // Hold the closes of the ledger: the add that fills it does not complete until the test releases its close
-        LedgerHandle fullLedger = spy(ledger.currentLedger);
-        List<Runnable> closeCallbacks = new CopyOnWriteArrayList<>();
-        doAnswer(invocation -> {
-            AsyncCallback.CloseCallback callback = invocation.getArgument(0);
-            Object ctx = invocation.getArgument(1);
-            closeCallbacks.add(() -> callback.closeComplete(BKException.Code.OK, fullLedger, ctx));
-            return null;
-        }).when(fullLedger).asyncClose(any(), any());
-        ledger.currentLedger = fullLedger;
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
 
         List<String> events = new CopyOnWriteArrayList<>();
 
