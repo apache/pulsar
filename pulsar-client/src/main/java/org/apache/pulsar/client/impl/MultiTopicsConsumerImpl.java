@@ -304,6 +304,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 } else if (skipDueToSeek) {
                     log.info("[{}] [{}] Skip processing message {} received during seek", topic, subscription,
                             msg.getMessageId());
+                    // The application never gets this message, so it can never be acknowledged: drop its chunk
+                    // mapping, which the sub consumer registered when it received the message.
+                    consumer.unAckedChunkedMessageIdSequenceMap.remove(msg.getMessageId());
                 }
             });
 
@@ -962,7 +965,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     private void beforeSeek() {
         duringSeek = true;
         unAckedMessageTracker.clear();
-        clearIncomingMessages();
+        Message<T> message;
+        while ((message = incomingMessages.poll()) != null) {
+            // Discarded by the seek, never acknowledged: drop the chunk mapping that the sub consumer registered.
+            TopicMessageImpl<?> topicMessage = (TopicMessageImpl<?>) message;
+            topicMessage.receivedByconsumer.unAckedChunkedMessageIdSequenceMap
+                    .remove(topicMessage.getMessage().getMessageId());
+            discardIncomingMessage(message);
+        }
     }
 
     private void afterSeek(CompletableFuture<Void> seekFuture, @Nullable Throwable throwable) {
