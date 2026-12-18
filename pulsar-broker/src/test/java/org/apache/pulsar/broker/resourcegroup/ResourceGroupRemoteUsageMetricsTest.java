@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.resourcegroup;
 
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.resource.usage.NetworkUsage;
@@ -88,7 +89,9 @@ public class ResourceGroupRemoteUsageMetricsTest extends MockedPulsarServiceBase
 
     @Test
     public void testResourceGroupDeleteRemovesRemoteUsageSeries() throws Exception {
-        final String rgName = "rg-remote-usage-series-test";
+        // The counters are static and outlive the test instance, so a unique name keeps a TestNG retry of this
+        // method from seeing the series of the previous attempt.
+        final String rgName = "rg-remote-usage-series-test-" + UUID.randomUUID();
         final String remoteBroker = "pulsar://stale-broker-1.test:8080";
         final NamespaceName ns = NamespaceName.get("rgum-tenant/rgum-ns");
 
