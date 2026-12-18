@@ -2851,6 +2851,10 @@ public class BrokerService implements Closeable {
                                                         persistentTopic.applyBrokerTraceOnce(latest);
                                                     }
                                                     addTopicToStatsMaps(topicName, persistentTopic);
+                                                    if (topicName.isSegment() && scalableTopicService != null) {
+                                                        scalableTopicService.scheduleControllerOwnerCheck(
+                                                                topicName, persistentTopic);
+                                                    }
                                                 }
                                             })
                                             .exceptionally((ex) -> {
