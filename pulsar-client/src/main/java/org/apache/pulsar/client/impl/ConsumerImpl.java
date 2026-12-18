@@ -2374,8 +2374,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @Override
     protected synchronized void messageProcessed(Message<?> msg) {
         ClientCnx currentCnx = cnx();
-        ClientCnx msgCnx = ((MessageImpl<?>) msg).getCnx();
-        lastDequeuedMessageId = msg.getMessageId();
+        MessageImpl<?> msgImpl = (MessageImpl<?>) msg;
+        ClientCnx msgCnx = msgImpl.getCnx();
+        // A message that arrived before the last seek or cluster switch, but that the application took only after it,
+        // must not move the position back: a reconnection would restart from it. After a cluster switch, it is a
+        // position of the previous cluster.
+        if (msgImpl.getConsumerSeekCount() == seekCount.get()) {
+            lastDequeuedMessageId = msg.getMessageId();
+        }
 
         messagesPrefetchedGauge.decrement();
         messagesReceivedCounter.increment();

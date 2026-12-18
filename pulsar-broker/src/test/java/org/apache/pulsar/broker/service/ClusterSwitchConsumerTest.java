@@ -292,6 +292,31 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
     }
 
     /**
+     * A consumer without a receiver queue asks the broker for one message per receive. A receive that waits when the
+     * client switches gets a message of B: the consumer asks B for it once it subscribed there.
+     */
+    @Test
+    public void testPendingReceiveOfZeroQueueConsumerCompletesOnNewCluster() throws Exception {
+        String topic = newTopic();
+        Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .receiverQueueSize(0).subscribe()) {
+            // A has no message: the receive waits
+            CompletableFuture<Message<String>> pending = consumer.receiveAsync();
+            assertThat(pending).as("receive on A, which has no message").isNotDone();
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+
+            assertThat(pending).succeedsWithin(TIMEOUT).extracting(Message::getValue).isEqualTo("b-0");
+            assertThat(consumer.receiveAsync()).succeedsWithin(TIMEOUT).extracting(Message::getValue)
+                    .isEqualTo("b-1");
+        }
+        assertThat(onB).hasSize(MESSAGES);
+    }
+
+    /**
      * Publish one of the 2 chunks of a message, as its producer would, on the cluster of {@code broker} only.
      */
     private static void publishChunk(PulsarService broker, String topic, int chunkId, String payload)
