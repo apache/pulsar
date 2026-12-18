@@ -764,13 +764,14 @@ public class BrokerService implements Closeable {
                     .map(storage -> storage.getManagedLedgerFactory().getEntryCacheManager())
                     .filter(RangeEntryCacheManagerImpl.class::isInstance)
                     .map(RangeEntryCacheManagerImpl.class::cast).distinct().toList();
+            var telemetry = pulsar.getOpenTelemetry();
             requestFrameMemoryController = RequestFrameMemoryController.create(
                     serviceConfig.getInProgressRequestFrameMemoryLimitEnabled(),
-                    serviceConfig::getMaxMessagePublishBufferSizeInMB, pulsar.getOpenTelemetry().getMeter(),
+                    serviceConfig::getMaxMessagePublishBufferSizeInMB, telemetry.getMeter(),
                     this::notifyRequestMemoryChanged,
                     () -> managers.forEach(RangeEntryCacheManagerImpl::clearSharedPublishEntries));
             managers.forEach(manager -> manager.setMarkSharedPublishEntries(true));
-            requestFrameMemoryController.start();
+            requestFrameMemoryController.start(telemetry.getPrometheusMetrics());
         }
         for (BindAddress a : bindAddresses) {
             InetSocketAddress addr = new InetSocketAddress(a.getAddress().getHost(), a.getAddress().getPort());
