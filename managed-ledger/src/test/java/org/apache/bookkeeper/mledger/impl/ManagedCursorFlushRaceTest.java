@@ -62,8 +62,9 @@ public class ManagedCursorFlushRaceTest extends MockedBookKeeperTestCase {
             ledger.addEntry(("entry-" + i).getBytes(StandardCharsets.UTF_8));
         }
 
-        // Consume the limiter's initial burst and prove that acks are deferred: keep mark-deleting the next
-        // position until an ack completes with the cursor dirty, which only happens when the limiter refuses it.
+        // Prove that acks are deferred: at this rate the limiter has no permit to grant, so the first ack should
+        // complete with the cursor dirty. The loop only guards against a limiter that does grant a permit: it
+        // keeps mark-deleting the next position until an ack completes with the cursor dirty.
         Position deferredPosition = firstEntry;
         boolean deferred = false;
         for (int i = 0; i < 10 && !deferred; i++) {
