@@ -1003,6 +1003,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             addOperation.failed(new ManagedLedgerTerminatedException("Managed ledger was already terminated"));
             return;
         } else if (state == State.Closed) {
+            if (!pendingAddEntries.isEmpty() || !addsClosingTheirLedger.isDone()) {
+                // The close of the managed ledger still completes the adds ahead of this one: it fails this one after
+                // them, so that a writer never sees an add rejected before the earlier ones are confirmed
+                pendingAddEntries.add(addOperation);
+                return;
+            }
             addOperation.failed(new ManagedLedgerAlreadyClosedException("Managed ledger was already closed"));
             return;
         } else if (state == State.WriteFailed) {
@@ -1972,23 +1978,31 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * has closed the current ledger, if there is one, so BookKeeper has answered every add of it. This runs on the
      * managed ledger executor unless the executor is shut down: the adds that BookKeeper acknowledged complete first,
      * and nothing takes an add out of the queue while {@link OpAddEntry#run()} completes the one at its head. An add
-     * that filled its ledger before the close is not in the queue. The close then finishes when that add got its
-     * callback, on the thread of that callback.
+     * that filled its ledger before the close is not in the queue. The adds behind it are failed, and the close
+     * finishes, when that add got its callback.
      */
     private void failPendingAddsThenFinishClose(Runnable finishClose) {
         Runnable failPendingAdds = () -> {
             clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger is closed"));
+            finishClose.run();
+        };
+        executeOrRunIfRejected(() -> {
             CompletableFuture<Void> addsClosingTheirLedger = this.addsClosingTheirLedger;
             if (addsClosingTheirLedger.isDone()) {
-                finishClose.run();
+                failPendingAdds.run();
             } else {
-                addsClosingTheirLedger.thenRun(finishClose);
+                // The add gets its callback on a BookKeeper thread. Go back to the executor, where the adds are queued,
+                // so that no add is queued after the queue was drained
+                addsClosingTheirLedger.thenRun(() -> executeOrRunIfRejected(failPendingAdds));
             }
-        };
+        });
+    }
+
+    private void executeOrRunIfRejected(Runnable task) {
         try {
-            executor.execute(failPendingAdds);
+            executor.execute(task);
         } catch (RejectedExecutionException e) {
-            failPendingAdds.run();
+            task.run();
         }
     }
 
@@ -2390,8 +2404,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (currentLedger == lh && (state == State.ClosingLedger || state == State.LedgerOpened)) {
             STATE_UPDATER.set(this, State.ClosedLedger);
         } else if (state == State.Closed) {
-            // The managed ledger was closed during the write operation
-            clearPendingAddEntries(new ManagedLedgerAlreadyClosedException("Managed ledger was already closed"));
+            // The close of the managed ledger fails the pending adds, after the add that filled its ledger completed
             return;
         } else if (state.isFenced()) {
             clearPendingAddEntries(new ManagedLedgerFencedException("Managed ledger is fenced"));
