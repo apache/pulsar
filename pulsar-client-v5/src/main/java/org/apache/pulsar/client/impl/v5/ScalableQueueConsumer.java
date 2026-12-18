@@ -98,7 +98,7 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
     private final DeadLetterPolicy dlqPolicy;
     /** Resolved DLQ topic name (defaulted if the policy didn't provide one). */
     private final String dlqTopic;
-    /** Lazily created on first send-to-DLQ; shared by all segments. */
+    /** Lazily created on first send-to-DLQ, and again after a failed creation; shared by all segments. */
     private volatile CompletableFuture<Producer<byte[]>> dlqProducerFuture;
     private final Object dlqProducerLock = new Object();
 
@@ -583,15 +583,17 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
 
     private CompletableFuture<Producer<byte[]>> getOrCreateDlqProducer() {
         var existing = dlqProducerFuture;
-        if (existing != null) {
+        if (existing != null && !existing.isCompletedExceptionally()) {
             return existing;
         }
         synchronized (dlqProducerLock) {
-            if (dlqProducerFuture == null) {
+            if (dlqProducerFuture == null || dlqProducerFuture.isCompletedExceptionally()) {
                 if (closed) {
                     // closeAsync() has already read the field; a producer created now would never be closed.
                     return CompletableFuture.failedFuture(new AlreadyClosedException("Consumer is closed"));
                 }
+                // A failed creation is not cached: the next forward (the redelivery of the message
+                // whose forward failed) creates the producer again.
                 dlqProducerFuture = client.newProducer(Schema.bytes())
                         .topic(dlqTopic)
                         // Forwarding runs on the client's own threads, which must not block on the

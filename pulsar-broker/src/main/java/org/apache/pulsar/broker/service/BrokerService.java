@@ -203,6 +203,8 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
@@ -764,13 +766,14 @@ public class BrokerService implements Closeable {
                     .map(storage -> storage.getManagedLedgerFactory().getEntryCacheManager())
                     .filter(RangeEntryCacheManagerImpl.class::isInstance)
                     .map(RangeEntryCacheManagerImpl.class::cast).distinct().toList();
+            var telemetry = pulsar.getOpenTelemetry();
             requestFrameMemoryController = RequestFrameMemoryController.create(
                     serviceConfig.getInProgressRequestFrameMemoryLimitEnabled(),
-                    serviceConfig::getMaxMessagePublishBufferSizeInMB, pulsar.getOpenTelemetry().getMeter(),
+                    serviceConfig::getMaxMessagePublishBufferSizeInMB, telemetry.getMeter(),
                     this::notifyRequestMemoryChanged,
                     () -> managers.forEach(RangeEntryCacheManagerImpl::clearSharedPublishEntries));
             managers.forEach(manager -> manager.setMarkSharedPublishEntries(true));
-            requestFrameMemoryController.start();
+            requestFrameMemoryController.start(telemetry.getPrometheusMetrics());
         }
         for (BindAddress a : bindAddresses) {
             InetSocketAddress addr = new InetSocketAddress(a.getAddress().getHost(), a.getAddress().getPort());
@@ -2591,6 +2594,32 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /** Checks the shadow source in topic metadata without loading the topic. */
+    public CompletableFuture<Boolean> isShadowTopicAsync(TopicName topicName) {
+        if (!topicName.isPartitioned()) {
+            return hasShadowLedgerProperty(topicName);
+        }
+        var parent = TopicName.get(topicName.getPartitionedTopicName());
+        return fetchPartitionedTopicMetadataAsync(parent).thenCompose(metadata -> {
+            if (metadata.partitions == PartitionedTopicMetadata.NON_PARTITIONED) {
+                return hasShadowLedgerProperty(topicName);
+            }
+            return CompletableFuture.completedFuture(topicName.getPartitionIndex() < metadata.partitions
+                    && MapUtils.getString(metadata.properties, PROPERTY_SOURCE_TOPIC_KEY) != null);
+        });
+    }
+
+    private CompletableFuture<Boolean> hasShadowLedgerProperty(TopicName topicName) {
+        // Resolving the effective storage policy can start a system-topic reader and load the entire bundle.
+        // Query the configured factories directly for the immutable shadow source instead.
+        String name = topicName.getPersistenceNamingEncoding();
+        var checks = managedLedgerStorage.getStorageClasses().stream()
+                .map(storage -> storage.getManagedLedgerFactory().getManagedLedgerPropertiesAsync(name)
+                        .thenApply(properties -> MapUtils.getString(properties, PROPERTY_SOURCE_TOPIC_KEY) != null))
+                .toList();
+        return FutureUtil.waitForAll(checks).thenApply(__ -> checks.stream().anyMatch(CompletableFuture::join));
+    }
+
     @VisibleForTesting
     protected CompletableFuture<Map<String, String>> fetchTopicPropertiesAsync(TopicName topicName) {
         if (!topicName.isPartitioned()) {
@@ -2784,6 +2813,10 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {
                                                 final var latency = context.getSnapshot();
+                                                PublishTraceRule atLoad = brokerTraceRule;
+                                                if (atLoad != null) {
+                                                    persistentTopic.applyBrokerTraceOnce(atLoad);
+                                                }
                                                 if (!topicFuture.complete(Optional.of(persistentTopic))) {
                                                     // Check create persistent topic timeout.
                                                     if (topicFuture.isCompletedExceptionally()) {
@@ -2814,7 +2847,15 @@ public class BrokerService implements Closeable {
                                                         });
                                                     });
                                                 } else {
+                                                    PublishTraceRule latest = brokerTraceRule;
+                                                    if (latest != atLoad && latest != null) {
+                                                        persistentTopic.applyBrokerTraceOnce(latest);
+                                                    }
                                                     addTopicToStatsMaps(topicName, persistentTopic);
+                                                    if (topicName.isSegment() && scalableTopicService != null) {
+                                                        scalableTopicService.scheduleControllerOwnerCheck(
+                                                                topicName, persistentTopic);
+                                                    }
                                                 }
                                             })
                                             .exceptionally((ex) -> {
@@ -3377,6 +3418,47 @@ public class BrokerService implements Closeable {
             Optional<Topic> topic = extractTopic(t);
             topic.ifPresent(consumer::accept);
         });
+    }
+
+    private final Map<TopicName, CompletableFuture<Void>> publishTraceStarts = new HashMap<>();
+    private final Object brokerTraceLock = new Object();
+    private volatile PublishTraceRule brokerTraceRule;
+
+    public CompletableFuture<PublishTraceResponse> serializePublishTraceStart(
+            TopicName name, Supplier<CompletableFuture<PublishTraceResponse>> action) {
+        var done = new CompletableFuture<Void>();
+        CompletableFuture<Void> previous;
+        synchronized (publishTraceStarts) {
+            previous = publishTraceStarts.put(name, done);
+        }
+        var ready = previous == null ? CompletableFuture.<Void>completedFuture(null) : previous;
+        return ready.thenComposeAsync(__ -> action.get(), executor()).whenComplete((result, error) -> {
+            synchronized (publishTraceStarts) {
+                publishTraceStarts.remove(name, done);
+            }
+            done.complete(null);
+        });
+    }
+
+    public Result startBrokerPublishTrace(String target, PublishTraceRule request) {
+        synchronized (brokerTraceLock) {
+            PublishTraceRule current = brokerTraceRule;
+            if (current != null && current.active(System.currentTimeMillis()) != null) {
+                return current.matches(request) ? current.result(target, "retained")
+                        : Result.failed(target, "A broker rule with different parameters is active", true);
+            }
+            brokerTraceRule = request;
+            forEachPersistentTopic(topic -> topic.applyBrokerTraceOnce(request));
+            pulsar.getExecutor().schedule(() -> {
+                synchronized (brokerTraceLock) {
+                    if (brokerTraceRule == request) {
+                        brokerTraceRule = null;
+                    }
+                }
+                forEachPersistentTopic(PersistentTopic::activePublishTraceRule);
+            }, Math.max(0, request.expiresAt() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            return request.result(target, "started");
+        }
     }
 
     public void forEachPersistentTopic(Consumer<PersistentTopic> consumer) {

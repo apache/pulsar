@@ -51,10 +51,15 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
+            @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
+            @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnPersistentTopic(@Suspended final AsyncResponse asyncResponse,
                                @Parameter(description = "Specify the tenant", required = true)
@@ -87,10 +92,15 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a partition of a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
+            @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
+            @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
                                         @Parameter(description = "Specify the tenant", required = true)
@@ -125,10 +135,15 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
+            @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
+            @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnNonPersistentTopic(@Suspended final AsyncResponse asyncResponse,
                                          @Parameter(description = "Specify the tenant", required = true)
@@ -163,10 +178,15 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200",
                     description = "Produce message to a partition of a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
+            @ApiResponse(responseCode = "409", description = "The schema is incompatible with the topic's schema"),
             @ApiResponse(responseCode = "412", description = "Namespace name is not valid"),
+            @ApiResponse(responseCode = "422", description = "The schema data is invalid"),
             @ApiResponse(responseCode = "500", description = "Internal server error") })
     public void produceOnNonPersistentTopicPartition(@Suspended final AsyncResponse asyncResponse,
                                                   @Parameter(description = "Specify the tenant", required = true)
