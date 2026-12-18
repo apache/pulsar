@@ -1517,7 +1517,7 @@ public class ScalableTopics extends AdminResource {
      * via Jackson), so the raw bytes include the JSON quotes. Decode it back to a plain
      * string.
      */
-    private static String deserializeLeaderBrokerId(byte[] bytes) {
+    static String deserializeLeaderBrokerId(byte[] bytes) {
         try {
             return org.apache.pulsar.common.util.ObjectMapperFactory.getMapper()
                     .reader().readValue(bytes, String.class);

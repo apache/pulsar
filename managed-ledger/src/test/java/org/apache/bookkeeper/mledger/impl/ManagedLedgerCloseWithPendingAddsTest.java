@@ -47,7 +47,9 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -146,6 +148,37 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(completed).as("positions of the adds completed when the close completed")
                 .containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
         assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
+    }
+
+    @Test(timeOut = 30000)
+    public void traceLedgerCloseWaitEndsBeforeRolloverHandoff() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        record Sample(PublishTrace getPublishTrace) implements PublishTrace.Context { }
+        var trace = new PublishTrace(0);
+        ledger.asyncAddEntry(new byte[]{1}, recordResult(() -> { }), new Sample(trace));
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+
+        CountDownLatch release = new CountDownLatch(1);
+        block("managed ledger executor", ledger.getExecutor()::execute, release);
+        long beforeCallback = System.nanoTime();
+        long afterCallback;
+        try {
+            closeCallbacks.getFirst().run();
+            afterCallback = System.nanoTime();
+            assertThat(completed).isEmpty();
+        } finally {
+            release.countDown();
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(completed).hasSize(1));
+
+        long now = System.nanoTime();
+        var event = ObjectMapperFactory.getMapper().reader().readTree(trace.receipt(ledger.getName(), now, now));
+        var close = event.get("spans").findParents("stage").stream()
+                .filter(span -> "ledger_close_wait".equals(span.get("stage").asText())).findFirst().orElseThrow();
+        assertThat(close.get("start_ns").longValue())
+                .isBetween(event.get("trace_start_ns").longValue(), beforeCallback);
+        assertThat(close.get("end_ns").longValue()).isBetween(beforeCallback, afterCallback);
     }
 
     @DataProvider
