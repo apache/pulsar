@@ -35,6 +35,7 @@ import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentStickyKeyDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -100,24 +101,59 @@ public class PeriodicStatsKeySharedDetailsTest extends SharedPulsarBaseTest {
                             }
                         });
                 String rgName = "stats-key-shared-rg";
-                rgs.resourceGroupCreate(rgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
                 NamespaceName testNamespace = NamespaceName.get(getNamespace());
-                rgs.registerNameSpace(rgName, testNamespace);
                 try {
-                    int passesBefore = countingSelector.consumerKeyHashRangePasses();
-                    rgs.aggregateResourceGroupLocalUsages();
-                    int passesAfter = countingSelector.consumerKeyHashRangePasses();
-                    Assert.assertEquals(passesAfter - passesBefore, 0,
+                    // The service reconciles its in-memory registrations with the metadata store in the
+                    // background and drops the ones that are not persisted, such as this test's. Register again
+                    // and retry until an aggregation that really ran (the aggregation latency was observed) is
+                    // measured, so the check can neither fail spuriously nor pass without the aggregation.
+                    AtomicInteger extraPasses = new AtomicInteger();
+                    Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(10, TimeUnit.MILLISECONDS)
+                            .untilAsserted(() -> {
+                                registerIfMissing(rgs, rgName, testNamespace);
+                                long aggregationsBefore =
+                                        ResourceGroupService.getRgUsageAggregationLatency().getCount();
+                                int passesBefore = countingSelector.consumerKeyHashRangePasses();
+                                rgs.aggregateResourceGroupLocalUsages();
+                                int passesAfter = countingSelector.consumerKeyHashRangePasses();
+                                Assert.assertTrue(
+                                        ResourceGroupService.getRgUsageAggregationLatency().getCount()
+                                                > aggregationsBefore,
+                                        "The resource-usage aggregation did not run");
+                                extraPasses.set(passesAfter - passesBefore);
+                            });
+                    Assert.assertEquals(extraPasses.get(), 0,
                             "Periodic resource-usage aggregation must not compute Key_Shared consumer "
                                     + "key-hash ranges it never reads, but the selector hash-ring pass ran "
-                                    + (passesAfter - passesBefore) + " extra time(s) during the aggregation");
+                                    + extraPasses.get() + " extra time(s) during the aggregation");
                 } finally {
-                    rgs.unRegisterNameSpace(rgName, testNamespace);
-                    rgs.resourceGroupDelete(rgName);
+                    // Best-effort cleanup that must not replace the assertion failure above.
+                    try {
+                        rgs.unRegisterNameSpace(rgName, testNamespace);
+                    } catch (PulsarAdminException ignored) {
+                        // already dropped by the service's reconciliation
+                    }
+                    try {
+                        rgs.resourceGroupDelete(rgName);
+                    } catch (PulsarAdminException ignored) {
+                        // already dropped by the service's reconciliation
+                    }
                 }
             } finally {
                 getConfig().setResourceUsageTransportPublishIntervalInSecs(originalPublishInterval);
             }
+        }
+    }
+
+    private static void registerIfMissing(ResourceGroupService rgs, String rgName, NamespaceName namespace)
+            throws PulsarAdminException {
+        try {
+            rgs.resourceGroupCreate(rgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        } catch (PulsarAdminException e) {
+            // the resource group already exists
+        }
+        if (rgs.getNamespaceResourceGroup(namespace) == null) {
+            rgs.registerNameSpace(rgName, namespace);
         }
     }
 
