@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerDeregistered;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createDelayedCompletedFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.mockClientCnx;
@@ -618,6 +620,9 @@ public class PatternMultiTopicsConsumerImplTest {
         runTimerTasks(tasks);
         runTimerTasks(tasks);
         assertThat(invocationCount.get()).isEqualTo(4);
+        ConsumerImpl<byte[]> removed = consumer.consumers.get("persistent://tenant/namespace/topic1");
+        ConsumerImpl<byte[]> retained = consumer.consumers.get("persistent://tenant/namespace/topic2");
+        assertConsumerRegistered(cnx, removed);
         CommandWatchTopicUpdate update2 = new CommandWatchTopicUpdate();
         update2.setWatcherId(topicListWatcher.getWatcherId());
         topics.add("persistent://tenant/namespace/topic3");
@@ -632,6 +637,8 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrder("persistent://tenant/namespace/topic2",
                     "persistent://tenant/namespace/topic3", "persistent://tenant/namespace/topic4");
         });
+        assertConsumerDeregistered(cnx, removed);
+        assertConsumerRegistered(cnx, retained);
         assertThat(invocationCount.get()).isEqualTo(4);
         runTimerTasks(tasks);
         assertThat(invocationCount.get()).isEqualTo(5);
@@ -730,12 +737,14 @@ public class PatternMultiTopicsConsumerImplTest {
             CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(Collections.singleton(topic));
             Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).hasSize(1));
             ConsumerImpl<byte[]> failedChild = consumer.getConsumers().get(0);
+            assertConsumerRegistered(cnx, failedChild);
 
             firstSubscribe.completeExceptionally(
                     new PulsarClientException.TimeoutException("Initial subscribe timed out"));
 
             assertThat(adding).failsWithin(Duration.ofSeconds(5));
             assertThat(failedChild.subscribeFuture()).isCompletedExceptionally();
+            assertConsumerDeregistered(cnx, failedChild);
             assertThat(consumer.getPartitions()).as("a failed child must not mask a missing subscription").isEmpty();
             assertThat(consumer.allTopicPartitionsNumber.get()).isZero();
 
@@ -751,6 +760,8 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.getConsumers()).hasSize(1);
             ConsumerImpl<byte[]> replacement = consumer.getConsumers().get(0);
             assertThat(replacement).isNotSameAs(failedChild);
+            assertThat(replacement.consumerId).isGreaterThan(failedChild.consumerId);
+            assertConsumerRegistered(cnx, replacement);
             assertThat(replacement.getState()).isEqualTo(HandlerState.State.Ready);
             assertThat(replacement.isConnected()).isTrue();
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(1);
@@ -804,6 +815,7 @@ public class PatternMultiTopicsConsumerImplTest {
                 assertThat(consumer.partitionedTopics).doesNotContainKey(base);
                 assertThat(consumer.getPartitions()).containsExactly(healthyTopic);
                 assertThat(consumer.consumers.get(healthyTopic)).isSameAs(healthyChild);
+                assertConsumerRegistered(cnx, healthyChild);
                 assertThat(consumer.allTopicPartitionsNumber.get())
                         .as("failed lookup must roll back only its reserved partitions, attempt %s", attempt)
                         .isEqualTo(1);
@@ -819,6 +831,7 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.getConsumers()).allSatisfy(child -> {
                 assertThat(child.getState()).isEqualTo(HandlerState.State.Ready);
                 assertThat(child.isConnected()).isTrue();
+                assertConsumerRegistered(cnx, child);
             });
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(fullSnapshot.size());
             assertThat(consumer.getCurrentReceiverQueueSize()).isEqualTo(fullSnapshot.size());
@@ -874,6 +887,8 @@ public class PatternMultiTopicsConsumerImplTest {
                 assertThat(consumer.partitionedTopics).doesNotContainKey(base);
                 assertThat(consumer.getPartitions()).containsExactly(healthyTopic);
                 assertThat(consumer.consumers.get(healthyTopic)).isSameAs(healthyChild);
+                assertConsumerRegistered(cnx, healthyChild);
+                assertThat(cnx.consumers.size()).as("only the healthy topic remains registered").isOne();
                 assertThat(consumer.allTopicPartitionsNumber.get())
                         .as("only the healthy topic remains after attempt %s", attempt).isEqualTo(1);
                 assertThat(consumer.getCurrentReceiverQueueSize()).isEqualTo(initialQueueSize);
@@ -895,6 +910,7 @@ public class PatternMultiTopicsConsumerImplTest {
 
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrderElementsOf(recoveredSnapshot);
             assertThat(consumer.consumers.get(healthyTopic)).isSameAs(healthyChild);
+            consumer.getConsumers().forEach(child -> assertConsumerRegistered(cnx, child));
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(recoveredSnapshot.size());
             assertThat(consumer.getCurrentReceiverQueueSize()).isEqualTo(recoveredSnapshot.size());
         } finally {
@@ -935,6 +951,9 @@ public class PatternMultiTopicsConsumerImplTest {
             });
             ConsumerImpl<byte[]> healthyChild = consumer.getConsumers().stream()
                     .filter(child -> child.subscribeFuture().isDone()).findFirst().orElseThrow();
+            ConsumerImpl<byte[]> failedChild = consumer.getConsumers().stream()
+                    .filter(child -> !child.subscribeFuture().isDone()).findFirst().orElseThrow();
+            assertConsumerRegistered(cnx, failedChild);
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(2);
 
             firstSubscribe.completeExceptionally(
@@ -942,6 +961,8 @@ public class PatternMultiTopicsConsumerImplTest {
 
             assertThat(adding).failsWithin(Duration.ofSeconds(5));
             assertThat(consumer.getConsumers()).containsExactly(healthyChild);
+            assertConsumerRegistered(cnx, healthyChild);
+            assertConsumerDeregistered(cnx, failedChild);
             assertThat(healthyChild.getState()).isEqualTo(HandlerState.State.Ready);
             assertThat(consumer.partitionedTopics).containsEntry(base, partitionTopics.size());
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(1);
@@ -1108,6 +1129,7 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.consumers.get(partition1)).isSameAs(reconnecting);
             assertThat(consumer.consumers.get(partition2)).isNotSameAs(failed);
             assertThat(consumer.consumers.get(partition2).getState()).isEqualTo(HandlerState.State.Ready);
+            assertConsumerRegistered(cnx, consumer.consumers.get(partition2));
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(3);
         } finally {
             closingFailed.complete(null);
