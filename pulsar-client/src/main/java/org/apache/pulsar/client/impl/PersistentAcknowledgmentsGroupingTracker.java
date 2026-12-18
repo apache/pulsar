@@ -600,19 +600,46 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     }
 
+    /**
+     * Send the pending acknowledgments if the consumer is subscribed, then drop the ones that remain. With ack
+     * receipts, the receipts of the dropped acknowledgments fail: the messages will be delivered again. They complete
+     * on the calling thread, which must hold no lock that their callbacks may need.
+     */
     @Override
     public void flushAndClean() {
         flush();
-        synchronized (pendingAcksLock) {
-            ackGeneration++;
-            acksPending = false;
-            lastCumulativeAck.reset();
-            pendingIndividualAcks.clear();
-            ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> previousBatchIndexAcks =
-                    pendingIndividualBatchIndexAcks;
-            pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
-            previousBatchIndexAcks.clear();
+        final CompletableFuture<Void> individualAckReceipt;
+        final CompletableFuture<Void> cumulativeAckReceipt;
+        // The write lock keeps the receipts from being handed out while they are replaced. Taken whether or not the
+        // consumer is connected: the acknowledgments that wait for a connection are dropped too.
+        lock.writeLock().lock();
+        try {
+            synchronized (pendingAcksLock) {
+                ackGeneration++;
+                acksPending = false;
+                lastCumulativeAck.reset();
+                pendingIndividualAcks.clear();
+                ConcurrentSkipListMap<MessageIdAdv, ConcurrentBitSet> previousBatchIndexAcks =
+                        pendingIndividualBatchIndexAcks;
+                pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
+                previousBatchIndexAcks.clear();
+            }
+            if (!ackReceiptEnabled) {
+                return;
+            }
+            // A flush hands the receipts of the acknowledgments it sends to their requests: the current ones wait
+            // only for the dropped acknowledgments.
+            individualAckReceipt = currentIndividualAckFuture;
+            cumulativeAckReceipt = currentCumulativeAckFuture;
+            currentIndividualAckFuture = new TimedCompletableFuture<>();
+            currentCumulativeAckFuture = new TimedCompletableFuture<>();
+        } finally {
+            lock.writeLock().unlock();
         }
+        PulsarClientException.MessageAcknowledgeException e = new PulsarClientException.MessageAcknowledgeException(
+                "The acknowledgments were dropped before they were sent");
+        individualAckReceipt.completeExceptionally(e);
+        cumulativeAckReceipt.completeExceptionally(e);
     }
 
     @Override

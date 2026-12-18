@@ -134,6 +134,9 @@ public class PulsarClientImpl implements PulsarClient {
     private final boolean createdScheduledProviders;
     private final boolean createdLookupProviders;
     private volatile LookupService lookup;
+    // Counts the service URL changes. The IDs and positions of one cluster mean nothing on another, so a consumer
+    // compares the generation of its connection with the one it subscribed with, see ConsumerImpl#connectionOpened.
+    private volatile long clusterGeneration = 1;
     private Map<String, LookupService> urlLookupMap = new ConcurrentHashMap<>();
     private final ConnectionPool cnxPool;
     @Getter
@@ -1764,7 +1767,17 @@ public class PulsarClientImpl implements PulsarClient {
 
         conf.setServiceUrl(serviceUrl);
         lookup.updateServiceUrl(serviceUrl);
+        // Before closing the connections, so the reconnections see the new generation
+        clusterGeneration++;
         cnxPool.closeAllConnections();
+    }
+
+    /**
+     * The number of the cluster the client connects to: it starts at 1 and each {@link #updateServiceUrl} increments
+     * it.
+     */
+    long getClusterGeneration() {
+        return clusterGeneration;
     }
 
     public void updateAuthentication(Authentication authentication) throws IOException {

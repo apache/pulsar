@@ -219,7 +219,15 @@ class NegativeAcksTracker implements Closeable {
 
     @Override
     public synchronized void close() {
-        if (timeout != null && !timeout.isCancelled()) {
+        clear();
+    }
+
+    /**
+     * Forget the negatively acknowledged messages without redelivering them.
+     */
+    synchronized void clear() {
+        if (timeout != null) {
+            // A cancelled timeout must not stay: add() would not schedule the next one
             timeout.cancel();
             timeout = null;
         }

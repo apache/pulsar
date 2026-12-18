@@ -216,6 +216,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private final MessageIdAdv initialStartMessageId;
 
+    // The cluster generation (PulsarClientImpl#getClusterGeneration) of the last connection the consumer reset its
+    // state for, see connectionOpened
+    private volatile long subscribedGeneration;
+
     private final long startMessageRollbackDurationInSec;
 
     private volatile boolean hasReachedEndOfTopic;
@@ -405,6 +409,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
         }
         this.initialStartMessageId = this.startMessageId;
+        this.subscribedGeneration = client.getClusterGeneration();
         this.startMessageRollbackDurationInSec = startMessageRollbackDurationInSec;
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
         this.lookupDeadline = System.currentTimeMillis() + client.getConfiguration().getLookupTimeoutMs();
@@ -1051,6 +1056,55 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
+        final long generation = connectionHandler.getConnectionGeneration();
+        // An attempt that started before a service URL change may still have connected to the new cluster: reset
+        // for it too. When it connected to the old cluster, the next connection resets again.
+        if (generation == subscribedGeneration && generation == client.getClusterGeneration()) {
+            return subscribeOnConnection(cnx);
+        }
+        // The state reset runs on the internal executor after the tasks queued there before it, so a message that
+        // the old connection received is either already delivered or discarded with the queue.
+        final CompletableFuture<Void> reset = new CompletableFuture<>();
+        try {
+            internalPinnedExecutor.execute(() -> {
+                try {
+                    resetForClusterSwitch(generation);
+                    reset.complete(null);
+                } catch (Throwable t) {
+                    reset.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            reset.completeExceptionally(e);
+        }
+        return reset.thenCompose(__ -> subscribeOnConnection(cnx));
+    }
+
+    /**
+     * Forget the state that refers to the message IDs of the previous cluster. Each cluster allocates its own ledger
+     * and entry IDs, so the previous cluster's acknowledgments would acknowledge unrelated messages of the new one,
+     * and its positions would skip or filter out the new cluster's messages. Delivery stays at least once: the new
+     * cluster delivers again what was not acknowledged there.
+     */
+    private void resetForClusterSwitch(long generation) {
+        log.info().attr("clusterGeneration", generation).log("Resetting the consumer state for the new cluster");
+        // Without the consumer lock, which the timers may take when they redeliver.
+        unAckedMessageTracker.clear();
+        negativeAcksTracker.clear();
+        // Drops the acknowledgments of the previous cluster: the flush sends nothing, since the consumer stays
+        // Connecting until the new cluster confirms the subscription. Fails the receipts of the dropped
+        // acknowledgments, which runs application callbacks: hold no lock.
+        acknowledgmentsGroupingTracker.flushAndClean();
+        synchronized (this) {
+            clearIncomingMessages();
+            lastDequeuedMessageId = MessageId.earliest;
+            lastMessageIdInBroker = MessageId.earliest;
+            startMessageId = initialStartMessageId;
+        }
+        subscribedGeneration = generation;
+    }
+
+    private CompletableFuture<Void> subscribeOnConnection(final ClientCnx cnx) {
         previousExceptionCount.set(0);
         getConnectionHandler().setMaxMessageSize(cnx.getMaxMessageSize());
 
