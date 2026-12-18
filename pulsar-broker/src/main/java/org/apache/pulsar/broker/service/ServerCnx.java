@@ -3973,6 +3973,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .map(p -> p.subscriptionPatternMaxLength)
                     .orElseGet(conf::getSubscriptionPatternMaxLength);
 
+            // Compile the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            final TopicsPattern compiledPattern;
+            if (effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength) {
+                try {
+                    compiledPattern = service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .attr("requestId", requestId)
+                            .attr("topicsPattern", topicsPattern.get())
+                            .exception(e)
+                            .log("Error GetTopicsOfNamespace: invalid pattern");
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            } else {
+                compiledPattern = null;
+            }
+
             BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
             TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
                     .getTopicListSize(namespaceName.toString(), mode, properties);
@@ -3991,13 +4015,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     List<String> filteredTopics = topics;
 
                                                     if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                        if (compiledPattern != null) {
                                                             filterTopics = true;
-                                                            TopicsPattern.RegexImplementation regexImpl =
-                                                                    conf.getTopicsPatternRegexImplementation();
                                                             filteredTopics = TopicList.filterTopics(filteredTopics,
-                                                                    service.getTopicsPatternCache().get(
-                                                                            topicsPattern.get(), regexImpl));
+                                                                    compiledPattern);
                                                         } else {
                                                             log.info()
                                                                     .attr("get", topicsPattern.get())
