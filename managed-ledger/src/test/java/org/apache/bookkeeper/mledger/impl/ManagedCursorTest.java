@@ -1922,12 +1922,20 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public static Object[][] markDeleteOrderDuringLedgerSwitch() {
-        return new Object[][] {{false, false}, {true, false}, {true, true}};
+        return new Object[][] {
+                // Throttled ACK first, then a queued ACK at the same position.
+                {false, false, false},
+                {false, false, true},
+                // Queued ACK first, then a throttled ACK at the same or a later position.
+                {true, false, false},
+                {true, false, true},
+                {true, true, false}
+        };
     }
 
     @Test(dataProvider = "markDeleteOrderDuringLedgerSwitch", timeOut = 20000)
-    public void testFlushPreservesLatestMarkDeleteDuringLedgerSwitch(boolean throttledLast, boolean advancePosition)
-            throws Exception {
+    public void testFlushPreservesLatestMarkDeleteDuringLedgerSwitch(
+            boolean throttledLast, boolean advancePosition, boolean throttleFlush) throws Exception {
         ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(throttledLast ? 0 : 0.001);
         ManagedLedger ledger = factory.open("flush-during-ledger-switch", config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
@@ -1938,13 +1946,12 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Map<String, Long> v2 = Map.of("version", 2L);
         Map<String, Long> v3 = Map.of("version", 3L);
         cursor.markDelete(first, Map.of("version", 1L));
-        if (throttledLast) {
-            // The queued ACK consumes the only permit.
-            cursor.setThrottleMarkDelete(0.001);
-        } else {
+        if (!throttledLast) {
             cursor.markDelete(first, v2);
             cursor.setThrottleMarkDelete(0);
         }
+        // Give the queued ACK the only permit so the next ACK or flush can be throttled.
+        cursor.setThrottleMarkDelete(0.001);
 
         CompletableFuture<Void> seedResponse = bkc.addEntryResponseGate();
         CompletableFuture<Void> pending;
@@ -1953,10 +1960,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             pending = ManagedLedgerUtils.markDelete(cursor, first, throttledLast ? v2 : v3);
             if (throttledLast) {
                 cursor.markDelete(latest, v3);
+            }
+            if (!throttleFlush) {
                 cursor.setThrottleMarkDelete(0);
             }
             assertThat(cursor.isDirty()).isTrue();
             cursor.flush();
+            assertThat(cursor.isDirty()).isEqualTo(throttleFlush);
             assertThat(pending).isNotDone();
         } finally {
             seedResponse.complete(null);
