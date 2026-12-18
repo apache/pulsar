@@ -81,6 +81,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -1076,6 +1077,13 @@ public class BrokerService implements Closeable {
                 log.warn("Failed to shut down event loop {} after {} ms: {}", name, elapsedMs, e.getMessage());
             }
         });
+    }
+
+    public void collectRequestFrameMemoryMetrics(ObjLongConsumer<String> consumer) {
+        var controller = requestFrameMemoryController;
+        if (controller != null) {
+            controller.collectPrometheusMetrics(consumer);
+        }
     }
 
     private void notifyRequestMemoryChanged() {

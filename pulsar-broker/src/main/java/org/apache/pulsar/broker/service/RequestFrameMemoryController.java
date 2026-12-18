@@ -29,6 +29,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.ObjLongConsumer;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
@@ -39,6 +40,7 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator.RequestPool;
 @Slf4j
 final class RequestFrameMemoryController {
     private static final String PREFIX = "pulsar.broker.publish.in.progress.buffer.memory.";
+    private static final String PROMETHEUS_PREFIX = "pulsar_broker_publish_in_progress_buffer_memory_";
     private static final int ROUNDS_BEFORE_CLEAR = 10;
 
     record Sample(long usage, long reserved, long nanoTime) { }
@@ -114,6 +116,19 @@ final class RequestFrameMemoryController {
             }
             decision.record(throttled ? 1 : 0);
         }, usage, reserved, decision);
+    }
+
+    void collectPrometheusMetrics(ObjLongConsumer<String> consumer) {
+        if (closed) {
+            return;
+        }
+        // Both byte counts come from one successful sample. The throttle decision can change independently.
+        Sample sample = lastSample;
+        if (sample != null) {
+            consumer.accept(PROMETHEUS_PREFIX + "usage_bytes", sample.usage());
+            consumer.accept(PROMETHEUS_PREFIX + "reserved_bytes", sample.reserved());
+        }
+        consumer.accept(PROMETHEUS_PREFIX + "throttled", throttled ? 1 : 0);
     }
 
     void start() {

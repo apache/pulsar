@@ -32,6 +32,7 @@ import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -82,6 +83,7 @@ public class RequestFrameMemoryControllerTest {
             controller.start();
             controller.check(false);
             assertThat(gauges(reader)).containsExactlyEntriesOf(Map.of(PREFIX + "throttled", 0L));
+            assertThat(prometheusGauges(controller)).containsExactlyEntriesOf(Map.of("throttled", 0L));
 
             long activation = (6 * MIB * 13 + 9) / 10;
             pinned.set(activation - 1);
@@ -96,7 +98,11 @@ public class RequestFrameMemoryControllerTest {
             controller.check(false);
             assertThat(gauges(reader)).containsEntry(PREFIX + "throttled", 1L)
                     .containsEntry(PREFIX + "usage", activation).containsEntry(PREFIX + "reserved", 19 * MIB);
+            // A scrape must not read the allocator again between controller checks.
             pinned.set(6 * MIB);
+            reserved.set(20 * MIB);
+            assertThat(prometheusGauges(controller)).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "usage_bytes", activation, "reserved_bytes", 19 * MIB, "throttled", 1L));
             global.set(7 * MIB);
             for (int i = 1; i <= 9; i++) {
                 controller.check(false); // Normal sampling and limit updates must not advance the recovery counter.
@@ -105,6 +111,7 @@ public class RequestFrameMemoryControllerTest {
             }
             assertThat(cleared.get()).isZero();
             pinned.set(-1);
+            reserved.set(21 * MIB);
             global.set(-1);
             for (int i = 10; i <= 29; i++) {
                 controller.check(true);
@@ -114,6 +121,8 @@ public class RequestFrameMemoryControllerTest {
             global.set(7 * MIB - 1);
             controller.check(true);
             assertThat(controller.isThrottled()).isFalse();
+            assertThat(prometheusGauges(controller)).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "usage_bytes", 6 * MIB, "reserved_bytes", 20 * MIB, "throttled", 0L));
             assertThat(cleared.get()).isEqualTo(2);
 
             // The old low global sample cannot be used when a new limit is applied.
@@ -162,10 +171,18 @@ public class RequestFrameMemoryControllerTest {
             controller.check(true);
             assertThat(controller.isThrottled()).isFalse();
             assertThat(gauges(reader)).isEmpty();
+            assertThat(prometheusGauges(controller)).isEmpty();
             verify(normal).cancel(false);
             verify(executor).shutdown();
             assertThat(transitions.get()).isEqualTo(9);
         }
+    }
+
+    private static Map<String, Long> prometheusGauges(RequestFrameMemoryController controller) {
+        Map<String, Long> gauges = new HashMap<>();
+        String prefix = "pulsar_broker_publish_in_progress_buffer_memory_";
+        controller.collectPrometheusMetrics((name, value) -> gauges.put(name.substring(prefix.length()), value));
+        return gauges;
     }
 
     private static Map<String, Long> gauges(InMemoryMetricReader reader) {
