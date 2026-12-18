@@ -296,7 +296,7 @@ flexible messaging model and an intuitive client API.</description>
     <!-- use okio version that matches the okhttp3 version -->
     <okio.version>3.18.2</okio.version>
     <!-- pin kotlin-stdlib so that okhttp/okio upgrades don't downgrade it via Maven's nearest-wins resolution -->
-    <kotlin-stdlib.version>2.4.21</kotlin-stdlib.version>
+    <kotlin-stdlib.version>2.5.0</kotlin-stdlib.version>
     <nsq-client.version>1.0</nsq-client.version>
     <cron-utils.version>9.1.6</cron-utils.version>
     <spring.version>7.0.8</spring.version>
