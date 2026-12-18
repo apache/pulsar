@@ -27,6 +27,7 @@ import io.netty.channel.EventLoopGroup;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
@@ -1107,7 +1108,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         long totalEntriesProcessed = 0;
         final AtomicInteger numConsumers = new AtomicInteger(assignResult.size());
         boolean notifyAddedToReplay = false;
-        for (Map.Entry<Consumer, List<EntryAndMetadata>> current : assignResult.entrySet()) {
+        final Iterator<Map.Entry<Consumer, List<EntryAndMetadata>>> assignIterator =
+                assignResult.entrySet().iterator();
+        while (assignIterator.hasNext()) {
+            final Map.Entry<Consumer, List<EntryAndMetadata>> current = assignIterator.next();
             final Consumer consumer = current.getKey();
             final List<EntryAndMetadata> entryAndMetadataList = current.getValue();
             final int messagesForC = Math.min(consumer.getAvailablePermits(), entryAndMetadataList.size());
@@ -1134,8 +1138,34 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             final EntryBatchSizes batchSizes = EntryBatchSizes.get(messagesForC);
             final EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(messagesForC);
 
-            totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
-                    batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            try {
+                totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
+                        batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            } catch (Throwable t) {
+                log.error("[{}] Filtering entries for consumer failed, replaying the undispatched entries of the read",
+                        name, t);
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory, including
+                // those assigned to the consumers that were not reached yet.
+                // The batches already handed off to consumers keep counting against the dispatch rate, as on the
+                // normal exit. The consumer handoff that recycles the pooled batch metadata never happened for
+                // this consumer, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                // The assignor dropped the uuid of a chunked message when it assigned its last chunk: pin the
+                // replayed chunks to their consumer again, so that they are not dispatched as orphan chunks
+                assignor.restoreUuidMapping(consumer, entryAndMetadataList);
+                replayUndispatchedEntries(entryAndMetadataList);
+                while (assignIterator.hasNext()) {
+                    final Map.Entry<Consumer, List<EntryAndMetadata>> notReached = assignIterator.next();
+                    assignor.restoreUuidMapping(notReached.getKey(), notReached.getValue());
+                    replayUndispatchedEntries(notReached.getValue());
+                }
+                return true;
+            }
             totalEntriesProcessed += entryAndMetadataList.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             final int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();

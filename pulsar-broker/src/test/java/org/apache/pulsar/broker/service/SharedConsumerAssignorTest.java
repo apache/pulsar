@@ -220,6 +220,44 @@ public class SharedConsumerAssignorTest {
     }
 
     /**
+     * The dispatcher takes the entries of a read back when filtering them fails. The assignor dropped the uuid of
+     * "A-1" when it assigned its last chunk, so the replayed chunk must be pinned to its consumer again, otherwise the
+     * replay read dispatches it as an orphan chunk to whichever consumer is selected.
+     */
+    @Test
+    public void testRestoreUuidMappingOfReplayedLastChunk() {
+        final Consumer consumerA = new Consumer("A", 100);
+        final Consumer consumerB = new Consumer("B", 100);
+        roundRobinConsumerSelector.addConsumers(consumerA, consumerB);
+
+        // consumerA receives the first two chunks of "A-1"
+        Map<Consumer, List<EntryAndMetadata>> result = assignor.assign(entryAndMetadataList.subList(1, 3), 2);
+        assertEquals(toString(result.get(consumerA)), Arrays.asList("0:1@A-1-0-3", "0:2@A-1-1-3"));
+        assertSame(assignor.getUuidToConsumer().get("A-1"), consumerA);
+
+        // The last chunk is assigned to consumerA, which drops the mapping, and then it goes back to replay
+        result = assignor.assign(entryAndMetadataList.subList(5, 6), 2);
+        assertEquals(toString(result.get(consumerA)), Collections.singletonList("0:5@A-1-2-3"));
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+        assignor.restoreUuidMapping(consumerA, new ArrayList<>(Arrays.asList(null, result.get(consumerA).get(0))));
+        assertSame(assignor.getUuidToConsumer().get("A-1"), consumerA);
+
+        // Entries without a uuid and first chunks create no mapping
+        assignor.clear();
+        assignor.restoreUuidMapping(consumerA, entryAndMetadataList.subList(0, 2));
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+
+        // The replay read goes to consumerA although consumerB is selected first
+        roundRobinConsumerSelector.clear();
+        roundRobinConsumerSelector.addConsumers(consumerB, consumerA);
+        assignor.restoreUuidMapping(consumerA, entryAndMetadataList.subList(5, 6));
+        result = assignor.assign(entryAndMetadataList.subList(5, 6), 2);
+        assertEquals(toString(result.get(consumerA)), Collections.singletonList("0:5@A-1-2-3"));
+        assertNull(result.get(consumerB));
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+    }
+
+    /**
      * A normal read can still be in flight when the consumer that owns a uuid is removed. Its pending chunk 0 then
      * sits in the replay queue while the read returns a later chunk with no mapping. That chunk must go back to the
      * replay queue rather than be dispatched as an orphan, otherwise it reaches a consumer before its chunk 0 and the
