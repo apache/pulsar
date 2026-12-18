@@ -2328,7 +2328,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         CompletableFuture<Void> future = new CompletableFuture<>();
         brokerService.getManagedLedgerConfig(topicName).thenAccept(config -> {
             // update managed-ledger config and managed-cursor.markDeleteRate
-            this.ledger.setConfig(config);
+            synchronized (this) {
+                // Readers do not take the topic monitor: refresh the replacement before setConfig publishes it.
+                brokerService.refreshManagedLedgerConfig(config);
+                this.ledger.setConfig(config);
+            }
             future.complete(null);
         }).exceptionally(ex -> {
             log.warn()
@@ -4079,6 +4083,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // broker quietly tearing down a segment the controller still considers live.
             return;
         }
+        updateBrokerInactiveTopicPolicies();
         // Close-on-inactive is a broker-level switch and takes precedence over any namespace- or topic-level
         // `deleteWhileInactive` policy: an operator who enabled it asked for the topic data to be kept, so GC
         // must never fall back to the delete path while it is on.

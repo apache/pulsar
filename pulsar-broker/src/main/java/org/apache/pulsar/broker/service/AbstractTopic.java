@@ -88,6 +88,7 @@ import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
 import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
+import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PublishRate;
@@ -1530,12 +1531,18 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     // brokerDeleteInactiveTopicsEnabled is dynamic and can be updated online.
-    public void updateBrokerInactiveTopicPolicies() {
+    public synchronized void updateBrokerInactiveTopicPolicies() {
         ServiceConfiguration config = brokerService.pulsar().getConfiguration();
-        topicPolicies.getInactiveTopicPolicies().updateBrokerValue(new InactiveTopicPolicies(
-                config.getBrokerDeleteInactiveTopicsMode(),
-                config.getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(),
-                config.isBrokerDeleteInactiveTopicsEnabled()));
+        InactiveTopicDeleteMode mode = config.getBrokerDeleteInactiveTopicsMode();
+        int durationSeconds = config.getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds();
+        boolean enabled = config.isBrokerDeleteInactiveTopicsEnabled();
+        InactiveTopicPolicies current = topicPolicies.getInactiveTopicPolicies().getBrokerValue();
+        if (current == null || current.getInactiveTopicDeleteMode() != mode
+                || current.getMaxInactiveDurationSeconds() != durationSeconds
+                || current.isDeleteWhileInactive() != enabled) {
+            topicPolicies.getInactiveTopicPolicies().updateBrokerValue(
+                    new InactiveTopicPolicies(mode, durationSeconds, enabled));
+        }
     }
 
     // subscriptionTypesEnabled is dynamic and can be updated online.

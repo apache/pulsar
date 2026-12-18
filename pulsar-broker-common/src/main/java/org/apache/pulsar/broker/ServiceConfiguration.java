@@ -828,7 +828,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Enable the deletion of inactive topics.\n"
         + "If only enable this option, will not clean the metadata of partitioned topic."
     )
-    private boolean brokerDeleteInactiveTopicsEnabled = true;
+    private volatile boolean brokerDeleteInactiveTopicsEnabled = true;
     @FieldContext(
             category = CATEGORY_POLICIES,
             dynamic = true,
@@ -848,7 +848,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         dynamic = true,
         doc = "How often to check for inactive topics"
     )
-    private int brokerDeleteInactiveTopicsFrequencySeconds = 60;
+    private volatile int brokerDeleteInactiveTopicsFrequencySeconds = 60;
 
     @FieldContext(
         category = CATEGORY_POLICIES,
@@ -859,7 +859,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         + "'delete_when_subscriptions_caught_up' mode only delete the topic that all subscriptions has no "
         + "backlogs(caught up) and no active producers/consumers"
     )
-    private InactiveTopicDeleteMode brokerDeleteInactiveTopicsMode = InactiveTopicDeleteMode.
+    private volatile InactiveTopicDeleteMode brokerDeleteInactiveTopicsMode = InactiveTopicDeleteMode.
             delete_when_no_subscriptions;
 
     @FieldContext(
@@ -869,7 +869,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         + "If not present, 'brokerDeleteInactiveTopicsFrequencySeconds' will be used\n"
         + "Topics that are inactive for longer than this value will be deleted"
     )
-    private Integer brokerDeleteInactiveTopicsMaxInactiveDurationSeconds = null;
+    private volatile Integer brokerDeleteInactiveTopicsMaxInactiveDurationSeconds = null;
 
     @FieldContext(
         category = CATEGORY_POLICIES,
@@ -891,7 +891,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         + "'brokerDeleteInactiveTopicsFrequencySeconds', and\n"
         + "'brokerDeleteInactiveTopicsMaxInactiveDurationSeconds'."
     )
-    private boolean brokerCloseInactiveTopicsEnabled = false;
+    private volatile boolean brokerCloseInactiveTopicsEnabled = false;
 
     @FieldContext(
         category = CATEGORY_POLICIES,
@@ -905,7 +905,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                 + " inactive-topic monitor, whose interval is brokerDeleteInactiveTopicsFrequencySeconds, and only"
                 + " when brokerDeleteInactiveTopicsEnabled is true. The default is 86400 seconds (24 hours)."
     )
-    private int brokerReplicationInactiveThresholdSeconds = 24 * 3600;
+    private volatile int brokerReplicationInactiveThresholdSeconds = 24 * 3600;
 
     @FieldContext(
             category = CATEGORY_POLICIES,
@@ -1374,7 +1374,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
@@ -1787,7 +1787,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
          category = CATEGORY_SERVER,
          doc = "Precise dispatcher flow control according to history message number of each entry"
     )
-    private boolean preciseDispatcherFlowControl = false;
+    private volatile boolean preciseDispatcherFlowControl = false;
 
     @FieldContext(
          dynamic = true,
@@ -2856,7 +2856,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "BookKeeper client's max frame size (maxMessageSize plus padding); a read needing more "
                     + "data is split into sequential batch read requests. Entries read this way are copied when "
                     + "inserted in the entry cache.")
-    private boolean managedLedgerBatchReadEnabled = true;
+    private volatile boolean managedLedgerBatchReadEnabled = true;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,
             doc = "Allow successful ordinary multi-entry managed-ledger read callbacks to complete on the current "
@@ -3038,7 +3038,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + " use the ledger closing timestamp metadata to determine the range of ledgers to search for the"
                     + " message."
     )
-    private int managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis = 60000;
+    private volatile int managedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis = 60000;
 
     @FieldContext(
         category = CATEGORY_STORAGE_ML,
@@ -3190,7 +3190,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "(Default =0 to disable backlog reach cache)\n"
                     + "This has no effect when cacheEvictionByExpectedReadCount is enabled."
     )
-    private int managedLedgerMinimumBacklogCursorsForCaching = 0;
+    private volatile int managedLedgerMinimumBacklogCursorsForCaching = 0;
 
     @FieldContext(
             dynamic = true,
@@ -3198,14 +3198,14 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Minimum backlog entries for any cursor before start caching reads\n"
                     + "This has no effect when cacheEvictionByExpectedReadCount is enabled."
     )
-    private int managedLedgerMinimumBacklogEntriesForCaching = 1000;
+    private volatile int managedLedgerMinimumBacklogEntriesForCaching = 1000;
     @FieldContext(
             dynamic = true,
             category = CATEGORY_STORAGE_ML,
             doc = "Maximum backlog entry difference to prevent caching entries that can't be reused\n"
                     + "This has no effect when cacheEvictionByExpectedReadCount is enabled."
     )
-    private int managedLedgerMaxBacklogBetweenCursorsForCaching = 1000;
+    private volatile int managedLedgerMaxBacklogBetweenCursorsForCaching = 1000;
 
     /*** --- Load balancer. --- ****/
      @FieldContext(
@@ -4317,7 +4317,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         doc = "Time to rollover ledger for inactive topic (duration without any publish on that topic). "
                 + "Disable rollover with value 0 (Default value 0)"
         )
-    private int managedLedgerInactiveLedgerRolloverTimeSeconds = 0;
+    private volatile int managedLedgerInactiveLedgerRolloverTimeSeconds = 0;
 
     @FieldContext(
             dynamic = true,
@@ -4325,7 +4325,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Time to evict inactive offloaded ledger for inactive topic. "
                     + "Disable eviction with value 0 (Default value 600)"
     )
-    private int managedLedgerInactiveOffloadedLedgerEvictionTimeSeconds = 600;
+    private volatile int managedLedgerInactiveOffloadedLedgerEvictionTimeSeconds = 600;
 
     @FieldContext(
             category = CATEGORY_STORAGE_ML,
@@ -4948,10 +4948,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
     }
 
     public int getBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds() {
-        if (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds == null) {
+        Integer durationSeconds = brokerDeleteInactiveTopicsMaxInactiveDurationSeconds;
+        if (durationSeconds == null) {
             return brokerDeleteInactiveTopicsFrequencySeconds;
         } else {
-            return brokerDeleteInactiveTopicsMaxInactiveDurationSeconds;
+            return durationSeconds;
         }
     }
 

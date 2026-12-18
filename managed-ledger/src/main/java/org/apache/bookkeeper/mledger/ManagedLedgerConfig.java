@@ -83,8 +83,8 @@ public class ManagedLedgerConfig {
     private Logger loggerContext;
     private ManagedLedgerInterceptor managedLedgerInterceptor;
     private Map<String, String> properties;
-    private int inactiveLedgerRollOverTimeMs = 0;
-    private long inactiveOffloadedLedgerEvictionTimeMs = 0;
+    private volatile int inactiveLedgerRollOverTimeMs = 0;
+    private volatile long inactiveOffloadedLedgerEvictionTimeMs = 0;
     @Getter
     @Setter
     private boolean cacheEvictionByMarkDeletedPosition = false;
@@ -115,7 +115,7 @@ public class ManagedLedgerConfig {
      */
     @Getter
     @Setter
-    private boolean batchReadEnabled = true;
+    private volatile boolean batchReadEnabled = true;
 
     /**
      * Whether the entries of this managed ledger are Pulsar messages, so that an entry's payload begins with the
@@ -144,9 +144,9 @@ public class ManagedLedgerConfig {
     @Getter
     @Setter
     private long continueCachingAddedEntriesAfterLastActiveCursorLeavesMillis;
-    private int minimumBacklogCursorsForCaching = 0;
-    private int minimumBacklogEntriesForCaching = 1000;
-    private int maxBacklogBetweenCursorsForCaching = 1000;
+    private volatile int minimumBacklogCursorsForCaching = 0;
+    private volatile int minimumBacklogEntriesForCaching = 1000;
+    private volatile int maxBacklogBetweenCursorsForCaching = 1000;
     private boolean triggerOffloadOnTopicLoad = false;
     @Getter
     @Setter

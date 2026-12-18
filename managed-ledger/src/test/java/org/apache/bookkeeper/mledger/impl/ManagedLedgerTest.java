@@ -6389,6 +6389,50 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testInactiveLedgerRolloverUsesUpdatedConfig() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        initManagedLedgerConfig(config);
+        config.setInactiveLedgerRollOverTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("rollover_inactive_dynamic", config);
+        ledger.openCursor("c1");
+        ledger.addEntry("entry".getBytes(Encoding));
+
+        config.setInactiveLedgerRollOverTime(5, TimeUnit.MILLISECONDS);
+        Thread.sleep(25);
+
+        assertTrue(ledger.checkInactiveLedgerAndRollOver());
+        ledger.close();
+    }
+
+    @Test
+    public void testCursorCachingUsesUpdatedBacklogThresholds() throws Exception {
+        @Cleanup("shutdown")
+        ManagedLedgerFactory factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        initManagedLedgerConfig(config);
+        config.setMinimumBacklogCursorsForCaching(0);
+        config.setMinimumBacklogEntriesForCaching(1);
+        config.setMaxBacklogBetweenCursorsForCaching(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cursor_cache_dynamic", config);
+        ManagedCursorImpl firstCursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        ManagedCursorImpl secondCursor = (ManagedCursorImpl) ledger.openCursor("c2");
+        ledger.addEntry("entry".getBytes(Encoding));
+
+        config.setMinimumBacklogCursorsForCaching(1);
+        ledger.checkCursorsToCacheEntries();
+
+        assertTrue(firstCursor.isCacheReadEntry());
+        assertTrue(secondCursor.isCacheReadEntry());
+        config.setMinimumBacklogCursorsForCaching(0);
+        ledger.checkCursorsToCacheEntries();
+        assertFalse(firstCursor.isCacheReadEntry());
+        assertFalse(secondCursor.isCacheReadEntry());
+        ledger.close();
+    }
+
+    @Test
     public void testDontRollOverEmptyInactiveLedgers() throws Exception {
         int inactiveLedgerRollOverTimeMs = 5;
         ManagedLedgerFactoryConfig factoryConf = new ManagedLedgerFactoryConfig();

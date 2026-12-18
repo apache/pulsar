@@ -340,6 +340,9 @@ public class BrokerService implements Closeable {
             .register();
 
     private final SingleThreadNonConcurrentFixedRateScheduler inactivityMonitor;
+    private ScheduledFuture<?> inactiveTopicGCTask;
+    private ScheduledFuture<?> inactiveReplicationTask;
+    private boolean inactivityMonitorStarted;
     @Getter
     private final SingleThreadNonConcurrentFixedRateScheduler messageExpiryMonitor;
     private final SingleThreadNonConcurrentFixedRateScheduler compactionMonitor;
@@ -947,21 +950,12 @@ public class BrokerService implements Closeable {
     }
 
     protected void startInactivityMonitor() {
-        ServiceConfiguration config = pulsar().getConfiguration();
         // Scheduled even when both are disabled: brokerDeleteInactiveTopicsEnabled and
         // brokerCloseInactiveTopicsEnabled are dynamic, so they are checked on every run.
-        int gcInterval = config.getBrokerDeleteInactiveTopicsFrequencySeconds();
-        inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
-            if (isInactiveTopicGCEnabled()) {
-                checkGC();
-            }
-        }, gcInterval, gcInterval, TimeUnit.SECONDS);
-        if (pulsar().getConfig().getBrokerReplicationInactiveThresholdSeconds() > 0) {
-            inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
-                if (isInactiveTopicGCEnabled()) {
-                    checkInactiveReplication();
-                }
-            }, gcInterval, gcInterval, TimeUnit.SECONDS);
+        synchronized (this) {
+            inactivityMonitorStarted = true;
+            updateInactiveTopicGCTask();
+            updateInactiveReplicationTask();
         }
 
         // Deduplication info checker
@@ -987,6 +981,67 @@ public class BrokerService implements Closeable {
             inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> checkClusterMigration(), interval, interval,
                     TimeUnit.SECONDS);
         }
+    }
+
+    private synchronized void updateInactiveTopicGCTask() {
+        if (!inactivityMonitorStarted || inactivityMonitor.isShutdown()) {
+            return;
+        }
+
+        ServiceConfiguration config = pulsar().getConfiguration();
+        int gcInterval = config.getBrokerDeleteInactiveTopicsFrequencySeconds();
+        // Preserve the existing task if scheduling the replacement fails.
+        ScheduledFuture<?> replacementTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
+            if (isInactiveTopicGCEnabled()) {
+                checkGC();
+            }
+        }, gcInterval, gcInterval, TimeUnit.SECONDS);
+        if (inactiveTopicGCTask != null) {
+            cancelInactiveMonitorTask(inactiveTopicGCTask);
+        }
+        inactiveTopicGCTask = replacementTask;
+    }
+
+    private synchronized void updateInactiveReplicationTask() {
+        if (!inactivityMonitorStarted || inactivityMonitor.isShutdown()) {
+            return;
+        }
+
+        ServiceConfiguration config = pulsar().getConfiguration();
+        int gcInterval = config.getBrokerDeleteInactiveTopicsFrequencySeconds();
+        ScheduledFuture<?> replacementTask = null;
+        if (config.getBrokerReplicationInactiveThresholdSeconds() > 0) {
+            replacementTask = inactivityMonitor.scheduleAtFixedRateNonConcurrently(() -> {
+                if (isInactiveTopicGCEnabled()) {
+                    checkInactiveReplication();
+                }
+            }, gcInterval, gcInterval, TimeUnit.SECONDS);
+        }
+        if (inactiveReplicationTask != null) {
+            cancelInactiveMonitorTask(inactiveReplicationTask);
+        }
+        inactiveReplicationTask = replacementTask;
+    }
+
+    private void cancelInactiveMonitorTask(ScheduledFuture<?> task) {
+        task.cancel(false);
+        // SingleThreadNonConcurrentFixedRateScheduler keeps canceled tasks queued; dynamic updates can use long delays.
+        inactivityMonitor.purge();
+    }
+
+    @VisibleForTesting
+    synchronized ScheduledFuture<?> getInactiveTopicGCTask() {
+        return inactiveTopicGCTask;
+    }
+
+    @VisibleForTesting
+    synchronized ScheduledFuture<?> getInactiveReplicationTask() {
+        return inactiveReplicationTask;
+    }
+
+    @VisibleForTesting
+    synchronized boolean isInactiveReplicationTaskScheduled() {
+        return inactiveReplicationTask != null && !inactiveReplicationTask.isCancelled();
     }
 
     private boolean isInactiveTopicGCEnabled() {
@@ -1626,6 +1681,7 @@ public class BrokerService implements Closeable {
                 final CompletableFuture<Optional<Topic>> topicFuture = FutureUtil.createFutureWithTimeout(
                         Duration.ofSeconds(timeoutSeconds), executor(),
                         () -> FAILED_TO_LOAD_TOPIC_TIMEOUT_EXCEPTION);
+                registerDynamicConfigurationRefreshOnTopicLoad(topicFuture);
                 final var context = new TopicLoadingContext(topicName, createIfMissing, topicFuture, pulsarStats);
                 if (properties != null) {
                     context.setProperties(properties);
@@ -2087,6 +2143,7 @@ public class BrokerService implements Closeable {
 
     private CompletableFuture<Optional<Topic>> createNonPersistentTopic(String topic) {
         CompletableFuture<Optional<Topic>> topicFuture = new CompletableFuture<>();
+        registerDynamicConfigurationRefreshOnTopicLoad(topicFuture);
         topicFuture.exceptionally(t -> {
             pulsarStats.recordTopicLoadFailed(TopicLoadFailureReason.OTHERS);
             pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
@@ -2116,6 +2173,7 @@ public class BrokerService implements Closeable {
                         long topicLoadLatencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) - topicCreateTimeMs;
                         pulsarStats.recordTopicLoadTimeValue(topic, topicLoadLatencyMs);
                         addTopicToStatsMaps(TopicName.get(topic), nonPersistentTopic);
+                        refreshDynamicConfigurationForTopic(nonPersistentTopic);
                         topicFuture.complete(Optional.of(nonPersistentTopic));
                     }).exceptionally(ex -> {
                 log.warn()
@@ -2784,6 +2842,9 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {
                                                 final var latency = context.getSnapshot();
+                                                // Apply current dynamic values before the completed future makes
+                                                // this topic visible to GC and other broker-wide scans.
+                                                refreshDynamicConfigurationForTopic(persistentTopic);
                                                 if (!topicFuture.complete(Optional.of(persistentTopic))) {
                                                     // Check create persistent topic timeout.
                                                     if (topicFuture.isCompletedExceptionally()) {
@@ -4284,6 +4345,17 @@ public class BrokerService implements Closeable {
         });
         registerConfigurationListener("managedLedgerAddEntryHandoverMaxBatchBytesSize",
                 (addEntryHandoverMaxBatchBytesSize) -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerBatchReadEnabled", ignored -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerMinimumBacklogCursorsForCaching",
+                ignored -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerMinimumBacklogEntriesForCaching",
+                ignored -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerMaxBacklogBetweenCursorsForCaching",
+                ignored -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerInactiveLedgerRolloverTimeSeconds",
+                ignored -> updateManagedLedgerConfig());
+        registerConfigurationListener("managedLedgerInactiveOffloadedLedgerEvictionTimeSeconds",
+                ignored -> updateManagedLedgerConfig());
         // add listener to update message-dispatch-rate in msg for subscription
         registerConfigurationListener("dispatchThrottlingRatePerSubscriptionInMsg", (dispatchRatePerTopicInMsg) -> {
             updateSubscriptionMessageDispatchRate();
@@ -4343,6 +4415,17 @@ public class BrokerService implements Closeable {
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsFrequencySeconds", frequencySeconds -> {
+            updateBrokerInactiveTopicPolicies();
+            updateInactiveTopicGCTask();
+            updateInactiveReplicationTask();
+        });
+        registerConfigurationListener("brokerDeleteInactiveTopicsMode",
+                brokerDeleteInactiveTopicsMode -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds",
+                brokerDeleteInactiveTopicsMaxInactiveDurationSeconds -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerReplicationInactiveThresholdSeconds",
+                thresholdSeconds -> updateInactiveReplicationTask());
 
         // add listener to notify partitioned topic defaultNumPartitions changed
         registerConfigurationListener("defaultNumPartitions", defaultNumPartitions -> {
@@ -4474,6 +4557,19 @@ public class BrokerService implements Closeable {
         }));
     }
 
+    private void registerDynamicConfigurationRefreshOnTopicLoad(CompletableFuture<Optional<Topic>> topicFuture) {
+        topicFuture.thenAccept(optionalTopic -> optionalTopic.ifPresent(this::refreshDynamicConfigurationForTopic));
+    }
+
+    private void refreshDynamicConfigurationForTopic(Topic topic) {
+        if (topic instanceof AbstractTopic abstractTopic) {
+            abstractTopic.updateBrokerInactiveTopicPolicies();
+        }
+        if (topic instanceof PersistentTopic persistentTopic) {
+            refreshManagedLedgerConfigForTopic(persistentTopic);
+        }
+    }
+
     private void updateSubscriptionMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic subscription
@@ -4512,26 +4608,47 @@ public class BrokerService implements Closeable {
             // update managed-ledger config of each topic
 
             forEachTopic(topic -> {
-                try {
-                    if (topic instanceof PersistentTopic) {
-                        PersistentTopic persistentTopic = (PersistentTopic) topic;
-                        // update skipNonRecoverableLedger configuration
-                        ManagedLedgerConfig managedLedgerConfig = persistentTopic.getManagedLedger().getConfig();
-                        managedLedgerConfig.setAutoSkipNonRecoverableData(
-                                pulsar.getConfiguration().isAutoSkipNonRecoverableData());
-                        // update addEntryHandoverMaxBatchItems and addEntryHandoverMaxBatchBytesSize configuration,
-                        // which applies when a managed ledger is opened
-                        managedLedgerConfig.setAddEntryHandoverMaxBatchItems(
-                                Math.max(0, pulsar.getConfiguration().getManagedLedgerAddEntryHandoverMaxBatchItems()));
-                        managedLedgerConfig.setAddEntryHandoverMaxBatchBytesSize(Math.max(0,
-                                pulsar.getConfiguration().getManagedLedgerAddEntryHandoverMaxBatchBytesSize()));
-                    }
-                } catch (Exception e) {
-                    log.warn().attr("topic", topic.getName()).exception(e)
-                            .log("failed to update managed-ledger config");
+                if (topic instanceof PersistentTopic persistentTopic) {
+                    refreshManagedLedgerConfigForTopic(persistentTopic);
                 }
             });
         });
+    }
+
+    public void refreshManagedLedgerConfigForTopic(PersistentTopic persistentTopic) {
+        // Share the topic monitor with checkPersistencePolicies, which replaces the ledger's config object.
+        synchronized (persistentTopic) {
+            try {
+                refreshManagedLedgerConfig(persistentTopic.getManagedLedger().getConfig());
+            } catch (Exception e) {
+                log.warn().attr("topic", persistentTopic.getName()).exception(e)
+                        .log("failed to update managed-ledger config");
+            }
+        }
+    }
+
+    /**
+     * Applies current dynamic settings before publishing a replacement config, or under the topic monitor when
+     * refreshing the config of an open ledger.
+     */
+    public void refreshManagedLedgerConfig(ManagedLedgerConfig managedLedgerConfig) {
+        ServiceConfiguration config = pulsar.getConfiguration();
+        managedLedgerConfig.setAutoSkipNonRecoverableData(config.isAutoSkipNonRecoverableData());
+        managedLedgerConfig.setAddEntryHandoverMaxBatchItems(
+                Math.max(0, config.getManagedLedgerAddEntryHandoverMaxBatchItems()));
+        managedLedgerConfig.setAddEntryHandoverMaxBatchBytesSize(
+                Math.max(0, config.getManagedLedgerAddEntryHandoverMaxBatchBytesSize()));
+        managedLedgerConfig.setBatchReadEnabled(config.isManagedLedgerBatchReadEnabled());
+        managedLedgerConfig.setMinimumBacklogCursorsForCaching(
+                config.getManagedLedgerMinimumBacklogCursorsForCaching());
+        managedLedgerConfig.setMinimumBacklogEntriesForCaching(
+                config.getManagedLedgerMinimumBacklogEntriesForCaching());
+        managedLedgerConfig.setMaxBacklogBetweenCursorsForCaching(
+                config.getManagedLedgerMaxBacklogBetweenCursorsForCaching());
+        managedLedgerConfig.setInactiveLedgerRollOverTime(
+                config.getManagedLedgerInactiveLedgerRolloverTimeSeconds(), TimeUnit.SECONDS);
+        managedLedgerConfig.setInactiveOffloadedLedgerEvictionTime(
+                config.getManagedLedgerInactiveOffloadedLedgerEvictionTimeSeconds(), TimeUnit.SECONDS);
     }
 
     /**
