@@ -684,6 +684,28 @@ public class InactiveTopicDeleteTest extends BrokerTestBase {
     }
 
     @Test
+    public void testDynamicConfigurationInactiveTopicModeAndDurationReachLoadedTopic() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsMode(InactiveTopicDeleteMode.delete_when_no_subscriptions);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(30);
+        super.baseSetup();
+
+        final String topic = "persistent://prop/ns-abc/"
+                + "testDynamicConfigurationInactiveTopicModeAndDurationReachLoadedTopic";
+        pulsarClient.newProducer().topic(topic).create().close();
+        AbstractTopic loadedTopic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMode",
+                InactiveTopicDeleteMode.delete_when_subscriptions_caught_up.toString());
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds", "600");
+
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertEquals(loadedTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode(),
+                    InactiveTopicDeleteMode.delete_when_subscriptions_caught_up);
+            assertEquals(loadedTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds(), 600);
+        });
+    }
+
+    @Test
     public void testDynamicConfigurationBrokerDeleteInactiveTopicsFrequencySeconds() throws Exception {
         conf.setBrokerDeleteInactiveTopicsFrequencySeconds(30);
         super.baseSetup();
