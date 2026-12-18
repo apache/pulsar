@@ -702,8 +702,9 @@ public class TopicsBase extends PersistentTopicsBase {
                 if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                     KeyValueSchemaImpl kvSchema = (KeyValueSchemaImpl) schema;
                     messageMetadata.setPartitionKey(
-                            Base64.getEncoder().encodeToString(encodeWithSchema(message.getKey(),
-                                    kvSchema.getKeySchema())));
+                            Base64.getEncoder()
+                                    .encodeToString(
+                                            encodeWithSchema("key", message.getKey(), kvSchema.getKeySchema())));
                     messageMetadata.setPartitionKeyB64Encoded(true);
                 } else {
                     messageMetadata.setPartitionKey(message.getKey());
@@ -728,14 +729,18 @@ public class TopicsBase extends PersistentTopicsBase {
             } else if (message.getDeliverAfterMs() != 0) {
                 messageMetadata.setDeliverAtTime(messageMetadata.getEventTime() + message.getDeliverAfterMs());
             }
+            if (null == message.getPayload()) {
+                throw new RestException(Status.BAD_REQUEST, "Message payload is missing.");
+            }
             if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                 KeyValueSchemaImpl kvSchema = (KeyValueSchemaImpl) schema;
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
-                        ByteBuffer.wrap(encodeWithSchema(message.getPayload(), kvSchema.getValueSchema())),
+                        ByteBuffer.wrap(
+                                encodeWithSchema("payload", message.getPayload(), kvSchema.getValueSchema())),
                         schema, topicName.toString()));
             } else {
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
-                        ByteBuffer.wrap(encodeWithSchema(message.getPayload(), schema)), schema,
+                        ByteBuffer.wrap(encodeWithSchema("payload", message.getPayload(), schema)), schema,
                         topicName.toString()));
             }
         }
@@ -744,7 +749,7 @@ public class TopicsBase extends PersistentTopicsBase {
     }
 
     // Encode message with corresponding schema, do necessary conversion before encoding
-    private byte[] encodeWithSchema(String input, Schema schema) {
+    private byte[] encodeWithSchema(String field, String input, Schema schema) {
         try {
             switch (schema.getSchemaInfo().getType()) {
                 case INT8:
@@ -762,6 +767,10 @@ public class TopicsBase extends PersistentTopicsBase {
                 case DOUBLE:
                     return schema.encode(Double.parseDouble(input));
                 case BOOLEAN:
+                    // Boolean.parseBoolean() turns any other value into false
+                    if (!"true".equalsIgnoreCase(input) && !"false".equalsIgnoreCase(input)) {
+                        throw new IllegalArgumentException("Expected true or false");
+                    }
                     return schema.encode(Boolean.parseBoolean(input));
                 case BYTES:
                     return schema.encode(input.getBytes());
@@ -799,9 +808,11 @@ public class TopicsBase extends PersistentTopicsBase {
         } catch (Exception e) {
             if (log.isDebugEnabled()) {
                 log.debug("Fail to encode value {} with schema {} for rest produce request", input,
-                        new String(schema.getSchemaInfo().getSchema()));
+                        new String(schema.getSchemaInfo().getSchema()), e);
             }
-            return new byte[0];
+            // The message names the field and the schema only: the cause and the input can be large
+            throw new RestException(Status.BAD_REQUEST, "Invalid message " + field + " for "
+                    + schema.getSchemaInfo().getType() + " schema.");
         }
     }
 
