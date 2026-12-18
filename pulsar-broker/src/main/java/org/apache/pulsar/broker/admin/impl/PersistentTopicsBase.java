@@ -1285,10 +1285,7 @@ public class PersistentTopicsBase extends AdminResource {
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DelayedDeliveryPolicies> internalGetDelayedDeliveryPolicies(boolean applied,
                                                                                             boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> {
-                TopicPolicies policies = op.orElseGet(TopicPolicies::new);
-                DelayedDeliveryPolicies delayedDeliveryPolicies = null;
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, policies -> {
                 if (policies.isDelayedDeliveryEnabledSet() && policies.isDelayedDeliveryTickTimeMillisSet()) {
                     DelayedDeliveryPolicies.Builder builder = DelayedDeliveryPolicies.builder()
                             .tickTime(policies.getDelayedDeliveryTickTimeMillis())
@@ -1296,8 +1293,12 @@ public class PersistentTopicsBase extends AdminResource {
                     if (policies.isDelayedDeliveryMaxDelayInMillisSet()) {
                         builder.maxDeliveryDelayInMillis(policies.getDelayedDeliveryMaxDelayInMillis());
                     }
-                    delayedDeliveryPolicies = builder.build();
+                    return builder.build();
                 }
+                return null;
+            })
+            .thenApply(op -> {
+                DelayedDeliveryPolicies delayedDeliveryPolicies = op.orElse(null);
                 if (delayedDeliveryPolicies == null && applied) {
                     delayedDeliveryPolicies = getNamespacePolicies(namespaceName).delayed_delivery_policies;
                     if (delayedDeliveryPolicies == null) {
@@ -1315,9 +1316,9 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<OffloadPoliciesImpl> internalGetOffloadPolicies(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getOffloadPolicies)
             .thenApply(op -> {
-                OffloadPoliciesImpl offloadPolicies = op.map(TopicPolicies::getOffloadPolicies).orElse(null);
+                OffloadPoliciesImpl offloadPolicies = op.orElse(null);
                 if (applied) {
                     Policies policies = getNamespacePolicies(namespaceName);
                     OffloadPoliciesImpl namespacePolicy = (OffloadPoliciesImpl) policies.offload_policies;
@@ -1341,8 +1342,8 @@ public class PersistentTopicsBase extends AdminResource {
     @SuppressWarnings("deprecation")
     protected CompletableFuture<InactiveTopicPolicies> internalGetInactiveTopicPolicies
             (boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getInactiveTopicPolicies)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getInactiveTopicPolicies)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         InactiveTopicPolicies policies = getNamespacePolicies(namespaceName).inactive_topic_policies;
@@ -1366,8 +1367,9 @@ public class PersistentTopicsBase extends AdminResource {
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Integer> internalGetMaxUnackedMessagesOnSubscription(boolean applied,
                                                                                      boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getMaxUnackedMessagesOnSubscription)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getMaxUnackedMessagesOnSubscription)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Integer maxUnackedNum = getNamespacePolicies(namespaceName)
@@ -1393,8 +1395,9 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Integer> internalGetMaxUnackedMessagesOnConsumer(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getMaxUnackedMessagesOnConsumer)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getMaxUnackedMessagesOnConsumer)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Integer maxUnacked = getNamespacePolicies(namespaceName).max_unacked_messages_per_consumer;
@@ -3727,18 +3730,19 @@ public class PersistentTopicsBase extends AdminResource {
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Map<BacklogQuota.BacklogQuotaType, BacklogQuota>> internalGetBacklogQuota(
             boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> {
-                Map<BacklogQuota.BacklogQuotaType, BacklogQuota> quotaMap = op
-                        .map(TopicPolicies::getBackLogQuotaMap)
-                        .map(map -> {
-                            HashMap<BacklogQuota.BacklogQuotaType, BacklogQuota> hashMap = new HashMap<>();
-                            map.forEach((key, value) -> hashMap.put(BacklogQuota.BacklogQuotaType.valueOf(key), value));
-                            return hashMap;
-                        }).orElse(new HashMap<>());
+        return getTopicPolicyLayersAsyncWithRetry(topicName, applied, isGlobal)
+            .thenApply(layers -> {
+                Map<BacklogQuota.BacklogQuotaType, BacklogQuota> quotaMap = new HashMap<>();
+                // The layers are in the order of precedence: a quota of one type set in an earlier layer wins.
+                for (TopicPolicies layer : layers) {
+                    if (layer.getBackLogQuotaMap() != null) {
+                        layer.getBackLogQuotaMap().forEach((key, value) ->
+                                quotaMap.putIfAbsent(BacklogQuota.BacklogQuotaType.valueOf(key), value));
+                    }
+                }
                 if (applied) {
                     // The broker resolves each quota type on its own: the topic value, else the namespace value,
-                    // else the broker default. Fill in every type the topic policy does not set.
+                    // else the broker default. Fill in every type the topic policies do not set.
                     for (BacklogQuota.BacklogQuotaType backlogQuotaType : BacklogQuota.BacklogQuotaType.values()) {
                         quotaMap.computeIfAbsent(backlogQuotaType,
                                 type -> namespaceBacklogQuota(namespaceName, type));
@@ -3963,8 +3967,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Boolean> internalGetDeduplication(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getDeduplicationEnabled)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getDeduplicationEnabled)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Boolean enabled = getNamespacePolicies(namespaceName).deduplicationEnabled;
@@ -3983,8 +3987,9 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Integer> internalGetSubscriptionExpirationTime(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-                .thenApply(op -> op.map(TopicPolicies::getSubscriptionExpirationTimeInMinutes)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getSubscriptionExpirationTimeInMinutes)
+                .thenApply(op -> op
                         .orElseGet(() -> {
                             if (applied) {
                                 Integer namespacePolicy = getNamespacePolicies(namespaceName)
@@ -4016,9 +4021,9 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     protected CompletableFuture<Integer> internalGetMessageTTL(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getMessageTTLInSeconds)
             .thenCompose(op -> {
-                Integer topicTTL = op.map(TopicPolicies::getMessageTTLInSeconds).orElse(null);
+                Integer topicTTL = op.orElse(null);
                 if (topicTTL != null || !applied) {
                     return CompletableFuture.completedFuture(topicTTL);
                 }
@@ -4060,8 +4065,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<RetentionPolicies> internalGetRetention(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getRetentionPolicies).orElseGet(() -> {
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getRetentionPolicies)
+            .thenApply(op -> op.orElseGet(() -> {
                 if (applied) {
                     RetentionPolicies policies = getNamespacePolicies(namespaceName).retention_policies;
                     return policies == null ? new RetentionPolicies(
@@ -4125,10 +4130,10 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<Boolean> internalGetDispatcherPauseOnAckStatePersistent(boolean applied,
                                                                                         boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getDispatcherPauseOnAckStatePersistentEnabled)
             .thenCompose(op -> {
-                Boolean topicPolicy = op.map(TopicPolicies::getDispatcherPauseOnAckStatePersistentEnabled)
-                        .orElse(null);
+                Boolean topicPolicy = op.orElse(null);
                 if (topicPolicy != null) {
                     return CompletableFuture.completedFuture(topicPolicy);
                 }
@@ -4146,8 +4151,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<PersistencePolicies> internalGetPersistence(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getPersistence)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getPersistence)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         PersistencePolicies namespacePolicy = getNamespacePolicies(namespaceName)
@@ -4200,8 +4205,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Integer> internalGetMaxProducers(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getMaxProducerPerTopic)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getMaxProducerPerTopic)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Integer maxProducer = getNamespacePolicies(namespaceName).max_producers_per_topic;
@@ -4242,8 +4247,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DispatchRateImpl> internalGetReplicatorDispatchRate(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getReplicatorDispatchRate)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getReplicatorDispatchRate)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         DispatchRateImpl namespacePolicy = getNamespacePolicies(namespaceName)
@@ -4299,8 +4304,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Integer> internalGetMaxConsumers(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getMaxConsumerPerTopic)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getMaxConsumerPerTopic)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Integer maxConsumer = getNamespacePolicies(namespaceName).max_consumers_per_topic;
@@ -5351,8 +5356,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DispatchRateImpl> internalGetDispatchRate(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getDispatchRate)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getDispatchRate)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         DispatchRateImpl namespacePolicy = getNamespacePolicies(namespaceName)
@@ -5380,8 +5385,9 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DispatchRate> internalGetSubscriptionDispatchRate(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getSubscriptionDispatchRate)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getSubscriptionDispatchRate)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         DispatchRateImpl namespacePolicy = getNamespacePolicies(namespaceName)
@@ -5410,11 +5416,12 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<DispatchRate> internalGetSubscriptionLevelDispatchRate(String subName, boolean applied,
                                                                                        boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, tp -> {
+                    SubscriptionPolicies sp = tp.getSubscriptionPolicies().get(subName);
+                    return sp == null ? null : sp.getDispatchRate();
+                })
                 .thenCompose(otp -> {
-                    DispatchRateImpl rate = otp.map(tp -> tp.getSubscriptionPolicies().get(subName))
-                            .map(SubscriptionPolicies::getDispatchRate)
-                            .orElse(null);
+                    DispatchRateImpl rate = otp.orElse(null);
                     if (applied && rate == null) {
                         return internalGetSubscriptionDispatchRate(true, isGlobal);
                     } else {
@@ -5474,8 +5481,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<Long> internalGetCompactionThreshold(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getCompactionThreshold)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getCompactionThreshold)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         Long namespacePolicy = getNamespacePolicies(namespaceName).compaction_threshold;
@@ -5547,8 +5554,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<SubscribeRate> internalGetSubscribeRate(boolean applied, boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-            .thenApply(op -> op.map(TopicPolicies::getSubscribeRate)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getSubscribeRate)
+            .thenApply(op -> op
                 .orElseGet(() -> {
                     if (applied) {
                         SubscribeRate namespacePolicy = getNamespacePolicies(namespaceName)
@@ -5991,8 +5998,7 @@ public class PersistentTopicsBase extends AdminResource {
             return CompletableFuture.completedFuture(new EntryFilters(String.join(",",
                     pulsar().getConfiguration().getEntryFilterNames())));
         }
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-                .thenApply(op -> op.map(TopicPolicies::getEntryFilters))
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, TopicPolicies::getEntryFilters)
                 .thenCompose(policyEntryFilters -> {
                     if (policyEntryFilters.isPresent()) {
                         return CompletableFuture.completedFuture(policyEntryFilters.get());
@@ -6090,8 +6096,9 @@ public class PersistentTopicsBase extends AdminResource {
     @SuppressWarnings("deprecation")
     protected CompletableFuture<AutoSubscriptionCreationOverride> internalGetAutoSubscriptionCreation(boolean applied,
                                                                                                     boolean isGlobal) {
-        return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-                .thenApply(op -> op.map(TopicPolicies::getAutoSubscriptionCreationOverride)
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                TopicPolicies::getAutoSubscriptionCreationOverride)
+                .thenApply(op -> op
                         .orElseGet(() -> {
                             if (applied) {
                                 AutoSubscriptionCreationOverride namespacePolicy = getNamespacePolicies(namespaceName)
