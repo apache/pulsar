@@ -49,6 +49,9 @@ public class Topics extends TopicsBase {
     @Path("/persistent/{tenant}/{namespace}/{topic}")
     @ApiOperation(value = "Produce message to a persistent topic.", response = String.class, responseContainer = "List")
     @ApiResponses(value = {
+            @ApiResponse(code = 400,
+                    message = "Message payload is missing, or key or payload cannot be encoded"
+                            + " with the schema"),
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
             @ApiResponse(code = 404,
                     message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -81,6 +84,9 @@ public class Topics extends TopicsBase {
     @ApiOperation(value = "Produce message to a partition of a persistent topic.",
             response = String.class, responseContainer = "List")
     @ApiResponses(value = {
+            @ApiResponse(code = 400,
+                    message = "Message payload is missing, or key or payload cannot be encoded"
+                            + " with the schema"),
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
             @ApiResponse(code = 404,
                     message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -115,6 +121,9 @@ public class Topics extends TopicsBase {
     @ApiOperation(value = "Produce message to a non-persistent topic.", response = String.class,
             responseContainer = "List")
     @ApiResponses(value = {
+            @ApiResponse(code = 400,
+                    message = "Message payload is missing, or key or payload cannot be encoded"
+                            + " with the schema"),
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
             @ApiResponse(code = 404,
                     message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -148,6 +157,9 @@ public class Topics extends TopicsBase {
     @ApiOperation(value = "Produce message to a partition of a non-persistent topic.",
             response = String.class, responseContainer = "List")
     @ApiResponses(value = {
+            @ApiResponse(code = 400,
+                    message = "Message payload is missing, or key or payload cannot be encoded"
+                            + " with the schema"),
             @ApiResponse(code = 401, message = "Client is not authorized to perform operation"),
             @ApiResponse(code = 404,
                     message = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),

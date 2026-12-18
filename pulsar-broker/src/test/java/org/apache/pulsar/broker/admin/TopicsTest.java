@@ -167,6 +167,71 @@ public class TopicsTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @DataProvider(name = "invalidPayloads")
+    public Object[][] invalidPayloads() throws JsonProcessingException {
+        String int32Schema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo());
+        String booleanSchema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo());
+        return new Object[][] {
+                // no value schema: the default STRING schema
+                {null, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {null, "[{\"key\":\"my-key\",\"payload\":null}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
+                // one invalid message rejects the whole request
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"1\"},"
+                        + "{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
+                // the response does not echo the invalid input
+                {booleanSchema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for BOOLEAN schema."},
+        };
+    }
+
+    @Test(dataProvider = "invalidPayloads")
+    public void testProduceWithInvalidPayload(String valueSchema, String messages, String expectedMessage)
+            throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(valueSchema);
+        producerMessages.setMessages(createMessages(messages));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(), responseCaptor.getValue().getMessage());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), expectedMessage);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName).get()
+                .orElseThrow();
+        Assert.assertEquals(topic.getNumberOfEntries(), 0);
+    }
+
+    @Test
+    public void testProduceWithInvalidKeyOfKeyValueSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.STRING.getSchemaInfo()));
+        // the key is invalid, the payload is valid
+        producerMessages.setMessages(createMessages("[{\"key\":\"abc\",\"payload\":\"RestProducer:1\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid message key for INT32 schema.");
+    }
+
     @Test
     public void testProduceWithNonNumericEventTime() throws Exception {
         admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
@@ -755,6 +820,36 @@ public class TopicsTest extends MockedPulsarServiceBaseTest {
             msg = consumer.receive(2, TimeUnit.SECONDS);
             Assert.assertEquals(expectedMsg.get(i), Schema.INT64.decode(msg.getData()));
             Assert.assertEquals("my-key", msg.getKey());
+        }
+    }
+
+    @Test
+    public void testProduceWithBooleanSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        @Cleanup
+        Consumer<Boolean> consumer = pulsarClient.newConsumer(Schema.BOOL)
+                .topic(topicName)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("["
+                + "{\"key\":\"my-key\",\"payload\":\"true\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"FALSE\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"True\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.OK.getStatusCode());
+        for (boolean expected : new boolean[] {true, false, true}) {
+            Message<Boolean> msg = consumer.receive(2, TimeUnit.SECONDS);
+            Assert.assertNotNull(msg);
+            Assert.assertEquals(msg.getValue(), Boolean.valueOf(expected));
         }
     }
 
