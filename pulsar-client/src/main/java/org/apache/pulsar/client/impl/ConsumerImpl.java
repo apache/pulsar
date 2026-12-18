@@ -66,6 +66,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,6 +76,7 @@ import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
@@ -235,10 +237,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private final DeadLetterPolicy deadLetterPolicy;
 
-    private volatile CompletableFuture<Producer<byte[]>> deadLetterProducer;
+    private volatile ProducerAttempt deadLetterProducer;
     private volatile int deadLetterProducerFailureCount;
-    private volatile CompletableFuture<Producer<byte[]>> retryLetterProducer;
+    private volatile ProducerAttempt retryLetterProducer;
     private volatile int retryLetterProducerFailureCount;
+    private volatile boolean producerCreationClosed;
     private final ReadWriteLock createProducerLock = new ReentrantReadWriteLock();
 
     protected volatile boolean paused;
@@ -317,17 +320,36 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                ConsumerInterceptors<T> interceptors,
                                                boolean createTopicIfDoesNotExist,
                                                long startMessageRollbackDurationInSec) {
+        return newConsumerImpl(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
+                parentConsumerHasListener, subscribeFuture, startMessageId, schema, interceptors,
+                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null);
+    }
+
+    static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
+                                               String topic,
+                                               ConsumerConfigurationData<T> conf,
+                                               ExecutorProvider executorProvider,
+                                               int partitionIndex,
+                                               boolean hasParentConsumer,
+                                               boolean parentConsumerHasListener,
+                                               CompletableFuture<Consumer<T>> subscribeFuture,
+                                               MessageId startMessageId,
+                                               Schema<T> schema,
+                                               ConsumerInterceptors<T> interceptors,
+                                               boolean createTopicIfDoesNotExist,
+                                               long startMessageRollbackDurationInSec,
+                                               String parentConsumerInstanceId) {
         if (conf.getReceiverQueueSize() == 0) {
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
                     startMessageId, schema, interceptors,
-                    createTopicIfDoesNotExist);
+                    createTopicIfDoesNotExist, parentConsumerInstanceId);
         } else {
             return new ConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     parentConsumerHasListener,
                     subscribeFuture, startMessageId,
                     startMessageRollbackDurationInSec /* rollback time in sec to start msgId */,
-                    schema, interceptors, createTopicIfDoesNotExist);
+                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId);
         }
     }
 
@@ -338,8 +360,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            long startMessageRollbackDurationInSec, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors,
                            boolean createTopicIfDoesNotExist) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, parentConsumerHasListener,
+                subscribeFuture, startMessageId, startMessageRollbackDurationInSec, schema, interceptors,
+                createTopicIfDoesNotExist, null);
+    }
+
+    protected ConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                           ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+                           boolean parentConsumerHasListener, CompletableFuture<Consumer<T>> subscribeFuture,
+                           MessageId startMessageId,
+                           long startMessageRollbackDurationInSec, Schema<T> schema,
+                           ConsumerInterceptors<T> interceptors,
+                           boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, conf.getReceiverQueueSize(), executorProvider, subscribeFuture, schema,
-                interceptors);
+                interceptors, parentConsumerInstanceId);
         this.consumerId = client.newConsumerId();
         this.log = LOG.with()
                 .attr("topic", topic)
@@ -549,7 +583,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             client.cleanupConsumer(this);
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
-            unsubscribeFuture.complete(null);
+            closeInterceptors();
+            // fail all pending-receive futures to notify application, as the close path does
+            CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
+                    .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
         }).exceptionally(e -> {
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to unsubscribe");
@@ -589,7 +626,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (incomingMessages.isEmpty()) {
                 expectMoreIncomingMessages();
             }
-            message = incomingMessages.take();
+            message = incomingMessages.takeWithTerminationSignal();
+            if (message == null) {
+                // The queue was terminated by close(), the thread was not interrupted: leave its interrupt flag alone.
+                stats.incrementNumReceiveFailed();
+                throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+            }
             messageProcessed(message);
             return beforeConsume(message);
         } catch (InterruptedException e) {
@@ -929,6 +971,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         MessageId finalMessageId = messageId;
         result.exceptionally(ex -> {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return null;
+            }
             log.error().attr("retryLetterTopic", this.deadLetterPolicy.getRetryLetterTopic())
                     .attr("messageid", finalMessageId)
                     .exception(ex)
@@ -1085,7 +1130,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     conf.getReplicateSubscriptionState(),
                     InitialPosition.valueOf(subscriptionInitialPosition.getValue()),
                     startMessageRollbackDuration, si, createTopicIfDoesNotExist, conf.getKeySharedPolicy(),
-                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch());
+                    conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch(), consumerInstanceId);
 
             cnx.sendRequestWithId(request, requestId).thenRun(() -> {
                 synchronized (ConsumerImpl.this) {
@@ -1183,6 +1228,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     fail(throwable);
 
                     closeConsumerTasks();
+                    closeInterceptors();
                     subscribeFuture.completeExceptionally(throwable);
                     client.cleanupConsumer(this);
                 } else if (unrecoverable) {
@@ -1338,6 +1384,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info("Consumer creation failed for consumer after timeout");
                 }
                 closeConsumerTasks();
+                closeInterceptors();
                 deregisterFromClientCnx();
                 client.cleanupConsumer(this);
                 return false;
@@ -1363,22 +1410,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
-        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(4);
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(3);
         closeFutures.add(closeFuture);
-        if (retryLetterProducer != null) {
-            closeFutures.add(retryLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing retryLetterProducer");
-                }
-            }));
-        }
-        if (deadLetterProducer != null) {
-            closeFutures.add(deadLetterProducer.thenCompose(p -> p.closeAsync()).whenComplete((ignore, ex) -> {
-                if (ex != null) {
-                    log.warn().exception(ex).log("Exception ignored in closing deadLetterProducer of consumer");
-                }
-            }));
-        }
+        closeFutures.add(closeDeadLetterAndRetryProducers());
         if (closeSchema && schema != null) {
             closeFutures.add(schema.closeAsync().whenComplete((ignore, ex) -> {
                 if (ex != null) {
@@ -2806,21 +2840,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+        List<CompletableFuture<List<MessageIdData>>> futures = messageIds.stream().map(originalMessageId -> {
             final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
+            // A chunked message id carries the position of its last chunk only. Read the sequence of all chunks
+            // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
+            // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
+            // of the id it wraps.
+            final MessageIdImpl[] chunkMessageIds = unAckedChunkedMessageIdSequenceMap.get(messageId);
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
             return future.thenApply(sendToDLQ -> {
-                if (!sendToDLQ) {
-                    return new MessageIdData()
-                            .setPartition(messageId.getPartitionIndex())
-                            .setLedgerId(messageId.getLedgerId())
-                            .setEntryId(messageId.getEntryId());
+                if (sendToDLQ) {
+                    return Collections.<MessageIdData>emptyList();
                 }
-                return null;
+                if (chunkMessageIds == null || chunkMessageIds.length == 0) {
+                    return Collections.singletonList(toRedeliveryMessageIdData(messageId));
+                }
+                return Arrays.stream(chunkMessageIds)
+                        .map(ConsumerImpl::toRedeliveryMessageIdData)
+                        .collect(Collectors.toList());
             });
         }).collect(Collectors.toList());
         return FutureUtil.waitForAll(futures).thenApply(v ->
-                futures.stream().map(CompletableFuture::join).filter(Objects::nonNull).collect(Collectors.toList()));
+                futures.stream().flatMap(f -> f.join().stream()).collect(Collectors.toList()));
+    }
+
+    private static MessageIdData toRedeliveryMessageIdData(MessageIdAdv messageId) {
+        return new MessageIdData()
+                .setPartition(messageId.getPartitionIndex())
+                .setLedgerId(messageId.getLedgerId())
+                .setEntryId(messageId.getEntryId());
     }
 
     @SuppressWarnings("unchecked")
@@ -2910,60 +2958,155 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = deadLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = deadLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
-                                (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
-                        deadLetterProducerSchema.setRequireSchemaValidation(false);
-                        ProducerBuilder<byte[]> builder =
-                                ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
-                                        .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
-                                        .topic(this.deadLetterPolicy.getDeadLetterTopic())
-                                        .producerName(
-                                                String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
-                                                        this.consumerName,
-                                                        RandomStringUtils.insecure().nextAlphanumeric(5)))
-                                        .blockIfQueueFull(false)
-                                        .enableBatching(false)
-                                        .enableChunking(true);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getDeadLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create dead letter producer");
-                                deadLetterProducerFailureCount++;
-                            } else {
-                                deadLetterProducerFailureCount = 0;
-                                stats.setDeadLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, deadLetterProducerFailureCount, () -> "dead letter producer (topic: "
-                            + deadLetterPolicy.getDeadLetterTopic() + ")");
-                    deadLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
-            }
+    private CompletableFuture<Void> closeDeadLetterAndRetryProducers() {
+        ProducerAttempt rltAttempt;
+        ProducerAttempt dlqAttempt;
+        createProducerLock.writeLock().lock();
+        try {
+            producerCreationClosed = true;
+            rltAttempt = retryLetterProducer;
+            dlqAttempt = deadLetterProducer;
+        } finally {
+            createProducerLock.writeLock().unlock();
         }
-        return p;
+        ArrayList<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
+        if (rltAttempt != null) {
+            closeFutures.add(closeProducerAttempt(rltAttempt, "Exception ignored in closing retryLetterProducer"));
+        }
+        if (dlqAttempt != null) {
+            closeFutures.add(closeProducerAttempt(
+                    dlqAttempt, "Exception ignored in closing deadLetterProducer of consumer"));
+        }
+        return FutureUtil.waitForAll(closeFutures);
     }
 
-    private CompletableFuture<Producer<byte[]>> createProducerWithBackOff(
-            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier, int failureCount,
+    private CompletableFuture<Void> closeProducerAttempt(ProducerAttempt attempt, String errorLogMessage) {
+        attempt.cancelIfQueued();
+        return attempt.future.thenCompose(p -> p.closeAsync()).handle((ignore, ex) -> {
+            if (ex != null) {
+                log.warn().exception(ex).log(errorLogMessage);
+            }
+            return null;
+        });
+    }
+
+    private static final class ProducerAttempt {
+        private static final int QUEUED = 0;
+        private static final int STARTED = 1;
+        private static final int CANCELLED = 2;
+
+        private final CompletableFuture<Producer<byte[]>> rawFuture;
+        private final CompletableFuture<Producer<byte[]>> future;
+        private final AtomicInteger state;
+        private volatile ScheduledFuture<?> scheduledFuture;
+
+        private ProducerAttempt(CompletableFuture<Producer<byte[]>> rawFuture,
+                                BiConsumer<Producer<byte[]>, Throwable> completionAction,
+                                boolean queued) {
+            this.rawFuture = rawFuture;
+            this.state = new AtomicInteger(queued ? QUEUED : STARTED);
+            // The completion action must observe the exposed future: a builder customizer that
+            // throws synchronously fails before createAsync, so an action registered inside the supplier
+            // would never run, the failure count would stay at zero and every retry would run without
+            // backoff. Returning the derived future also guarantees the action has run (the failure count
+            // has been updated) before the failure becomes observable to the next retry.
+            this.future = rawFuture.whenComplete((producer, ex) -> {
+                if (state.get() != CANCELLED) {
+                    completionAction.accept(producer, ex);
+                }
+            });
+        }
+
+        private void setScheduledFuture(ScheduledFuture<?> scheduledFuture) {
+            this.scheduledFuture = scheduledFuture;
+            if (state.get() == CANCELLED && scheduledFuture != null) {
+                scheduledFuture.cancel(false);
+            }
+        }
+
+        private boolean tryStart() {
+            return state.compareAndSet(QUEUED, STARTED);
+        }
+
+        private void cancelIfQueued() {
+            if (state.compareAndSet(QUEUED, CANCELLED)) {
+                ScheduledFuture<?> sf = scheduledFuture;
+                if (sf != null) {
+                    sf.cancel(false);
+                }
+                rawFuture.completeExceptionally(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private CompletableFuture<Producer<byte[]>> initDeadLetterProducerIfNeeded() {
+        return initProducerWithBackOff(() -> {
+            AutoProduceBytesSchema<byte[]> deadLetterProducerSchema =
+                    (AutoProduceBytesSchema<byte[]>) Schema.AUTO_PRODUCE_BYTES(schema);
+            deadLetterProducerSchema.setRequireSchemaValidation(false);
+            ProducerBuilder<byte[]> builder =
+                    ((ProducerBuilderImpl<byte[]>) client.newProducer(deadLetterProducerSchema))
+                            .initialSubscriptionName(this.deadLetterPolicy.getInitialSubscriptionName())
+                            .topic(this.deadLetterPolicy.getDeadLetterTopic())
+                            .producerName(
+                                    String.format("%s-%s-%s-%s-DLQ", this.topicName, this.subscription,
+                                            this.consumerName,
+                                            RandomStringUtils.insecure().nextAlphanumeric(5)))
+                            .blockIfQueueFull(false)
+                            .enableBatching(false)
+                            .enableChunking(true);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getDeadLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getDeadLetterTopic(), builder);
+            return builder.createAsync();
+        }, true, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("deadLetterTopic", deadLetterPolicy.getDeadLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create dead letter producer");
+                deadLetterProducerFailureCount++;
+            } else {
+                deadLetterProducerFailureCount = 0;
+                stats.setDeadLetterProducerStats(producer.getStats());
+            }
+        }, () -> "dead letter producer (topic: " + deadLetterPolicy.getDeadLetterTopic() + ")");
+    }
+
+    private CompletableFuture<Producer<byte[]>> initProducerWithBackOff(
+            Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier,
+            boolean isDeadLetter, BiConsumer<Producer<byte[]>, Throwable> completionAction,
             Supplier<String> logDescription) {
-        if (failureCount == 0) {
-            return FutureUtil.supplySafely(producerSupplier);
+        ProducerAttempt attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+        if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+            return attempt.future;
+        }
+        CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
+        int failureCount;
+        boolean queued;
+        createProducerLock.writeLock().lock();
+        try {
+            if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                return FutureUtil.failedFuture(
+                        new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            }
+            attempt = isDeadLetter ? deadLetterProducer : retryLetterProducer;
+            if (attempt != null && !attempt.future.isCompletedExceptionally()) {
+                return attempt.future;
+            }
+            failureCount = isDeadLetter ? deadLetterProducerFailureCount : retryLetterProducerFailureCount;
+            queued = failureCount > 0;
+            attempt = new ProducerAttempt(newProducer, completionAction, queued);
+            if (isDeadLetter) {
+                deadLetterProducer = attempt;
+            } else {
+                retryLetterProducer = attempt;
+            }
+        } finally {
+            createProducerLock.writeLock().unlock();
+        }
+        if (!queued) {
+            FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
         } else {
             // calculate backoff time for given failure count
             Backoff backoff = Backoff.builder()
@@ -2973,56 +3116,53 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             for (int i = 0; i < failureCount; i++) {
                 backoffTimeMillis = backoff.next().toMillis();
             }
-            CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
             ScheduledExecutorService executor =
                     (ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor(this);
             log.info().attr("creating", logDescription.get())
                     .attr("backoffTimeMillis", backoffTimeMillis)
                     .log("Creating with backoff time of ms");
-            executor.schedule(() -> FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier)),
-                    backoffTimeMillis, TimeUnit.MILLISECONDS);
-            return newProducer;
+            ProducerAttempt scheduledAttempt = attempt;
+            try {
+                ScheduledFuture<?> retryTask = executor.schedule(() -> {
+                    if (producerCreationClosed || getState() == State.Closing || getState() == State.Closed) {
+                        scheduledAttempt.cancelIfQueued();
+                        return;
+                    }
+                    if (!scheduledAttempt.tryStart()) {
+                        return;
+                    }
+                    FutureUtil.completeAfter(newProducer, FutureUtil.supplySafely(producerSupplier));
+                }, backoffTimeMillis, TimeUnit.MILLISECONDS);
+                scheduledAttempt.setScheduledFuture(retryTask);
+            } catch (Throwable t) {
+                newProducer.completeExceptionally(t);
+            }
         }
+        return attempt.future;
     }
 
     private CompletableFuture<Producer<byte[]>> initRetryLetterProducerIfNeeded() {
-        CompletableFuture<Producer<byte[]>> p = retryLetterProducer;
-        if (p == null || p.isCompletedExceptionally()) {
-            createProducerLock.writeLock().lock();
-            try {
-                p = retryLetterProducer;
-                if (p == null || p.isCompletedExceptionally()) {
-                    p = createProducerWithBackOff(() -> {
-                        ProducerBuilder<byte[]> builder = client
-                                .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
-                                .topic(this.deadLetterPolicy.getRetryLetterTopic())
-                                .enableBatching(false)
-                                .enableChunking(true)
-                                .blockIfQueueFull(false);
-                        customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
-                                deadLetterPolicy.getRetryLetterTopic(), builder);
-                        CompletableFuture<Producer<byte[]>> newProducer = builder.createAsync();
-                        newProducer.whenComplete((producer, ex) -> {
-                            if (ex != null) {
-                                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
-                                        .exception(ex)
-                                        .log("Failed to create retry letter producer");
-                                retryLetterProducerFailureCount++;
-                            } else {
-                                retryLetterProducerFailureCount = 0;
-                                stats.setRetryLetterProducerStats(producer.getStats());
-                            }
-                        });
-                        return newProducer;
-                    }, retryLetterProducerFailureCount, () -> "retry letter producer (topic: "
-                            + deadLetterPolicy.getRetryLetterTopic() + ")");
-                    retryLetterProducer = p;
-                }
-            } finally {
-                createProducerLock.writeLock().unlock();
+        return initProducerWithBackOff(() -> {
+            ProducerBuilder<byte[]> builder = client
+                    .newProducer(Schema.AUTO_PRODUCE_BYTES(schema))
+                    .topic(this.deadLetterPolicy.getRetryLetterTopic())
+                    .enableBatching(false)
+                    .enableChunking(true)
+                    .blockIfQueueFull(false);
+            customizeDeadLetterProducerBuilder(deadLetterPolicy.getRetryLetterProducerBuilderCustomizer(),
+                    deadLetterPolicy.getRetryLetterTopic(), builder);
+            return builder.createAsync();
+        }, false, (producer, ex) -> {
+            if (ex != null) {
+                log.error().attr("retryLetterTopic", deadLetterPolicy.getRetryLetterTopic())
+                        .exception(ex)
+                        .log("Failed to create retry letter producer");
+                retryLetterProducerFailureCount++;
+            } else {
+                retryLetterProducerFailureCount = 0;
+                stats.setRetryLetterProducerStats(producer.getStats());
             }
-        }
-        return p;
+        }, () -> "retry letter producer (topic: " + deadLetterPolicy.getRetryLetterTopic() + ")");
     }
 
     @Override
@@ -3938,12 +4078,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @VisibleForTesting
     public Producer<byte[]> getRetryLetterProducer() {
-        return (retryLetterProducer == null || !retryLetterProducer.isDone()) ? null : retryLetterProducer.join();
+        ProducerAttempt attempt = retryLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.join();
     }
 
     @VisibleForTesting
     public Producer<byte[]> getDeadLetterProducer() throws ExecutionException, InterruptedException {
-        return (deadLetterProducer == null || !deadLetterProducer.isDone()) ? null : deadLetterProducer.get();
+        ProducerAttempt attempt = deadLetterProducer;
+        return (attempt == null || !attempt.future.isDone()) ? null : attempt.future.get();
     }
 
     private void fail(Throwable throwable) {

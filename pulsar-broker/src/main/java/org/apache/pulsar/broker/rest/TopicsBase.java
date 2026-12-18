@@ -116,7 +116,15 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Publish message to a topic, can be partitioned or non-partitioned
     protected void publishMessages(AsyncResponse asyncResponse, ProducerMessages request, boolean authoritative) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         String topic = topicName.getPartitionedTopicName();
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
+            return;
+        }
         try {
             if (restProducerContext().isTopicOwned(topic)
                     || !findOwnerBrokerForTopic(topicName, authoritative, asyncResponse)) {
@@ -150,9 +158,17 @@ public class TopicsBase extends PersistentTopicsBase {
     // Publish message to single partition of a partitioned topic.
     protected void publishMessagesToPartition(AsyncResponse asyncResponse, ProducerMessages request,
                                                      boolean authoritative, int partition) {
+        if (request == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body is missing."));
+            return;
+        }
         if (topicName.isPartitioned()) {
             asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Topic name can't contain "
                     + "'-partition-' suffix."));
+            return;
+        }
+        if (request.getMessages() == null) {
+            asyncResponse.resume(new RestException(Status.BAD_REQUEST, "Request body must contain messages."));
             return;
         }
         String topic = topicName.getPartitionedTopicName();
@@ -631,17 +647,29 @@ public class TopicsBase extends PersistentTopicsBase {
 
         messages = producerMessages.getMessages();
         for (ProducerMessage message : messages) {
+            if (message == null) {
+                throw new RestException(Status.BAD_REQUEST, "Messages list contains a null message.");
+            }
             MessageMetadata messageMetadata = new MessageMetadata();
             messageMetadata.setProducerName(producerName);
             messageMetadata.setPublishTime(System.currentTimeMillis());
             messageMetadata.setSequenceId(message.getSequenceId());
             messageMetadata.setSchemaVersion(schemaVersion.bytes());
             if (null != message.getReplicationClusters()) {
+                for (String cluster : message.getReplicationClusters()) {
+                    if (cluster == null) {
+                        throw new RestException(Status.BAD_REQUEST, "Replication cluster must not be null");
+                    }
+                }
                 messageMetadata.addAllReplicateTos(message.getReplicationClusters());
             }
 
             if (null != message.getProperties()) {
                 messageMetadata.addAllProperties(message.getProperties().entrySet().stream().map(entry -> {
+                    if (entry.getValue() == null) {
+                        throw new RestException(Status.BAD_REQUEST,
+                                "Value of property '" + entry.getKey() + "' must not be null");
+                    }
                     KeyValue keyValue = new KeyValue();
                     keyValue.setKey(entry.getKey());
                     keyValue.setValue(entry.getValue());
@@ -654,7 +682,8 @@ public class TopicsBase extends PersistentTopicsBase {
                     KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
                     messageMetadata.setPartitionKey(
                             Base64.getEncoder()
-                                    .encodeToString(encodeWithSchema(message.getKey(), kvSchema.getKeySchema())));
+                                    .encodeToString(
+                                            encodeWithSchema("key", message.getKey(), kvSchema.getKeySchema())));
                     messageMetadata.setPartitionKeyB64Encoded(true);
                 } else {
                     messageMetadata.setPartitionKey(message.getKey());
@@ -679,15 +708,18 @@ public class TopicsBase extends PersistentTopicsBase {
             } else if (message.getDeliverAfterMs() != 0) {
                 messageMetadata.setDeliverAtTime(messageMetadata.getEventTime() + message.getDeliverAfterMs());
             }
+            if (null == message.getPayload()) {
+                throw new RestException(Status.BAD_REQUEST, "Message payload is missing.");
+            }
             if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                 KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
                         ByteBuffer.wrap(
-                                encodeWithSchema(message.getPayload(), kvSchema.getValueSchema())),
+                                encodeWithSchema("payload", message.getPayload(), kvSchema.getValueSchema())),
                         schema, topicName.toString()));
             } else {
                 pulsarMessages.add(MessageImpl.create(messageMetadata,
-                        ByteBuffer.wrap(encodeWithSchema(message.getPayload(), schema)), schema,
+                        ByteBuffer.wrap(encodeWithSchema("payload", message.getPayload(), schema)), schema,
                         topicName.toString()));
             }
         }
@@ -697,7 +729,7 @@ public class TopicsBase extends PersistentTopicsBase {
 
     // Encode message with corresponding schema, do necessary conversion before encoding
     @SuppressWarnings("unchecked")
-    private byte[] encodeWithSchema(String input, Schema<?> schemaParam) {
+    private byte[] encodeWithSchema(String field, String input, Schema<?> schemaParam) {
         Schema<Object> schema = (Schema<Object>) schemaParam;
         try {
             switch (schema.getSchemaInfo().getType()) {
@@ -716,6 +748,10 @@ public class TopicsBase extends PersistentTopicsBase {
                 case DOUBLE:
                     return schema.encode(Double.parseDouble(input));
                 case BOOLEAN:
+                    // Boolean.parseBoolean() turns any other value into false
+                    if (!"true".equalsIgnoreCase(input) && !"false".equalsIgnoreCase(input)) {
+                        throw new IllegalArgumentException("Expected true or false");
+                    }
                     return schema.encode(Boolean.parseBoolean(input));
                 case BYTES:
                     return schema.encode(input.getBytes());
@@ -753,10 +789,13 @@ public class TopicsBase extends PersistentTopicsBase {
             }
         } catch (Exception e) {
             log.debug()
+                    .exceptionMessage(e)
                     .attr("value", input)
                     .attr("schema", new String(schema.getSchemaInfo().getSchema()))
                     .log("Fail to encode value with schema for rest produce request");
-            return new byte[0];
+            // The message names the field and the schema only: the cause and the input can be large
+            throw new RestException(Status.BAD_REQUEST, "Invalid message " + field + " for "
+                    + schema.getSchemaInfo().getType() + " schema.");
         }
     }
 

@@ -51,7 +51,9 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
-            @ApiResponse(responseCode = "400", description = "The key or value schema of the request can't be parsed"),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -73,10 +75,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -87,7 +92,9 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a partition of a persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
-            @ApiResponse(responseCode = "400", description = "The key or value schema of the request can't be parsed"),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -111,10 +118,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -125,7 +135,9 @@ public class Topics extends TopicsBase {
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Produce message to a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
-            @ApiResponse(responseCode = "400", description = "The key or value schema of the request can't be parsed"),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -148,10 +160,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessages(asyncResponse, producerMessages, authoritative);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -163,7 +178,9 @@ public class Topics extends TopicsBase {
             @ApiResponse(responseCode = "200",
                     description = "Produce message to a partition of a non-persistent topic.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
-            @ApiResponse(responseCode = "400", description = "The key or value schema of the request can't be parsed"),
+            @ApiResponse(responseCode = "400",
+                    description = "Message payload is missing, key or payload cannot be encoded with the schema,"
+                            + " or the key or value schema of the request can't be parsed"),
             @ApiResponse(responseCode = "401", description = "Client is not authorized to perform operation"),
             @ApiResponse(responseCode = "404",
                     description = "tenant/namespace/topic doesn't exist, or the schema version doesn't exist"),
@@ -188,10 +205,13 @@ public class Topics extends TopicsBase {
             validateProducePermission();
             publishMessagesToPartition(asyncResponse, producerMessages, authoritative, partition);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to produce on topic");
+            // Redirects and client errors (4xx) are answered to the client without logging them as errors.
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to produce on topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
