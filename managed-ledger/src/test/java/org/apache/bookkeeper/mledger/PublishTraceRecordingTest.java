@@ -25,6 +25,19 @@ import org.testng.annotations.Test;
 
 public class PublishTraceRecordingTest {
     @Test
+    public void receiptThresholdIsInclusive() {
+        assertThat(receiptWithOneMillisecondThreshold(999_999)).isNull();
+        assertThat(receiptWithOneMillisecondThreshold(1_000_000)).isNotNull();
+        assertThat(receiptWithOneMillisecondThreshold(1_000_001)).isNotNull();
+    }
+
+    private static String receiptWithOneMillisecondThreshold(long durationNs) {
+        var trace = new PublishTrace(1);
+        long finish = trace.getTraceStart() + durationNs;
+        return trace.receipt("topic", finish - 1, finish);
+    }
+
+    @Test
     public void capAttemptsAndRetainFirstCompletion() throws Exception {
         var trace = new PublishTrace(0);
         for (int attempt = 1; attempt <= 5; attempt++) {

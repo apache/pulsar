@@ -20,6 +20,7 @@
 package org.apache.bookkeeper.mledger;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -84,6 +85,11 @@ public final class PublishTrace {
     public PublishTrace(long thresholdMs) {
         thresholdNs = TimeUnit.MILLISECONDS.toNanos(thresholdMs);
         traceStart = System.nanoTime();
+    }
+
+    @VisibleForTesting
+    long getTraceStart() {
+        return traceStart;
     }
 
     public static PublishTrace from(Object ctx) {

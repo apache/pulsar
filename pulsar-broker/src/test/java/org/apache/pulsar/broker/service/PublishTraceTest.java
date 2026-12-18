@@ -60,6 +60,23 @@ public class PublishTraceTest extends SharedPulsarBaseTest {
         assertThat(admin.topics().startPublishTraceAsync(request).get().results().get(0).status()).isEqualTo("started");
     }
 
+    @Test(timeOut = 30000)
+    public void sampledReceiptBelowThresholdDoesNotLog() throws Exception {
+        String topic = newTopicName();
+        loadPersistentTopic(topic);
+        var request = new PublishTraceRequest(topic, 1, 60_000, 60);
+        var result = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
+        assertThat(result.results().get(0).status()).isEqualTo("started");
+        try (var logs = TestLogAppender.create(Producer.class)) {
+            // Closing the producer waits for the broker to finish handling the receipt.
+            try (var producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+                producer.send(new byte[1]);
+            }
+            assertThat(logs.getEvents().stream().map(e -> e.getMessage().getFormattedMessage()))
+                    .noneMatch(message -> message.contains("broker_publish_trace") && message.contains(topic));
+        }
+    }
+
     @Test
     public void nativeReceiptsIncludeOnlyStagesTraversed() throws Exception {
         String topic = newTopicName();
