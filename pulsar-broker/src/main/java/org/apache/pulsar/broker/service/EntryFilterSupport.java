@@ -28,8 +28,8 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 
 public class EntryFilterSupport {
 
-    protected final List<EntryFilter> entryFilters;
-    protected final boolean hasFilter;
+    protected volatile List<EntryFilter> entryFilters;
+    protected volatile boolean hasFilter;
     protected final FilterContext filterContext;
     protected final Subscription subscription;
 
@@ -37,26 +37,38 @@ public class EntryFilterSupport {
         this.subscription = subscription;
         if (subscription != null && subscription.getTopic() != null
                 && !subscription.getTopic().isSystemTopic()) {
-            final BrokerService brokerService = subscription.getTopic().getBrokerService();
-            final boolean allowOverrideEntryFilters = brokerService
-                    .pulsar().getConfiguration().isAllowOverrideEntryFilters();
-            if (!allowOverrideEntryFilters) {
-                this.entryFilters = brokerService.getEntryFilterProvider().getBrokerEntryFilters();
-            } else {
-                List<EntryFilter> topicEntryFilters =
-                        subscription.getTopic().getEntryFilters();
-                if (topicEntryFilters != null && !topicEntryFilters.isEmpty()) {
-                    this.entryFilters = topicEntryFilters;
-                } else {
-                    this.entryFilters = brokerService.getEntryFilterProvider().getBrokerEntryFilters();
-                }
-            }
             this.filterContext = new FilterContext();
         } else {
-            this.entryFilters = Collections.emptyList();
             this.filterContext = FilterContext.FILTER_CONTEXT_DISABLED;
         }
-        hasFilter = CollectionUtils.isNotEmpty(entryFilters);
+        refreshEntryFilters();
+    }
+
+    /**
+     * Re-resolves the entry filters of the subscription from the current broker configuration and the current
+     * entry filters of the topic. It is called when the entry filters of the topic or the dynamic
+     * {@code allowOverrideEntryFilters} configuration change.
+     */
+    public void refreshEntryFilters() {
+        final List<EntryFilter> resolved = resolveEntryFilters();
+        this.entryFilters = resolved;
+        this.hasFilter = CollectionUtils.isNotEmpty(resolved);
+    }
+
+    private List<EntryFilter> resolveEntryFilters() {
+        if (subscription == null || subscription.getTopic() == null || subscription.getTopic().isSystemTopic()) {
+            return Collections.emptyList();
+        }
+        final BrokerService brokerService = subscription.getTopic().getBrokerService();
+        final boolean allowOverrideEntryFilters = brokerService
+                .pulsar().getConfiguration().isAllowOverrideEntryFilters();
+        if (allowOverrideEntryFilters) {
+            List<EntryFilter> topicEntryFilters = subscription.getTopic().getEntryFilters();
+            if (topicEntryFilters != null && !topicEntryFilters.isEmpty()) {
+                return topicEntryFilters;
+            }
+        }
+        return brokerService.getEntryFilterProvider().getBrokerEntryFilters();
     }
 
     public EntryFilter.FilterResult runFiltersForEntry(Entry entry, MessageMetadata msgMetadata,
@@ -70,9 +82,10 @@ public class EntryFilterSupport {
      */
     public EntryFilter.FilterResult runFiltersForEntry(FilterContext context, Entry entry,
                                                        MessageMetadata msgMetadata, Consumer consumer) {
-        if (hasFilter) {
+        final List<EntryFilter> filters = entryFilters;
+        if (CollectionUtils.isNotEmpty(filters)) {
             fillContext(context, msgMetadata, subscription, consumer);
-            return getFilterResult(context, entry, entryFilters);
+            return getFilterResult(context, entry, filters);
         } else {
             return EntryFilter.FilterResult.ACCEPT;
         }

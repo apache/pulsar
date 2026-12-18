@@ -4387,6 +4387,10 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("dispatchThrottlingRatePerSubscriptionInByte", (dispatchRatePerTopicInByte) -> {
             updateSubscriptionMessageDispatchRate();
         });
+        // add listener to apply "allowOverrideEntryFilters" to the existing subscriptions
+        registerConfigurationListener("allowOverrideEntryFilters", allowOverrideEntryFilters -> {
+            updateSubscriptionEntryFilters();
+        });
         // add listener to update "dispatcherPauseOnAckStatePersistentEnabled" in byte for subscription
         registerConfigurationListener("dispatcherPauseOnAckStatePersistentEnabled", (dispatchRatePerTopicInByte) -> {
             updateDispatchPauseOnAckStatePersistentEnabled();
@@ -4533,6 +4537,16 @@ public class BrokerService implements Closeable {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerDispatchRate();
                     ((AbstractTopic) topic).updateDispatchRateLimiter();
+                }
+            });
+        });
+    }
+
+    private void updateSubscriptionEntryFilters() {
+        this.pulsar().getExecutor().execute(() -> {
+            forEachTopic(topic -> {
+                if (topic instanceof AbstractTopic) {
+                    ((AbstractTopic) topic).refreshSubscriptionEntryFilters();
                 }
             });
         });

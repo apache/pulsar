@@ -189,8 +189,11 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int filteredMessageCount = 0;
         int filteredEntryCount = 0;
         long filteredBytesCount = 0;
-        List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
-        List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
+        // The filters can be refreshed concurrently, read the flag once so that the lists below are always available
+        // when a filter is run for an entry of this batch.
+        final boolean filterEnabled = hasFilter;
+        List<Position> entriesToFiltered = filterEnabled ? new ArrayList<>() : null;
+        List<Position> entriesToRedeliver = filterEnabled ? new ArrayList<>() : null;
         try {
         for (int i = 0, entriesSize = entries.size(); i < entriesSize; i++) {
             final Entry entry = entries.get(i);
@@ -230,11 +233,12 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
             int entryMsgCnt = msgMetadata == null ? 1 : msgMetadata.getNumMessagesInBatch();
             totalReadEntries++;
             totalReadMessages += entryMsgCnt;
-            if (hasFilter) {
+            if (filterEnabled) {
                 this.filterProcessedMsgs.add(entryMsgCnt);
             }
 
-            EntryFilter.FilterResult filterResult = runFiltersForEntry(entry, msgMetadata, consumer);
+            EntryFilter.FilterResult filterResult = filterEnabled
+                    ? runFiltersForEntry(entry, msgMetadata, consumer) : EntryFilter.FilterResult.ACCEPT;
             if (filterResult == EntryFilter.FilterResult.REJECT) {
                 entriesToFiltered.add(entry.getPosition());
                 entries.set(i, null);
@@ -308,7 +312,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 continue;
             }
 
-            if (hasFilter) {
+            if (filterEnabled) {
                 this.filterAcceptedMsgs.add(entryMsgCnt);
             }
 
