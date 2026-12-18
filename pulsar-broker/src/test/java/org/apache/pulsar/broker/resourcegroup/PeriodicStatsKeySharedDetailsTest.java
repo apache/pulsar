@@ -120,6 +120,10 @@ public class PeriodicStatsKeySharedDetailsTest extends SharedPulsarBaseTest {
                                         ResourceGroupService.getRgUsageAggregationLatency().getCount()
                                                 > aggregationsBefore,
                                         "The resource-usage aggregation did not run");
+                                // The aggregation skips topics of a namespace that is not registered, so a
+                                // registration dropped by the reconciliation would make a zero count meaningless.
+                                Assert.assertNotNull(rgs.getNamespaceResourceGroup(testNamespace),
+                                        "The test namespace was unregistered while the aggregation ran");
                                 extraPasses.set(passesAfter - passesBefore);
                             });
                     Assert.assertEquals(extraPasses.get(), 0,
