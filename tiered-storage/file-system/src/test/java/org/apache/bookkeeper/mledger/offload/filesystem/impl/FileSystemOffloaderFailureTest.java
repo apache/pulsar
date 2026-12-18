@@ -191,7 +191,7 @@ public class FileSystemOffloaderFailureTest {
     }
 
     /**
-     * The writer task throws a runtime exception while writing. This exercises the {@code catch (Exception)}
+     * The writer task throws a runtime exception while writing. This exercises the non-IOException failure
      * path in FileSystemWriter and asserts the offload fails, but the failure is not recorded as a
      * write-to-storage error since it is not an {@link IOException}.
      */
@@ -213,6 +213,34 @@ public class FileSystemOffloaderFailureTest {
                         Map.of("ManagedLedgerName", managedLedgerName)),
                 "offload must fail when the writer throws a runtime exception")
                 .isInstanceOf(IllegalStateException.class);
+        String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
+        verify(offloaderStats).recordOffloadError(topicName);
+        verify(offloaderStats, never()).recordWriteToStorageError(topicName);
+    }
+
+    /**
+     * The writer task throws an {@link Error} while writing. This exercises the {@code catch (Throwable)} path
+     * in FileSystemWriter: an Error must still fail the offload instead of being lost while the latch is
+     * counted down, and is not recorded as a write-to-storage error.
+     */
+    @Test
+    public void testOffloadFailsWhenWriterThrowsError() throws Exception {
+        @Cleanup
+        BookKeeper bk = new PulsarMockBookKeeper(bkExecutor);
+        @Cleanup
+        ReadHandle readHandle = createReadHandle(bk, APPEND_FAILURE_ENTRIES, 100);
+
+        LedgerOffloaderStats offloaderStats = mock(LedgerOffloaderStats.class);
+        @Cleanup
+        FileSystemManagedLedgerOffloader offloader = FileSystemManagedLedgerOffloader.create(
+                offloadPolicies(ErrorFailingFileSystem.class), scheduler, offloaderStats);
+
+        String managedLedgerName = TopicName.get("testOffloadFailsWhenWriterThrowsError")
+                .getPersistenceNamingEncoding();
+        assertOffloadFails(offloader.offload(readHandle, UUID.randomUUID(),
+                        Map.of("ManagedLedgerName", managedLedgerName)),
+                "offload must fail when the writer throws an error")
+                .isInstanceOf(AssertionError.class);
         String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
         verify(offloaderStats).recordOffloadError(topicName);
         verify(offloaderStats, never()).recordWriteToStorageError(topicName);
@@ -409,6 +437,47 @@ public class FileSystemOffloaderFailureTest {
                     written += bytes;
                     if (written > FAIL_AFTER_BYTES) {
                         throw new IllegalStateException("Injected runtime write failure");
+                    }
+                }
+            };
+        }
+    }
+
+    /**
+     * A local file system whose MapFile data file throws an {@link AssertionError} while being written, like an
+     * assertion failure in a storage client.
+     */
+    public static class ErrorFailingFileSystem extends LocalFileSystem {
+        private static final int FAIL_AFTER_BYTES = 5000;
+
+        @Override
+        public FSDataOutputStream create(Path f, FsPermission permission, boolean overwrite, int bufferSize,
+                                         short replication, long blockSize, Progressable progress)
+                throws IOException {
+            FSDataOutputStream out =
+                    super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress);
+            if (!MapFile.DATA_FILE_NAME.equals(f.getName())) {
+                return out;
+            }
+            return new FSDataOutputStream(out, null) {
+                private int written;
+
+                @Override
+                public void write(int b) throws IOException {
+                    failIfFull(1);
+                    super.write(b);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    failIfFull(len);
+                    super.write(b, off, len);
+                }
+
+                private void failIfFull(int bytes) {
+                    written += bytes;
+                    if (written > FAIL_AFTER_BYTES) {
+                        throw new AssertionError("Injected error write failure");
                     }
                 }
             };

@@ -169,7 +169,7 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
         private final CompletableFuture<Void> promise;
         private final String storageBasePath;
         private final Configuration configuration;
-        volatile Exception fileSystemWriteException = null;
+        volatile Throwable fileSystemWriteException = null;
         private OrderedScheduler assignmentScheduler;
         private int managedLedgerOffloadPrefetchRounds = 1;
         private final LedgerOffloaderStats offloaderStats;
@@ -249,11 +249,20 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                 } while (needToOffloadFirstEntryNumber - 1 != readHandle.getLastAddConfirmed()
                         && fileSystemWriteException == null);
                 countDownLatch.await();
-                if (fileSystemWriteException != null) {
-                    throw fileSystemWriteException;
+                Throwable writeFailure = fileSystemWriteException;
+                if (writeFailure != null) {
+                    if (writeFailure instanceof Exception) {
+                        throw (Exception) writeFailure;
+                    }
+                    throw (Error) writeFailure;
+                }
+                long expectedEntries = readHandle.getLastAddConfirmed() + 1;
+                if (haveOffloadEntryNumber.get() != expectedEntries) {
+                    throw new IOException("Expected to offload " + expectedEntries + " entries but wrote "
+                            + haveOffloadEntryNumber.get());
                 }
                 allEntriesWritten = true;
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 // Closing the writer (try-with-resources) flushes the rest of the data and index files, so a
                 // close failure is a write-to-storage error. Recording it only here avoids counting an append
                 // failure twice, since the writer task already recorded that one.
@@ -356,16 +365,17 @@ public class FileSystemManagedLedgerOffloader implements LedgerOffloader {
                         ledgerReader.offloaderStats.recordOffloadBytes(topicName, currentEntrySize);
                     }
                 }
-            } catch (Exception e) {
-                // Catch failures that are not an IOException, mainly the NullPointerException Hadoop throws when
-                // append() runs on an already closed writer. That happens when LedgerReader.run() fails early
-                // (e.g. readAsync().get() throws or semaphore.acquire() is interrupted) and its
-                // try-with-resources closes the writer while a write task previously submitted to the assignment
-                // scheduler is still queued or in flight. Without this, the failure would be lost in the
-                // scheduler thread and the offload could complete successfully. It is not recorded as a
-                // write-to-storage error, since it is not a storage write failure.
+            } catch (Throwable t) {
+                // Catch failures that are not an IOException, including Error (e.g. an AssertionError from a
+                // storage client or an OutOfMemoryError while copying a large entry). They must still fail the
+                // offload, and are not recorded as a write-to-storage error since they are not storage write
+                // failures. A common Exception case is the NullPointerException Hadoop throws when append() runs
+                // on an already closed writer: LedgerReader.run() failed early (e.g. readAsync().get() throws or
+                // semaphore.acquire() is interrupted) and closed the writer while a write task was queued.
+                // Without this, the failure would be lost in the scheduler thread and the offload could complete
+                // successfully, since the finally below still counts the latch down.
                 if (ledgerReader.fileSystemWriteException == null) {
-                    ledgerReader.fileSystemWriteException = e;
+                    ledgerReader.fileSystemWriteException = t;
                 }
             } finally {
                 countDownLatch.countDown();
