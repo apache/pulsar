@@ -165,14 +165,24 @@ public class ScalableTopicsEncodingCompatibilityTest {
     public void testSubscriptionOperationsEncodeTheSubscriptionName(String subscription, String expectedPath)
             throws Exception {
         String topic = "topic://t/ns/orders";
+        String segment = "segment://t/ns/orders/0000-ffff-0";
         String subscriptionPath = "/admin/v2/scalable/t/ns/orders/subscriptions/" + expectedPath;
+        String segmentSubscriptionPath = "/admin/v2/segments/t/ns/orders/0000-ffff-0/subscription/" + expectedPath;
         List<Function<ScalableTopics, CompletableFuture<?>>> calls = List.of(
                 a -> a.createSubscriptionAsync(topic, subscription, ScalableSubscriptionType.QUEUE),
                 a -> a.deleteSubscriptionAsync(topic, subscription),
                 a -> a.seekSubscriptionAsync(topic, subscription, 1L),
-                a -> a.clearBacklogAsync(topic, subscription));
+                a -> a.clearBacklogAsync(topic, subscription),
+                a -> a.createSegmentSubscriptionAsync(segment, subscription),
+                a -> a.createSegmentSubscriptionAsync(segment, subscription, Map.of("k", "v")),
+                a -> a.deleteSegmentSubscriptionAsync(segment, subscription),
+                a -> a.getSegmentSubscriptionBacklogAsync(segment, subscription),
+                a -> a.seekSegmentSubscriptionAsync(segment, subscription, 1L),
+                a -> a.clearSegmentSubscriptionBacklogAsync(segment, subscription));
         List<String> expectedPaths = List.of(subscriptionPath, subscriptionPath, subscriptionPath + "/seek",
-                subscriptionPath + "/skip-all");
+                subscriptionPath + "/skip-all", segmentSubscriptionPath, segmentSubscriptionPath,
+                segmentSubscriptionPath, segmentSubscriptionPath + "/backlog", segmentSubscriptionPath + "/seek",
+                segmentSubscriptionPath + "/skip-all");
 
         WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
         server.start();

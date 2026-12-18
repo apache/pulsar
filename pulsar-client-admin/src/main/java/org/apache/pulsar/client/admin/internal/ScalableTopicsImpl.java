@@ -76,6 +76,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                 .path(UriComponent.encode(subscription, UriComponent.Type.PATH_SEGMENT));
     }
 
+    private WebTarget segmentSubscriptionPath(TopicName tn, String subscription) {
+        return segmentPath(tn).path("subscription")
+                .path(UriComponent.encode(subscription, UriComponent.Type.PATH_SEGMENT));
+    }
+
     // --- List ---
 
     @Override
@@ -518,9 +523,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                    Map<String, String> subscriptionProperties) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
-            WebTarget path = segmentPath(tn)
-                    .path("subscription").path("{subscription}")
-                    .resolveTemplate("subscription", subscription, true);
+            WebTarget path = segmentSubscriptionPath(tn, subscription);
             Entity<?> entity = (subscriptionProperties != null && !subscriptionProperties.isEmpty())
                     ? Entity.entity(subscriptionProperties, MediaType.APPLICATION_JSON)
                     : Entity.entity("", MediaType.APPLICATION_JSON);
@@ -533,9 +536,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                    String subscription) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
-            WebTarget path = segmentPath(tn)
-                    .path("subscription").path("{subscription}")
-                    .resolveTemplate("subscription", subscription, true);
+            WebTarget path = segmentSubscriptionPath(tn, subscription);
             return asyncDeleteRequest(path);
         });
     }
@@ -545,9 +546,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                       String subscription) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
-            WebTarget path = segmentPath(tn)
-                    .path("subscription").path("{subscription}")
-                    .resolveTemplate("subscription", subscription, true)
+            WebTarget path = segmentSubscriptionPath(tn, subscription)
                     .path("backlog");
             return asyncGetRequest(path, Long.class);
         });
@@ -559,9 +558,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                  long timestampMs) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
-            WebTarget path = segmentPath(tn)
-                    .path("subscription").path("{subscription}")
-                    .resolveTemplate("subscription", subscription, true)
+            WebTarget path = segmentSubscriptionPath(tn, subscription)
                     .path("seek")
                     .queryParam("timestamp", timestampMs);
             return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
@@ -573,9 +570,7 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
                                                                         String subscription) {
         return FutureUtil.supplySafely(() -> {
             TopicName tn = TopicName.get(segmentTopic);
-            WebTarget path = segmentPath(tn)
-                    .path("subscription").path("{subscription}")
-                    .resolveTemplate("subscription", subscription, true)
+            WebTarget path = segmentSubscriptionPath(tn, subscription)
                     .path("skip-all");
             return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
         });
