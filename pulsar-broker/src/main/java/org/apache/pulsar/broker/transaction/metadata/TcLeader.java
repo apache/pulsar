@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.broker.transaction.metadata;
 
+import java.util.Map;
+import org.apache.pulsar.policies.data.loadbalancer.AdvertisedListener;
+
 /**
  * Value stored in a per-partition transaction-coordinator leader-election node
  * ({@code /txn/tc/leader/<partition>}). Identifies the broker currently coordinating that TC
@@ -33,7 +36,30 @@ package org.apache.pulsar.broker.transaction.metadata;
  * @param brokerServiceUrlTls the broker's binary service URL (TLS); may be {@code null} if TLS is
  *                            disabled
  * @param webServiceUrl       the broker's HTTP service URL, for admin/CLI resolution
+ * @param advertisedListeners the broker's advertised listeners by name, so the watch can hand a client
+ *                            the URL of the listener it connected through; {@code null} when written by a
+ *                            broker that does not publish them
  */
 public record TcLeader(String brokerId, String brokerServiceUrl, String brokerServiceUrlTls,
-                       String webServiceUrl) {
+                       String webServiceUrl, Map<String, AdvertisedListener> advertisedListeners) {
+
+    public TcLeader(String brokerId, String brokerServiceUrl, String brokerServiceUrlTls, String webServiceUrl) {
+        this(brokerId, brokerServiceUrl, brokerServiceUrlTls, webServiceUrl, null);
+    }
+
+    /**
+     * The {@code {brokerServiceUrl, brokerServiceUrlTls}} a client connected through
+     * {@code listenerName} reaches this leader on, or the default URLs when no listener is named or the
+     * leader has no listener of that name (the same fallback as a topic lookup).
+     */
+    public String[] brokerServiceUrlsFor(String listenerName) {
+        AdvertisedListener listener = listenerName == null || advertisedListeners == null
+                ? null : advertisedListeners.get(listenerName);
+        if (listener == null) {
+            return new String[] {brokerServiceUrl, brokerServiceUrlTls};
+        }
+        return new String[] {
+                listener.getBrokerServiceUrl() != null ? listener.getBrokerServiceUrl().toString() : null,
+                listener.getBrokerServiceUrlTls() != null ? listener.getBrokerServiceUrlTls().toString() : null};
+    }
 }
