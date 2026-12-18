@@ -311,8 +311,9 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
         ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(gatedStore, bkc);
         try {
-            // Throttle mark-deletes so that acknowledgements are deferred and the cursor becomes dirty.
-            ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(1.0);
+            // Throttle mark-deletes so that acknowledgements are deferred and the cursor becomes dirty. The
+            // 5 second permit interval leaves ample time between the two acknowledgements below.
+            ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0.2);
             ManagedLedgerImpl ledger = (ManagedLedgerImpl) gatedFactory.open(ledgerName, config);
             ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
             Position first = ledger.addEntry("first".getBytes());
@@ -332,7 +333,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
             // The periodic flushCursors() keeps calling flush() while the switch is in progress: flush()
             // clears the dirty flag, and once the rate limit allows it, the deferred position is queued
             // behind the switch.
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> {
+            Awaitility.await().atMost(15, TimeUnit.SECONDS).until(() -> {
                 cursor.flush();
                 return cursor.pendingMarkDeleteOps.size() == 2;
             });
