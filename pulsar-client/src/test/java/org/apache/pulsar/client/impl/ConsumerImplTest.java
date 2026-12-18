@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -25,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -50,7 +52,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -91,6 +92,7 @@ import org.apache.pulsar.client.impl.conf.TopicConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
@@ -695,9 +697,11 @@ public class ConsumerImplTest {
             invocation.<ByteBuf>getArgument(0).release();
             return requests.getAndIncrement() == 0 ? firstSubscribe : CompletableFuture.completedFuture(null);
         }).when(cnx).sendRequestWithId(any(), anyLong());
+        doCallRealMethod().when(cnx).handleCloseConsumer(any());
 
         CompletableFuture<Void> firstAttempt = subscriber.connectionOpened(cnx);
-        subscriber.connectionClosed(cnx, Optional.of(0L), Optional.empty());
+        assertConsumerRegistered(cnx, subscriber);
+        cnx.handleCloseConsumer(new CommandCloseConsumer().setConsumerId(subscriber.consumerId));
         subscriber.connectionOpened(cnx).join();
         assertThat(subscriber.isConnected()).isTrue();
 
@@ -706,6 +710,7 @@ public class ConsumerImplTest {
         assertThat(firstAttempt).as("a failed attempt makes the connection handler reconnect")
                 .isNotCompletedExceptionally();
         verify(cnx, never()).removeConsumer(anyLong());
+        assertConsumerRegistered(cnx, subscriber);
         // Only the two subscribes: no close consumer request
         verify(cnx, times(2)).sendRequestWithId(any(), anyLong());
         assertThat(subscriber.isConnected()).isTrue();
@@ -729,15 +734,12 @@ public class ConsumerImplTest {
             cmd.release();
             return requests.size() == 1 ? firstSubscribe : CompletableFuture.completedFuture(null);
         }).when(cnx).sendRequestWithId(any(), anyLong());
-        Set<Long> registered = ConcurrentHashMap.newKeySet();
-        doAnswer(invocation -> registered.add(invocation.getArgument(0))).when(cnx)
-                .registerConsumer(anyLong(), any());
         CountDownLatch timeoutPaused = new CountDownLatch(1);
         CountDownLatch resumeTimeout = new CountDownLatch(1);
         doAnswer(invocation -> {
             timeoutPaused.countDown();
             resumeTimeout.await();
-            return registered.remove(invocation.getArgument(0));
+            return invocation.callRealMethod();
         }).when(cnx).removeConsumer(anyLong());
 
         subscriber.connectionOpened(cnx);
@@ -756,7 +758,8 @@ public class ConsumerImplTest {
 
         assertThat(requests).containsExactly(BaseCommand.Type.SUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER,
                 BaseCommand.Type.SUBSCRIBE);
-        assertThat(registered).as("the newer attempt's registration").containsExactly(subscriber.consumerId);
+        assertThat(cnx.consumers.size()).as("only the newer attempt's registration").isOne();
+        assertConsumerRegistered(cnx, subscriber);
         assertThat(subscriber.isConnected()).isTrue();
     }
 
