@@ -74,7 +74,17 @@
           <groupId>io.netty</groupId>
           <artifactId>*</artifactId>
         </exclusion>
+        <!-- unmaintained; replaced with com.github.mwiede:jsch -->
+        <exclusion>
+          <groupId>com.jcraft</groupId>
+          <artifactId>jsch</artifactId>
+        </exclusion>
       </exclusions>
+    </dependency>
+    <!-- Hadoop's SFTP filesystem uses the com.jcraft.jsch API -->
+    <dependency>
+      <groupId>com.github.mwiede</groupId>
+      <artifactId>jsch</artifactId>
     </dependency>
     <dependency>
       <groupId>org.bouncycastle</groupId>
@@ -145,6 +155,11 @@
       <version>${hdfs-offload-version3}</version>
       <scope>test</scope>
       <exclusions>
+        <!-- unmaintained; replaced with com.github.mwiede:jsch -->
+        <exclusion>
+          <groupId>com.jcraft</groupId>
+          <artifactId>jsch</artifactId>
+        </exclusion>
         <exclusion>
           <groupId>io.netty</groupId>
           <artifactId>netty-all</artifactId>
