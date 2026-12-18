@@ -73,9 +73,11 @@ import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
@@ -696,6 +698,30 @@ public class PersistentSubscriptionTest {
         assertThat(stats.subscriptionProperties)
                 .isSameAs(live)
                 .containsEntry(bucketKey, "42");
+    }
+
+    @Test
+    public void testGetStatsAsyncSkipsKeySharedHashRangesWhenConsumerDetailsSkipped() throws Exception {
+        var dispatcher = mock(PersistentStickyKeyDispatcherMultipleConsumers.class);
+        persistentSubscription.dispatcher = dispatcher;
+        doReturn(SubType.Key_Shared).when(dispatcher).getType();
+        doReturn(List.of(consumerMock)).when(dispatcher).getConsumers();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStatsWithoutDrainingHashes();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStats();
+        doReturn(Map.of(consumerMock, List.of(Range.of(0, 10)))).when(dispatcher).getConsumerKeyHashRanges();
+
+        var options = GetStatsOptions.builder().skipKeySharedConsumerDetails(true).build();
+        var summary = persistentSubscription.getStatsAsync(options).get(5, TimeUnit.SECONDS);
+        verify(dispatcher, never()).getConsumerKeyHashRanges();
+        assertThat(summary.consumers).hasSize(1);
+        assertThat(summary.consumers.get(0).keyHashRangeArrays).isNull();
+
+        var details = persistentSubscription.getStatsAsync(GetStatsOptions.builder().build())
+                .get(5, TimeUnit.SECONDS);
+        verify(dispatcher).getConsumerKeyHashRanges();
+        assertThat(details.consumers).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays.get(0)).containsExactly(0, 10);
     }
 
     @Test
