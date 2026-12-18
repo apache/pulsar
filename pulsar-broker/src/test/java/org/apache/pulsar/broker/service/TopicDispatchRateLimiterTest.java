@@ -24,11 +24,13 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Multimap;
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
+import org.apache.pulsar.broker.service.persistent.DispatchRateLimiter;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient;
 import org.apache.pulsar.client.api.Consumer;
@@ -77,6 +79,38 @@ public class TopicDispatchRateLimiterTest extends BrokerTestBase {
         Awaitility.await().untilAsserted(() ->
             assertTrue(topic.getDispatchRateLimiter().isPresent()));
         assertEquals(topic.getDispatchRateLimiter().get().getAvailableDispatchRateLimitOnMsg(), 100L);
+    }
+
+    @Test
+    public void testDynamicUpdateDispatchThrottlingRateRelativeToPublishRateReachesExistingLimiter()
+            throws Exception {
+        final String topicName = "persistent://" + newTopicName();
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getOrCreateTopic(topicName).get();
+        assertNotNull(topic);
+        assertTrue(topic.getDispatchRateLimiter().isEmpty());
+
+        admin.brokers().updateDynamicConfiguration("dispatchThrottlingRatePerTopicInMsg", "100");
+        Awaitility.await().untilAsserted(() ->
+            assertEquals(pulsar.getConfig().getDispatchThrottlingRatePerTopicInMsg(), 100));
+        Awaitility.await().untilAsserted(() ->
+            assertTrue(topic.getDispatchRateLimiter().isPresent()));
+        DispatchRateLimiter limiter = topic.getDispatchRateLimiter().get();
+        assertEquals(limiter.getDispatchRateOnMsg(), 100L);
+
+        Field lastUpdatedAvgPublishRateInMsg =
+                PersistentTopic.class.getDeclaredField("lastUpdatedAvgPublishRateInMsg");
+        lastUpdatedAvgPublishRateInMsg.setAccessible(true);
+        lastUpdatedAvgPublishRateInMsg.setDouble(topic, 1000);
+
+        admin.brokers().updateDynamicConfiguration("dispatchThrottlingRateRelativeToPublishRate", "true");
+        Awaitility.await().untilAsserted(() ->
+            assertTrue(pulsar.getConfig().isDispatchThrottlingRateRelativeToPublishRate()));
+
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+            assertEquals(limiter.getDispatchRateOnMsg(), 1100L));
     }
 
     @Test
