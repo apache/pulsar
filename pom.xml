@@ -257,6 +257,10 @@ flexible messaging model and an intuitive client API.</description>
     <jsonwebtoken.version>0.11.1</jsonwebtoken.version>
     <opencensus.version>0.28.0</opencensus.version>
     <hadoop3.version>3.5.0</hadoop3.version>
+    <!-- Hadoop's shaded Guava and protobuf (org.apache.hadoop.thirdparty); hadoop-common pulls in an older release -->
+    <hadoop-thirdparty.version>1.6.0</hadoop-thirdparty.version>
+    <!-- Maintained fork of com.jcraft:jsch (same com.jcraft.jsch package) used by Hadoop's SFTP filesystem -->
+    <jsch.version>2.28.9</jsch.version>
     <dnsjava3.version>3.6.2</dnsjava3.version>
     <hdfs-offload-version3>${hadoop3.version}</hdfs-offload-version3>
     <hbase.version>2.6.3-hadoop3</hbase.version>
@@ -1471,6 +1475,21 @@ flexible messaging model and an intuitive client API.</description>
         <version>${commons.collections4.version}</version>
       </dependency>
 
+      <dependency>
+        <groupId>org.apache.hadoop.thirdparty</groupId>
+        <artifactId>hadoop-shaded-guava</artifactId>
+        <version>${hadoop-thirdparty.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.hadoop.thirdparty</groupId>
+        <artifactId>hadoop-shaded-protobuf_3_25</artifactId>
+        <version>${hadoop-thirdparty.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.github.mwiede</groupId>
+        <artifactId>jsch</artifactId>
+        <version>${jsch.version}</version>
+      </dependency>
       <!-- support only hadoop 3 since hadoop 2 is EOL -->
       <dependency>
         <groupId>org.apache.hadoop</groupId>
