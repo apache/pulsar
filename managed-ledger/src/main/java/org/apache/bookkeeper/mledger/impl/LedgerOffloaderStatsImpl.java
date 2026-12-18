@@ -23,8 +23,10 @@ import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
 import io.prometheus.client.Summary;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -232,12 +234,26 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         long now = System.currentTimeMillis();
         long timeout = TimeUnit.MINUTES.toMillis(2);
 
+        // With namespace-only labels all topics of a namespace share the same children, so they can only be
+        // removed once no topic of that namespace is still active.
+        Set<String> activeNamespaces = new HashSet<>();
+        if (!exposeTopicLevelMetrics) {
+            topicAccess.forEach((topic, access) -> {
+                if (now - access < timeout) {
+                    activeNamespaces.add(this.labelValues(topic)[0]);
+                }
+            });
+        }
+
         topicAccess.entrySet().removeIf(entry -> {
             String topic = entry.getKey();
             long access = entry.getValue();
 
             if (now - access >= timeout) {
                 this.offloadAndReadOffloadBytesMap.remove(topic);
+                if (!exposeTopicLevelMetrics && activeNamespaces.contains(this.labelValues(topic)[0])) {
+                    return true;
+                }
                 String[] labelValues = this.labelValues(topic);
                 this.offloadError.remove(labelValues);
                 this.offloadRate.remove(labelValues);
@@ -291,6 +307,11 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
             CollectorRegistry.defaultRegistry.unregister(this.deleteOffloadOps);
             instance = null;
         }
+    }
+
+    @VisibleForTesting
+    void setLastAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 
     @VisibleForTesting
