@@ -2815,6 +2815,10 @@ public class BrokerService implements Closeable {
                                                     });
                                                 } else {
                                                     addTopicToStatsMaps(topicName, persistentTopic);
+                                                    if (topicName.isSegment() && scalableTopicService != null) {
+                                                        scalableTopicService.scheduleControllerOwnerCheck(
+                                                                topicName, persistentTopic);
+                                                    }
                                                 }
                                             })
                                             .exceptionally((ex) -> {
