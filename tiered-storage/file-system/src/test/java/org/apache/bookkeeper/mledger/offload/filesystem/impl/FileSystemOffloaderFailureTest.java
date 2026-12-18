@@ -28,6 +28,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -39,6 +42,10 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.PulsarMockBookKeeper;
 import org.apache.bookkeeper.client.api.DigestType;
+import org.apache.bookkeeper.client.api.LastConfirmedAndEntry;
+import org.apache.bookkeeper.client.api.LedgerEntries;
+import org.apache.bookkeeper.client.api.LedgerEntry;
+import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.common.util.OrderedScheduler;
@@ -241,6 +248,39 @@ public class FileSystemOffloaderFailureTest {
                         Map.of("ManagedLedgerName", managedLedgerName)),
                 "offload must fail when the writer throws an error")
                 .isInstanceOf(AssertionError.class);
+        String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
+        verify(offloaderStats).recordOffloadError(topicName);
+        verify(offloaderStats, never()).recordWriteToStorageError(topicName);
+    }
+
+    /**
+     * The read path returns fewer entries than the ledger contains. This exercises the entry-count check in
+     * LedgerReader.run(): the offload must fail instead of closing a writer that is missing entries.
+     */
+    @Test
+    public void testOffloadFailsWhenReadPathReturnsFewerEntries() throws Exception {
+        @Cleanup
+        BookKeeper bk = new PulsarMockBookKeeper(bkExecutor);
+        @Cleanup
+        ReadHandle readHandle = createReadHandle(bk, 10, 100);
+
+        LedgerOffloaderStats offloaderStats = mock(LedgerOffloaderStats.class);
+        @Cleanup
+        FileSystemManagedLedgerOffloader offloader = FileSystemManagedLedgerOffloader.create(
+                offloadPolicies(LocalFileSystem.class), scheduler, offloaderStats);
+
+        // Control: offloading the full ledger succeeds.
+        String controlLedgerName = TopicName.get("testOffloadWhenReadPathReturnsAllEntries")
+                .getPersistenceNamingEncoding();
+        offloader.offload(readHandle, UUID.randomUUID(), Map.of("ManagedLedgerName", controlLedgerName)).get();
+
+        String managedLedgerName = TopicName.get("testOffloadFailsWhenReadPathReturnsFewerEntries")
+                .getPersistenceNamingEncoding();
+        assertOffloadFails(offloader.offload(new DroppingReadHandle(readHandle), UUID.randomUUID(),
+                        Map.of("ManagedLedgerName", managedLedgerName)),
+                "offload must fail when the read path returns fewer entries than the ledger contains")
+                .isInstanceOf(IOException.class)
+                .withMessage("Expected to offload 10 entries but wrote 9");
         String topicName = TopicName.fromPersistenceNamingEncoding(managedLedgerName);
         verify(offloaderStats).recordOffloadError(topicName);
         verify(offloaderStats, never()).recordWriteToStorageError(topicName);
@@ -481,6 +521,108 @@ public class FileSystemOffloaderFailureTest {
                     }
                 }
             };
+        }
+    }
+
+    /**
+     * A ReadHandle wrapper whose readAsync drops the last entry of each batch, simulating a read path that
+     * returns fewer entries than the ledger contains.
+     */
+    private static final class DroppingReadHandle implements ReadHandle {
+        private final ReadHandle delegate;
+
+        DroppingReadHandle(ReadHandle delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
+            return delegate.readAsync(firstEntry, lastEntry).thenApply(DroppingLedgerEntries::new);
+        }
+
+        @Override
+        public CompletableFuture<LedgerEntries> readUnconfirmedAsync(long firstEntry, long lastEntry) {
+            return delegate.readUnconfirmedAsync(firstEntry, lastEntry).thenApply(DroppingLedgerEntries::new);
+        }
+
+        @Override
+        public CompletableFuture<Long> readLastAddConfirmedAsync() {
+            return delegate.readLastAddConfirmedAsync();
+        }
+
+        @Override
+        public CompletableFuture<Long> tryReadLastAddConfirmedAsync() {
+            return delegate.tryReadLastAddConfirmedAsync();
+        }
+
+        @Override
+        public long getLastAddConfirmed() {
+            return delegate.getLastAddConfirmed();
+        }
+
+        @Override
+        public long getLength() {
+            return delegate.getLength();
+        }
+
+        @Override
+        public boolean isClosed() {
+            return delegate.isClosed();
+        }
+
+        @Override
+        public CompletableFuture<LastConfirmedAndEntry> readLastAddConfirmedAndEntryAsync(
+                long entryId, long timeOutInMillis, boolean parallelRead) {
+            return delegate.readLastAddConfirmedAndEntryAsync(entryId, timeOutInMillis, parallelRead);
+        }
+
+        @Override
+        public long getId() {
+            return delegate.getId();
+        }
+
+        @Override
+        public CompletableFuture<Void> closeAsync() {
+            return delegate.closeAsync();
+        }
+
+        @Override
+        public LedgerMetadata getLedgerMetadata() {
+            return delegate.getLedgerMetadata();
+        }
+    }
+
+    /**
+     * A LedgerEntries view that drops its last entry, keeping the close behavior of the wrapped view.
+     */
+    private static final class DroppingLedgerEntries implements LedgerEntries {
+        private final LedgerEntries delegate;
+        private final List<LedgerEntry> entries = new ArrayList<>();
+
+        DroppingLedgerEntries(LedgerEntries delegate) {
+            this.delegate = delegate;
+            Iterator<LedgerEntry> iterator = delegate.iterator();
+            while (iterator.hasNext()) {
+                entries.add(iterator.next());
+            }
+            if (!entries.isEmpty()) {
+                entries.remove(entries.size() - 1);
+            }
+        }
+
+        @Override
+        public LedgerEntry getEntry(long entryId) {
+            return delegate.getEntry(entryId);
+        }
+
+        @Override
+        public Iterator<LedgerEntry> iterator() {
+            return entries.iterator();
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
         }
     }
 }
