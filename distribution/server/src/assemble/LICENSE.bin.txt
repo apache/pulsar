@@ -443,7 +443,7 @@ The Apache Software License, Version 2.0
      - com.squareup.okio-okio-jvm-3.18.2.jar
  * Javassist -- org.javassist-javassist-3.32.0-GA.jar
  * Kotlin Standard Lib
-     - org.jetbrains.kotlin-kotlin-stdlib-2.2.21.jar
+     - org.jetbrains.kotlin-kotlin-stdlib-2.5.0.jar
  * JetBrains Annotations
      - org.jetbrains-annotations-26.1.0.jar
  * gRPC
