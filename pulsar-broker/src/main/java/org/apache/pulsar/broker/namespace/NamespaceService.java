@@ -132,6 +132,13 @@ import org.jspecify.annotations.Nullable;
  */
 @CustomLog
 public class NamespaceService implements AutoCloseable {
+    /** A lookup raced with an unload while the old owner was still registered. */
+    public static final class BundleUnloadingException extends IllegalStateException {
+        private BundleUnloadingException(NamespaceBundle bundle) {
+            super("Namespace bundle " + bundle + " is being unloaded");
+        }
+    }
+
     private final ServiceConfiguration config;
     private final AtomicReference<LoadManager> loadManager;
     private final PulsarService pulsar;
@@ -543,8 +550,7 @@ public class NamespaceService implements AutoCloseable {
                         pulsar.getExecutor().execute(() -> searchForCandidateBroker(bundle, future, options));
                     }
                 } else if (nsData.get().isDisabled()) {
-                    future.completeExceptionally(
-                            new IllegalStateException(String.format("Namespace bundle %s is being unloaded", bundle)));
+                    future.completeExceptionally(new BundleUnloadingException(bundle));
                 } else {
                     log.debug().attr("bundle", bundle).attr("owner", nsData)
                             .log("Namespace bundle already owned");
