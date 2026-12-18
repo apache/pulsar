@@ -145,7 +145,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                     "totalAvailablePermits");
     protected volatile int totalAvailablePermits = 0;
     protected volatile int readBatchSize;
-    protected final Backoff readFailureBackoff;
+    protected final DispatcherReadFailureBackoff readFailureBackoff;
     private static final AtomicIntegerFieldUpdater<PersistentDispatcherMultipleConsumers>
             TOTAL_UNACKED_MESSAGES_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentDispatcherMultipleConsumers.class,
@@ -211,10 +211,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         this.initializeDispatchRateLimiterIfNeeded();
         this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay, subscription);
         ServiceConfiguration serviceConfiguration = topic.getBrokerService().pulsar().getConfiguration();
-        this.readFailureBackoff = Backoff.builder()
-                .initialDelay(Duration.ofMillis(serviceConfiguration
-                        .getDispatcherReadFailureBackoffInitialTimeInMs()))
-                .build();
+        this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfiguration);
         retryBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffInitialTimeInMs()))
                 .maxBackoff(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffMaxTimeInMs()))
