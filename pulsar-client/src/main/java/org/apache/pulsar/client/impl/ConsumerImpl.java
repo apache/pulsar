@@ -211,8 +211,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private volatile CompletableFuture<Void> seekFuture;
     // The number of seeks that the broker confirmed. Updated on the connection's thread, which receives the messages in
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
-    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
+    // a seek can be told apart from one that arrived after it, wherever it is when the seek completes. A cluster switch
+    // counts as a seek too, see resetForClusterSwitch.
     private final AtomicLong seekCount = new AtomicLong();
+    // Set by a parent consumer: called after a cluster switch reset the state, see resetForClusterSwitch
+    private volatile Runnable clusterSwitchListener;
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -1088,6 +1091,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     private void resetForClusterSwitch(long generation) {
         log.info().attr("clusterGeneration", generation).log("Resetting the consumer state for the new cluster");
+        // A parent consumer drops the messages of the previous cluster that it receives from now on
+        seekCount.incrementAndGet();
         // Without the consumer lock, which the timers may take when they redeliver.
         unAckedMessageTracker.clear();
         negativeAcksTracker.clear();
@@ -1122,6 +1127,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             startMessageId = initialStartMessageId;
         }
         subscribedGeneration = generation;
+        // A parent consumer drops the messages of the previous cluster that it already received
+        Runnable listener = clusterSwitchListener;
+        if (listener != null) {
+            listener.run();
+        }
         if (interruptedSeek != null) {
             // Retriable: the application can seek again on the new cluster
             interruptedSeek.completeExceptionally(new PulsarClientException.ConnectException(
@@ -3451,6 +3461,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     long getSeekCount() {
         return seekCount.get();
+    }
+
+    void setClusterSwitchListener(Runnable clusterSwitchListener) {
+        this.clusterSwitchListener = clusterSwitchListener;
     }
 
     @Override

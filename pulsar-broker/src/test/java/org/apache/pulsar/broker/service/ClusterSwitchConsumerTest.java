@@ -47,6 +47,7 @@ import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.AfterClass;
@@ -258,6 +259,39 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
     }
 
     /**
+     * The messages of A that a partitioned consumer already moved from its partition's consumer to its own queue are
+     * not delivered once the consumer subscribed on B: the application would acknowledge them on B.
+     */
+    @Test
+    public void testBufferedMessagesOfPreviousClusterAreNotDeliveredByPartitionedConsumer() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/cluster-switch-partitioned");
+        // The configuration store, which holds the partitioned metadata, is shared by the clusters
+        admin1.topics().createPartitionedTopic(topic, 1);
+        String partition = TopicName.get(topic).getPartition(0).toString();
+        alignLedgers(partition);
+        Map<String, MessageId> onA = produce(pulsar1, partition, "a-");
+        Map<String, MessageId> onB = produce(pulsar2, partition, "b-");
+        assertThat(onA.get("a-0")).as("the clusters must assign the same IDs").isEqualTo(onB.get("b-0"));
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .subscribe()) {
+            assertThat(consumer.receive((int) TIMEOUT.toMillis(), MILLISECONDS).getValue()).isEqualTo("a-0");
+            // The queue of the partitioned consumer itself, not of its partition's consumer
+            await().atMost(TIMEOUT).until(() -> consumer.getStats().getMsgNumInReceiverQueue() == MESSAGES - 1);
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+            // Until it subscribes on B, the consumer may still deliver the messages of A, as before the switch. It
+            // forgets the state of A before it subscribes.
+            await().atMost(TIMEOUT).until(() -> !admin2.topics().getStats(partition).getSubscriptions()
+                    .get(SUBSCRIPTION).getConsumers().isEmpty());
+
+            assertThat(receive(consumer, onB).keySet()).as("messages of B delivered after the switch")
+                    .isEqualTo(onB.keySet());
+        }
+    }
+
+    /**
      * Publish one of the 2 chunks of a message, as its producer would, on the cluster of {@code broker} only.
      */
     private static void publishChunk(PulsarService broker, String topic, int chunkId, String payload)
@@ -315,6 +349,15 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
      */
     private String newTopic() throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/cluster-switch");
+        alignLedgers(topic);
+        return topic;
+    }
+
+    /**
+     * Give the current ledger of {@code topic}, a non-partitioned topic or a partition, the same ID on both clusters,
+     * with {@link #SUBSCRIPTION} at the earliest position.
+     */
+    private void alignLedgers(String topic) throws Exception {
         admin1.topics().createSubscription(topic, SUBSCRIPTION, MessageId.earliest);
         admin2.topics().createSubscription(topic, SUBSCRIPTION, MessageId.earliest);
         // Each unload rolls the topic over to a new ledger: move the cluster that is behind forward
@@ -322,7 +365,7 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
             long ledgerOnA = currentLedger(admin1, topic);
             long ledgerOnB = currentLedger(admin2, topic);
             if (ledgerOnA == ledgerOnB) {
-                return topic;
+                return;
             }
             assertThat(attempt).as("could not give the topic the same ledger on both clusters").isLessThan(200);
             (ledgerOnA < ledgerOnB ? admin1 : admin2).topics().unload(topic);
