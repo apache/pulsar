@@ -432,6 +432,23 @@ public class ResourceGroup {
         return retVal;
     }
 
+    // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
+    // Called when the resource group is deleted: the counters are static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    void removeRemoteUsageMetrics() {
+        final String rgName = this.getID();
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsBytes, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsMessages, rgName);
+    }
+
+    private static void removeSeriesOfResourceGroup(Counter counter, String rgName) {
+        counter.collect().stream()
+                .flatMap(family -> family.samples.stream())
+                .map(sample -> sample.labelValues)
+                .filter(labelValues -> rgName.equals(labelValues.get(0)))
+                .forEach(labelValues -> counter.remove(labelValues.toArray(new String[0])));
+    }
+
     // Visibility for unit testing
     protected static double getRgRemoteUsageByteCount (String rgName, String monClassName, String brokerName) {
         return rgRemoteUsageReportsBytes.labels(rgName, monClassName, brokerName).get();
