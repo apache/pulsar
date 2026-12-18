@@ -760,6 +760,19 @@ public class ScalableTopicControllerTest {
     }
 
     @Test
+    public void testRegisterConsumerRejectsDotSubscriptionNames() throws Exception {
+        controller.initialize().get();
+        for (String subscription : List.of(".", "..")) {
+            assertThat(controller.registerConsumer(subscription, "c1", 1L, ScalableConsumerType.STREAM,
+                    mock(TransportCnx.class)))
+                    .failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(resources.listSubscriptionsAsync(topicName).get()).isEmpty();
+    }
+
+    @Test
     public void testRegisterConsumerReconnectDoesNotDuplicate() throws Exception {
         controller.initialize().get();
         controller.registerConsumer(
