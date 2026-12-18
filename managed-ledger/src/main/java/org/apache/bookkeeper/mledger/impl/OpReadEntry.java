@@ -142,6 +142,11 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    // A claimed wait that was never dispatched has no pending read to complete.
+    void failWaitingRead(ManagedLedgerException exception) {
+        fail(exception, ctx);
+    }
+
     private void internalReadEntriesFailed(ManagedLedgerException exception, Object ctx) {
         cursor.readOperationCompleted();
 
