@@ -4435,6 +4435,9 @@ public class BrokerService implements Closeable {
         // add listener to notify topic subscriptionTypesEnabled changed.
         registerConfigurationListener("subscriptionTypesEnabled", this::updateBrokerSubscriptionTypesEnabled);
 
+        // add listener to apply the broker entry filters to the loaded topics and their subscriptions
+        registerConfigurationListener("entryFilterNames", this::updateBrokerEntryFilters);
+
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
@@ -4556,6 +4559,32 @@ public class BrokerService implements Closeable {
             forEachTopic(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionTypesEnabled();
+                }
+            });
+        });
+    }
+
+    private void updateBrokerEntryFilters(Object entryFilterNames) {
+        this.pulsar().getExecutor().execute(() -> {
+            try {
+                entryFilterProvider.reloadBrokerEntryFilters();
+            } catch (Throwable t) {
+                log.error().exception(t).log("Failed to reload the broker entry filters, keep the previous ones");
+                return;
+            }
+            forEachTopic(topic -> {
+                try {
+                    if (topic instanceof AbstractTopic abstractTopic) {
+                        abstractTopic.updateBrokerEntryFilters();
+                    }
+                    topic.getSubscriptions().values().forEach(subscription -> {
+                        if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                            entryFilterSupport.refreshEntryFilters();
+                        }
+                    });
+                } catch (Throwable t) {
+                    log.error().attr("topic", topic.getName()).exception(t)
+                            .log("Failed to apply the broker entry filters to the topic");
                 }
             });
         });
