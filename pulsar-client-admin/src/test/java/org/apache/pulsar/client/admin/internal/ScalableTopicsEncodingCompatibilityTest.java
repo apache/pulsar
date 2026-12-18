@@ -184,6 +184,30 @@ public class ScalableTopicsEncodingCompatibilityTest {
         }
     }
 
+    @Test
+    public void testInvalidArgumentsFailTheFuture() throws Exception {
+        String topic = "topic://t/ns/orders";
+        String segment = "segment://t/ns/orders/0000-ffff-0";
+        List<Function<ScalableTopics, CompletableFuture<?>>> calls = List.of(
+                a -> a.listScalableTopicsAsync("not-a-namespace"),
+                a -> a.getMetadataAsync("t/ns"),
+                a -> a.createSubscriptionAsync(topic, null, ScalableSubscriptionType.QUEUE),
+                a -> a.deleteSubscriptionAsync(topic, null),
+                a -> a.seekSubscriptionAsync(topic, null, 1L),
+                a -> a.createSegmentAsync("segment://t/ns", List.of()),
+                a -> a.deleteSegmentSubscriptionAsync(segment, null));
+        // Nothing listens on the port: a call that got as far as sending a request would fail with a
+        // PulsarAdminException instead.
+        @Cleanup
+        PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl("http://localhost:1").build();
+        for (var call : calls) {
+            CompletableFuture<?> future = call.apply(admin.scalableTopics());
+            assertThat(future).isCompletedExceptionally();
+            assertThat(future.handle((r, e) -> e).join())
+                    .isInstanceOfAny(IllegalArgumentException.class, NullPointerException.class);
+        }
+    }
+
     /**
      * Makes each call and returns the path of the single request it sent. Only the request path matters, so a
      * response the client can't read is fine.

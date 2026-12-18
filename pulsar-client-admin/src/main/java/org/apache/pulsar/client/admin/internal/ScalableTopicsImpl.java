@@ -85,8 +85,10 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<List<String>> listScalableTopicsAsync(String namespace) {
-        NamespaceName ns = NamespaceName.get(namespace);
-        return asyncGetRequest(namespacePath(ns), new GenericType<List<String>>() {});
+        return FutureUtil.supplySafely(() -> {
+            NamespaceName ns = NamespaceName.get(namespace);
+            return asyncGetRequest(namespacePath(ns), new GenericType<List<String>>() {});
+        });
     }
 
     @Override
@@ -98,16 +100,18 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<List<String>> listScalableTopicsByPropertiesAsync(String namespace,
                                                                                 Map<String, String> propertyFilters) {
-        NamespaceName ns = NamespaceName.get(namespace);
-        WebTarget path = namespacePath(ns);
-        if (propertyFilters != null) {
-            // Each filter becomes a repeated `?property=k=v` query parameter; the broker
-            // collects them into a list and AND-merges before issuing the index lookup.
-            for (Map.Entry<String, String> e : propertyFilters.entrySet()) {
-                path = path.queryParam("property", e.getKey() + "=" + e.getValue());
+        return FutureUtil.supplySafely(() -> {
+            NamespaceName ns = NamespaceName.get(namespace);
+            WebTarget path = namespacePath(ns);
+            if (propertyFilters != null) {
+                // Each filter becomes a repeated `?property=k=v` query parameter; the broker
+                // collects them into a list and AND-merges before issuing the index lookup.
+                for (Map.Entry<String, String> e : propertyFilters.entrySet()) {
+                    path = path.queryParam("property", e.getKey() + "=" + e.getValue());
+                }
             }
-        }
-        return asyncGetRequest(path, new GenericType<List<String>>() {});
+            return asyncGetRequest(path, new GenericType<List<String>>() {});
+        });
     }
 
     // --- Create ---
@@ -131,18 +135,20 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> createScalableTopicAsync(String topic, int numInitialSegments,
                                                               Map<String, String> properties) {
-        TopicName tn = validateTopic(topic);
-        try {
-            TopicName.validateTopicNameForCreation(tn);
-        } catch (IllegalArgumentException e) {
-            return FutureUtil.failedFuture(
-                    new PreconditionFailedException(e, e.getMessage(), Status.PRECONDITION_FAILED.getStatusCode()));
-        }
-        WebTarget path = topicPath(tn).queryParam("numInitialSegments", numInitialSegments);
-        Entity<?> entity = (properties != null && !properties.isEmpty())
-                ? Entity.entity(properties, MediaType.APPLICATION_JSON)
-                : Entity.entity("", MediaType.APPLICATION_JSON);
-        return asyncPutRequest(path, entity);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            try {
+                TopicName.validateTopicNameForCreation(tn);
+            } catch (IllegalArgumentException e) {
+                return FutureUtil.failedFuture(
+                        new PreconditionFailedException(e, e.getMessage(), Status.PRECONDITION_FAILED.getStatusCode()));
+            }
+            WebTarget path = topicPath(tn).queryParam("numInitialSegments", numInitialSegments);
+            Entity<?> entity = (properties != null && !properties.isEmpty())
+                    ? Entity.entity(properties, MediaType.APPLICATION_JSON)
+                    : Entity.entity("", MediaType.APPLICATION_JSON);
+            return asyncPutRequest(path, entity);
+        });
     }
 
     // --- Migrate ---
@@ -154,9 +160,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> migrateToScalableAsync(String topic, boolean force) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("migrate").queryParam("force", force);
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("migrate").queryParam("force", force);
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     // --- Get metadata ---
@@ -168,8 +176,10 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<ScalableTopicMetadata> getMetadataAsync(String topic) {
-        TopicName tn = validateTopic(topic);
-        return asyncGetRequest(topicPath(tn), ScalableTopicMetadata.class);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            return asyncGetRequest(topicPath(tn), ScalableTopicMetadata.class);
+        });
     }
 
     // --- Auto split/merge policy override (PIP-483) ---
@@ -182,9 +192,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> setAutoScalePolicyAsync(String topic, AutoScalePolicyOverride override) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("autoScalePolicy");
-        return asyncPostRequest(path, Entity.entity(override, MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("autoScalePolicy");
+            return asyncPostRequest(path, Entity.entity(override, MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
@@ -194,8 +206,10 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<AutoScalePolicyOverride> getAutoScalePolicyAsync(String topic) {
-        TopicName tn = validateTopic(topic);
-        return asyncGetRequest(topicPath(tn).path("autoScalePolicy"), AutoScalePolicyOverride.class);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            return asyncGetRequest(topicPath(tn).path("autoScalePolicy"), AutoScalePolicyOverride.class);
+        });
     }
 
     @Override
@@ -205,8 +219,10 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> removeAutoScalePolicyAsync(String topic) {
-        TopicName tn = validateTopic(topic);
-        return asyncDeleteRequest(topicPath(tn).path("autoScalePolicy"));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            return asyncDeleteRequest(topicPath(tn).path("autoScalePolicy"));
+        });
     }
 
     // --- Permissions ---
@@ -269,9 +285,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> deleteScalableTopicAsync(String topic, boolean force) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).queryParam("force", force);
-        return asyncDeleteRequest(path);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).queryParam("force", force);
+            return asyncDeleteRequest(path);
+        });
     }
 
     // --- Stats ---
@@ -283,8 +301,10 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<ScalableTopicStats> getStatsAsync(String topic) {
-        TopicName tn = validateTopic(topic);
-        return asyncGetRequest(topicPath(tn).path("stats"), ScalableTopicStats.class);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            return asyncGetRequest(topicPath(tn).path("stats"), ScalableTopicStats.class);
+        });
     }
 
     @Override
@@ -294,9 +314,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<SegmentTopicStats> getSegmentStatsAsync(String topic, long segmentId) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("segments").path(String.valueOf(segmentId)).path("stats");
-        return asyncGetRequest(path, SegmentTopicStats.class);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("segments").path(String.valueOf(segmentId)).path("stats");
+            return asyncGetRequest(path, SegmentTopicStats.class);
+        });
     }
 
     @Override
@@ -333,10 +355,12 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> createSubscriptionAsync(String topic, String subscription,
             org.apache.pulsar.common.policies.data.ScalableSubscriptionType type) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = subscriptionPath(tn, subscription)
-                .queryParam("type", type.name());
-        return asyncPutRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = subscriptionPath(tn, subscription)
+                    .queryParam("type", type.name());
+            return asyncPutRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
@@ -346,9 +370,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> deleteSubscriptionAsync(String topic, String subscription) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = subscriptionPath(tn, subscription);
-        return asyncDeleteRequest(path);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = subscriptionPath(tn, subscription);
+            return asyncDeleteRequest(path);
+        });
     }
 
     @Override
@@ -360,10 +386,12 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> seekSubscriptionAsync(String topic, String subscription,
                                                           long timestampMs) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = subscriptionPath(tn, subscription).path("seek")
-                .queryParam("timestamp", timestampMs);
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = subscriptionPath(tn, subscription).path("seek")
+                    .queryParam("timestamp", timestampMs);
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
@@ -373,9 +401,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> clearBacklogAsync(String topic, String subscription) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = subscriptionPath(tn, subscription).path("skip-all");
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = subscriptionPath(tn, subscription).path("skip-all");
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     // --- Split ---
@@ -387,9 +417,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> splitSegmentAsync(String topic, long segmentId) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("split").path(String.valueOf(segmentId));
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("split").path(String.valueOf(segmentId));
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
@@ -400,10 +432,12 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> rebucketSegmentAsync(String topic, long segmentId, int bucketCount) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("rebucket").path(String.valueOf(segmentId))
-                .queryParam("bucketCount", bucketCount);
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("rebucket").path(String.valueOf(segmentId))
+                    .queryParam("bucketCount", bucketCount);
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     // --- Merge ---
@@ -415,11 +449,13 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> mergeSegmentsAsync(String topic, long segmentId1, long segmentId2) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("merge")
-                .path(String.valueOf(segmentId1))
-                .path(String.valueOf(segmentId2));
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = validateTopic(topic);
+            WebTarget path = topicPath(tn).path("merge")
+                    .path(String.valueOf(segmentId1))
+                    .path(String.valueOf(segmentId2));
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     // --- Segment topic operations ---
@@ -431,12 +467,14 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> createSegmentAsync(String segmentTopic, List<String> subscriptions) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn);
-        Entity<?> entity = (subscriptions != null && !subscriptions.isEmpty())
-                ? Entity.entity(subscriptions, MediaType.APPLICATION_JSON)
-                : Entity.entity("", MediaType.APPLICATION_JSON);
-        return asyncPutRequest(path, entity);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn);
+            Entity<?> entity = (subscriptions != null && !subscriptions.isEmpty())
+                    ? Entity.entity(subscriptions, MediaType.APPLICATION_JSON)
+                    : Entity.entity("", MediaType.APPLICATION_JSON);
+            return asyncPutRequest(path, entity);
+        });
     }
 
     @Override
@@ -446,10 +484,12 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> terminateSegmentAsync(String segmentTopic) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("terminate");
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("terminate");
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
@@ -459,10 +499,12 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<Void> deleteSegmentAsync(String segmentTopic, boolean force) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .queryParam("force", force);
-        return asyncDeleteRequest(path);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .queryParam("force", force);
+            return asyncDeleteRequest(path);
+        });
     }
 
     @Override
@@ -474,59 +516,69 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
     @Override
     public CompletableFuture<Void> createSegmentSubscriptionAsync(String segmentTopic, String subscription,
                                                                    Map<String, String> subscriptionProperties) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("subscription").path("{subscription}")
-                .resolveTemplate("subscription", subscription, true);
-        Entity<?> entity = (subscriptionProperties != null && !subscriptionProperties.isEmpty())
-                ? Entity.entity(subscriptionProperties, MediaType.APPLICATION_JSON)
-                : Entity.entity("", MediaType.APPLICATION_JSON);
-        return asyncPutRequest(path, entity);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("subscription").path("{subscription}")
+                    .resolveTemplate("subscription", subscription, true);
+            Entity<?> entity = (subscriptionProperties != null && !subscriptionProperties.isEmpty())
+                    ? Entity.entity(subscriptionProperties, MediaType.APPLICATION_JSON)
+                    : Entity.entity("", MediaType.APPLICATION_JSON);
+            return asyncPutRequest(path, entity);
+        });
     }
 
     @Override
     public CompletableFuture<Void> deleteSegmentSubscriptionAsync(String segmentTopic,
                                                                    String subscription) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("subscription").path("{subscription}")
-                .resolveTemplate("subscription", subscription, true);
-        return asyncDeleteRequest(path);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("subscription").path("{subscription}")
+                    .resolveTemplate("subscription", subscription, true);
+            return asyncDeleteRequest(path);
+        });
     }
 
     @Override
     public CompletableFuture<Long> getSegmentSubscriptionBacklogAsync(String segmentTopic,
                                                                       String subscription) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("subscription").path("{subscription}")
-                .resolveTemplate("subscription", subscription, true)
-                .path("backlog");
-        return asyncGetRequest(path, Long.class);
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("subscription").path("{subscription}")
+                    .resolveTemplate("subscription", subscription, true)
+                    .path("backlog");
+            return asyncGetRequest(path, Long.class);
+        });
     }
 
     @Override
     public CompletableFuture<Void> seekSegmentSubscriptionAsync(String segmentTopic,
                                                                  String subscription,
                                                                  long timestampMs) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("subscription").path("{subscription}")
-                .resolveTemplate("subscription", subscription, true)
-                .path("seek")
-                .queryParam("timestamp", timestampMs);
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("subscription").path("{subscription}")
+                    .resolveTemplate("subscription", subscription, true)
+                    .path("seek")
+                    .queryParam("timestamp", timestampMs);
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     @Override
     public CompletableFuture<Void> clearSegmentSubscriptionBacklogAsync(String segmentTopic,
                                                                         String subscription) {
-        TopicName tn = TopicName.get(segmentTopic);
-        WebTarget path = segmentPath(tn)
-                .path("subscription").path("{subscription}")
-                .resolveTemplate("subscription", subscription, true)
-                .path("skip-all");
-        return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        return FutureUtil.supplySafely(() -> {
+            TopicName tn = TopicName.get(segmentTopic);
+            WebTarget path = segmentPath(tn)
+                    .path("subscription").path("{subscription}")
+                    .resolveTemplate("subscription", subscription, true)
+                    .path("skip-all");
+            return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
+        });
     }
 
     // --- Helpers ---
