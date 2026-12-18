@@ -65,6 +65,8 @@ import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.schema.SchemaRegistry;
+import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
+import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
 import org.apache.pulsar.broker.service.schema.exceptions.SchemaException;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.api.CompressionType;
@@ -145,12 +147,7 @@ public class TopicsBase extends PersistentTopicsBase {
                     if (log.isDebugEnabled()) {
                         log.debug("Fail to publish message: " + e.getMessage());
                     }
-                    if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
-                        asyncResponse.resume(restException);
-                        return null;
-                    }
-                    asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message:"
-                            + e.getMessage()));
+                    asyncResponse.resume(toPublishFailure(e, "Fail to publish message:"));
                     return null;
                 });
             }
@@ -199,13 +196,8 @@ public class TopicsBase extends PersistentTopicsBase {
                     if (log.isDebugEnabled()) {
                         log.debug("Fail to publish message to single partition: " + e.getLocalizedMessage());
                     }
-                    if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
-                        asyncResponse.resume(restException);
-                        return null;
-                    }
-                    asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message"
-                            + "to single partition: "
-                            + e.getMessage()));
+                    asyncResponse.resume(toPublishFailure(e, "Fail to publish message"
+                            + "to single partition: "));
                     return null;
                 });
             }
@@ -213,6 +205,19 @@ public class TopicsBase extends PersistentTopicsBase {
             asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
                     + e.getMessage()));
         }
+    }
+
+    // Answer a schema error caused by the request with a client error, as the admin schema endpoint does.
+    private static RestException toPublishFailure(Throwable e, String messagePrefix) {
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        if (cause instanceof RestException restException) {
+            return restException;
+        } else if (cause instanceof InvalidSchemaDataException) {
+            return new RestException(422 /* Unprocessable Entity */, cause.getMessage());
+        } else if (cause instanceof IncompatibleSchemaException) {
+            return new RestException(Status.CONFLICT, cause.getMessage());
+        }
+        return new RestException(Status.INTERNAL_SERVER_ERROR, messagePrefix + e.getMessage());
     }
 
     private void internalPublishMessagesToPartition(TopicName topicName, ProducerMessages request,
@@ -543,14 +548,16 @@ public class TopicsBase extends PersistentTopicsBase {
                 future.complete(Pair.of(schemaData, sv));
             } catch (Exception e) {
                 if (log.isDebugEnabled()) {
+                    byte[] schemaBytes = schemaData.getData();
                     log.debug("Fail to add schema {} for topic {}: {}",
-                            new String(schemaData.toSchemaInfo().getSchema()), topicName, e.getMessage());
+                            schemaBytes == null ? "" : new String(schemaBytes), topicName, e.getMessage());
                 }
                 future.completeExceptionally(e);
             }
         } else {
-            // Indicating exception.
-            future.complete(Pair.of(null, null));
+            // The key or value schema of the request could not be parsed.
+            future.completeExceptionally(new RestException(Status.BAD_REQUEST,
+                    "Fail to parse the key or value schema of the request."));
         }
         return future;
     }
@@ -562,26 +569,22 @@ public class TopicsBase extends PersistentTopicsBase {
         List<Integer> partitions = pulsar().getBrokerService().getOwningTopics()
                 .get(topicName.getPartitionedTopicName()).stream().toList();
         CompletableFuture<SchemaVersion> result = new CompletableFuture<>();
+        Throwable lastFailure = null;
         for (int index = 0; index < partitions.size(); index++) {
-            CompletableFuture<SchemaVersion> future = new CompletableFuture<>();
             String topicPartitionName = topicName.getPartition(partitions.get(index)).toString();
-            pulsar().getBrokerService().getTopic(topicPartitionName, false)
-            .thenAccept(topic -> {
-                if (!topic.isPresent()) {
-                    future.completeExceptionally(new BrokerServiceException.TopicNotFoundException(
-                            "Topic " + topicPartitionName + " not found"));
-                } else {
-                    topic.get().addSchema(schemaData).thenAccept(schemaVersion -> future.complete(schemaVersion))
-                    .exceptionally(exception -> {
-                        future.completeExceptionally(exception);
-                        return null;
-                    });
-                }
-            });
+            // Compose instead of completing a separate future in a callback, so that a failure to get the topic
+            // or an exception thrown by addSchema() fails this future instead of leaving the wait below hanging.
+            CompletableFuture<SchemaVersion> future = pulsar().getBrokerService()
+                    .getTopic(topicPartitionName, false)
+                    .thenCompose(topic -> topic.isEmpty()
+                            ? FutureUtil.failedFuture(new BrokerServiceException.TopicNotFoundException(
+                                    "Topic " + topicPartitionName + " not found"))
+                            : topic.get().addSchema(schemaData));
             try {
                 result.complete(future.get());
                 break;
             } catch (Exception e) {
+                lastFailure = FutureUtil.unwrapCompletionException(e);
                 if (log.isDebugEnabled()) {
                     log.debug("Fail to add schema to topic " + topicName.getPartitionedTopicName()
                             + " for partition " + partitions.get(index) + " for REST produce request.");
@@ -590,7 +593,9 @@ public class TopicsBase extends PersistentTopicsBase {
         }
         // Not able to add schema to any partition
         if (!result.isDone()) {
-            result.completeExceptionally(new SchemaException("Unable to add schema " + schemaData
+            // Keep the cause, so that the caller can tell an invalid or incompatible schema from a broker failure
+            result.completeExceptionally(lastFailure != null ? lastFailure
+                    : new SchemaException("Unable to add schema " + schemaData
                     + " to topic " + topicName.getPartitionedTopicName()));
         }
         return result;
@@ -605,8 +610,16 @@ public class TopicsBase extends PersistentTopicsBase {
             SchemaInfoImpl valueSchemaInfo = (valueSchema == null || valueSchema.isEmpty())
                     ? (SchemaInfoImpl) StringSchema.utf8().getSchemaInfo() :
                     SCHEMA_INFO_READER.readValue(valueSchema);
+            if (valueSchemaInfo == null || valueSchemaInfo.getType() == null) {
+                throw new IOException("The value schema has no type");
+            }
             if (null == valueSchemaInfo.getName()) {
                 valueSchemaInfo.setName(valueSchemaInfo.getType().toString());
+            }
+            // A schema without schema data is treated as empty data, so that the schema
+            // validator checks it instead of a later step failing on null.
+            if (null == valueSchemaInfo.getSchema()) {
+                valueSchemaInfo.setSchema(new byte[0]);
             }
             // Value schema only
             if (keySchema == null || keySchema.isEmpty()) {
@@ -621,8 +634,14 @@ public class TopicsBase extends PersistentTopicsBase {
             } else {
                 // Key_Value schema
                 SchemaInfoImpl keySchemaInfo = SCHEMA_INFO_READER.readValue(keySchema);
+                if (keySchemaInfo == null || keySchemaInfo.getType() == null) {
+                    throw new IOException("The key schema has no type");
+                }
                 if (null == keySchemaInfo.getName()) {
                     keySchemaInfo.setName(keySchemaInfo.getType().toString());
+                }
+                if (null == keySchemaInfo.getSchema()) {
+                    keySchemaInfo.setSchema(new byte[0]);
                 }
                 SchemaInfo schemaInfo = KeyValueSchemaInfo.encodeKeyValueSchemaInfo("KVSchema-"
                                 + topicName.getPartitionedTopicName(),
