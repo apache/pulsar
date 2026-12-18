@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.broker.stats.prometheus;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -32,19 +34,51 @@ import io.netty.buffer.Unpooled;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
+import lombok.Cleanup;
 import org.apache.commons.io.IOUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsGenerator.MetricsBuffer;
 import org.testng.annotations.Test;
 
 public class PrometheusMetricsGeneratorTest {
+
+    @Test
+    public void testRetryCachedMetricsAfterGenerationError() {
+        PulsarService pulsar = mock(PulsarService.class);
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setMetricsBufferResponse(true);
+        when(pulsar.getConfiguration()).thenReturn(config);
+
+        @Cleanup("shutdownNow")
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        @Cleanup
+        PrometheusMetricsGenerator generator = spy(new PrometheusMetricsGenerator(pulsar,
+                Clock.fixed(Instant.now(), ZoneOffset.UTC)));
+        AssertionError error = new AssertionError("Failed to generate metrics");
+        doThrow(error).doReturn(Unpooled.EMPTY_BUFFER).when(generator).generateMetrics(List.of());
+
+        @Cleanup("release")
+        MetricsBuffer failed = generator.renderToBuffer(executor, List.of());
+        assertThat(failed.getBufferFuture()).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(error);
+
+        @Cleanup("release")
+        MetricsBuffer retry = generator.renderToBuffer(executor, List.of());
+        assertThat(retry.getBufferFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+    }
 
     // reproduce issue #22575
     @Test
