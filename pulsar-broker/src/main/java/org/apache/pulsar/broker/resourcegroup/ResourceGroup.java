@@ -361,6 +361,34 @@ public class ResourceGroup {
         return retStats;
     }
 
+    // Drop the usage of the remote brokers that have not reported for longer than expiryMillis, so that the usage
+    // they last reported does not count forever, and remove their RemoteBroker series of the remote usage counters.
+    protected void removeStaleRemoteBrokerUsage(ResourceGroupMonitoringClass monClass, long expiryMillis) {
+        final PerMonitoringClassFields monEntity = this.monitoringClassFields[monClass.ordinal()];
+        final long oldestValidReadTime = System.currentTimeMillis() - expiryMillis;
+        monEntity.usageFromOtherBrokersLock.lock();
+        try {
+            monEntity.usageFromOtherBrokers.entrySet().removeIf(entry -> {
+                final PerBrokerUsageStats brokerUsage = entry.getValue();
+                if (brokerUsage.lastResourceUsageReadTimeMSecsSinceEpoch >= oldestValidReadTime) {
+                    return false;
+                }
+                final String broker = entry.getKey();
+                rgRemoteUsageReportsBytes.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                rgRemoteUsageReportsMessages.remove(this.ruConsumer.getID(), monClass.name(), broker);
+                log.debug()
+                        .attr("resourceGroup", this.resourceGroupName)
+                        .attr("monClass", monClass)
+                        .attr("broker", broker)
+                        .attr("expiryMillis", expiryMillis)
+                        .log("removed the usage of a remote broker that stopped reporting");
+                return true;
+            });
+        } finally {
+            monEntity.usageFromOtherBrokersLock.unlock();
+        }
+    }
+
     protected BytesAndMessagesCount updateLocalQuota(ResourceGroupMonitoringClass monClass,
                                                      BytesAndMessagesCount newQuota) throws PulsarAdminException {
         // Only the Publish side is functional now; add the Dispatch side code when the consume side is ready.
@@ -509,13 +537,13 @@ public class ResourceGroup {
         long newByteCount, newMessageCount;
 
         monEntity = this.monitoringClassFields[idx];
-        usageStats = monEntity.usageFromOtherBrokers.get(broker);
-        if (usageStats == null) {
-            usageStats = new PerBrokerUsageStats();
-            usageStats.usedValues = new BytesAndMessagesCount();
-        }
         monEntity.usageFromOtherBrokersLock.lock();
         try {
+            usageStats = monEntity.usageFromOtherBrokers.get(broker);
+            if (usageStats == null) {
+                usageStats = new PerBrokerUsageStats();
+                usageStats.usedValues = new BytesAndMessagesCount();
+            }
             newByteCount = p.getBytesPerPeriod();
             usageStats.usedValues.bytes = newByteCount;
             newMessageCount = p.getMessagesPerPeriod();
@@ -691,7 +719,8 @@ public class ResourceGroup {
 
     // Usage stats for this RG obtained from other brokers.
     protected static class PerBrokerUsageStats {
-        // Time when we last read about the <RG, broker> in resourceUsageListener; for debugging.
+        // Time when we last read about the <RG, broker> in resourceUsageListener; used to expire the entries of the
+        // brokers that stopped reporting.
         public long lastResourceUsageReadTimeMSecsSinceEpoch;
 
         // Usage stats about the <RG, broker>.
