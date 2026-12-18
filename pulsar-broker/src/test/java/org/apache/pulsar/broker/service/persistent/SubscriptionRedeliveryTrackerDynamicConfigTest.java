@@ -80,39 +80,41 @@ public class SubscriptionRedeliveryTrackerDynamicConfigTest extends SharedPulsar
 
     @Test(timeOut = 60_000)
     public void testRedeliveryTrackerEnabledDynamicUpdateStartsTrackingRunningSubscription() throws Exception {
-        admin.brokers().updateDynamicConfiguration("subscriptionRedeliveryTrackerEnabled", "false");
-        Awaitility.await().untilAsserted(() ->
-                assertThat(getConfig().isSubscriptionRedeliveryTrackerEnabled()).isFalse());
-        String topic = newTopicName();
-        try (Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
-                .topic(topic)
-                .subscriptionName("sub")
-                .subscriptionType(SubscriptionType.Shared)
-                .subscribe();
-             Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
-                     .topic(topic)
-                     .enableBatching(false)
-                     .create()) {
-
-            producer.send("msg".getBytes());
-
-            // The dispatcher was created while tracking was disabled, so redeliveries are not counted.
-            Message<byte[]> first = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(first).isNotNull();
-            consumer.redeliverUnacknowledgedMessages();
-            Message<byte[]> redelivered = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(redelivered).isNotNull();
-            assertThat(redelivered.getRedeliveryCount()).isEqualTo(0);
-
-            // Enabling the tracker dynamically must take effect on the running subscription.
-            admin.brokers().updateDynamicConfiguration("subscriptionRedeliveryTrackerEnabled", "true");
+        try {
+            admin.brokers().updateDynamicConfiguration("subscriptionRedeliveryTrackerEnabled", "false");
             Awaitility.await().untilAsserted(() ->
-                    assertThat(getConfig().isSubscriptionRedeliveryTrackerEnabled()).isTrue());
+                    assertThat(getConfig().isSubscriptionRedeliveryTrackerEnabled()).isFalse());
+            String topic = newTopicName();
+            try (Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                    .topic(topic)
+                    .subscriptionName("sub")
+                    .subscriptionType(SubscriptionType.Shared)
+                    .subscribe();
+                 Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                         .topic(topic)
+                         .enableBatching(false)
+                         .create()) {
 
-            consumer.redeliverUnacknowledgedMessages();
-            Message<byte[]> second = consumer.receive(10, TimeUnit.SECONDS);
-            assertThat(second).isNotNull();
-            assertThat(second.getRedeliveryCount()).isEqualTo(1);
+                producer.send("msg".getBytes());
+
+                // The dispatcher was created while tracking was disabled, so redeliveries are not counted.
+                Message<byte[]> first = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(first).isNotNull();
+                consumer.redeliverUnacknowledgedMessages();
+                Message<byte[]> redelivered = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(redelivered).isNotNull();
+                assertThat(redelivered.getRedeliveryCount()).isEqualTo(0);
+
+                // Enabling the tracker dynamically must take effect on the running subscription.
+                admin.brokers().updateDynamicConfiguration("subscriptionRedeliveryTrackerEnabled", "true");
+                Awaitility.await().untilAsserted(() ->
+                        assertThat(getConfig().isSubscriptionRedeliveryTrackerEnabled()).isTrue());
+
+                consumer.redeliverUnacknowledgedMessages();
+                Message<byte[]> second = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(second).isNotNull();
+                assertThat(second.getRedeliveryCount()).isEqualTo(1);
+            }
         } finally {
             admin.brokers().deleteDynamicConfiguration("subscriptionRedeliveryTrackerEnabled");
             Awaitility.await().untilAsserted(() ->
