@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -40,6 +41,7 @@ import org.apache.bookkeeper.client.BookKeeper.DigestType;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
@@ -47,6 +49,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -145,6 +148,140 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
     }
 
+    @DataProvider
+    public Object[][] rolloverCallbacks() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "rolloverCallbacks")
+    public void rolloverCompletesTheLastAddBeforeStartingTheNextLedger(boolean throwFromCallback) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        long firstLedgerId = ledger.currentLedger.getId();
+        CompletableFuture<Boolean> firstAddOnLedgerExecutor = new CompletableFuture<>();
+        ByteBuf payload = Unpooled.buffer(1).writeByte(1);
+        ledger.asyncAddEntry(payload, new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                assertThat(entryData.readByte()).isEqualTo((byte) 1);
+                completed.add(position);
+                firstAddOnLedgerExecutor.complete(ledger.getExecutor().isCurrentThread());
+                if (throwFromCallback) {
+                    throw new IllegalStateException("from the callback of the last add");
+                }
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                firstAddOnLedgerExecutor.completeExceptionally(exception);
+            }
+        }, null);
+        payload.release();
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+
+        ledger.getConfig().setMaxEntriesPerLedger(2);
+        ledger.asyncAddEntry(new byte[]{2}, recordResult(() -> { }), null);
+        awaitAddsInFlight(ledger, 1);
+        // LedgerHandle can complete its close on a metadata thread, outside the managed ledger executor.
+        closeCallbacks.getFirst().run();
+
+        assertThat(firstAddOnLedgerExecutor.get(10, TimeUnit.SECONDS)).isTrue();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.currentLedger.getId()).isGreaterThan(firstLedgerId);
+            assertThat(completed).containsExactly(PositionFactory.create(firstLedgerId, 0),
+                    PositionFactory.create(ledger.currentLedger.getId(), 0));
+            assertThat(payload.refCnt()).isZero();
+        });
+    }
+
+    @DataProvider
+    public Object[][] fenceOperations() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "fenceOperations")
+    public void fenceFailsLaterAddsAfterTheRolloverAdd(boolean forDeletion) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+        CompletableFuture<Integer> addsCompletedAtFailure = new CompletableFuture<>();
+        ledger.asyncAddEntry("next".getBytes(), recordResult(() -> addsCompletedAtFailure.complete(completed.size())),
+                null);
+        awaitAddsInFlight(ledger, 1);
+
+        try {
+            if (forDeletion) {
+                ledger.setFencedForDeletion();
+            } else {
+                ledger.setFenced();
+            }
+            assertThat(addsCompletedAtFailure).as("later add failed before the rollover add").isNotDone();
+        } finally {
+            closeCallbacks.getFirst().run();
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(addsCompletedAtFailure).isCompletedWithValue(1));
+        assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(failed).hasSize(1);
+    }
+
+    @DataProvider
+    public Object[][] terminalTransitions() {
+        return new Object[][]{
+            {ManagedLedgerImpl.State.Fenced, false},
+            {ManagedLedgerImpl.State.Fenced, true},
+            {ManagedLedgerImpl.State.FencedForDeletion, false},
+            {ManagedLedgerImpl.State.FencedForDeletion, true},
+            {ManagedLedgerImpl.State.Terminated, false}
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "terminalTransitions")
+    public void addsAfterTerminalStateFailAfterTheRolloverAdd(ManagedLedgerImpl.State terminalState,
+                                                              boolean addPendingBeforeTransition) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+        if (addPendingBeforeTransition) {
+            ledger.asyncAddEntry("before".getBytes(), recordResult(() -> { }), null);
+            awaitAddsInFlight(ledger, 1);
+        }
+
+        CompletableFuture<Void> terminated = null;
+        if (terminalState == ManagedLedgerImpl.State.Fenced) {
+            ledger.setFenced();
+        } else if (terminalState == ManagedLedgerImpl.State.FencedForDeletion) {
+            ledger.setFencedForDeletion();
+        } else {
+            assertThat(terminalState).isEqualTo(ManagedLedgerImpl.State.Terminated);
+            terminated = terminateAsync(ledger);
+            assertThat(closeCallbacks).hasSize(2);
+        }
+
+        CompletableFuture<Integer> addsCompletedAtFailure = new CompletableFuture<>();
+        ledger.asyncAddEntry("after".getBytes(), recordResult(() -> addsCompletedAtFailure.complete(completed.size())),
+                null);
+        // Make sure the handover has processed the add before checking whether it completed before the rollover.
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        boolean failedBeforeRollover = addsCompletedAtFailure.isDone();
+
+        closeCallbacks.getFirst().run();
+        if (terminated != null) {
+            closeCallbacks.get(1).run();
+            terminated.get(10, TimeUnit.SECONDS);
+        }
+
+        Awaitility.await().until(addsCompletedAtFailure::isDone);
+        assertThat(failedBeforeRollover)
+                .as("add after the terminal transition failed before the rollover add")
+                .isFalse();
+        assertThat(addsCompletedAtFailure).isCompletedWithValue(1);
+        assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(failed).hasSize(addPendingBeforeTransition ? 2 : 1);
+    }
+
     /**
      * The add filled its ledger and closes it when the close of the managed ledger starts, so both wait for
      * BookKeeper to close the same ledger.
@@ -152,30 +289,30 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
     @Test(timeOut = 30000)
     public void closeWaitsForTheAddThatClosesItsFullLedger() throws Exception {
         ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
-        ledger.getConfig().setMaxEntriesPerLedger(1);
-        LedgerHandle fullLedger = spy(ledger.currentLedger);
-        List<Runnable> closeCallbacks = new CopyOnWriteArrayList<>();
-        doAnswer(invocation -> {
-            AsyncCallback.CloseCallback callback = invocation.getArgument(0);
-            Object ctx = invocation.getArgument(1);
-            closeCallbacks.add(() -> callback.closeComplete(BKException.Code.OK, fullLedger, ctx));
-            return null;
-        }).when(fullLedger).asyncClose(any(), any());
-        ledger.currentLedger = fullLedger;
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
         ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
         Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).as("closes of the full ledger").hasSize(1));
+        CompletableFuture<Integer> addsCompletedAtFailure = new CompletableFuture<>();
+        ledger.asyncAddEntry("next".getBytes(), recordResult(() -> addsCompletedAtFailure.complete(completed.size())),
+                null);
+        awaitAddsInFlight(ledger, 1);
 
-        CompletableFuture<Integer> addsCompletedAtClose = closeAsync(ledger).thenApply(ignore -> completed.size());
+        CompletableFuture<Void> closed = closeAsync(ledger);
         assertThat(closeCallbacks).as("closes of the full ledger").hasSize(2);
-        // LedgerHandle completes one future for all the calls of asyncClose(), and that future runs the callback of
-        // the later call first. The managed ledger executor then runs the task that the close of the managed ledger
-        // queued
-        closeCallbacks.get(1).run();
-        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
-        closeCallbacks.get(0).run();
+        try {
+            // The shared BookKeeper close future can answer the second close first.
+            closeCallbacks.get(1).run();
+            CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+            assertThat(addsCompletedAtFailure).isNotDone();
+            assertThat(closed).isNotDone();
+        } finally {
+            closeCallbacks.getFirst().run();
+        }
 
-        assertThat(addsCompletedAtClose.get(10, TimeUnit.SECONDS))
-                .as("adds completed when the close completed").isEqualTo(1);
+        closed.get(10, TimeUnit.SECONDS);
+        assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
+        assertThat(addsCompletedAtFailure).isCompletedWithValue(1);
+        assertThat(failed).hasSize(1);
     }
 
     /**
@@ -264,6 +401,20 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
      */
     private ManagedLedgerImpl openLedgerOffTheBookKeeperThread(ManagedLedgerFactoryImpl factory) throws Exception {
         return openLedgerOffTheBookKeeperThread(factory, initManagedLedgerConfig(new ManagedLedgerConfig()));
+    }
+
+    private static List<Runnable> holdFullLedgerClose(ManagedLedgerImpl ledger) {
+        ledger.getConfig().setMaxEntriesPerLedger(1);
+        LedgerHandle fullLedger = spy(ledger.currentLedger);
+        List<Runnable> closeCallbacks = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            AsyncCallback.CloseCallback callback = invocation.getArgument(0);
+            Object ctx = invocation.getArgument(1);
+            closeCallbacks.add(() -> callback.closeComplete(BKException.Code.OK, fullLedger, ctx));
+            return null;
+        }).when(fullLedger).asyncClose(any(), any());
+        ledger.currentLedger = fullLedger;
+        return closeCallbacks;
     }
 
     private ManagedLedgerImpl openLedgerOffTheBookKeeperThread(ManagedLedgerFactoryImpl factory,
@@ -378,6 +529,22 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
             }
         }, null);
         return closed;
+    }
+
+    private static CompletableFuture<Void> terminateAsync(ManagedLedgerImpl ledger) {
+        CompletableFuture<Void> terminated = new CompletableFuture<>();
+        ledger.asyncTerminate(new TerminateCallback() {
+            @Override
+            public void terminateComplete(Position lastCommittedPosition, Object ctx) {
+                terminated.complete(null);
+            }
+
+            @Override
+            public void terminateFailed(ManagedLedgerException exception, Object ctx) {
+                terminated.completeExceptionally(exception);
+            }
+        }, null);
+        return terminated;
     }
 
     private void assertAllAddsCompleted(ManagedLedgerImpl ledger) {
