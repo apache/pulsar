@@ -90,6 +90,9 @@ asynchttpclient = "3.0.15"
 conscrypt = "2.9.0"
 okhttp3 = "5.5.1"
 okio = "3.18.2"
+# kotlin-stdlib is a runtime dependency of OkHttp and Okio; pin it so that it doesn't
+# depend on the version that OkHttp/Okio happen to request
+kotlin-stdlib = "2.5.0"
 netty-tcnative = "2.0.87.Final"
 httpcomponents-httpclient = "4.5.14"
 httpcomponents-httpcore = "4.4.16"
@@ -406,6 +409,7 @@ okhttp3 = { module = "com.squareup.okhttp3:okhttp-jvm", version.ref = "okhttp3" 
 okhttp3-logging-interceptor = { module = "com.squareup.okhttp3:logging-interceptor", version.ref = "okhttp3" }
 okio-bom = { module = "com.squareup.okio:okio-bom", version.ref = "okio" }
 okio = { module = "com.squareup.okio:okio", version.ref = "okio" }
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin-stdlib" }
 # Transitive dep version pins (enforced by pulsar-dependencies platform)
 httpcomponents-httpclient = { module = "org.apache.httpcomponents:httpclient", version.ref = "httpcomponents-httpclient" }
 reactive-streams = { module = "org.reactivestreams:reactive-streams", version.ref = "reactive-streams" }
