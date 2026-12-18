@@ -194,26 +194,44 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testMultiTopicNegativeAckAcknowledgesAllChunksAfterDeadLetterSend() throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, false)) {
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            fixture.consumer.negativeAcknowledge(TopicMessageId.create(TOPIC, id));
+            Timeout nack = fixture.lastTimeout;
+            nack.task().run(nack);
+
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.redeliveries).isZero();
+            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+        }
+    }
+
     @DataProvider
-    public Object[][] lateChunkAcks() {
+    public Object[][] multiTopicChunkTimeouts() {
         return new Object[][] {
-                {false, false, false}, {false, true, false}, {true, false, false}, {true, true, false},
-                {false, false, true}, {false, true, true}, {true, false, true}, {true, true, true}
+                {MAX_REDELIVERIES - 1, null, false},
+                {MAX_REDELIVERIES, SendCompletion.SUCCESS, false},
+                {MAX_REDELIVERIES, SendCompletion.FAILURE, false},
+                {MAX_REDELIVERIES, SendCompletion.FAILURE, true}
         };
     }
 
-    @Test(dataProvider = "lateChunkAcks", timeOut = 30000)
-    public void testMultiTopicAckAfterTimeoutCoversAllChunks(boolean groupAcknowledgments, boolean deserialize,
-                                                             boolean disconnected)
+    @Test(dataProvider = "multiTopicChunkTimeouts", timeOut = 30000)
+    public void testMultiTopicChunkTimeout(int redeliveryCount, SendCompletion completion, boolean pendingAck)
             throws Exception {
-        try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, groupAcknowledgments)) {
+        try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, pendingAck)) {
             ConsumerImpl<byte[]> child = fixture.consumer;
             ConsumerConfigurationData<byte[]> conf = child.conf.clone();
             conf.setAutoUpdatePartitions(false);
             try (var parent = new MultiTopicsConsumerImpl<>(fixture.client, conf, child.executorProvider,
                     new CompletableFuture<>(), Schema.BYTES, null, true)) {
                 parent.consumers.put(TOPIC, child);
-                fixture.deliverChunks(MAX_REDELIVERIES - 1);
+                fixture.deliverChunks(redeliveryCount);
                 Message<byte[]> message = child.receive(1, TimeUnit.SECONDS);
                 assertThat(message).isNotNull();
                 parent.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(TOPIC, message, child));
@@ -222,23 +240,26 @@ public class ConsumerDeadLetterProcessingTest {
                 MessageId id = received.getMessageId();
                 received.release();
 
-                if (disconnected) {
-                    child.connectionClosed(child.getClientCnx(), Optional.of(1000L), Optional.empty());
-                    assertThat(child.isConnected()).isFalse();
-                }
                 expireMessage(parent, id);
-                if (disconnected) {
-                    child.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+                if (completion == null) {
+                    assertThat(fixture.sends).isEmpty();
+                } else {
+                    assertThat(fixture.sends).hasSize(1);
+                    assertThat(fixture.redeliveries).isZero();
+                    if (pendingAck) {
+                        MessageId ackId = TopicMessageId.create(TOPIC, MessageId.fromByteArray(id.toByteArray()));
+                        parent.acknowledgeAsync(ackId).get(1, TimeUnit.SECONDS);
+                    }
+                    fixture.completeSend(0, completion);
                 }
-                MessageId ackId = deserialize ? TopicMessageId.create(TOPIC, MessageId.fromByteArray(id.toByteArray()))
-                        : id;
-                parent.acknowledgeAsync(ackId).get(1, TimeUnit.SECONDS);
-                assertThat(fixture.sends).isEmpty();
-                assertThat(fixture.redeliveries).isEqualTo(disconnected ? 0 : 1);
-                assertThat(fixture.acknowledgments).hasSize(groupAcknowledgments ? 0 : 1);
+                assertThat(fixture.redeliveries).isEqualTo(completion == SendCompletion.SUCCESS ? 0 : 1);
+                assertThat(child.unAckedChunkedMessageIdSequenceMap).hasSize(pendingAck ? 1 : 0);
+                if (pendingAck) {
+                    assertThat(fixture.acknowledgments).isEmpty();
+                }
             }
             // Closing the parent flushes any grouped acknowledgments.
-            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.acknowledgments).hasSize(pendingAck || completion == SendCompletion.SUCCESS ? 1 : 0);
             assertThat(child.unAckedChunkedMessageIdSequenceMap).isEmpty();
         }
     }
@@ -1281,6 +1302,7 @@ public class ConsumerDeadLetterProcessingTest {
         private CompletableFuture<ProducerResponse> unsubscribeResponse;
         private Runnable onSchedule;
         private Runnable onTimeout;
+        private Timeout lastTimeout;
         private int redeliveries;
         private final List<Long> sourceEntries;
         private final List<List<MessageIdData>> writtenEntries = new ArrayList<>();
@@ -1344,6 +1366,7 @@ public class ConsumerDeadLetterProcessingTest {
                         Timeout timeout = mock(Timeout.class);
                         TimerTask task = invocation.getArgument(0);
                         when(timeout.task()).thenReturn(task);
+                        lastTimeout = timeout;
                         return timeout;
                     });
             when(coordinator.addSubscriptionToTxnAsync(any(TxnID.class), anyString(), anyString()))
@@ -1437,6 +1460,7 @@ public class ConsumerDeadLetterProcessingTest {
                 conf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
                 conf.setAckTimeoutMillis(1000);
                 conf.setTickDurationMillis(1000);
+                conf.setNegativeAckRedeliveryBackoff(count -> 0);
                 if (timeoutMode == ChunkTimeout.WITH_BACKOFF) {
                     conf.setAckTimeoutRedeliveryBackoff(count -> 0);
                 }
