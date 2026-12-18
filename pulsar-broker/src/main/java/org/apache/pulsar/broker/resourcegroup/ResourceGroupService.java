@@ -175,6 +175,7 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
+        rg.markDeleted();
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
     }
