@@ -20,16 +20,21 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -49,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -62,6 +68,7 @@ import org.apache.pulsar.broker.resources.SubscriptionType;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.PulsarBrokerOpenTelemetry;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.ScalableTopics;
@@ -72,7 +79,10 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
+import org.apache.pulsar.common.scalable.HashRange;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
@@ -83,8 +93,10 @@ import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -195,6 +207,79 @@ public class ScalableTopicServiceTest {
 
     private TopicName scalableTopic(String name) {
         return TopicName.get("topic://tenant/ns/" + name);
+    }
+
+    @DataProvider
+    public Object[][] controllerOwnerChecks() {
+        return new Object[][]{
+                {"absent"}, {"present"}, {"lookupFailure"}, {"reloaded"}, {"unloadedDuringLookup"},
+                {"brokerStopping"}, {"segmentClosing"}
+        };
+    }
+
+    @Test(dataProvider = "controllerOwnerChecks")
+    public void testSegmentChecksControllerOwnerOnce(String scenario) throws Exception {
+        TopicName parent = scalableTopic("owner-check");
+        TopicName segment = SegmentTopicName.fromParent(parent, HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        var timer = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(timer);
+        when(pulsar.isRunning()).thenReturn(true);
+        when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.of(loaded));
+
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString()))
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+        var lookup = new CompletableFuture<Optional<GetResult>>();
+        var metadataStore = mock(MetadataStoreExtended.class);
+        String lockPath = resources.controllerLockPath(parent);
+        when(metadataStore.get(lockPath)).thenReturn(lookup);
+        var checkResources = spy(resources);
+        doReturn(metadataStore).when(checkResources).getStore();
+        var checker = new ScalableTopicService(brokerService, checkResources, coordinationService);
+        try {
+            checker.scheduleControllerOwnerCheck(segment, loaded);
+            var task = ArgumentCaptor.forClass(Runnable.class);
+            verify(timer).schedule(task.capture(), eq(5L), eq(TimeUnit.MINUTES));
+            verify(metadataStore, never()).get(lockPath);
+            if (scenario.equals("reloaded")) {
+                when(brokerService.getTopicReference(segment.toString()))
+                        .thenReturn(Optional.of(mock(PersistentTopic.class)));
+            } else if (scenario.equals("brokerStopping")) {
+                when(pulsar.isRunning()).thenReturn(false);
+            } else if (scenario.equals("segmentClosing")) {
+                when(loaded.isClosingOrDeleting()).thenReturn(true);
+            }
+            task.getValue().run();
+            if (scenario.equals("reloaded") || scenario.equals("brokerStopping") || scenario.equals("segmentClosing")) {
+                verify(metadataStore, never()).get(lockPath);
+            } else {
+                verify(metadataStore).get(lockPath);
+            }
+            if (scenario.equals("unloadedDuringLookup")) {
+                when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.empty());
+            }
+            if (scenario.equals("lookupFailure")) {
+                lookup.completeExceptionally(new MetadataStoreException("owner lookup failed"));
+            } else {
+                lookup.complete(scenario.equals("present") ? Optional.of(mock(GetResult.class)) : Optional.empty());
+            }
+            if (scenario.equals("absent")) {
+                verify(scalableTopicsAdmin).getStatsAsync(parent.toString());
+            } else {
+                verify(scalableTopicsAdmin, never()).getStatsAsync(anyString());
+            }
+            verifyNoMoreInteractions(timer);
+        } finally {
+            checker.close();
+        }
+    }
+
+    @Test
+    public void testControllerOwnerCheckToleratesSchedulerShutdown() {
+        TopicName segment = SegmentTopicName.fromParent(scalableTopic("owner-check"), HashRange.of(0, 0xffff), 0);
+        var loaded = mock(PersistentTopic.class);
+        scheduler.shutdown();
+        assertThatCode(() -> service.scheduleControllerOwnerCheck(segment, loaded)).doesNotThrowAnyException();
     }
 
     @Test
