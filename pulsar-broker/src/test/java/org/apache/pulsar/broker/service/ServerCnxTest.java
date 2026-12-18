@@ -6728,6 +6728,121 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    private void mockSuperUserAuthorization(boolean isSuperUser) {
+        AuthorizationService authorizationService = mock(AuthorizationService.class);
+        doReturn(CompletableFuture.completedFuture(isSuperUser)).when(authorizationService).isSuperUser(any(), any());
+        doReturn(authorizationService).when(brokerService).getAuthorizationService();
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthorizationEnabled(true);
+    }
+
+    @DataProvider
+    public Object[][] topicExists() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "topicExists")
+    public void testEndTxnOnPartitionRequiresSuperUser(boolean topicExists) throws Exception {
+        mockSuperUserAuthorization(false);
+        resetChannel();
+        setChannelConnected();
+        Topic topic = mock(Topic.class);
+        AtomicInteger topicLookups = new AtomicInteger();
+        doAnswer(invocation -> {
+            topicLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(topicExists ? Optional.of(topic) : Optional.empty());
+        }).when(brokerService).getTopicIfExists(successTopicName);
+
+        channel.writeInbound(Commands.newEndTxnOnPartition(89L, 1L, 12L, successTopicName, TxnAction.COMMIT, 1L));
+        CommandEndTxnOnPartitionResponse response = (CommandEndTxnOnPartitionResponse) getResponse();
+
+        assertEquals(response.getRequestId(), 89L);
+        assertEquals(response.getTxnidLeastBits(), 1L);
+        assertEquals(response.getTxnidMostBits(), 12L);
+        assertTrue(response.hasError());
+        assertEquals(response.getError(), ServerError.TransactionNotFound);
+        assertThat(response.getMessage()).startsWith("TC client () is not a super user");
+        assertEquals(topicLookups.get(), 0);
+        verify(topic, never()).endTxn(any(), anyInt(), anyLong());
+
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000, dataProvider = "topicExists")
+    public void testEndTxnOnSubscriptionRequiresSuperUser(boolean topicExists) throws Exception {
+        mockSuperUserAuthorization(false);
+        resetChannel();
+        setChannelConnected();
+        // the existing topic doesn't have the subscription
+        Topic topic = mock(Topic.class);
+        AtomicInteger topicLookups = new AtomicInteger();
+        doAnswer(invocation -> {
+            topicLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(topicExists ? Optional.of(topic) : Optional.empty());
+        }).when(brokerService).getTopicIfExists(successTopicName);
+
+        channel.writeInbound(Commands.newEndTxnOnSubscription(89L, 1L, 12L, successTopicName, successSubName,
+                TxnAction.COMMIT, 1L));
+        CommandEndTxnOnSubscriptionResponse response = (CommandEndTxnOnSubscriptionResponse) getResponse();
+
+        assertEquals(response.getRequestId(), 89L);
+        assertEquals(response.getTxnidLeastBits(), 1L);
+        assertEquals(response.getTxnidMostBits(), 12L);
+        assertTrue(response.hasError());
+        assertEquals(response.getError(), ServerError.TransactionNotFound);
+        assertThat(response.getMessage())
+                .startsWith("Handle end txn on subscription failed: TC client () is not a super user");
+        assertEquals(topicLookups.get(), 0);
+        verify(topic, never()).getSubscription(any());
+
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testEndTxnOnPartitionAndSubscriptionRepliesWhenTopicLookupThrows() throws Exception {
+        mockSuperUserAuthorization(true);
+        resetChannel();
+        setChannelConnected();
+        doAnswer(invocation -> {
+            throw new IllegalStateException("lookup error");
+        }).when(brokerService).getTopicIfExists(successTopicName);
+
+        channel.writeInbound(Commands.newEndTxnOnPartition(89L, 1L, 12L, successTopicName, TxnAction.COMMIT, 1L));
+        assertEquals(((CommandEndTxnOnPartitionResponse) getResponse()).getError(), ServerError.ServiceNotReady);
+
+        channel.writeInbound(Commands.newEndTxnOnSubscription(90L, 1L, 12L, successTopicName, successSubName,
+                TxnAction.COMMIT, 1L));
+        assertEquals(((CommandEndTxnOnSubscriptionResponse) getResponse()).getError(), ServerError.ServiceNotReady);
+
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testEndTxnOnPartitionAndSubscriptionBySuperUser() throws Exception {
+        mockSuperUserAuthorization(true);
+        resetChannel();
+        setChannelConnected();
+        Topic topic = mock(Topic.class);
+        final org.apache.pulsar.broker.service.Subscription sub =
+                mock(org.apache.pulsar.broker.service.Subscription.class);
+        doReturn(sub).when(topic).getSubscription(successSubName);
+        doReturn(CompletableFuture.completedFuture(null)).when(topic).endTxn(any(), anyInt(), anyLong());
+        doReturn(CompletableFuture.completedFuture(null)).when(sub).endTxn(anyLong(), anyLong(), anyInt(), anyLong());
+        doReturn(CompletableFuture.completedFuture(Optional.of(topic))).when(brokerService)
+                .getTopicIfExists(successTopicName);
+
+        channel.writeInbound(Commands.newEndTxnOnPartition(89L, 1L, 12L, successTopicName, TxnAction.COMMIT, 1L));
+        assertFalse(((CommandEndTxnOnPartitionResponse) getResponse()).hasError());
+        verify(topic).endTxn(new TxnID(12L, 1L), TxnAction.COMMIT_VALUE, 1L);
+
+        channel.writeInbound(Commands.newEndTxnOnSubscription(90L, 1L, 12L, successTopicName, successSubName,
+                TxnAction.COMMIT, 1L));
+        assertFalse(((CommandEndTxnOnSubscriptionResponse) getResponse()).hasError());
+        verify(sub).endTxn(12L, 1L, TxnAction.COMMIT_VALUE, 1L);
+
+        channel.finish();
+    }
+
 
     @Test(timeOut = 30000)
     public void testGetTopicsOfNamespaceLargerThanHeapMemoryLimit() throws Exception {

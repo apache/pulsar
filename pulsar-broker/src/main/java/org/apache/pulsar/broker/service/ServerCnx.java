@@ -4695,34 +4695,48 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .attr("txnAction", txnAction)
                 .log("handleEndTxnOnPartition");
         TopicName topicName = TopicName.get(topic);
-        CompletableFuture<Optional<Topic>> topicFuture = service.getTopicIfExists(topicName.toString());
+        // we only accept superuser because this endpoint is reserved for tc to broker communication
+        FutureUtil.supplySafely(this::isSuperUser)
+                .thenCompose(isSuperUser -> isSuperUser
+                        ? CompletableFuture.<Void>completedFuture(null) : failedFutureTxnTcNotAllowed(txnID))
+                .whenComplete((ignored, throwable) -> {
+                    if (throwable != null) {
+                        sendEndTxnOnPartitionError(requestId, topic, txnID, txnAction, throwable);
+                        return;
+                    }
+                    endTxnOnPartition(requestId, topicName, topic, txnID, txnAction, lowWaterMark);
+                });
+    }
+
+    private void sendEndTxnOnPartitionError(long requestId, String topic, TxnID txnID, int txnAction,
+                                            Throwable throwable) {
+        Throwable cause = FutureUtil.unwrapCompletionException(throwable);
+        log.error()
+                .attr("topic", topic)
+                .attr("txnID", txnID)
+                .attr("txnAction", TxnAction.valueOf(txnAction))
+                .exception(cause)
+                .log("handleEndTxnOnPartition fail");
+        ServerError serverError = BrokerServiceException.getClientErrorCode(cause);
+        if (serverError == ServerError.UnknownError && cause instanceof TimeoutException) {
+            serverError = ServerError.ServiceNotReady;
+        }
+        writeAndFlush(Commands.newEndTxnOnPartitionResponse(
+                requestId, serverError,
+                cause.getMessage(),
+                txnID.getLeastSigBits(), txnID.getMostSigBits()));
+    }
+
+    private void endTxnOnPartition(long requestId, TopicName topicName, String topic, TxnID txnID, int txnAction,
+                                   long lowWaterMark) {
+        CompletableFuture<Optional<Topic>> topicFuture =
+                FutureUtil.supplySafely(() -> service.getTopicIfExists(topicName.toString()));
         topicFuture.thenAcceptAsync(optionalTopic -> {
             if (optionalTopic.isPresent()) {
-                // we only accept superuser because this endpoint is reserved for tc to broker communication
-                isSuperUser()
-                        .thenCompose(isOwner -> {
-                            if (!isOwner) {
-                                return failedFutureTxnTcNotAllowed(txnID);
-                            }
-                            return optionalTopic.get().endTxn(txnID, txnAction, lowWaterMark);
-                        })
+                FutureUtil.supplySafely(() -> optionalTopic.get().endTxn(txnID, txnAction, lowWaterMark))
                         .whenComplete((ignored, throwable) -> {
                             if (throwable != null) {
-                                throwable = FutureUtil.unwrapCompletionException(throwable);
-                                log.error()
-                                        .attr("topic", topic)
-                                        .attr("txnID", txnID)
-                                        .attr("txnAction", TxnAction.valueOf(txnAction))
-                                        .exception(throwable)
-                                        .log("handleEndTxnOnPartition fail");
-                                ServerError serverError = BrokerServiceException.getClientErrorCode(throwable);
-                                if (serverError == ServerError.UnknownError && throwable instanceof TimeoutException) {
-                                    serverError = ServerError.ServiceNotReady;
-                                }
-                                writeAndFlush(Commands.newEndTxnOnPartitionResponse(
-                                        requestId, serverError,
-                                        throwable.getMessage(),
-                                        txnID.getLeastSigBits(), txnID.getMostSigBits()));
+                                sendEndTxnOnPartitionError(requestId, topic, txnID, txnAction, throwable);
                                 return;
                             }
                             writeAndFlush(Commands.newEndTxnOnPartitionResponse(requestId,
@@ -4800,7 +4814,40 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .log("handleEndTxnOnSubscription");
 
         TopicName topicName = TopicName.get(topic);
-        CompletableFuture<Optional<Topic>> topicFuture = service.getTopicIfExists(topicName.toString());
+        // we only accept super user because this endpoint is reserved for tc to broker communication
+        FutureUtil.supplySafely(this::isSuperUser)
+                .thenCompose(isSuperUser -> isSuperUser
+                        ? CompletableFuture.<Void>completedFuture(null) : failedFutureTxnTcNotAllowed(txnID))
+                .whenComplete((ignored, e) -> {
+                    if (e != null) {
+                        sendEndTxnOnSubscriptionError(requestId, topic, subName, txnID, txnAction, e);
+                        return;
+                    }
+                    endTxnOnSubscription(requestId, topicName, topic, subName, txnID, txnAction, lowWaterMark);
+                });
+    }
+
+    private void sendEndTxnOnSubscriptionError(long requestId, String topic, String subName, TxnID txnID,
+                                               int txnAction, Throwable throwable) {
+        Throwable cause = FutureUtil.unwrapCompletionException(throwable);
+        log.error()
+                .attr("topic", topic)
+                .attr("subscription", subName)
+                .attr("txnID", txnID)
+                .attr("txnAction", TxnAction.valueOf(txnAction))
+                .log("handleEndTxnOnSubscription failed");
+        writeAndFlush(Commands.newEndTxnOnSubscriptionResponse(
+                requestId, txnID.getLeastSigBits(), txnID.getMostSigBits(),
+                BrokerServiceException.getClientErrorCode(cause),
+                "Handle end txn on subscription failed: " + cause.getMessage()));
+    }
+
+    private void endTxnOnSubscription(long requestId, TopicName topicName, String topic, String subName, TxnID txnID,
+                                      int txnAction, long lowWaterMark) {
+        final long txnidMostBits = txnID.getMostSigBits();
+        final long txnidLeastBits = txnID.getLeastSigBits();
+        CompletableFuture<Optional<Topic>> topicFuture =
+                FutureUtil.supplySafely(() -> service.getTopicIfExists(topicName.toString()));
         topicFuture.thenAcceptAsync(optionalTopic -> {
             if (optionalTopic.isPresent()) {
                 Subscription subscription = optionalTopic.get().getSubscription(subName);
@@ -4815,26 +4862,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                             Commands.newEndTxnOnSubscriptionResponse(requestId, txnidLeastBits, txnidMostBits));
                     return;
                 }
-                // we only accept super user because this endpoint is reserved for tc to broker communication
-                isSuperUser()
-                        .thenCompose(isOwner -> {
-                            if (!isOwner) {
-                                return failedFutureTxnTcNotAllowed(txnID);
-                            }
-                            return subscription.endTxn(txnidMostBits, txnidLeastBits, txnAction, lowWaterMark);
-                        }).whenComplete((ignored, e) -> {
+                FutureUtil.supplySafely(
+                        () -> subscription.endTxn(txnidMostBits, txnidLeastBits, txnAction, lowWaterMark))
+                        .whenComplete((ignored, e) -> {
                             if (e != null) {
-                                e = FutureUtil.unwrapCompletionException(e);
-                                log.error()
-                                        .attr("topic", topic)
-                                        .attr("subscription", subName)
-                                        .attr("txnID", txnID)
-                                        .attr("txnAction", TxnAction.valueOf(txnAction))
-                                        .log("handleEndTxnOnSubscription failed");
-                                writeAndFlush(Commands.newEndTxnOnSubscriptionResponse(
-                                        requestId, txnidLeastBits, txnidMostBits,
-                                        BrokerServiceException.getClientErrorCode(e),
-                                        "Handle end txn on subscription failed: " + e.getMessage()));
+                                sendEndTxnOnSubscriptionError(requestId, topic, subName, txnID, txnAction, e);
                                 return;
                             }
                             writeAndFlush(
