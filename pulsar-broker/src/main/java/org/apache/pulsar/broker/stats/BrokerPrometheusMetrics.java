@@ -18,15 +18,19 @@
  */
 package org.apache.pulsar.broker.stats;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.common.Attributes;
 import io.prometheus.client.Collector;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
+import io.prometheus.client.GaugeMetricFamily;
 import io.prometheus.client.Histogram;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusCounterMetricFamily;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsGeneratorUtils;
@@ -56,7 +60,8 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
     private final Counter tlsReloads;
     private final Gauge lastTlsSuccess;
 
-    BrokerPrometheusMetrics(String cluster) {
+    @VisibleForTesting
+    public BrokerPrometheusMetrics(String cluster) {
         this.cluster = cluster;
         acquired = counter(LEDGER + "inflight_read_acquire_count", "In-flight read permit acquisitions.")
                 .labels(cluster);
@@ -88,6 +93,67 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
                 .buckets(OpenTelemetryMessageFinderStats.DURATION_BUCKETS.stream()
                         .mapToDouble(Double::doubleValue).toArray())
                 .withoutExemplars().register(registry);
+    }
+
+    /** The two byte counts from one successful allocator sample. */
+    public interface RequestFrameMemorySample {
+        long usage();
+
+        long reserved();
+    }
+
+    /** Returns the action that unregisters the controller's gauges on shutdown. */
+    public Runnable registerRequestFrameMemory(Supplier<RequestFrameMemorySample> lastSample,
+                                               BooleanSupplier throttled) {
+        var gauges = new RequestFrameMemoryGauges(cluster, lastSample, throttled);
+        registry.register(gauges);
+        return () -> registry.unregister(gauges);
+    }
+
+    private static final class RequestFrameMemoryGauges extends Collector implements Collector.Describable {
+        private static final String PREFIX = "pulsar_broker_publish_in_progress_buffer_memory_";
+        private final List<String> labels;
+        private final Supplier<RequestFrameMemorySample> lastSample;
+        private final BooleanSupplier throttled;
+
+        private RequestFrameMemoryGauges(String cluster, Supplier<RequestFrameMemorySample> lastSample,
+                                         BooleanSupplier throttled) {
+            this.labels = List.of(cluster);
+            this.lastSample = lastSample;
+            this.throttled = throttled;
+        }
+
+        private static GaugeMetricFamily usage() {
+            return new GaugeMetricFamily(PREFIX + "usage_bytes",
+                    "Direct memory pinned by live plaintext channel allocations in bytes.", List.of(CLUSTER_LABEL));
+        }
+
+        private static GaugeMetricFamily reserved() {
+            return new GaugeMetricFamily(PREFIX + "reserved_bytes",
+                    "Direct memory reserved by the plaintext channel allocator in bytes.", List.of(CLUSTER_LABEL));
+        }
+
+        private static GaugeMetricFamily decision() {
+            return new GaugeMetricFamily(PREFIX + "throttled",
+                    "Whether plaintext reads are throttled by allocator memory pressure.", List.of(CLUSTER_LABEL));
+        }
+
+        @Override
+        public List<MetricFamilySamples> describe() {
+            return List.of(usage(), reserved(), decision());
+        }
+
+        @Override
+        public List<MetricFamilySamples> collect() {
+            // Both byte gauges must come from the same successful sample. The decision can change independently.
+            var sample = lastSample.get();
+            var current = decision().addMetric(labels, throttled.getAsBoolean() ? 1 : 0);
+            if (sample == null) {
+                return List.of(current);
+            }
+            return List.of(usage().addMetric(labels, sample.usage()),
+                    reserved().addMetric(labels, sample.reserved()), current);
+        }
     }
 
     @Override
