@@ -1967,7 +1967,9 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(metadata.getPropertiesCount(), 1);
         assertEquals(metadata.getPropertyAt(0).getName(), seed.getPropertyAt(0).getName());
         assertEquals(metadata.getPropertyAt(0).getValue(), seed.getPropertyAt(0).getValue());
-        assertEquals(cursor.getProperties(), Map.of("property", 3L));
+        // putProperty came after the queued mark-delete, so it applies to the queued entry too, as it would to a
+        // mark-delete that had been persisted right away
+        assertEquals(cursor.getProperties(), Map.of("property", 2L));
     }
 
     /**
@@ -9647,6 +9649,118 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
         assertEquals(reopenedCursor.getMarkDeletedPosition(), positions.get(2));
         assertFalse(reopenedCursor.isMessageDeleted(positions.get(5)));
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testPutPropertyIsNotLostByQueuedMarkDeleteFlush() throws Exception {
+        String ledgerName = "testPutPropertyIsNotLostByQueuedMarkDeleteFlush";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        // A mark-delete with properties is persisted immediately while no read is in flight, and its
+        // properties become the cursor's current properties.
+        Position firstPosition = positions.get(1);
+        Map<String, Long> properties = new HashMap<>();
+        properties.put("a", 1L);
+        cursor.markDelete(firstPosition, properties);
+        assertEquals(cursor.getProperties(), properties);
+
+        // Keep a read in flight, so the next mark-deletes are queued instead of persisted immediately.
+        cursor.readOperationStarted();
+
+        // A mark-delete queued behind the read captures the current properties {a=1} at admission time.
+        Position queuedPosition = positions.get(3);
+        CompletableFuture<Void> queuedMarkDeletePersisted = new CompletableFuture<>();
+        cursor.asyncMarkDelete(queuedPosition, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                queuedMarkDeletePersisted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                queuedMarkDeletePersisted.completeExceptionally(exception);
+            }
+        }, null);
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        // putProperty updates only the in-memory lastMarkDeleteEntry, not the queued entry.
+        assertTrue(cursor.putProperty("rs", 1L));
+        Map<String, Long> expectedProperties = new HashMap<>(properties);
+        expectedProperties.put("rs", 1L);
+        assertEquals(cursor.getProperties(), expectedProperties);
+
+        // Completing the read flushes the queued mark-delete, persisting the entry captured above.
+        cursor.readOperationCompleted();
+        queuedMarkDeletePersisted.get(10, TimeUnit.SECONDS);
+
+        // The property set by putProperty must be part of the next persisted cursor state, not be
+        // overwritten by the properties the queued entry captured at admission time.
+        assertEquals(cursor.getProperties().get("rs"), 1L);
+
+        // The property must also survive in the persisted (recovered) cursor state.
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getMarkDeletedPosition(), queuedPosition);
+        assertEquals(reopenedCursor.getProperties().get("rs"), 1L);
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testRemovePropertyIsNotUndoneByQueuedMarkDeleteFlush() throws Exception {
+        String ledgerName = "testRemovePropertyIsNotUndoneByQueuedMarkDeleteFlush";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        Map<String, Long> properties = new HashMap<>();
+        properties.put("a", 1L);
+        properties.put("rs", 1L);
+        cursor.markDelete(positions.get(1), properties);
+        assertEquals(cursor.getProperties(), properties);
+
+        cursor.readOperationStarted();
+
+        Position queuedPosition = positions.get(3);
+        CompletableFuture<Void> queuedMarkDeletePersisted = new CompletableFuture<>();
+        cursor.asyncMarkDelete(queuedPosition, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                queuedMarkDeletePersisted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                queuedMarkDeletePersisted.completeExceptionally(exception);
+            }
+        }, null);
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        assertTrue(cursor.removeProperty("rs"));
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+
+        cursor.readOperationCompleted();
+        queuedMarkDeletePersisted.get(10, TimeUnit.SECONDS);
+
+        // The removed property must not be written back by the entry queued before the removal.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
+
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getMarkDeletedPosition(), queuedPosition);
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
         reopenedLedger.close();
     }
 
