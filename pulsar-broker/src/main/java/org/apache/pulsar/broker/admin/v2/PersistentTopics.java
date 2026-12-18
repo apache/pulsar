@@ -2577,9 +2577,9 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.TTL, PolicyOperation.READ)
             .thenCompose(__ -> preValidation(authoritative))
-            .thenCompose(__ -> getTopicPoliciesAsyncWithRetry(topicName, isGlobal))
+            .thenCompose(__ -> getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                    TopicPolicies::getMessageTTLInSeconds))
             .thenAccept(op -> asyncResponse.resume(op
-                .map(TopicPolicies::getMessageTTLInSeconds)
                 .orElseGet(() -> {
                     if (applied) {
                         Integer otherLevelTTL = getNamespacePolicies(namespaceName).message_ttl_in_seconds;
