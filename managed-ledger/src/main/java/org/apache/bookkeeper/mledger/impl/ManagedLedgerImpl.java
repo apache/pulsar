@@ -663,6 +663,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 log.warn().attr("ledgerId", id).log("Ledger not found");
                                 ledgers.remove(id);
                                 initializeBookKeeper(callback);
+                            } else if (shouldSkipUnrecoverableLastLedger(rc)) {
+                                log.error().attr("ledgerId", id)
+                                        .attr("rc", BKException.getMessage(rc))
+                                        .log("Skipping the last ledger, which can't be recovered, because"
+                                                + " managedLedgerForceRecovery is enabled. Its entries are lost,"
+                                                + " and the ledger is left in BookKeeper");
+                                ledgers.remove(id);
+                                if (config.getNonRecoverableDataMetricsCallback() != null) {
+                                    config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(id);
+                                }
+                                initializeBookKeeper(callback);
                             } else {
                                 log.error().attr("ledgerId", id)
                                         .attr("rc", BKException.getMessage(rc))
@@ -730,6 +741,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return Optional.ofNullable(entry).map(e -> EntryImpl.create(e, EntryImpl.NO_EXPECTED_READ_COUNT));
             }
         });
+    }
+
+    /**
+     * Whether the last ledger, which failed to open with {@code rc}, may be dropped instead of failing the open, as
+     * PIP-327 allows. Opening with recovery reports any recovery failure as {@code LedgerRecoveryException}, including
+     * one caused by bookies that are only temporarily unavailable; timeouts, authorization failures and errors raised
+     * before recovery starts still fail the open. A managed ledger that doesn't own its ledgers never drops one here.
+     */
+    private boolean shouldSkipUnrecoverableLastLedger(int rc) {
+        return config.isLedgerForceRecovery() && ownsLedgerData() && rc == BKException.Code.LedgerRecoveryException;
     }
 
     private boolean isLastLedgerDeletedFromBookKeeper() {
