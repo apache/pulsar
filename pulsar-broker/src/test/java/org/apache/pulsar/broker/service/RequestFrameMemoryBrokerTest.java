@@ -44,6 +44,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
@@ -56,6 +57,8 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class RequestFrameMemoryBrokerTest extends ProducerConsumerBase {
+    private static final String MEMORY = "pulsar_broker_publish_in_progress_buffer_memory_";
+
     private record Connection(Channel channel, AtomicInteger reads) { }
 
     private final Map<Integer, Connection> accepted = new ConcurrentHashMap<>();
@@ -247,6 +250,7 @@ public class RequestFrameMemoryBrokerTest extends ProducerConsumerBase {
     @Test
     public void dynamicLimitAndShutdownWithRetainedBuffer() throws Exception {
         startBrokerWithMode(RequestFrameMemoryMode.ENABLED);
+        var endpoint = new PrometheusMetricsClient("localhost", pulsar.getListenPortHTTP().orElseThrow());
         var controller = pulsar.getBrokerService().getRequestFrameMemoryController();
         var retained = controller.getPool().allocator().directBuffer((int) (2 * MIB)).writeInt(37);
         String key = "maxMessagePublishBufferSizeInMB";
@@ -254,12 +258,20 @@ public class RequestFrameMemoryBrokerTest extends ProducerConsumerBase {
             var existing = connection(socket);
             globalUsed.set(9 * MIB);
             await().until(() -> !existing.channel().config().isAutoRead());
+            var metrics = endpoint.getMetrics();
+            assertThat(metrics.findSingleMetricByNameAndLabels(MEMORY + "usage_bytes").value)
+                    .isGreaterThanOrEqualTo(2 * MIB);
+            assertThat(metrics.findSingleMetricByNameAndLabels(MEMORY + "reserved_bytes").value)
+                    .isGreaterThanOrEqualTo(2 * MIB);
+            assertThat(metrics.findSingleMetricByNameAndLabels(MEMORY + "throttled").value).isOne();
             try (var late = new Socket("127.0.0.1", pulsar.getBrokerListenPort().orElseThrow())) {
                 var added = connection(late);
                 assertThat(added.reads().get()).isZero();
                 for (String update : new String[]{"7", "-1"}) {
                     admin.brokers().updateDynamicConfiguration(key, update);
                     await().until(() -> !controller.isThrottled() && existing.channel().config().isAutoRead());
+                    assertThat(endpoint.getMetrics().findSingleMetricByNameAndLabels(MEMORY + "throttled").value)
+                            .isZero();
                     admin.brokers().deleteDynamicConfiguration(key);
                     await().until(() -> controller.isThrottled() && !added.channel().config().isAutoRead());
                 }
@@ -361,6 +373,9 @@ public class RequestFrameMemoryBrokerTest extends ProducerConsumerBase {
     public void defaultModeUsesOrdinaryChannelAllocator() throws Exception {
         startBrokerWithMode(null);
         assertThat(pulsar.getBrokerService().getRequestFrameMemoryController()).isNull();
+        var endpoint = new PrometheusMetricsClient("localhost", pulsar.getListenPortHTTP().orElseThrow());
+        assertThat(endpoint.getMetrics().getNameToDataPoints().keySet()).isNotEmpty()
+                .noneMatch(name -> name.startsWith(MEMORY));
         try (var plain = new Socket("127.0.0.1", pulsar.getBrokerListenPort().orElseThrow());
              var tls = new Socket("127.0.0.1", pulsar.getBrokerListenPortTls().orElseThrow())) {
             assertThat(connection(plain).channel().alloc()).isSameAs(connection(tls).channel().alloc());
