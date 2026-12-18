@@ -107,13 +107,13 @@ public class PulsarAdminImplTest {
         PulsarAdminImpl admin = new PulsarAdminImpl(conf.getServiceUrl(), conf, null);
         clearInvocations(auth);
         String topic = "topic://public/default/test";
+        String persistentTopic = "persistent://public/default/test";
 
         // requests sent through the Jersey client
         assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, "a/../b",
                 ScalableSubscriptionType.STREAM));
         assertRejected(admin.scalableTopics().deleteSubscriptionAsync(topic, ".."));
-        assertRejected(admin.transactions().getPendingAckStatsAsync("persistent://public/default/test",
-                "a/..", false));
+        assertRejected(admin.transactions().getPendingAckStatsAsync(persistentTopic, "a/..", false));
 
         // requests built directly with AsyncHttpClient
         assertRejected(admin.functions().putFunctionStateAsync("public", "default", "..",
@@ -132,11 +132,11 @@ public class PulsarAdminImplTest {
         }
 
         // the asynchronous methods of the Jersey client fail with a PulsarAdminException caused by it
-        assertThatThrownBy(() -> admin.scalableTopics().deleteSubscriptionAsync(topic, "..").get(10, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .cause()
-                .isExactlyInstanceOf(PulsarAdminException.class)
-                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertRejectedWithAdminException(admin.scalableTopics().deleteSubscriptionAsync(topic, ".."));
+        assertRejectedWithAdminException(admin.topics().getSubscriptionCursorInternalStatsAsync(
+                persistentTopic, "..", false));
+        assertRejectedWithAdminException(admin.topics().getPartitionedSubscriptionCursorInternalStatsAsync(
+                persistentTopic, ".", false));
         BaseResource resource = (BaseResource) admin.scalableTopics();
         assertThatThrownBy(() -> resource.requestAsync(admin.getRoot().path("a").path("..")).get(10, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
@@ -150,6 +150,14 @@ public class PulsarAdminImplTest {
         assertThat(server.getAllServeEvents()).as("requests received by the server").isEmpty();
         // the authentication stage does not run for a request that is not sent
         verifyNoInteractions(auth);
+    }
+
+    private static void assertRejectedWithAdminException(CompletableFuture<?> future) {
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause()
+                .isExactlyInstanceOf(PulsarAdminException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
     private static void assertRejected(CompletableFuture<?> future) {
