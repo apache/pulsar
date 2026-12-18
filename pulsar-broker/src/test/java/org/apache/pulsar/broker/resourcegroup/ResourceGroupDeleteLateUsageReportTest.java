@@ -212,10 +212,12 @@ public class ResourceGroupDeleteLateUsageReportTest extends MockedPulsarServiceB
             executor.shutdownNow();
         }
         Assert.assertNull(rgs.resourceGroupGet(rgName), "the resource group must be deleted");
-        // The in-flight report was applied before the delete returned, so a series removal that follows the delete
-        // sees it.
-        Assert.assertNotNull(sampleValue(BYTES_METRIC, inFlightBroker),
-                "the report that was inside the listener must have completed before the delete returned");
+        // The in-flight report was applied before the delete removed the series, so no series of the deleted group is
+        // left behind.
+        Assert.assertNull(sampleValue(BYTES_METRIC, inFlightBroker),
+                "the series of the report that was inside the listener must be removed together with the group");
+        Assert.assertNull(sampleValue(MESSAGES_METRIC, inFlightBroker),
+                "the series of the report that was inside the listener must be removed together with the group");
 
         // A report that reaches the listener after the delete is ignored.
         deliveringConsumer.acceptResourceUsage(lateBroker, buildUsage(4444, 44));
