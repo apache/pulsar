@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -166,6 +167,22 @@ public abstract class BaseResource {
         } catch (PulsarAdminException cae) {
             callback.failed(cae);
         }
+    }
+
+    protected <T, R> CompletableFuture<R> asyncPostRequest(WebTarget target, Entity<T> entity,
+                                                           FutureCallback<R> callback) {
+        return asyncPostRequest(requestAsync(target), entity, callback);
+    }
+
+    protected <T, R> CompletableFuture<R> asyncPostRequest(CompletableFuture<Builder> request, Entity<T> entity,
+                                                           FutureCallback<R> callback) {
+        return request.handle((builder, error) -> {
+            if (error != null) {
+                throw new CompletionException(new GettingAuthenticationDataException(error));
+            }
+            builder.async().post(entity, callback);
+            return callback.future();
+        }).thenCompose(future -> future);
     }
 
     public <T> CompletableFuture<Void> asyncPostRequest(final WebTarget target, Entity<T> entity) {

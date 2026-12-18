@@ -32,6 +32,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Lists;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -40,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.ListTopicsOptions;
 import org.apache.pulsar.client.admin.Lookup;
@@ -50,6 +52,9 @@ import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.LedgerInfo;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -82,6 +87,23 @@ public class TestCmdTopics {
         cmdTopics = spy(new CmdTopics(() -> pulsarAdmin));
         partitionedLookup = spy(cmdTopics.getPartitionedLookup());
         deleteCmd = spy(cmdTopics.getDeleteCmd());
+    }
+
+    @Test
+    public void publishTracePrintsPhysicalAndLogicalRetryCommands() {
+        String logical = "persistent://tenant/ns/orders";
+        String physical = logical + "-partition-0";
+        var request = new PublishTraceRequest(logical, 0.5, 5, 600);
+        var row = new Result(physical, "unconfirmed", null, null, null, "Lost reply", true);
+        when(mockTopics.startPublishTraceAsync(request))
+                .thenReturn(CompletableFuture.completedFuture(new PublishTraceResponse(List.of(row))));
+        var output = new StringWriter();
+        cmdTopics.getCommander().setOut(new PrintWriter(output, true));
+        assertTrue(cmdTopics.run(new String[]{"start-publish-trace", "--sample-rate", "0.5", "--min-duration-ms",
+                "5", "--period", "10m", logical}));
+        String retry = "pulsar-admin topics start-publish-trace --sample-rate 0.5 --min-duration-ms 5 --period 10m '";
+        assertTrue(output.toString().contains(retry + logical + "'"));
+        assertTrue(output.toString().contains(retry + physical + "'"));
     }
 
     @AfterMethod(alwaysRun = true)

@@ -34,6 +34,7 @@ import com.google.common.collect.Multimap;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -92,6 +93,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -133,7 +136,10 @@ import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.PersistentTopicAttributes;
 import org.apache.pulsar.broker.service.Producer;
+import org.apache.pulsar.broker.service.PublishTraceRule;
+import org.apache.pulsar.broker.service.PublishTraceRule.Scope;
 import org.apache.pulsar.broker.service.Replicator;
+import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.StreamingStats;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.SubscriptionOption;
@@ -181,6 +187,7 @@ import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.CursorS
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.LedgerInfo;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
@@ -218,6 +225,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCallback {
+
+    private PublishTraceRule lastBrokerTraceCheck;
+    private volatile PublishTraceRule publishTraceRule;
+    private static final AtomicReferenceFieldUpdater<PersistentTopic, PublishTraceRule> TRACE_RULE =
+            AtomicReferenceFieldUpdater.newUpdater(PersistentTopic.class, PublishTraceRule.class, "publishTraceRule");
 
     // Managed ledger associated with the topic
     protected final ManagedLedger ledger;
@@ -708,8 +720,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
 
+        PublishTrace trace = publishContext.getPublishTrace();
+        long dedupStart = PublishTrace.now(trace);
         MessageDeduplication.MessageDupStatus status =
                 messageDeduplication.isDuplicate(publishContext, headersAndPayload);
+        if (trace != null) {
+            trace.dedup(dedupStart, status == MessageDeduplication.MessageDupStatus.Dup);
+        }
         switch (status) {
             case NotDup:
                 asyncAddEntry(headersAndPayload, publishContext);
@@ -821,18 +838,25 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Override
     public void addComplete(Position pos, ByteBuf entryData, Object ctx) {
         PublishContext publishContext = (PublishContext) ctx;
+        PublishTrace trace = publishContext.getPublishTrace();
+        long topicStart = PublishTrace.now(trace);
         // See publishMessage: capture the flag before completed() hands the (pooled) context back.
         boolean isMarkerMessage = publishContext.isMarkerMessage();
         Position position = pos;
 
         // Message has been successfully persisted
         observeReplicationBacklog(position);
+        long persisted = PublishTrace.now(trace);
         messageDeduplication.recordMessagePersisted(publishContext, position);
+        PublishTrace.finish(trace, Stage.RECORD_PERSISTED_DEDUPLICATION, persisted);
+        long syncStart = PublishTrace.now(trace);
 
         // in order to sync the max position when cursor read entries
         transactionBuffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(),
                 isMarkerMessage);
+        PublishTrace.finish(trace, Stage.SYNC_MAX_READ_POSITION, syncStart);
         publishContext.setMetadataFromEntryData(entryData);
+        PublishTrace.finish(trace, Stage.TOPIC_COMPLETE, topicStart);
         publishContext.completed(null, position.getLedgerId(), position.getEntryId());
         decrementPendingWriteOpsAndCheck(isMarkerMessage);
     }
@@ -5218,6 +5242,83 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
+    public PublishTraceRule activePublishTraceRule() {
+        while (true) {
+            PublishTraceRule current = publishTraceRule;
+            if (current == null) {
+                return null;
+            }
+            PublishTraceRule active = current.active(System.currentTimeMillis());
+            if (current == active) {
+                return current;
+            }
+            if (TRACE_RULE.compareAndSet(this, current, active)) {
+                refreshProducerTraceRules();
+                return active;
+            }
+        }
+    }
+
+    public synchronized void applyBrokerTraceOnce(PublishTraceRule rule) {
+        if (lastBrokerTraceCheck != rule && rule.active(System.currentTimeMillis()) != null) {
+            lastBrokerTraceCheck = rule;
+            startPublishTrace(rule);
+        }
+    }
+
+    public Result startPublishTrace(PublishTraceRule requested) {
+        if (getShadowSourceTopic().isPresent()) {
+            return PublishTraceRule.unsupportedShadowTopic(topic);
+        }
+        while (true) {
+            PublishTraceRule current = activePublishTraceRule();
+            if (requested.expiresAt() <= System.currentTimeMillis()) {
+                return Result.failed(topic, "The request deadline has passed", true);
+            }
+            if (current != null) {
+                if (requested.scope() == Scope.BROKER || current.scope() == Scope.BROKER) {
+                    return Result.failed(topic, "An active rule already covers this instance: " + current.scope(),
+                            true);
+                }
+                if (requested.scope() == Scope.LOGICAL || current.matches(requested)) {
+                    return current.result(topic, "retained");
+                }
+                if (current.scope() == Scope.EXACT) {
+                    return Result.failed(topic, "An exact rule with different parameters is active", true);
+                }
+            }
+            PublishTraceRule next = current == null ? requested : requested.overriding(current);
+            if (TRACE_RULE.compareAndSet(this, current, next)) {
+                refreshProducerTraceRules();
+                if (next.scope() == Scope.BROKER) {
+                    return next.result(topic, "started");
+                }
+                // A long-lived rule must not keep an unloaded topic alive.
+                WeakReference<PersistentTopic> reference = new WeakReference<>(this);
+                brokerService.pulsar().getExecutor().schedule(() -> {
+                    PersistentTopic instance = reference.get();
+                    if (instance != null && instance.publishTraceRule == next) {
+                        instance.activePublishTraceRule();
+                    }
+                }, Math.max(0, next.expiresAt() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+                return next.result(topic, "started");
+            }
+        }
+    }
+
+    private void refreshProducerTraceRules() {
+        for (Producer producer : getProducers().values()) {
+            if (!(producer.getCnx() instanceof ServerCnx)) {
+                continue;
+            }
+            try {
+                producer.getCnx().execute(producer::refreshPublishTraceRule);
+            } catch (RejectedExecutionException closed) {
+                log.debug("Connection closed before publish trace rule refresh", closed);
+            }
+        }
+    }
+
     @Override
     public void publishTxnMessage(TxnID txnID, ByteBuf headersAndPayload, PublishContext publishContext) {
         // See publishMessage: capture the flag once, the (pooled) context may be recycled after completed() runs.
@@ -5246,13 +5347,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
 
+        PublishTrace trace = publishContext.getPublishTrace();
+        long dedupStart = PublishTrace.now(trace);
         MessageDeduplication.MessageDupStatus status =
                 messageDeduplication.isDuplicate(publishContext, headersAndPayload);
+        if (trace != null) {
+            trace.dedup(dedupStart, status == MessageDeduplication.MessageDupStatus.Dup);
+        }
         switch (status) {
             case NotDup:
                 // Handle success and failure in a single stage so that an exception thrown while handling the
                 // success can't complete the (recycled) publish context a second time as a failure.
-                transactionBuffer.appendBufferToTxn(txnID, publishContext.getSequenceId(), headersAndPayload)
+                transactionBuffer.appendBufferToTxn(txnID, publishContext.getSequenceId(),
+                                headersAndPayload, publishContext)
                         .handle((position, throwable) -> {
                             if (throwable != null) {
                                 throwable = FutureUtil.unwrapCompletionException(throwable);
@@ -5265,21 +5372,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 }
                                 return null;
                             }
+                            long topicStart = PublishTrace.now(trace);
                             // Message has been successfully persisted
                             observeReplicationBacklog(position);
                             try {
-                                messageDeduplication.recordMessagePersisted(publishContext,
-                                        position);
+                                long persisted = PublishTrace.now(trace);
+                                messageDeduplication.recordMessagePersisted(publishContext, position);
+                                PublishTrace.finish(trace, Stage.RECORD_PERSISTED_DEDUPLICATION, persisted);
                                 publishContext.setProperty("txn_id", txnID.toString());
                             } catch (Throwable t) {
                                 // The publish context hasn't been completed yet, so it can still be failed once
                                 addFailed(ManagedLedgerException.getManagedLedgerException(t), publishContext);
                                 return null;
                             }
-                            publishContext.completed(null, position.getLedgerId(),
-                                    position.getEntryId());
-
-                            decrementPendingWriteOpsAndCheck(isMarkerMessage);
+                            try {
+                                PublishTrace.finish(trace, Stage.TOPIC_COMPLETE, topicStart);
+                                publishContext.completed(null, position.getLedgerId(),
+                                        position.getEntryId());
+                            } finally {
+                                decrementPendingWriteOpsAndCheck(isMarkerMessage);
+                            }
                             return null;
                         })
                         .exceptionally(throwable -> {
@@ -5290,6 +5402,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         });
                 break;
             case Dup:
+                if (trace != null) {
+                    trace.path(transactionBuffer.publishTracePath());
+                }
                 // Immediately acknowledge duplicated message
                 publishContext.completed(null, -1, -1);
                 decrementPendingWriteOpsAndCheck(isMarkerMessage);

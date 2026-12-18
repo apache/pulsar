@@ -399,7 +399,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
         doReturn(CompletableFuture.completedFuture(PositionFactory.create(1, 2)))
-                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any());
+                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any(), any());
         TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
         doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
         doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();

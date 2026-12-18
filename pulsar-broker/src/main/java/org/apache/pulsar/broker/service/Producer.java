@@ -42,6 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -73,6 +75,9 @@ import org.slf4j.LoggerFactory;
  */
 public class Producer {
     private final Topic topic;
+    // Read and updated on this connection's event loop.
+    private PublishTraceRule publishTraceRule;
+
     private final TransportCnx cnx;
     private final String producerName;
     private final long epoch;
@@ -337,10 +342,7 @@ public class Producer {
         MessagePublishContext messagePublishContext =
                 MessagePublishContext.get(this, sequenceId, headersAndPayload.readableBytes(),
                         batchSize, isChunked, System.nanoTime(), isMarker, position, isSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishMessage(headersAndPayload, messagePublishContext);
     }
 
@@ -349,11 +351,36 @@ public class Producer {
         MessagePublishContext messagePublishContext = MessagePublishContext.get(this, lowestSequenceId,
                 highestSequenceId, headersAndPayload.readableBytes(), batchSize,
                 isChunked, System.nanoTime(), isMarker, position, isSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishMessage(headersAndPayload, messagePublishContext);
+    }
+
+    private void interceptPublish(ByteBuf data, MessagePublishContext context) {
+        if (brokerInterceptor != null) {
+            long start = PublishTrace.now(context.trace);
+            try {
+                brokerInterceptor.onMessagePublish(this, data, context);
+            } catch (Throwable error) {
+                context.trace = null;
+                throw error;
+            }
+            PublishTrace.finish(context.trace, Stage.PUBLISH_INTERCEPTOR_ON_PUBLISH, start);
+        }
+    }
+
+    public void refreshPublishTraceRule() {
+        publishTraceRule = topic instanceof PersistentTopic pt ? pt.activePublishTraceRule() : null;
+    }
+
+    private PublishTrace samplePublish() {
+        if (publishTraceRule == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() >= publishTraceRule.expiresAt()) {
+            refreshPublishTraceRule();
+        }
+        return publishTraceRule != null && publishTraceRule.samples()
+                ? new PublishTrace(publishTraceRule.thresholdMs()) : null;
     }
 
     private boolean verifyChecksum(ByteBuf headersAndPayload) {
@@ -446,6 +473,13 @@ public class Producer {
         private boolean supportsReplDedupByLidAndEid;
 
         private long startTimeNs;
+        private PublishTrace trace;
+        private long receiptEnqueued;
+
+        @Override
+        public PublishTrace getPublishTrace() {
+            return trace;
+        }
 
         private String originalProducerName;
         private long originalSequenceId;
@@ -550,6 +584,7 @@ public class Producer {
         @Override
         public void completed(Exception exception, long ledgerId, long entryId) {
             if (exception != null) {
+                trace = null;
                 final ServerError serverError = getServerError(exception);
 
                 producer.cnx.execute(() -> {
@@ -587,7 +622,13 @@ public class Producer {
 
                 this.ledgerId = ledgerId;
                 this.entryId = entryId;
-                producer.cnx.execute(this);
+                receiptEnqueued = PublishTrace.now(trace);
+                try {
+                    producer.cnx.execute(this);
+                } catch (RuntimeException rejected) {
+                    trace = null;
+                    throw rejected;
+                }
             }
         }
 
@@ -608,6 +649,7 @@ public class Producer {
          */
         @Override
         public void run() {
+            PublishTrace.finish(trace, Stage.RECEIPT_QUEUE, receiptEnqueued);
             if (log.isDebugEnabled()) {
                 log.debug("[{}] [{}] [{}] Persisted message. cnx {}, sequenceId {}", producer.topic,
                         producer.producerName, producer.producerId, producer.cnx, sequenceId);
@@ -638,8 +680,7 @@ public class Producer {
             // Case-1: is a repl marker.
             boolean isReplMarker = getProperty(MSG_PROP_IS_REPL_MARKER) != null;
             if (isReplMarker) {
-                producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, sequenceId, Long.MIN_VALUE,
-                        ledgerId, entryId);
+                sendReceipt(sequenceId, Long.MIN_VALUE);
 
                 return;
             }
@@ -647,6 +688,7 @@ public class Producer {
             Object positionPairObj = getProperty(MSG_PROP_REPL_SOURCE_POSITION);
             if (positionPairObj == null || !(positionPairObj instanceof long[])
                     || ((long[]) positionPairObj).length < 2) {
+                trace = null;
                 log.error("[{}] Message can not determine whether the message is duplicated due to the acquired"
                                 + " messages props were are invalid. producer={}. supportsReplDedupByLidAndEid: {},"
                                 + " sequence-id {}, prop-{}: not in expected format",
@@ -662,13 +704,25 @@ public class Producer {
             long[] positionPair = (long[]) positionPairObj;
             long replSequenceLId = positionPair[0];
             long replSequenceEId = positionPair[1];
-            producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, replSequenceLId,
-                    replSequenceEId, ledgerId, entryId);
+            sendReceipt(replSequenceLId, replSequenceEId);
         }
 
         private void sendSendReceiptResponseNormal() {
-            producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, sequenceId, highestSequenceId,
-                    ledgerId, entryId);
+            sendReceipt(sequenceId, highestSequenceId);
+        }
+
+        private void sendReceipt(long sequence, long highest) {
+            var sender = producer.cnx.getCommandSender();
+            long start = PublishTrace.now(trace);
+            PublishTrace recording = trace;
+            trace = null;
+            sender.sendSendReceiptResponse(producer.producerId, sequence, highest, ledgerId, entryId);
+            if (recording != null) {
+                String message = recording.receipt(producer.topic.getName(), start, System.nanoTime());
+                if (message != null) {
+                    log.info(message);
+                }
+            }
         }
 
         static MessagePublishContext get(Producer producer, long sequenceId, int msgSize, int batchSize,
@@ -690,6 +744,7 @@ public class Producer {
             if (callback.propertyMap != null) {
                 callback.propertyMap.clear();
             }
+            callback.trace = producer.samplePublish();
             return callback;
         }
 
@@ -713,6 +768,7 @@ public class Producer {
             if (callback.propertyMap != null) {
                 callback.propertyMap.clear();
             }
+            callback.trace = producer.samplePublish();
             return callback;
         }
 
@@ -744,6 +800,7 @@ public class Producer {
         };
 
         public void recycle() {
+            trace = null;
             producer = null;
             sequenceId = -1L;
             highestSequenceId = -1L;
@@ -927,10 +984,7 @@ public class Producer {
                 MessagePublishContext.get(this, sequenceId, highSequenceId,
                         headersAndPayload.readableBytes(), batchSize, isChunked, System.nanoTime(), isMarker, null,
                         cnx.isClientSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishTxnMessage(txnID, headersAndPayload, messagePublishContext);
     }
 
