@@ -193,7 +193,9 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
         Assert.assertTrue(buffer instanceof TopicTransactionBuffer);
         TopicTransactionBuffer ttb = (TopicTransactionBuffer) buffer;
         TopicTransactionBufferState.State expectState = TopicTransactionBufferState.State.Close;
-        Assert.assertEquals(ttb.getState(), expectState);
+        // The fixture publishes its reference before the asynchronous load failure closes the buffer.
+        Awaitility.waitAtMost(1, TimeUnit.MINUTES)
+                .untilAsserted(() -> Assert.assertEquals(ttb.getState(), expectState));
     }
 
 

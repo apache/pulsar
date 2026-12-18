@@ -22,8 +22,10 @@ import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -77,8 +79,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     private final Logger log;
 
     /**
-     * Stored the unsealed aborted transaction IDs Whose size is always less than the snapshotSegmentCapacity.
-     * It will be persistent as a snapshot segment when its size reach the configured capacity.
+     * Aborted transaction IDs waiting to be sealed once the segment reaches capacity and has a new boundary.
      */
     private LinkedList<TxnID> unsealedTxnIds;
 
@@ -91,25 +92,25 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
      * </p>
      *
      * <p>
-     *     If the position is expired, the processor can get the according latest
-     *     transaction ID in this map. And then the processor can clear all the
-     *     transaction IDs in the aborts {@link SnapshotSegmentAbortedTxnProcessorImpl#aborts}
-     *     that lower than the transaction ID.
-     *     And then the processor can delete the segments persistently according to
-     *     the positions.
+     *     If the position is expired, the processor can clear the prefix of
+     *     {@link SnapshotSegmentAbortedTxnProcessorImpl#aborts} whose known position bounds do not exceed it.
+     *     The transaction ID is descriptive metadata; it cannot identify a registration after an abort retry.
+     *     The processor then deletes the persisted segments according to their positions.
      * </p>
      */
     private final LinkedMap<Position, TxnID> segmentIndex = new LinkedMap<>();
 
     /**
-     * This map is used to check whether a transaction is an aborted transaction.
+     * This map identifies aborted transactions and records a conservative position bound for each registration.
      * <p>
-     *     The transaction IDs is appended in order, so the processor can delete expired
-     *     transaction IDs according to the latest expired transaction IDs in segmentIndex
-     *     {@link SnapshotSegmentAbortedTxnProcessorImpl#segmentIndex}.
+     *     New registrations use their marker positions. Sealed entries use the segment's last marker
+     *     position as an upper bound.
+     *     Recovery orders IDs by their last occurrence so trimming can remove a prefix without dropping a
+     *     duplicate that is still covered by a retained segment or the unsealed tail.
+     *     A null position identifies a recovered unsealed ID, which stays in the tail until it is sealed.
      * </p>
      */
-    private final LinkedMap<TxnID, TxnID> aborts = new LinkedMap<>();
+    private LinkedMap<TxnID, Position> aborts = new LinkedMap<>();
     /**
      * This map stores the indexes of the snapshot segment.
      * <p>
@@ -175,15 +176,39 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
 
     @Override
     public void putAbortedTxnAndPosition(TxnID txnID, Position position) {
+        // Duplicate abort markers can be persisted when the transaction coordinator retries an abort request.
+        // A transaction ID is the unit stored in snapshots, so do not let a retry consume segment capacity twice.
+        if (aborts.containsKey(txnID)) {
+            return;
+        }
         unsealedTxnIds.add(txnID);
-        aborts.put(txnID, txnID);
-        /*
-           The size of lastAbortedTxns reaches the configuration of the size of snapshot segment.
-           Append a task to persistent the segment with the aborted transaction IDs and the latest
-           transaction mark persistent position passed by param.
-         */
-        if (unsealedTxnIds.size() >= snapshotSegmentCapacity) {
+        aborts.put(txnID, position);
+        sealAbortedTxnSegment(txnID, position);
+    }
+
+    @Override
+    public void recoverAbortedTxn(TxnID txnID, Position position) {
+        if (aborts.containsKey(txnID)) {
+            Position previousBound = aborts.get(txnID);
+            // An unsealed ID is already retained. A sealed ID needs a new bound if legacy data
+            // and its retry marker may still be present in a later ledger.
+            if (previousBound == null || position.getLedgerId() <= previousBound.getLedgerId()) {
+                return;
+            }
+            aborts.remove(txnID);
+        }
+        unsealedTxnIds.add(txnID);
+        aborts.put(txnID, null);
+        sealAbortedTxnSegment(txnID, position);
+    }
+
+    private void sealAbortedTxnSegment(TxnID txnID, Position position) {
+        // The snapshot read position can precede sealed segments. During replay, wait for a marker
+        // past the last sealed boundary before sealing, even if the tail has already reached capacity.
+        if (unsealedTxnIds.size() >= snapshotSegmentCapacity
+                && (segmentIndex.isEmpty() || position.compareTo(segmentIndex.lastKey()) > 0)) {
             LinkedList<TxnID> abortedSegment = unsealedTxnIds;
+            abortedSegment.forEach(abortedTxnID -> aborts.put(abortedTxnID, position));
             segmentIndex.put(position, txnID);
             persistentWorker.appendTask(PersistentWorker.OperationType.WriteSegment,
                     () -> persistentWorker.takeSnapshotSegmentAsync(abortedSegment, position));
@@ -197,10 +222,9 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     }
 
     /**
-     * Check whether the position in segmentIndex {@link SnapshotSegmentAbortedTxnProcessorImpl#segmentIndex}
-     * is expired. If the position is not exist in the original topic, the according transaction is an invalid
-     * transaction. And the according segment is invalid, too. The transaction IDs before the transaction ID
-     * in the aborts are invalid, too.
+     * Check whether the marker positions in {@link SnapshotSegmentAbortedTxnProcessorImpl#segmentIndex} are
+     * expired. If a segment's position is not present in the original topic, the segment and the aborted
+     * transaction IDs with marker positions up to its boundary can be removed.
      */
     @Override
     public void trimExpiredAbortedTxns() {
@@ -214,15 +238,17 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             Position positionNeedToDelete = segmentIndex.firstKey();
             positionsNeedToDelete.add(positionNeedToDelete);
 
-            TxnID theLatestDeletedTxnID = segmentIndex.remove(0);
-            // A retried abort can end multiple segments. An earlier segment may have removed this ID already.
-            if (!aborts.containsKey(theLatestDeletedTxnID)) {
-                continue;
-            }
-            while (!aborts.firstKey().equals(theLatestDeletedTxnID)) {
+            segmentIndex.remove(0);
+            // Use the marker position as the registration generation. A legacy duplicate boundary TxnID can be
+            // re-registered by a delayed abort retry after its original record was trimmed; comparing only IDs
+            // would let that stale boundary trim through the new registration and later, still-live transactions.
+            while (!aborts.isEmpty()) {
+                Position firstAbortPosition = aborts.get(aborts.firstKey());
+                if (firstAbortPosition == null || firstAbortPosition.compareTo(positionNeedToDelete) > 0) {
+                    break;
+                }
                 aborts.remove(0);
             }
-            aborts.remove(0);
         }
         //Batch delete the expired segment
         if (!positionsNeedToDelete.isEmpty()) {
@@ -268,7 +294,8 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         final var snapshotSegmentTopicName = TopicName.get(TopicDomain.persistent.toString(),
                 TopicName.get(topic.getName()).getNamespaceObject(),
                 SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT_SEGMENTS);
-        readSegmentEntries(snapshotSegmentTopicName, indexes);
+        LinkedMap<TxnID, Position> recoveredAborts = new LinkedMap<>();
+        readSegmentEntries(snapshotSegmentTopicName, indexes, recoveredAborts);
         if (isClosed()) {
             return null;
         }
@@ -276,13 +303,19 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             // If there is no segment index, the persistent worker will write segment begin from 0.
             persistentWorker.sequenceID.set(this.indexes.get(this.indexes.lastKey()).sequenceID + 1);
         }
+        // A legacy tail can contain a later abort for an ID that also appears in a sealed segment.
+        // Keep it in the tail with an unknown bound until the tail is sealed.
+        Set<TxnID> tailTxnIds = new LinkedHashSet<>(convertTypeToTxnID(snapshot.getAborts()));
+        tailTxnIds.forEach(txnID -> recordRecoveredAbort(recoveredAborts, txnID, null));
         synchronized (recoveryLock) {
-            unsealedTxnIds.forEach(txnID -> aborts.put(txnID, txnID));
+            this.unsealedTxnIds = new LinkedList<>(tailTxnIds);
+            this.aborts = recoveredAborts;
         }
         return startReadCursorPosition;
     }
 
-    private void readSegmentEntries(TopicName topicName, TransactionBufferSnapshotIndexes indexes) throws Exception {
+    private void readSegmentEntries(TopicName topicName, TransactionBufferSnapshotIndexes indexes,
+                                    LinkedMap<TxnID, Position> recoveredAborts) throws Exception {
         if (isClosed()) {
             return;
         }
@@ -299,7 +332,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                     final var entry = readEntry(managedLedger, position);
                     try {
                         synchronized (recoveryLock) {
-                            handleSnapshotSegmentEntry(entry);
+                            handleSnapshotSegmentEntry(entry, recoveredAborts);
                             this.indexes.put(abortedPosition, index);
                         }
                     } finally {
@@ -412,16 +445,18 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
 
     // This method will be deprecated and removed in version 4.x.0
     private void handleOldSnapshot(TransactionBufferSnapshot snapshot) {
+        LinkedMap<TxnID, Position> recoveredAborts = new LinkedMap<>();
         if (snapshot.getAborts() != null) {
-            synchronized (recoveryLock) {
-                snapshot.getAborts().forEach(abortTxnMetadata -> {
-                    TxnID txnID = new TxnID(abortTxnMetadata.getTxnIdMostBits(),
-                            abortTxnMetadata.getTxnIdLeastBits());
-                    aborts.put(txnID, txnID);
-                    //The old data will be written into the first segment.
-                    unsealedTxnIds.add(txnID);
-                });
-            }
+            snapshot.getAborts().forEach(abortTxnMetadata -> {
+                TxnID txnID = new TxnID(abortTxnMetadata.getTxnIdMostBits(),
+                        abortTxnMetadata.getTxnIdLeastBits());
+                recoveredAborts.put(txnID, null);
+            });
+        }
+        // The old data will be written into the first segment.
+        synchronized (recoveryLock) {
+            unsealedTxnIds = new LinkedList<>(recoveredAborts.keySet());
+            aborts = recoveredAborts;
         }
     }
 
@@ -460,7 +495,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 .thenCompose(__ -> persistentWorker.closeAsync());
     }
 
-    private void handleSnapshotSegmentEntry(Entry entry) {
+    private void handleSnapshotSegmentEntry(Entry entry, LinkedMap<TxnID, Position> recoveredAborts) {
         //decode snapshot from entry
         ByteBuf headersAndPayload = entry.getDataBuffer();
         //skip metadata
@@ -469,10 +504,19 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 .decode(Unpooled.wrappedBuffer(headersAndPayload).nioBuffer());
 
         TxnIDData lastTxn = snapshotSegment.getAborts().get(snapshotSegment.getAborts().size() - 1);
-        segmentIndex.put(PositionFactory.create(snapshotSegment.getPersistentPositionLedgerId(),
-                snapshotSegment.getPersistentPositionEntryId()),
+        Position segmentPosition = PositionFactory.create(snapshotSegment.getPersistentPositionLedgerId(),
+                snapshotSegment.getPersistentPositionEntryId());
+        segmentIndex.put(segmentPosition,
                 new TxnID(lastTxn.getMostSigBits(), lastTxn.getLeastSigBits()));
-        convertTypeToTxnID(snapshotSegment.getAborts()).forEach(txnID -> aborts.put(txnID, txnID));
+        convertTypeToTxnID(snapshotSegment.getAborts())
+                .forEach(txnID -> recordRecoveredAbort(recoveredAborts, txnID, segmentPosition));
+    }
+
+    private static void recordRecoveredAbort(LinkedMap<TxnID, Position> recoveredAborts, TxnID txnID,
+                                              Position position) {
+        // LinkedMap.put replaces the value in place. Move duplicates to the end to match the new bound.
+        recoveredAborts.remove(txnID);
+        recoveredAborts.put(txnID, position);
     }
 
     private long getSystemClientOperationTimeoutMs() throws Exception {

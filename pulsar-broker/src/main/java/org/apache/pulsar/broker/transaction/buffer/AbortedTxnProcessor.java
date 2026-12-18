@@ -40,6 +40,13 @@ public interface AbortedTxnProcessor {
     void putAbortedTxnAndPosition(TxnID txnID, Position abortedMarkerPersistentPosition);
 
     /**
+     * Restores an abort marker encountered while replaying the topic ledger after snapshot recovery.
+     */
+    default void recoverAbortedTxn(TxnID txnID, Position abortedMarkerPersistentPosition) {
+        putAbortedTxnAndPosition(txnID, abortedMarkerPersistentPosition);
+    }
+
+    /**
      * Clean up invalid aborted transactions.
      */
     void trimExpiredAbortedTxns();

@@ -162,7 +162,7 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
     }
 
     @Test(timeOut = 30_000)
-    public void testTrimRetriedAbortKeepsLaterRetainedAbort() throws Exception {
+    public void testTrimExpiredSegmentKeepsLaterRetainedAbort() throws Exception {
         String topicName = "persistent://" + NAMESPACE1 + "/retry-abort";
         PersistentTopic topic = (PersistentTopic) pulsarService.getBrokerService()
                 .getTopic(topicName, true).get().orElseThrow();
@@ -170,19 +170,19 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         try {
             long retainedLedger = topic.getManagedLedger().getLedgersInfo().firstKey();
             long expiredLedger = retainedLedger - 1;
-            TxnID retried = new TxnID(0, 1);
-            TxnID retained = new TxnID(0, 2);
-            // Fill two expired segments that end with the same transaction ID.
+            TxnID retained = new TxnID(1, 2);
+            // Fill one expired segment with distinct transaction IDs. Duplicate abort IDs are ignored.
             long capacity = processor.generateSnapshotStats(true).segmentsStats.currentSegmentCapacity;
             assertThat(capacity).isPositive();
-            for (int i = 0; i < 2 * capacity; i++) {
-                processor.putAbortedTxnAndPosition(retried, PositionFactory.create(expiredLedger, i));
+            for (int i = 0; i < capacity; i++) {
+                processor.putAbortedTxnAndPosition(new TxnID(0, i), PositionFactory.create(expiredLedger, i));
             }
             processor.putAbortedTxnAndPosition(retained, PositionFactory.create(retainedLedger, 1));
             assertThat(processor.checkAbortedTransaction(retained)).isTrue();
 
             processor.trimExpiredAbortedTxns();
-            assertThat(processor.checkAbortedTransaction(retried)).isFalse();
+            assertThat(processor.checkAbortedTransaction(new TxnID(0, 0))).isFalse();
+            assertThat(processor.checkAbortedTransaction(new TxnID(0, capacity - 1))).isFalse();
             assertThat(processor.checkAbortedTransaction(retained)).isTrue();
         } finally {
             processor.closeAsync().get(5, TimeUnit.SECONDS);
@@ -370,8 +370,8 @@ public class SegmentAbortedTxnProcessorTest extends TransactionTestBase {
         snapshotIndexWriter.release();
         // After release, the writer should be closed, call close method again to make sure the writer was closed.
         snapshotIndexWriter.getFuture().get().close();
-        //3. Try to write a snapshot segment that will fail to update indexes.
-        for (int j = 0; j < SEGMENT_SIZE; j++) {
+        //3. Use new transaction IDs to write a third segment that will fail to update indexes.
+        for (int j = SEGMENT_SIZE * 2; j < SEGMENT_SIZE * 3; j++) {
             TxnID txnID = new TxnID(0, j);
             Position position = PositionFactory.create(0, j);
             processor.putAbortedTxnAndPosition(txnID, position);
