@@ -3434,6 +3434,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             contents.add(new String(entry.getData(), StandardCharsets.UTF_8));
             return true;
         }), batchSize, Long.MAX_VALUE, Long.MAX_VALUE).get());
+        assertEquals(c1.getPendingReadOpsCount(), 0);
 
         for (int i = 0; i < numEntries; i++) {
             assertEquals(contents.get(i), ("a" + i));
@@ -3523,7 +3524,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             return true;
         }), batchSize, Long.MAX_VALUE, Long.MAX_VALUE).get());
         assertEquals(0, positionsFinal.size());
-
+        assertEquals(c1.getPendingReadOpsCount(), 0);
     }
 
     @Test(timeOut = 20000)

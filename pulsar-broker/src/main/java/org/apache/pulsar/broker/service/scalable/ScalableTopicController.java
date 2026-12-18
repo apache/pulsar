@@ -1974,6 +1974,10 @@ public class ScalableTopicController {
      * (STREAM only). The coordinator's setting is fixed at first
      * registration (a subscription's type doesn't change in practice); subsequent
      * registers with a different type still work but won't change the ordering policy.
+     *
+     * <p>A subscription named {@code .} or {@code ..} is rejected: its segment cursors can't be
+     * created on every metadata store, and the REST paths that seek, clear and delete segment
+     * subscriptions reject dot segments.
      */
     public CompletableFuture<ConsumerAssignment> registerConsumer(String subscription,
                                                                    String consumerName,
@@ -1981,6 +1985,10 @@ public class ScalableTopicController {
                                                                    ScalableConsumerType
                                                                            consumerType,
                                                                    TransportCnx cnx) {
+        if (".".equals(subscription) || "..".equals(subscription)) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Invalid subscription name '" + subscription + "': '.' and '..' aren't allowed"));
+        }
         checkLeader();
         return serializeSessionChange(() -> registerConsumerInOrder(subscription, consumerName, consumerId,
                 consumerType, cnx)).thenApply(assignment -> {

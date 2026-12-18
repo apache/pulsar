@@ -40,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -383,6 +384,39 @@ public abstract class AdminResource extends PulsarWebResource {
                                                                                         boolean isGlobal) {
         final var type = isGlobal ? TopicPoliciesService.GetType.GLOBAL_ONLY : TopicPoliciesService.GetType.LOCAL_ONLY;
         return pulsar().getTopicPoliciesService().getTopicPoliciesAsync(topicName, type);
+    }
+
+    /**
+     * Get the topic policy layers that decide the value of a topic policy, in the order of precedence.
+     * For an applied read these are the local and then the global topic policies, whatever {@code isGlobal} says,
+     * the same order the broker resolves a policy with ({@code PolicyHierarchyValue}). Otherwise it is the single
+     * layer selected by {@code isGlobal}.
+     */
+    protected CompletableFuture<List<TopicPolicies>> getTopicPolicyLayersAsyncWithRetry(TopicName topicName,
+                                                                                         boolean applied,
+                                                                                         boolean isGlobal) {
+        if (!applied) {
+            return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+                    .thenApply(op -> op.map(List::of).orElseGet(List::of));
+        }
+        return getTopicPoliciesAsyncWithRetry(topicName, false)
+                .thenCombine(getTopicPoliciesAsyncWithRetry(topicName, true), (local, global) -> {
+                    List<TopicPolicies> layers = new ArrayList<>(2);
+                    local.ifPresent(layers::add);
+                    global.ifPresent(layers::add);
+                    return layers;
+                });
+    }
+
+    /**
+     * Get the first value of a topic policy that is set in the layers of
+     * {@link #getTopicPolicyLayersAsyncWithRetry}.
+     */
+    protected <T> CompletableFuture<Optional<T>> getTopicPolicyValueAsyncWithRetry(TopicName topicName,
+                                                                                    boolean applied, boolean isGlobal,
+                                                                                    Function<TopicPolicies, T> getter) {
+        return getTopicPolicyLayersAsyncWithRetry(topicName, applied, isGlobal)
+                .thenApply(layers -> layers.stream().map(getter).filter(Objects::nonNull).findFirst());
     }
 
     protected boolean checkBacklogQuota(BacklogQuota quota, RetentionPolicies retention) {

@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
@@ -69,10 +70,10 @@ import org.apache.pulsar.broker.service.EntryBatchIndexesAcks;
 import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.service.InMemoryRedeliveryTracker;
 import org.apache.pulsar.broker.service.RedeliveryTracker;
-import org.apache.pulsar.broker.service.RedeliveryTrackerDisabled;
 import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.SharedConsumerAssignor;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.SwitchableRedeliveryTracker;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -144,7 +145,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                     "totalAvailablePermits");
     protected volatile int totalAvailablePermits = 0;
     protected volatile int readBatchSize;
-    protected final Backoff readFailureBackoff;
+    protected final DispatcherReadFailureBackoff readFailureBackoff;
     private static final AtomicIntegerFieldUpdater<PersistentDispatcherMultipleConsumers>
             TOTAL_UNACKED_MESSAGES_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentDispatcherMultipleConsumers.class,
@@ -201,19 +202,16 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .build();
         this.dispatchMessagesThread = topic.getBrokerService().getTopicOrderedExecutor().chooseThread();
         this.redeliveryMessages = new MessageRedeliveryController(allowOutOfOrderDelivery);
-        this.redeliveryTracker = this.serviceConfig.isSubscriptionRedeliveryTrackerEnabled()
-                ? new InMemoryRedeliveryTracker()
-                : RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
+        // subscriptionRedeliveryTrackerEnabled is dynamic, so it is checked on every use instead of once here.
+        this.redeliveryTracker = new SwitchableRedeliveryTracker(new InMemoryRedeliveryTracker(),
+                serviceConfig::isSubscriptionRedeliveryTrackerEnabled);
         this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
         this.maxReplayPriorityDurationNanos =
                 TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
         this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay, subscription);
         ServiceConfiguration serviceConfiguration = topic.getBrokerService().pulsar().getConfiguration();
-        this.readFailureBackoff = Backoff.builder()
-                .initialDelay(Duration.ofMillis(serviceConfiguration
-                        .getDispatcherReadFailureBackoffInitialTimeInMs()))
-                .build();
+        this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfiguration);
         retryBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffInitialTimeInMs()))
                 .maxBackoff(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffMaxTimeInMs()))
@@ -1289,7 +1287,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
      * them. Null entries were already settled by the entry filter handling: they were released and their outcome
      * (acknowledge or redelivery) was recorded, so only their settlement must survive, not a replay.
      */
-    private void replayUndispatchedEntries(List<? extends Entry> entries) {
+    protected void replayUndispatchedEntries(List<? extends Entry> entries) {
         for (Entry entry : entries) {
             if (entry != null) {
                 addEntryToReplay(entry);
@@ -1317,7 +1315,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         long totalEntriesProcessed = 0;
         final AtomicInteger numConsumers = new AtomicInteger(assignResult.size());
         boolean notifyAddedToReplay = false;
-        for (Map.Entry<Consumer, List<EntryAndMetadata>> current : assignResult.entrySet()) {
+        final Iterator<Map.Entry<Consumer, List<EntryAndMetadata>>> assignIterator =
+                assignResult.entrySet().iterator();
+        while (assignIterator.hasNext()) {
+            final Map.Entry<Consumer, List<EntryAndMetadata>> current = assignIterator.next();
             final Consumer consumer = current.getKey();
             final List<EntryAndMetadata> entryAndMetadataList = current.getValue();
             final int messagesForC = Math.min(consumer.getAvailablePermits(), entryAndMetadataList.size());
@@ -1345,8 +1346,36 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             final EntryBatchSizes batchSizes = EntryBatchSizes.get(messagesForC);
             final EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(messagesForC);
 
-            totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
-                    batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            try {
+                totalEntries += filterEntriesForConsumer(entryAndMetadataList, batchSizes, sendMessageInfo,
+                        batchIndexesAcks, cursor, readType == ReadType.Replay, consumer);
+            } catch (Throwable t) {
+                log.error()
+                        .attr("subscription", subscription.getName())
+                        .exception(t)
+                        .log("Filtering entries for consumer failed, replaying the undispatched entries of the read");
+                // The read completion only logs this failure: without handling it here, no new read would be
+                // scheduled and the undispatched entries of this read would never reach a consumer. The entries
+                // the filter loop already settled (they are null in the list) were acknowledged or scheduled for
+                // redelivery by the filter handling itself; replay the entries that still hold memory, including
+                // those assigned to the consumers that were not reached yet.
+                // The batches already handed off to consumers keep counting against the dispatch rate, as on the
+                // normal exit. The consumer handoff that recycles the pooled batch metadata never happened for
+                // this consumer, so return both objects to their recyclers here.
+                acquirePermitsForDeliveredMessages(topic, cursor, totalEntries, totalMessagesSent, totalBytesSent);
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                // The assignor dropped the uuid of a chunked message when it assigned its last chunk: pin the
+                // replayed chunks to their consumer again, so that they are not dispatched as orphan chunks
+                assignor.restoreUuidMapping(consumer, entryAndMetadataList);
+                replayUndispatchedEntries(entryAndMetadataList);
+                while (assignIterator.hasNext()) {
+                    final Map.Entry<Consumer, List<EntryAndMetadata>> notReached = assignIterator.next();
+                    assignor.restoreUuidMapping(notReached.getKey(), notReached.getValue());
+                    replayUndispatchedEntries(notReached.getValue());
+                }
+                return true;
+            }
             totalEntriesProcessed += entryAndMetadataList.size();
             // read before sendMessages: it hands batchIndexesAcks to the consumer's event loop, which recycles it
             final int totalAckedIndexCount = batchIndexesAcks.getTotalAckedIndexCount();
