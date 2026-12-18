@@ -242,6 +242,15 @@ public class BrokerService implements Closeable {
     private static final TimeoutException FAILED_TO_LOAD_TOPIC_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Failed to load topic within timeout", BrokerService.class,
                     "futureWithDeadline(...)");
+    /**
+     * Stats options for periodic internal callers that only read scalar counters and rates of a topic: they skip
+     * the publisher and consumer details, including the Key_Shared key hash ranges and draining hash snapshots.
+     */
+    public static final GetStatsOptions SCALAR_STATS_OPTIONS = GetStatsOptions.builder()
+            .excludePublishers(true)
+            .excludeConsumers(true)
+            .skipDrainingHashStats(true)
+            .build();
     private static final double GRACEFUL_SHUTDOWN_QUIET_PERIOD_RATIO_OF_TOTAL_TIMEOUT = 0.25d;
     private static final double GRACEFUL_SHUTDOWN_TIMEOUT_RATIO_OF_TOTAL_TIMEOUT = 0.5d;
     private static final Supplier<CompletableFuture<Boolean>> ALLOW_NEW_TOPIC =
@@ -873,7 +882,7 @@ public class BrokerService implements Closeable {
         try {
             TopicName parent = SegmentTopicName.getParentTopicName(topicName);
             long segmentId = SegmentTopicName.getSegmentId(topicName);
-            var stats = topic.getStats(false, false, false);
+            var stats = topic.getStats(SCALAR_STATS_OPTIONS);
             SegmentLoadStats load = new SegmentLoadStats(
                     stats.msgRateIn, stats.msgThroughputIn, stats.msgRateOut, stats.msgThroughputOut);
             reporter.reportIfChanged(parent, segmentId, load).exceptionally(ex -> {
@@ -4103,9 +4112,17 @@ public class BrokerService implements Closeable {
     }
 
     public Map<String, TopicStatsImpl> getTopicStats() {
+        return getTopicStats(new GetStatsOptions(false, false, false, false, false));
+    }
+
+    /**
+     * Collects the stats of every topic with the given options. Periodic callers that only read scalar counters
+     * or rates can pass {@link #SCALAR_STATS_OPTIONS} to avoid building the publisher and consumer details.
+     */
+    public Map<String, TopicStatsImpl> getTopicStats(GetStatsOptions getStatsOptions) {
         HashMap<String, TopicStatsImpl> stats = new HashMap<>();
 
-        forEachTopic(topic -> stats.put(topic.getName(), topic.getStats(false, false, false)));
+        forEachTopic(topic -> stats.put(topic.getName(), topic.getStats(getStatsOptions)));
 
         return stats;
     }
