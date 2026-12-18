@@ -4221,6 +4221,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                     } else {
                         failedMarkDeletes = new ArrayList<>(pendingMarkDeleteOps);
                         pendingMarkDeleteOps.clear();
+                        if (!failedMarkDeletes.isEmpty()) {
+                            // The dropped mark-deletes were never persisted. A queued flush() has already cleared
+                            // the dirty flag and its callback only logs, so arm it again like
+                            // internalMarkDelete does on failure, to let the next flush retry the position.
+                            isDirty = true;
+                        }
                     }
                     if (ledgerSwitchFuture == switchFuture) {
                         ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
