@@ -20,13 +20,20 @@ package org.apache.pulsar.broker.resourcegroup;
 
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.resourcegroup.ResourceGroup.ResourceGroupMonitoringClass;
 import org.apache.pulsar.broker.service.resource.usage.ResourceUsage;
 import org.apache.pulsar.broker.service.scalable.PrometheusSamples;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ResourceGroup;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -141,6 +148,80 @@ public class ResourceGroupDeleteLateUsageReportTest extends MockedPulsarServiceB
         Assert.assertNull(sampleValue(BYTES_METRIC, remoteBroker),
                 "a late remote usage report must not create the series of the deleted resource group");
         Assert.assertNull(sampleValue(MESSAGES_METRIC, remoteBroker),
+                "a late remote usage report must not create the series of the deleted resource group");
+    }
+
+    /**
+     * A report that is already inside the listener when the group is deleted must complete before
+     * {@code resourceGroupDelete} returns: a plain "deleted" flag would let it increment the counters after the
+     * series was removed. The report is parked inside the listener by holding the monitored entity's lock on the
+     * test thread.
+     */
+    @Test
+    public void testResourceGroupDeleteWaitsForReportInsideListener() throws Exception {
+        final String suffix = UUID.randomUUID().toString();
+        rgName = "rg-inflight-report-" + suffix;
+        final String inFlightBroker = "pulsar://inflight-report-broker-" + suffix + ".test:8080";
+        final String lateBroker = "pulsar://late-report-broker-" + suffix + ".test:8080";
+
+        ResourceGroup rgConfig = new ResourceGroup();
+        rgConfig.setPublishRateInBytes(10000L);
+        rgConfig.setPublishRateInMsgs(1000);
+        rgs.resourceGroupCreate(rgName, rgConfig);
+        NamespaceName ns = NamespaceName.get("rg-inflight-report-tenant", "rg-inflight-report-ns-" + suffix);
+        rgs.registerNameSpace(rgName, ns);
+        org.apache.pulsar.broker.resourcegroup.ResourceGroup rg = rgs.getNamespaceResourceGroup(ns);
+        Assert.assertNotNull(rg, "the live resource group must be retrievable via the namespace");
+        final ResourceUsageConsumer deliveringConsumer = rg.ruConsumer;
+        final ReentrantLock entityLock = (ReentrantLock)
+                rg.getMonitoredEntity(ResourceGroupMonitoringClass.Publish).usageFromOtherBrokersLock;
+
+        rgs.unRegisterNameSpace(rgName, ns);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            entityLock.lock();
+            CompletableFuture<Void> report;
+            CompletableFuture<Void> delete;
+            try {
+                // The report enters the listener and parks on the entity lock held by this thread.
+                report = CompletableFuture.runAsync(
+                        () -> deliveringConsumer.acceptResourceUsage(inFlightBroker, buildUsage(5555, 55)),
+                        executor);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(entityLock::hasQueuedThreads);
+
+                delete = CompletableFuture.runAsync(() -> {
+                    try {
+                        rgs.resourceGroupDelete(rgName);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }, executor);
+                // The delete must wait for the report that is inside the listener.
+                try {
+                    delete.get(1, TimeUnit.SECONDS);
+                    Assert.fail("resourceGroupDelete returned while a report was still inside the listener");
+                } catch (TimeoutException expected) {
+                    // expected
+                }
+            } finally {
+                entityLock.unlock();
+            }
+            report.get(10, TimeUnit.SECONDS);
+            delete.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+        Assert.assertNull(rgs.resourceGroupGet(rgName), "the resource group must be deleted");
+        // The in-flight report was applied before the delete returned, so a series removal that follows the delete
+        // sees it.
+        Assert.assertNotNull(sampleValue(BYTES_METRIC, inFlightBroker),
+                "the report that was inside the listener must have completed before the delete returned");
+
+        // A report that reaches the listener after the delete is ignored.
+        deliveringConsumer.acceptResourceUsage(lateBroker, buildUsage(4444, 44));
+        Assert.assertNull(sampleValue(BYTES_METRIC, lateBroker),
+                "a late remote usage report must not create the series of the deleted resource group");
+        Assert.assertNull(sampleValue(MESSAGES_METRIC, lateBroker),
                 "a late remote usage report must not create the series of the deleted resource group");
     }
 
