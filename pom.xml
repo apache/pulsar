@@ -227,8 +227,9 @@ flexible messaging model and an intuitive client API.</description>
     <zt-zip.version>1.18.3</zt-zip.version>
     <protobuf3.version>3.25.5</protobuf3.version>
     <protoc3.version>${protobuf3.version}</protoc3.version>
-    <grpc.version>1.75.0</grpc.version>
+    <grpc.version>1.86.0</grpc.version>
     <google-http-client.version>1.41.0</google-http-client.version>
+    <google-auth-library.version>1.24.1</google-auth-library.version>
     <perfmark.version>0.26.0</perfmark.version>
     <protoc-gen-grpc-java.version>${grpc.version}</protoc-gen-grpc-java.version>
     <gson.version>2.15.0</gson.version>
@@ -699,13 +700,6 @@ flexible messaging model and an intuitive client API.</description>
             <artifactId>freebuilder</artifactId>
           </exclusion>
         </exclusions>
-      </dependency>
-
-      <dependency>
-        <groupId>io.grpc</groupId>
-        <artifactId>grpc-util</artifactId>
-        <!-- This is only used for JEtcd so far. Once we upgrade Grpc to >= 1.60, we can remove the special version pin -->
-        <version>1.60.0</version>
       </dependency>
 
       <dependency>
@@ -1300,7 +1294,25 @@ flexible messaging model and an intuitive client API.</description>
             <groupId>org.bouncycastle</groupId>
             <artifactId>*</artifactId>
           </exclusion>
+          <!-- grpc-xds contains a shaded copy of CEL -->
+          <exclusion>
+            <groupId>dev.cel</groupId>
+            <artifactId>*</artifactId>
+          </exclusion>
         </exclusions>
+      </dependency>
+
+      <!-- keep the transitive google-auth-library dependencies on the same version -->
+      <dependency>
+        <groupId>com.google.auth</groupId>
+        <artifactId>google-auth-library-credentials</artifactId>
+        <version>${google-auth-library.version}</version>
+      </dependency>
+
+      <dependency>
+        <groupId>com.google.auth</groupId>
+        <artifactId>google-auth-library-oauth2-http</artifactId>
+        <version>${google-auth-library.version}</version>
       </dependency>
 
       <dependency>
@@ -1358,6 +1370,13 @@ flexible messaging model and an intuitive client API.</description>
         <groupId>io.github.oxia-db</groupId>
         <artifactId>oxia-client</artifactId>
         <version>${oxia.version}</version>
+        <exclusions>
+          <!-- grpc-netty-shaded is used instead. grpc-netty 1.86+ requires Netty 4.2 -->
+          <exclusion>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty</artifactId>
+          </exclusion>
+        </exclusions>
       </dependency>
       <dependency>
         <groupId>io.github.oxia-db</groupId>
