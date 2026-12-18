@@ -133,6 +133,13 @@ import org.slf4j.LoggerFactory;
 public class NamespaceService implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(NamespaceService.class);
 
+    /** A lookup raced with an unload while the old owner was still registered. */
+    public static final class BundleUnloadingException extends IllegalStateException {
+        private BundleUnloadingException(NamespaceBundle bundle) {
+            super("Namespace bundle " + bundle + " is being unloaded");
+        }
+    }
+
     private final ServiceConfiguration config;
     private final AtomicReference<LoadManager> loadManager;
     private final PulsarService pulsar;
@@ -512,8 +519,7 @@ public class NamespaceService implements AutoCloseable {
                         pulsar.getExecutor().execute(() -> searchForCandidateBroker(bundle, future, options));
                     }
                 } else if (nsData.get().isDisabled()) {
-                    future.completeExceptionally(
-                            new IllegalStateException(String.format("Namespace bundle %s is being unloaded", bundle)));
+                    future.completeExceptionally(new BundleUnloadingException(bundle));
                 } else {
                     if (LOG.isDebugEnabled()) {
                         LOG.debug("Namespace bundle {} already owned by {} ", bundle, nsData);

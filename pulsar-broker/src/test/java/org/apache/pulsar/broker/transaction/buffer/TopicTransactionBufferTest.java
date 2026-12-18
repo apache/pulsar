@@ -40,6 +40,7 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -47,6 +48,7 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.PulsarStats;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.TopicLoadingContext;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -72,16 +74,19 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStore;
 import org.apache.pulsar.transaction.coordinator.TransactionMetadataStoreState;
 import org.apache.pulsar.transaction.coordinator.impl.MLTransactionMetadataStore;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TopicTransactionBufferTest extends TransactionTestBase {
@@ -564,8 +569,11 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
         // 2.3 Test sending message failed.
         topicTransactionBuffer.setFollowingInternalAppendBufferToTxnFail(true);
         ByteBuf byteBuf3 = Unpooled.buffer();
+        var trace = new PublishTrace(0);
+        var context = Mockito.mock(PublishContext.class);
+        when(context.getPublishTrace()).thenReturn(trace);
         try {
-            topicTransactionBuffer.appendBufferToTxn(new TxnID(1, 1), 1L, byteBuf1)
+            topicTransactionBuffer.appendBufferToTxn(new TxnID(1, 1), 1L, byteBuf3, context)
                     .get(5, TimeUnit.SECONDS);
             fail("this appending should fail because we injected an error");
         } catch (Exception e) {
@@ -577,6 +585,41 @@ public class TopicTransactionBufferTest extends TransactionTestBase {
         byteBuf1.release();
         byteBuf2.release();
         byteBuf3.release();
+    }
+
+    @Test(dataProvider = "traceProviders")
+    public void traceNativeTransactionalReceipt(boolean legacyProvider) throws Exception {
+        String topic = "persistent://" + NAMESPACE1 + "/traced";
+        if (legacyProvider) {
+            pulsarServiceList.forEach(service ->
+                    service.setTransactionBufferProvider(new InMemTransactionBufferProvider()));
+        }
+        admin.topics().createNonPartitionedTopic(topic);
+        pulsarServiceList.get(0).getBrokerService().getOrCreateTopic(topic).get();
+        var request = new PublishTraceRequest(topic, 1, 0, 60);
+        assertEquals(admin.topics().startPublishTraceAsync(request).get().results().get(0).status(), "started");
+        try (var logs = TestLogAppender.create(Optional.empty());
+             var producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            var transaction = pulsarClient.newTransaction().build().get();
+            producer.newMessage(transaction).value(new byte[1]).send();
+            Awaitility.await().untilAsserted(() -> {
+                var messages = logs.getEvents().stream().map(e -> e.getMessage().getFormattedMessage())
+                        .filter(s -> s.startsWith("{") && s.contains(topic) && s.contains("broker_publish_trace"))
+                        .toList();
+                assertEquals(messages.size(), 1);
+                String message = messages.get(0);
+                assertTrue(message.contains("topic_complete") && message.contains("receipt_send"));
+                assertEquals(message.contains("bookkeeper_add_to_callback"), !legacyProvider);
+                assertEquals(message.contains("transaction_buffer_post_append"), !legacyProvider);
+                assertTrue(message.contains(legacyProvider ? "custom_txn" : "topic_v4_txn"));
+            });
+            transaction.abort().get();
+        }
+    }
+
+    @DataProvider
+    public Object[][] traceProviders() {
+        return new Object[][]{{false}, {true}};
     }
 
     @Test(timeOut = 10000)

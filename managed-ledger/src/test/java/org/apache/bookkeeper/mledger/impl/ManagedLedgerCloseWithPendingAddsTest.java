@@ -45,7 +45,9 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -145,13 +147,7 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
     }
 
-    /**
-     * The add filled its ledger and closes it when the close of the managed ledger starts, so both wait for
-     * BookKeeper to close the same ledger.
-     */
-    @Test(timeOut = 30000)
-    public void closeWaitsForTheAddThatClosesItsFullLedger() throws Exception {
-        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+    private List<Runnable> holdFullLedgerClose(ManagedLedgerImpl ledger) {
         ledger.getConfig().setMaxEntriesPerLedger(1);
         LedgerHandle fullLedger = spy(ledger.currentLedger);
         List<Runnable> closeCallbacks = new CopyOnWriteArrayList<>();
@@ -162,6 +158,40 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
             return null;
         }).when(fullLedger).asyncClose(any(), any());
         ledger.currentLedger = fullLedger;
+        return closeCallbacks;
+    }
+
+    @Test(timeOut = 30000)
+    public void traceLedgerCloseWaitEndsAtCallback() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        record Sample(PublishTrace getPublishTrace) implements PublishTrace.Context { }
+        var trace = new PublishTrace(0);
+        ledger.asyncAddEntry(new byte[]{1}, recordResult(() -> { }), new Sample(trace));
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+
+        long beforeCallback = System.nanoTime();
+        closeCallbacks.get(0).run();
+        long afterCallback = System.nanoTime();
+        Awaitility.await().untilAsserted(() -> assertThat(completed).hasSize(1));
+
+        long now = System.nanoTime();
+        var event = ObjectMapperFactory.getMapper().reader().readTree(trace.receipt(ledger.getName(), now, now));
+        var close = event.get("spans").findParents("stage").stream()
+                .filter(span -> "ledger_close_wait".equals(span.get("stage").asText())).findFirst().orElseThrow();
+        assertThat(close.get("start_ns").longValue())
+                .isBetween(event.get("trace_start_ns").longValue(), beforeCallback);
+        assertThat(close.get("end_ns").longValue()).isBetween(beforeCallback, afterCallback);
+    }
+
+    /**
+     * The add filled its ledger and closes it when the close of the managed ledger starts, so both wait for
+     * BookKeeper to close the same ledger.
+     */
+    @Test(timeOut = 30000)
+    public void closeWaitsForTheAddThatClosesItsFullLedger() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
         ledger.asyncAddEntry("entry".getBytes(), recordResult(() -> { }), null);
         Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).as("closes of the full ledger").hasSize(1));
 
