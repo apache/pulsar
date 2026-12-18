@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
@@ -357,6 +358,34 @@ public interface ScalableTopics {
      * Get the stats of a single segment of a scalable topic by its name, asynchronously.
      */
     CompletableFuture<SegmentTopicStats> getSegmentStatsAsync(String segmentTopic);
+
+    /**
+     * Get the managed ledger and cursor statistics of an active or sealed segment.
+     *
+     * @param topic scalable topic name
+     * @param segmentId ID from the topic layout
+     * @param metadata include BookKeeper ledger metadata, requiring metadata access on the parent topic
+     * @return the internal stats of the segment's backing topic
+     */
+    PersistentTopicInternalStats getSegmentInternalStats(String topic, long segmentId, boolean metadata)
+            throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #getSegmentInternalStats(String, long, boolean)}. */
+    CompletableFuture<PersistentTopicInternalStats> getSegmentInternalStatsAsync(
+            String topic, long segmentId, boolean metadata);
+
+    /**
+     * Get the internal stats of an active or sealed segment by its full name.
+     *
+     * @param segmentTopic segment name from the layout, e.g. {@code segment://public/default/orders/0000-ffff-0}
+     * @param metadata include BookKeeper ledger metadata, requiring metadata access on the parent topic
+     * @return the internal stats of the segment's backing topic
+     */
+    PersistentTopicInternalStats getSegmentInternalStats(String segmentTopic, boolean metadata)
+            throws PulsarAdminException;
+
+    /** Asynchronous version of {@link #getSegmentInternalStats(String, boolean)}. */
+    CompletableFuture<PersistentTopicInternalStats> getSegmentInternalStatsAsync(String segmentTopic, boolean metadata);
 
     /**
      * Create a subscription on a scalable topic. The controller leader propagates the

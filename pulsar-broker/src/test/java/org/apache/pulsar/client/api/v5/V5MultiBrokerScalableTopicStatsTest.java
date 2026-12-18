@@ -98,5 +98,9 @@ public class V5MultiBrokerScalableTopicStatsTest extends V5MultiBrokerClientBase
         assertEquals(segmentStats.getSubscriptions().get(subscription).getMsgBacklog(),
                 stats.getSubscriptions().get(subscription).getSegments().get(0L).getMsgBacklog(),
                 "the per-segment view and the topic-level breakdown agree");
+
+        var internalStats = admins.get(leaderIndex).scalableTopics().getSegmentInternalStats(segment0.toString(), true);
+        assertNotNull(internalStats.cursors.get(subscription));
+        assertNotNull(internalStats.ledgers.get(0).metadata);
     }
 }

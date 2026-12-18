@@ -37,6 +37,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.policies.data.SegmentTopicStats;
@@ -279,9 +280,11 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<SegmentTopicStats> getSegmentStatsAsync(String topic, long segmentId) {
-        TopicName tn = validateTopic(topic);
-        WebTarget path = topicPath(tn).path("segments").path(String.valueOf(segmentId)).path("stats");
-        return asyncGetRequest(path, SegmentTopicStats.class);
+        try {
+            return asyncGetRequest(segmentPath(topic, segmentId).path("stats"), SegmentTopicStats.class);
+        } catch (IllegalArgumentException e) {
+            return FutureUtil.failedFuture(e);
+        }
     }
 
     @Override
@@ -291,19 +294,60 @@ public class ScalableTopicsImpl extends BaseResource implements ScalableTopics {
 
     @Override
     public CompletableFuture<SegmentTopicStats> getSegmentStatsAsync(String segmentTopic) {
-        final TopicName tn;
         try {
-            tn = TopicName.get(segmentTopic);
+            TopicName tn = validateSegment(segmentTopic);
+            return getSegmentStatsAsync(SegmentTopicName.getParentTopicName(tn).toString(), tn.getSegmentId());
         } catch (IllegalArgumentException e) {
             return FutureUtil.failedFuture(e);
         }
-        if (!tn.isSegment()) {
-            return FutureUtil.failedFuture(new IllegalArgumentException(
-                    "Expected a segment name (segment://tenant/namespace/topic/<descriptor>), got: "
-                            + segmentTopic));
+    }
+
+    @Override
+    public PersistentTopicInternalStats getSegmentInternalStats(String topic, long segmentId, boolean metadata)
+            throws PulsarAdminException {
+        return sync(() -> getSegmentInternalStatsAsync(topic, segmentId, metadata));
+    }
+
+    @Override
+    public CompletableFuture<PersistentTopicInternalStats> getSegmentInternalStatsAsync(
+            String topic, long segmentId, boolean metadata) {
+        try {
+            WebTarget path = segmentPath(topic, segmentId).path("internalStats").queryParam("metadata", metadata);
+            return asyncGetRequest(path, PersistentTopicInternalStats.class);
+        } catch (IllegalArgumentException e) {
+            return FutureUtil.failedFuture(e);
         }
-        // The name encodes the parent topic and the segment ID; the endpoint is keyed by those.
-        return getSegmentStatsAsync(SegmentTopicName.getParentTopicName(tn).toString(), tn.getSegmentId());
+    }
+
+    @Override
+    public PersistentTopicInternalStats getSegmentInternalStats(String segmentTopic, boolean metadata)
+            throws PulsarAdminException {
+        return sync(() -> getSegmentInternalStatsAsync(segmentTopic, metadata));
+    }
+
+    @Override
+    public CompletableFuture<PersistentTopicInternalStats> getSegmentInternalStatsAsync(
+            String segmentTopic, boolean metadata) {
+        try {
+            TopicName tn = validateSegment(segmentTopic);
+            return getSegmentInternalStatsAsync(SegmentTopicName.getParentTopicName(tn).toString(),
+                    tn.getSegmentId(), metadata);
+        } catch (IllegalArgumentException e) {
+            return FutureUtil.failedFuture(e);
+        }
+    }
+
+    private WebTarget segmentPath(String topic, long segmentId) {
+        return topicPath(validateTopic(topic)).path("segments").path(String.valueOf(segmentId));
+    }
+
+    private static TopicName validateSegment(String segmentTopic) {
+        TopicName tn = TopicName.get(segmentTopic);
+        if (!tn.isSegment()) {
+            throw new IllegalArgumentException(
+                    "Expected a segment name (segment://tenant/namespace/topic/<descriptor>), got: " + segmentTopic);
+        }
+        return tn;
     }
 
     // --- Subscription operations ---

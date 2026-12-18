@@ -277,6 +277,36 @@ public class V5ScalableTopicStatsTest extends V5ClientBaseTest {
     }
 
     @Test
+    public void testSegmentInternalStatsAcrossSplit() throws Exception {
+        String topic = newScalableTopic(1);
+        String subscription = "internal-stats-sub";
+        admin.scalableTopics().createSubscription(topic, subscription, ScalableSubscriptionType.QUEUE);
+        try (Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create()) {
+            producer.newMessage().value("backlog").send();
+        }
+
+        String segment = admin.scalableTopics().getStats(topic).getLayout().getSegments().get(0L).getName();
+        var active = admin.scalableTopics().getSegmentInternalStats(topic, 0L, false);
+        assertThat(active.ledgers).isNotEmpty();
+        assertNull(active.ledgers.get(0).metadata);
+        assertThat(active.lastConfirmedEntry).isNotBlank();
+        assertThat(active.cursors.get(subscription).readPosition).isNotBlank();
+        assertThat(active.cursors.get(subscription).markDeletePosition).isNotBlank();
+
+        admin.scalableTopics().splitSegment(topic, 0L);
+        var sealed = admin.scalableTopics().getSegmentInternalStats(segment, true);
+        assertEquals(sealed.state, "Terminated");
+        assertEquals(sealed.lastConfirmedEntry, active.lastConfirmedEntry);
+        assertEquals(sealed.ledgers.get(0).ledgerId, active.ledgers.get(0).ledgerId);
+        assertThat(sealed.ledgers.get(0).metadata).isNotBlank();
+        assertEquals(sealed.cursors.get(subscription).readPosition, active.cursors.get(subscription).readPosition);
+        assertEquals(sealed.cursors.get(subscription).markDeletePosition,
+                active.cursors.get(subscription).markDeletePosition);
+        assertThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.scalableTopics().getSegmentInternalStats(topic, 42L, false));
+    }
+
+    @Test
     public void testStatsReflectSplitDag() throws Exception {
         String topic = newScalableTopic(1);
         admin.scalableTopics().splitSegment(topic, 0L);
