@@ -1751,6 +1751,16 @@ flexible messaging model and an intuitive client API.</description>
         <artifactId>kotlin-stdlib</artifactId>
         <version>${kotlin-stdlib.version}</version>
       </dependency>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib-jdk7</artifactId>
+        <version>${kotlin-stdlib.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib-jdk8</artifactId>
+        <version>${kotlin-stdlib.version}</version>
+      </dependency>
 
       <dependency>
         <groupId>com.github.luben</groupId>
