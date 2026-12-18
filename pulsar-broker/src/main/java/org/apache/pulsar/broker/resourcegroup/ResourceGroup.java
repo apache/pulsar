@@ -19,7 +19,9 @@
 package org.apache.pulsar.broker.resourcegroup;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.prometheus.client.Collector;
 import io.prometheus.client.Counter;
+import io.prometheus.client.SimpleCollector;
 import java.util.HashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -427,6 +429,27 @@ public class ResourceGroup {
         }
 
         return retVal;
+    }
+
+    // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
+    // Called when the resource group is deleted: the counters are static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    void removeRemoteUsageMetrics() {
+        final String rgName = this.getID();
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsBytes, rgName);
+        removeSeriesOfResourceGroup(rgRemoteUsageReportsMessages, rgName);
+    }
+
+    // Removes the series of a counter whose first label is the name of the given resource group. The Prometheus
+    // simpleclient can't remove series by a predicate, so find the label values in a snapshot of the counter.
+    static void removeSeriesOfResourceGroup(SimpleCollector<?> counter, String rgName) {
+        for (Collector.MetricFamilySamples family : counter.collect()) {
+            for (Collector.MetricFamilySamples.Sample sample : family.samples) {
+                if (rgName.equals(sample.labelValues.get(0))) {
+                    counter.remove(sample.labelValues.toArray(new String[0]));
+                }
+            }
+        }
     }
 
     // Visibility for unit testing
