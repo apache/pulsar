@@ -1023,14 +1023,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     // Create a DagWatchSession that will send the initial layout and watch for changes
                     var session = new DagWatchSession(
                             sessionId, topicName, this, resources, service, createIfMissing, request);
-                    // Account for the map-owned watch without changing replacement/cleanup behavior.
                     var previous = dagWatchSessions.put(sessionId, session);
                     if (previous != null) {
-                        previous.stopMetricsTracking();
+                        // A lookup that reuses a session id replaces the old session: close it, or its
+                        // listener stays registered in ScalableTopicResources for the broker's lifetime.
+                        previous.close();
                     }
                     if (!isActive) {
-                        session.stopMetricsTracking();
-                        request.failure();
+                        // The connection closed while authorization was pending, and channelInactive
+                        // may already have closed this connection's sessions: drop this one instead of
+                        // starting it.
+                        dagWatchSessions.remove(sessionId, session);
+                        session.close();
+                        return;
                     }
 
                     session.start()
@@ -1039,10 +1044,9 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                                 log.warn().attr("topic", topicName).exception(cause)
                                         .log("ScalableTopicLookup failed");
-                                var removed = dagWatchSessions.remove(sessionId);
-                                if (removed != null) {
-                                    removed.stopMetricsTracking();
-                                }
+                                // Remove only this session: a newer lookup with the same id may have
+                                // replaced it, and that session must stay open.
+                                dagWatchSessions.remove(sessionId, session);
                                 session.close();
                                 request.failure();
                                 ctx.executor().execute(() ->
@@ -1178,24 +1182,28 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     var session = new ScalableTopicsWatcherSession(watchId, namespaceName, propertyFilters,
                                     clientHash, this, resources, service.getPulsar().getExecutor(),
                                     service.getScalableTopicMetrics(), request);
-                    // Account for the map-owned watch without changing replacement/cleanup behavior.
                     var previous = scalableTopicsWatchers.put(watchId, session);
                     if (previous != null) {
-                        previous.stopMetricsTracking();
+                        // A watch that reuses a watch id replaces the old watcher: close it, or its
+                        // listener stays registered in ScalableTopicResources for the broker's lifetime.
+                        previous.close();
                     }
                     if (!isActive) {
-                        session.stopMetricsTracking();
-                        request.failure();
+                        // The connection closed while authorization was pending, and channelInactive
+                        // may already have closed this connection's watchers: drop this one instead of
+                        // starting it.
+                        scalableTopicsWatchers.remove(watchId, session);
+                        session.close();
+                        return;
                     }
 
                     session.start().exceptionally(ex -> {
                         Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                         log.warn().attr("namespace", namespaceName).exception(cause)
                                 .log("WatchScalableTopics failed");
-                        var removed = scalableTopicsWatchers.remove(watchId);
-                        if (removed != null) {
-                            removed.stopMetricsTracking();
-                        }
+                        // Remove only this watcher: a newer watch with the same id may have replaced it,
+                        // and that watcher must stay open.
+                        scalableTopicsWatchers.remove(watchId, session);
                         request.failure();
                         session.close();
                         ctx.executor().execute(() -> ctx.writeAndFlush(
