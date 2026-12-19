@@ -4235,12 +4235,15 @@ public class ManagedCursorImpl implements ManagedCursor {
                     changeStateIfNotClosed(State.NoLedger);
                     // A failed creation can only fall back to the metadata store for a caught-up cursor.
                     // Fail the other queued operations after releasing the queue lock.
-                    if (!(exception instanceof MetaStoreException) && !state.isClosed()
-                            && !pendingMarkDeleteOps.isEmpty()
+                    boolean canRetry = !(exception instanceof MetaStoreException) && !state.isClosed();
+                    if (canRetry && !pendingMarkDeleteOps.isEmpty()
                             && ledger.isNoMessagesAfterPos(pendingEntryToPersist().newPosition)) {
                         flushPendingMarkDeletes();
                     } else {
                         failedMarkDeletes = drainPendingMarkDeletes();
+                        if (canRetry) {
+                            retainFailedAcksForRetry(failedMarkDeletes);
+                        }
                     }
                     if (ledgerSwitchFuture == switchFuture) {
                         ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
@@ -4253,6 +4256,24 @@ public class ManagedCursorImpl implements ManagedCursor {
                 completeLedgerSwitch(completedSwitch);
             }
         });
+    }
+
+    // Direct failure bypasses internalMarkDelete. Keep the latest ACK for flush and close, but never
+    // persist a failed reset, whose position only takes effect after a successful write.
+    private void retainFailedAcksForRetry(List<MarkDeleteEntry> entries) {
+        MarkDeleteEntry latestAck = null;
+        for (MarkDeleteEntry entry : entries) {
+            if (entry.resetsCursor) {
+                continue;
+            }
+            if (latestAck == null || entry.newPosition.compareTo(latestAck.newPosition) >= 0) {
+                latestAck = entry;
+            }
+        }
+        if (latestAck != null) {
+            updateLastMarkDeleteEntryToLatest(latestAck.newPosition, latestAck.properties);
+            isDirty = true;
+        }
     }
 
     // Called under pendingMarkDeleteOps. A write already submitted to storage is no longer in this queue.
@@ -5314,7 +5335,8 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void flush() {
-        if (!isDirty) {
+        // asyncMarkDelete rejects ACKs during a reset. Leave the retry pending until the reset completes.
+        if (!isDirty || activeReset != null) {
             return;
         }
 
