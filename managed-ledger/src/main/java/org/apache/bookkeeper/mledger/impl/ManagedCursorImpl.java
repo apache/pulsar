@@ -655,35 +655,58 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public boolean putProperty(String key, Long value) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
-                newProperties.put(key, value);
-
-                return last.withProperties(newProperties);
-            });
-            return true;
-        }
-        return false;
+        return updateProperties(properties -> {
+            Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
+            newProperties.put(key, value);
+            return newProperties;
+        });
     }
 
     @Override
     public boolean removeProperty(String key) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                if (properties != null && properties.containsKey(key)) {
-                    Map<String, Long> newProperties = new HashMap<>(properties);
-                    newProperties.remove(key);
+        return updateProperties(properties -> {
+            if (properties != null && properties.containsKey(key)) {
+                Map<String, Long> newProperties = new HashMap<>(properties);
+                newProperties.remove(key);
+                return newProperties;
+            }
+            return properties;
+        });
+    }
 
-                    return last.withProperties(newProperties);
+    /**
+     * Applies a change of the cursor properties to the last mark-delete entry and to the mark-deletes queued behind
+     * a read or a metadata ledger switch. Queued entries can carry their own properties or inherit them from
+     * the cursor when flushed. A queued reset replaces the acknowledgment state, including its properties,
+     * so leave its snapshot unchanged.
+     *
+     * @param update returns the new properties for the given ones, or the given instance when nothing changes
+     * @return false if the cursor has no mark-delete entry yet
+     */
+    private boolean updateProperties(Function<Map<String, Long>, Map<String, Long>> update) {
+        synchronized (pendingMarkDeleteOps) {
+            if (lastMarkDeleteEntry == null) {
+                return false;
+            }
+            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> withUpdatedProperties(last, update));
+            if (!pendingMarkDeleteOps.isEmpty()) {
+                List<MarkDeleteEntry> queued = new ArrayList<>(pendingMarkDeleteOps);
+                pendingMarkDeleteOps.clear();
+                for (MarkDeleteEntry entry : queued) {
+                    pendingMarkDeleteOps.add(withUpdatedProperties(entry, update));
                 }
-                return last;
-            });
+            }
             return true;
         }
-        return false;
+    }
+
+    private MarkDeleteEntry withUpdatedProperties(MarkDeleteEntry entry,
+                                                  Function<Map<String, Long>, Map<String, Long>> update) {
+        if (entry.resetsCursor) {
+            return entry;
+        }
+        Map<String, Long> newProperties = update.apply(entry.properties);
+        return newProperties == entry.properties ? entry : entry.withProperties(newProperties);
     }
 
     /**
