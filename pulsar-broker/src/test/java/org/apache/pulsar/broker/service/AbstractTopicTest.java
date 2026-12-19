@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
@@ -36,11 +37,20 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.qos.AsyncTokenBucket;
+import org.apache.pulsar.broker.resources.ClusterResources;
+import org.apache.pulsar.broker.resources.LocalPoliciesResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.common.api.proto.ProducerAccessMode;
+import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.ClusterPoliciesImpl;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -145,6 +155,58 @@ public class AbstractTopicTest {
 
         addFuture.join();
         assertSame(topic.getProducers().get(newProducer.getProducerName()), newProducer);
+    }
+
+    @Test
+    public void testGetMigratedClusterUrlAsyncCompletesWhenExecutorIsShutDown() throws Exception {
+        CompletableFuture<Optional<ClusterPoliciesImpl>> clusterFuture = new CompletableFuture<>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            CompletableFuture<Optional<ClusterUrl>> result = getMigratedClusterUrlAsync(clusterFuture, executor);
+            // The metadata store answers only after the executor was shut down, e.g. while the broker is closing.
+            executor.shutdownNow();
+            clusterFuture.complete(Optional.empty());
+            assertEquals(result.get(5, TimeUnit.SECONDS), Optional.empty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testGetMigratedClusterUrlAsyncFailsWhenExecutorIsShutDown() throws Exception {
+        CompletableFuture<Optional<ClusterPoliciesImpl>> clusterFuture = new CompletableFuture<>();
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            CompletableFuture<Optional<ClusterUrl>> result = getMigratedClusterUrlAsync(clusterFuture, executor);
+            executor.shutdownNow();
+            clusterFuture.completeExceptionally(new IllegalStateException("metadata store failure"));
+            ExecutionException e = expectThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+            assertTrue(e.getCause() instanceof IllegalStateException);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static CompletableFuture<Optional<ClusterUrl>> getMigratedClusterUrlAsync(
+            CompletableFuture<Optional<ClusterPoliciesImpl>> clusterPoliciesFuture, ScheduledExecutorService executor) {
+        PulsarService pulsar = mock(PulsarService.class);
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setClusterName("test-cluster");
+        PulsarResources resources = mock(PulsarResources.class);
+        ClusterResources clusterResources = mock(ClusterResources.class);
+        ClusterResources.ClusterPoliciesResources clusterPoliciesResources =
+                mock(ClusterResources.ClusterPoliciesResources.class);
+        LocalPoliciesResources localPoliciesResources = mock(LocalPoliciesResources.class);
+        doReturn(conf).when(pulsar).getConfig();
+        doReturn(resources).when(pulsar).getPulsarResources();
+        doReturn(executor).when(pulsar).getExecutor();
+        doReturn(clusterResources).when(resources).getClusterResources();
+        doReturn(clusterPoliciesResources).when(clusterResources).getClusterPoliciesResources();
+        doReturn(clusterPoliciesFuture).when(clusterPoliciesResources).getClusterPoliciesAsync(anyString());
+        doReturn(localPoliciesResources).when(resources).getLocalPolicies();
+        doReturn(CompletableFuture.completedFuture(Optional.empty())).when(localPoliciesResources)
+                .getLocalPoliciesAsync(any());
+        return AbstractTopic.getMigratedClusterUrlAsync(pulsar, "persistent://public/default/t");
     }
 
     private Producer mockProducer(TransportCnx cnx) {

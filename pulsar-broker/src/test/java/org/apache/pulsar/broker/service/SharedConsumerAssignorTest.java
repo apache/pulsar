@@ -457,4 +457,42 @@ public class SharedConsumerAssignorTest {
         assertTrue(assignor.getUuidToConsumer().isEmpty());
     }
 
+    @Test
+    public void testPinLastChunkRoutesReplayToConsumerHoldingEarlierChunks() {
+        final Consumer consumerA = new Consumer("A", 10);
+        final Consumer consumerB = new Consumer("B", 10);
+        roundRobinConsumerSelector.addConsumers(consumerA, consumerB);
+
+        // Chunks 0 and 1 of A-1 go to consumerA, then the last chunk is assigned and the uuid is removed
+        assignor.assign(entryAndMetadataList.subList(1, 3), 2);
+        final Consumer holder = assignor.getUuidToConsumer().get("A-1");
+        assertSame(holder, consumerA);
+        final EntryAndMetadata lastChunk = entryAndMetadataList.get(5);
+        assertSame(assignor.assign(Collections.singletonList(lastChunk), 2).keySet().iterator().next(), holder);
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+
+        // The last chunk is not dispatched, e.g. an entry filter rescheduled it. Pin the uuid again, so that the
+        // replayed chunk reaches the consumer that holds the earlier chunks even if the round robin is elsewhere.
+        assignor.pinLastChunk(lastChunk.getMetadata(), holder);
+        assertEquals(assignor.getUuidToConsumer().keySet(), Sets.newHashSet("A-1"));
+        roundRobinConsumerSelector.get();
+        final Map<Consumer, List<EntryAndMetadata>> result =
+                assignor.assign(Collections.singletonList(lastChunk), 2);
+        assertEquals(result.keySet(), Collections.singleton(holder));
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+        assertTrue(replayQueue.isEmpty());
+    }
+
+    @Test
+    public void testPinLastChunkIgnoresOtherEntries() {
+        final Consumer consumer = new Consumer("A", 10);
+        roundRobinConsumerSelector.addConsumers(consumer);
+
+        // Not a chunk, the first chunk and a chunk that is not the last one
+        assignor.pinLastChunk(entryAndMetadataList.get(0).getMetadata(), consumer);
+        assignor.pinLastChunk(entryAndMetadataList.get(1).getMetadata(), consumer);
+        assignor.pinLastChunk(entryAndMetadataList.get(2).getMetadata(), consumer);
+        assertTrue(assignor.getUuidToConsumer().isEmpty());
+    }
+
 }

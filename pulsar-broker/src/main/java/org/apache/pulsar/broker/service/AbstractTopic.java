@@ -46,6 +46,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -530,8 +531,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .updateBrokerValue(formatSchemaCompatibilityStrategy(schemaCompatibilityStrategy));
         topicPolicies.getDispatchRate().updateBrokerValue(dispatchRateInBroker(config));
         topicPolicies.getSchemaValidationEnforced().updateBrokerValue(config.isSchemaValidationEnforced());
-        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
-                config.getEntryFilterNames())));
+        updateBrokerEntryFilterNames();
         topicPolicies.getDispatcherPauseOnAckStatePersistentEnabled()
                 .updateBrokerValue(config.isDispatcherPauseOnAckStatePersistentEnabled());
         updateEntryFilters();
@@ -542,6 +542,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerTopicInMsg())
                 .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerTopicInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -557,6 +558,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerSubscriptionInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerSubscriptionInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
@@ -565,6 +567,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerReplicatorInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerReplicatorInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
@@ -1400,6 +1403,17 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         updateActiveRateLimiters();
     }
 
+    private void updateBrokerEntryFilterNames() {
+        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
+                brokerService.pulsar().getConfiguration().getEntryFilterNames())));
+    }
+
+    // entryFilterNames is dynamic and can be updated online.
+    public void updateBrokerEntryFilters() {
+        updateBrokerEntryFilterNames();
+        updateEntryFilters();
+    }
+
     public void updateEntryFilters() {
         reloadEntryFilters();
         refreshSubscriptionEntryFilters();
@@ -1645,12 +1659,22 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                     // processing in the same metadata store can cause deadlock while creating topic as
                     // create topic path may have blocking call on metadata-store. so, complete future on a
                     // separate thread to avoid deadlock.
-                    pulsar.getExecutor().execute(() -> result.complete(res));
+                    completeOnPulsarExecutor(pulsar, () -> result.complete(res));
                 }).exceptionally(ex -> {
-                    pulsar.getExecutor().execute(() -> result.completeExceptionally(ex.getCause()));
+                    completeOnPulsarExecutor(pulsar, () -> result.completeExceptionally(ex.getCause()));
                     return null;
                 });
         return result;
+    }
+
+    private static void completeOnPulsarExecutor(PulsarService pulsar, Runnable completion) {
+        try {
+            pulsar.getExecutor().execute(completion);
+        } catch (RejectedExecutionException e) {
+            // The executor has been shut down (the broker is closing). Complete inline so that the caller's
+            // future is not left pending forever.
+            completion.run();
+        }
     }
 
     private static CompletableFuture<Boolean> isNamespaceMigrationEnabledAsync(PulsarService pulsar, String topic) {

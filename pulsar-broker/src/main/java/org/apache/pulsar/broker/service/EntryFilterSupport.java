@@ -28,6 +28,8 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 
 public class EntryFilterSupport {
 
+    // entryFilterNames is dynamic, so the filters are re-resolved by refreshEntryFilters() while the dispatcher
+    // is in use.
     protected volatile List<EntryFilter> entryFilters;
     protected volatile boolean hasFilter;
     protected final FilterContext filterContext;
@@ -37,22 +39,21 @@ public class EntryFilterSupport {
 
     public EntryFilterSupport(Subscription subscription) {
         this.subscription = subscription;
-        if (subscription != null && subscription.getTopic() != null
-                && !subscription.getTopic().isSystemTopic()) {
-            this.filterContext = new FilterContext();
-        } else {
-            this.filterContext = FilterContext.FILTER_CONTEXT_DISABLED;
-        }
+        this.filterContext = isFilteringEnabled() ? new FilterContext() : FilterContext.FILTER_CONTEXT_DISABLED;
         refreshEntryFilters();
     }
 
+    private boolean isFilteringEnabled() {
+        return subscription != null && subscription.getTopic() != null && !subscription.getTopic().isSystemTopic();
+    }
+
     /**
-     * Re-resolves the entry filters of the subscription from the current broker configuration and the current
-     * entry filters of the topic. It is called when the entry filters of the topic or the dynamic
-     * {@code allowOverrideEntryFilters} configuration change. It is serialized by a private lock so that
-     * concurrent refreshes cannot publish an older resolution after a newer one.
+     * Resolve the entry filters of the subscription again, so that a change of the broker entry filters, of the entry
+     * filters of the topic, or of the dynamic {@code allowOverrideEntryFilters} configuration applies to a
+     * subscription that already exists. The refreshes are serialized by a private lock so that concurrent refreshes
+     * cannot publish an older resolution after a newer one.
      */
-    public void refreshEntryFilters() {
+    public final void refreshEntryFilters() {
         synchronized (refreshLock) {
             final List<EntryFilter> resolved = resolveEntryFilters();
             this.entryFilters = resolved;
@@ -61,7 +62,7 @@ public class EntryFilterSupport {
     }
 
     private List<EntryFilter> resolveEntryFilters() {
-        if (subscription == null || subscription.getTopic() == null || subscription.getTopic().isSystemTopic()) {
+        if (!isFilteringEnabled()) {
             return Collections.emptyList();
         }
         final BrokerService brokerService = subscription.getTopic().getBrokerService();
@@ -82,13 +83,26 @@ public class EntryFilterSupport {
     }
 
     /**
+     * Run the given filters, for callers that took one snapshot of {@link #entryFilters} for a batch of entries and
+     * must not see the filters change in the middle of it.
+     */
+    protected EntryFilter.FilterResult runFiltersForEntry(List<EntryFilter> filters, Entry entry,
+                                                          MessageMetadata msgMetadata, Consumer consumer) {
+        if (filters.isEmpty()) {
+            return EntryFilter.FilterResult.ACCEPT;
+        }
+        fillContext(filterContext, msgMetadata, subscription, consumer);
+        return getFilterResult(filterContext, entry, filters);
+    }
+
+    /**
      * Run the filters with a caller-owned context, for callers outside the dispatch thread
      * (e.g. backlog analysis), which must not reuse the dispatcher's {@link #filterContext}.
      */
     public EntryFilter.FilterResult runFiltersForEntry(FilterContext context, Entry entry,
                                                        MessageMetadata msgMetadata, Consumer consumer) {
         final List<EntryFilter> filters = entryFilters;
-        if (CollectionUtils.isNotEmpty(filters)) {
+        if (hasFilter) {
             fillContext(context, msgMetadata, subscription, consumer);
             return getFilterResult(context, entry, filters);
         } else {
