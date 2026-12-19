@@ -161,25 +161,34 @@ public class GrowablePriorityLongPairQueue {
     }
 
     /**
-     * It removes all occurrence of given pair from the queue.
+     * Removes all occurrences of the given pair.
      *
-     * @param item1
-     * @param item2
-     * @return
+     * @return whether any pair was removed
      */
     public synchronized boolean remove(long item1, long item2) {
-        boolean removed = false;
-
+        int newSize = size;
         int index = 0;
-        for (int i = 0; i < this.size; i++) {
+        while (index < (newSize << 1)) {
             if (data[index] == item1 && data[index + 1] == item2) {
-                removeAtWithoutLock(index);
-                removed = true;
+                // Check the replacement at the same index, as it may also match.
+                newSize--;
+                swap(index, newSize << 1);
+            } else {
+                index += 2;
             }
-            index = index + 2;
+        }
+        if (newSize == size) {
+            return false;
         }
 
-        return removed;
+        Arrays.fill(data, newSize << 1, size << 1, EmptyItem);
+        // A replacement can be smaller than its parent. Restore heap order once, from the bottom up.
+        int lastIndex = (newSize - 1) << 1;
+        for (int i = newSize / 2 - 1; i >= 0; i--) {
+            minHeapify(i << 1, lastIndex);
+        }
+        size = newSize;
+        return true;
     }
 
     /**
