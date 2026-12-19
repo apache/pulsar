@@ -58,6 +58,7 @@ import org.apache.pulsar.broker.service.BrokerTestBase;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
@@ -203,6 +204,46 @@ public class FilterEntryTest extends BrokerTestBase {
                 assertNull(consumer.receive(200, TimeUnit.MILLISECONDS));
             }
         } finally {
+            FieldUtils.writeField(pulsar.getBrokerService(),
+                    "entryFilterProvider", oldEntryFilterProvider, true);
+        }
+    }
+
+    @Test
+    public void testDynamicEntryFilterNamesAppliesToTopicLoadedAfterTheUpdateStarted() throws Exception {
+        @Cleanup
+        final MockEntryFilterProvider testEntryFilterProvider = new MockEntryFilterProvider(conf);
+        testEntryFilterProvider.setMockEntryFilters(new EntryFilterDefinition(
+                "test",
+                null,
+                EntryFilterTest.class.getName()
+        ));
+        final EntryFilterProvider oldEntryFilterProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", testEntryFilterProvider, true);
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        final Map<String, CompletableFuture<Optional<Topic>>> topics = pulsar.getBrokerService().getTopics();
+        CompletableFuture<Optional<Topic>> loadedFuture = null;
+        try {
+            admin.topics().createNonPartitionedTopic(topic);
+            loadedFuture = pulsar.getBrokerService().getTopic(topic, false);
+            PersistentTopic topicRef = (PersistentTopic) loadedFuture.get().orElseThrow();
+            assertEquals(0, topicRef.getEntryFilters().size());
+
+            // Make the topic look like it is still loading while entryFilterNames is updated.
+            final CompletableFuture<Optional<Topic>> loadingFuture = new CompletableFuture<>();
+            topics.put(topic, loadingFuture);
+            admin.brokers().updateDynamicConfiguration("entryFilterNames", "test");
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(1, testEntryFilterProvider.getBrokerEntryFilters().size()));
+            assertEquals(0, topicRef.getEntryFilters().size());
+
+            // The topic is updated when its loading completes.
+            loadingFuture.complete(Optional.of(topicRef));
+            Awaitility.await().untilAsserted(() -> assertEquals(1, topicRef.getEntryFilters().size()));
+        } finally {
+            if (loadedFuture != null) {
+                topics.put(topic, loadedFuture);
+            }
             FieldUtils.writeField(pulsar.getBrokerService(),
                     "entryFilterProvider", oldEntryFilterProvider, true);
         }
