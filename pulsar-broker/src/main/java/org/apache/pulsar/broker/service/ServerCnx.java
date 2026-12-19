@@ -301,9 +301,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private static final KeySharedMeta emptyKeySharedMeta = new KeySharedMeta()
             .setKeySharedMode(KeySharedMode.AUTO_SPLIT);
 
-    private final long maxPendingBytesPerThread;
-    private final long resumeThresholdPendingBytesPerThread;
-
     private final long connectionLivenessCheckTimeoutMillis;
     private final boolean pauseReceivingRequestsIfUnwritable;
     private final TimedSingleThreadRateLimiter requestRateLimiter;
@@ -420,10 +417,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
-        // Assign a portion of max-pending bytes to each IO thread
-        this.maxPendingBytesPerThread = conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L
-                / conf.getNumIOThreads();
-        this.resumeThresholdPendingBytesPerThread = this.maxPendingBytesPerThread / 2;
         this.connectionController = new ConnectionController.DefaultConnectionController(
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
@@ -5284,7 +5277,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (++pendingSendRequest == maxPendingSendRequests) {
             throttleTracker.markThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
         }
-        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread());
+    }
+
+    // maxMessagePublishBufferSizeInMB is a dynamic config, so the limit is read when it is used instead of being
+    // cached when the connection is created. A portion of the max-pending bytes is assigned to each IO thread.
+    private long maxPendingBytesPerThread() {
+        return conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L / conf.getNumIOThreads();
+    }
+
+    private long resumeThresholdPendingBytesPerThread() {
+        long maxPendingBytesPerThread = maxPendingBytesPerThread();
+        // A limit that was disabled (<= 0) while the IO thread was throttled must resume the connections.
+        return maxPendingBytesPerThread > 0 ? maxPendingBytesPerThread / 2 : Long.MAX_VALUE;
     }
 
 
@@ -5304,7 +5309,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void completedSendOperation(boolean isNonPersistentTopic, int msgSize) {
-        PendingBytesPerThreadTracker.getInstance().decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance()
+                .decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread());
 
         if (--pendingSendRequest == resumeReadsThreshold) {
             throttleTracker.unmarkThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
