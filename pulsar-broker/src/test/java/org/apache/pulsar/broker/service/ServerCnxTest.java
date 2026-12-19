@@ -2533,8 +2533,13 @@ public class ServerCnxTest {
     }
 
     private void completeHeldPublishes() {
+        completeHeldPublishes(Integer.MAX_VALUE);
+    }
+
+    private void completeHeldPublishes(int maxCompletions) {
         List<Object[]> held = new ArrayList<>(heldPublishCompletions);
-        heldPublishCompletions.clear();
+        held = held.subList(0, Math.min(maxCompletions, held.size()));
+        heldPublishCompletions.removeAll(held);
         for (Object[] completion : held) {
             ((AddEntryCallback) completion[0]).addComplete(PositionFactory.create(-1, -1), null, completion[1]);
         }
@@ -2642,10 +2647,16 @@ public class ServerCnxTest {
 
             // Disabling the limit while the connection is throttled must let it resume once a publish completes.
             updateMaxMessagePublishBufferSizeInMB("-1");
+
+            // Complete only one of the two publishes: about 600 KB stay pending, which is still above the 512 KB
+            // resume threshold of the original 1 MB limit, so only a connection that sees the disabled limit resumes.
+            completeHeldPublishes(1);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "maxMessagePublishBufferSizeInMB was disabled while the connection was throttled, "
+                            + "but the connection did not resume after a publish completed");
         } finally {
             completeHeldPublishes();
         }
-        assertFalse(serverCnx.getThrottleTracker().hasThrottled());
     }
 
     @Test(timeOut = 30000)
