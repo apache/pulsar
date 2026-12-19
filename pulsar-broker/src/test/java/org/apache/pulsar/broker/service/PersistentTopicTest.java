@@ -76,6 +76,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -107,6 +108,7 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerTerminatedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -117,6 +119,9 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
+import org.apache.pulsar.broker.resources.ClusterResources;
+import org.apache.pulsar.broker.resources.ClusterResources.ClusterPoliciesResources;
+import org.apache.pulsar.broker.resources.LocalPoliciesResources;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
@@ -152,6 +157,8 @@ import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.ClusterPolicies;
+import org.apache.pulsar.common.policies.data.ClusterPoliciesImpl;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
@@ -395,6 +402,143 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertTrue(latch.await(1, TimeUnit.SECONDS));
         assertEquals(topic.getLastMaxReadPositionMovedForwardTimestamp(), lastMaxReadPositionMovedForwardTimestamp,
                 "Topics without a replicated-subscription controller should not maintain the snapshot timestamp");
+    }
+
+    /**
+     * A cluster migration stops the ledger before it stores the migration marker. In that window a failed publish and
+     * a producer creation have to stay retryable, whether the marker is still pending or becomes visible between two
+     * reads of the topic state; only a termination outside a migration is final.
+     */
+    @Test
+    public void testMigrationWindowKeepsPublishAndProducerCreationRetryable() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        migrationUrlLookup();
+        // The ledger is stopped for the migration, the marker write is held back
+        doReturn(new CompletableFuture<>()).when(ledgerMock).asyncMigrate();
+        topic.checkClusterMigration();
+        Awaitility.await().untilAsserted(() -> verify(ledgerMock).asyncMigrate());
+        doReturn(true).when(ledgerMock).isTerminated();
+        doAnswer(invocation -> {
+            AddEntryCallback callback = invocation.getArgument(2);
+            callback.addFailed(new ManagedLedgerTerminatedException("Terminated managed ledger"),
+                    invocation.getArgument(3));
+            return null;
+        }).when(ledgerMock).asyncAddEntry(any(ByteBuf.class), anyInt(), any(AddEntryCallback.class), any());
+
+        List<Exception> publishFailures = new ArrayList<>();
+        // The marker becomes visible between the two reads of the topic state that classify the failed publish
+        doReturn(false, true).when(ledgerMock).isMigrated();
+        topic.publishMessage(Unpooled.wrappedBuffer("content".getBytes()),
+                (exception, ledgerId, entryId) -> publishFailures.add(exception));
+        assertThat(publishFailures).singleElement()
+                .isInstanceOf(BrokerServiceException.PersistenceException.class);
+
+        doReturn(false).when(ledgerMock).isMigrated();
+        Producer producer = new Producer(topic, serverCnx, 1 /* producer id */, "prod-name", "appid1", false, null,
+                SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+
+        // Once the marker is stored the producer creation takes the migrated path
+        doReturn(true).when(ledgerMock).isMigrated();
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.TopicMigratedException.class);
+
+        // A topic terminated outside a migration is final on both paths
+        doReturn(false).when(ledgerMock).isMigrated();
+        PersistentTopic terminatedTopic = new PersistentTopic(failTopicName, ledgerMock, brokerService);
+        terminatedTopic.publishMessage(Unpooled.wrappedBuffer("content".getBytes()),
+                (exception, ledgerId, entryId) -> publishFailures.add(exception));
+        assertThat(publishFailures).hasSize(2);
+        assertThat(publishFailures.get(1)).isInstanceOf(BrokerServiceException.TopicTerminatedException.class);
+        Producer terminatedProducer = new Producer(terminatedTopic, serverCnx, 2 /* producer id */, "prod-name",
+                "appid1", false, null, SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(),
+                true);
+        assertThatThrownBy(() -> terminatedTopic.addProducer(terminatedProducer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.TopicTerminatedException.class);
+    }
+
+    /**
+     * A producer creation has to recheck the migration state before it reports a terminated topic: the migration
+     * check records the start and stops the ledger without taking the topic lock, so it can begin between the
+     * creation's reads, and a termination the migration caused is not final.
+     */
+    @Test
+    public void testProducerCreationRechecksTheMigrationAfterReadingTheLedgerTerminated() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        migrationUrlLookup();
+        doReturn(new CompletableFuture<>()).when(ledgerMock).asyncMigrate();
+        doReturn(false).when(ledgerMock).isMigrated();
+        // The migration starts after the creation read the topic as not migrating and before it reads the ledger:
+        // the termination read kicks it off and only answers once the start is recorded
+        doAnswer(invocation -> {
+            topic.checkClusterMigration();
+            Awaitility.await().untilAsserted(() -> assertTrue(((AbstractTopic) topic).isMigrationStarted()));
+            return true;
+        }).when(ledgerMock).isTerminated();
+
+        Producer producer = new Producer(topic, serverCnx, 1 /* producer id */, "prod-name", "appid1", false, null,
+                SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+    }
+
+    /**
+     * A migration attempt that stops the ledger but fails to store the marker keeps the start, so producers keep
+     * retrying while the migration is still on. Once the migration is disabled the next check clears it, but not
+     * while an attempt is still running: its marker can still land.
+     */
+    @Test
+    public void testDisabledMigrationClearsTheStartOfAFailedAttempt() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        var clusterPolicies = migrationUrlLookup();
+        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(false).when(ledgerMock).isMigrated();
+        CompletableFuture<Position> attempt = new CompletableFuture<>();
+        doReturn(attempt).when(ledgerMock).asyncMigrate();
+        Producer producer = new Producer(topic, serverCnx, 1 /* producer id */, "prod-name", "appid1", false, null,
+                SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
+
+        topic.checkClusterMigration();
+        Awaitility.await().untilAsserted(() -> verify(ledgerMock).asyncMigrate());
+
+        // The migration is disabled while the marker write is still pending: the start stays
+        when(clusterPolicies.getClusterPoliciesAsync(anyString()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        topic.checkClusterMigration();
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+
+        // The marker write fails: with the migration disabled nothing retries it, so the termination is final
+        attempt.completeExceptionally(new ManagedLedgerException("Migration marker was not stored"));
+        topic.checkClusterMigration();
+        Awaitility.await().untilAsserted(() -> assertFalse(((AbstractTopic) topic).isMigrationStarted()));
+        assertThatThrownBy(() -> topic.addProducer(producer, new CompletableFuture<>()).join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.TopicTerminatedException.class);
+    }
+
+    private ClusterPoliciesResources migrationUrlLookup() {
+        var clusterResources = mock(ClusterResources.class);
+        var clusterPolicies = mock(ClusterPoliciesResources.class);
+        var localPolicies = mock(LocalPoliciesResources.class);
+        var resources = pulsarTestContext.getPulsarResources();
+        doReturn(clusterResources).when(resources).getClusterResources();
+        doReturn(localPolicies).when(resources).getLocalPolicies();
+        when(clusterResources.getClusterPoliciesResources()).thenReturn(clusterPolicies);
+        var policies = ClusterPoliciesImpl.builder().migrated(true)
+                .migratedClusterUrl(new ClusterPolicies.ClusterUrl(null, null, "pulsar://green-proxy:6650", null))
+                .build();
+        when(clusterPolicies.getClusterPoliciesAsync(anyString()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
+        when(localPolicies.getLocalPoliciesAsync(any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        return clusterPolicies;
     }
 
     @Test

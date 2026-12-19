@@ -272,6 +272,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private static final String MIGRATION_CLUSTER_NAME = "migration-cluster";
     private volatile boolean migrationSubsCreated = false;
+    // Whether a cluster migration has started on this topic. It is set before the ledger stops accepting writes,
+    // which asyncMigrate() does before it stores the migration marker, so a terminated ledger is not final while
+    // this is true. Changed under migrationStartLock only, so that it is never cleared as an attempt starts.
+    private volatile boolean migrationStarted = false;
+    // Whether an asyncMigrate() attempt is still running. Guarded by migrationStartLock.
+    private boolean migrationRunning = false;
+    private final Object migrationStartLock = new Object();
 
     // topic has every published chunked message since topic is loaded
     public boolean msgChunkPublished;
@@ -969,7 +976,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .log("Failed to persist msg in store");
             }
 
-            if (exception instanceof ManagedLedgerTerminatedException && !isMigrated()) {
+            // One read of each: the marker can become visible between two reads, and the start recorded before the
+            // ledger stopped is what keeps the termination from looking final in that gap
+            if (exception instanceof ManagedLedgerTerminatedException && !isMigrated() && !isMigrationStarted()) {
                 // Signal the producer that this topic is no longer available
                 callback.completed(new TopicTerminatedException(exception), -1, -1);
             } else {
@@ -3926,6 +3935,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         return getMigratedClusterUrlAsync().thenCompose(clusterUrl -> {
             if (!clusterUrl.isPresent()) {
+                clearAbandonedMigrationStart();
                 return CompletableFuture.<Void>completedFuture(null);
             }
 
@@ -3933,7 +3943,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 if (isReplicationBacklogExist()) {
                     if (!ledger.isMigrated()) {
                         log.info("applying migration with replication backlog");
-                        return ledger.asyncMigrate().thenApply(position -> null);
+                        return migrateLedger().thenApply(position -> null);
                     }
                     log.debug("has replication backlog and applied migration");
                     return CompletableFuture.<Void>completedFuture(null);
@@ -3942,7 +3952,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
             return initMigration().thenCompose(subCreated -> {
                 migrationSubsCreated = true;
-                CompletableFuture<?> migrated = !isMigrated() ? ledger.asyncMigrate()
+                CompletableFuture<?> migrated = !isMigrated() ? migrateLedger()
                         : CompletableFuture.completedFuture(null);
                 return migrated.thenApply(__ -> {
                     subscriptions.forEach((name, sub) -> {
@@ -4080,8 +4090,46 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return FutureUtil.waitForAll(futures);
     }
 
+    /**
+     * Stops the ledger for the cluster migration. The record of the start comes first, so a publish or a producer
+     * creation that fails once the ledger rejects writes is attributed to the migration and stays retryable until the
+     * marker is stored and the producer can be redirected.
+     */
+    private CompletableFuture<Position> migrateLedger() {
+        synchronized (migrationStartLock) {
+            migrationStarted = true;
+            migrationRunning = true;
+        }
+        CompletableFuture<Position> migrated = ledger.asyncMigrate();
+        migrated.whenComplete((position, error) -> {
+            synchronized (migrationStartLock) {
+                migrationRunning = false;
+            }
+        });
+        return migrated;
+    }
+
+    /**
+     * An attempt that stopped the ledger but failed to store the marker leaves the start recorded, so producers keep
+     * retrying while the migration is still on and every later check retries the marker. Once the migration is
+     * disabled nothing completes it and the termination is final again. An attempt that is still running keeps the
+     * start: its marker can still land.
+     */
+    private void clearAbandonedMigrationStart() {
+        synchronized (migrationStartLock) {
+            if (migrationStarted && !migrationRunning && !isMigrated()) {
+                migrationStarted = false;
+            }
+        }
+    }
+
     public boolean shouldProducerMigrate() {
         return !isReplicationBacklogExist() && migrationSubsCreated;
+    }
+
+    @Override
+    protected boolean isMigrationStarted() {
+        return migrationStarted;
     }
 
     @Override

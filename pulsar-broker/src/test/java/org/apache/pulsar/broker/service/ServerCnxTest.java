@@ -139,12 +139,14 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
 import org.apache.pulsar.broker.resources.ClusterResources.ClusterPoliciesResources;
+import org.apache.pulsar.broker.resources.LocalPoliciesResources;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TopicListener;
 import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicTerminatedException;
 import org.apache.pulsar.broker.service.ServerCnx.State;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
@@ -199,6 +201,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandSuccess;
+import org.apache.pulsar.common.api.proto.CommandTopicMigrated;
 import org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsUpdate;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -212,6 +215,8 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.ClusterPolicies;
+import org.apache.pulsar.common.policies.data.ClusterPoliciesImpl;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
@@ -3564,6 +3569,99 @@ public class ServerCnxTest {
         } finally {
             channel.finishAndReleaseAll();
         }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAddProducerRedirectReleasesTheProducerIdForARetry() throws Exception {
+        resetChannel();
+        try {
+            // The retry comes after the redirect has been answered, which the keep-alive task must not pre-empt
+            serverCnx.cancelKeepAliveTask();
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+            Topic topic = spiedTopicBehindStubbedLookup();
+            doReturn(CompletableFuture.failedFuture(new TopicMigratedException("Topic was already migrated")))
+                    .when(topic).addProducer(any(), any());
+            doReturn(true).when(topic).shouldProducerMigrate();
+            var clusterPolicies = migrationUrlLookup();
+
+            long producerId = 1;
+            channel.writeInbound(Commands.newProducer(successTopicName, producerId, 17, "producer", Map.of(), false));
+            CommandTopicMigrated migrated = (CommandTopicMigrated) getResponse();
+            verify(clusterPolicies).getClusterPoliciesAsync(svcConfig.getClusterName());
+            assertThat(migrated.getResourceType()).isEqualTo(CommandTopicMigrated.ResourceType.Producer);
+            assertThat(migrated.getBrokerServiceUrl()).isEqualTo("pulsar://green-proxy:6650");
+            assertThat(getResponse()).as("the redirect closes the producer on this connection")
+                    .isInstanceOf(CommandCloseProducer.class);
+
+            // The client retries with the same producer ID on the same connection. The first attempt never reached
+            // the topic, so nothing of it may stay registered on the connection and reject the retry.
+            channel.writeInbound(Commands.newProducer(successTopicName, producerId, 18, "producer", Map.of(), false));
+            assertThat(getResponse()).isInstanceOf(CommandTopicMigrated.class);
+            assertThat(getResponse()).isInstanceOf(CommandCloseProducer.class);
+            verify(topic, times(2)).addProducer(any(), any());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAddProducerReturnsTerminatedErrorOutsideMigration() throws Exception {
+        resetChannel();
+        try {
+            channel.writeInbound(Commands.newConnect("none", "", null));
+            assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+            Topic topic = spiedTopicBehindStubbedLookup();
+            var terminatedError = new TopicTerminatedException("Topic was already terminated");
+            doReturn(CompletableFuture.failedFuture(terminatedError)).when(topic).addProducer(any(), any());
+
+            long requestId = 17;
+            channel.writeInbound(Commands.newProducer(successTopicName, 1, requestId, "producer", Map.of(), false));
+            CommandError error = (CommandError) getResponse();
+            assertThat(error.getRequestId()).isEqualTo(requestId);
+            assertThat(error.getError()).as("a topic terminated outside a migration keeps its terminal error")
+                    .isEqualTo(ServerError.TopicTerminatedError);
+            assertThat(error.getMessage()).as("original terminated error").isEqualTo(terminatedError.toString());
+
+            var producer = ArgumentCaptor.forClass(Producer.class);
+            verify(topic).addProducer(producer.capture(), any());
+            verify(topic).removeProducer(same(producer.getValue()));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /**
+     * The lookup is stubbed before the topic loads: the open-ledger callback calls invalidateOfflineTopicStatCache()
+     * on the brokerService spy from a worker thread, and a doReturn().when(brokerService) that overlaps it can bind the
+     * pending answer to that call instead. getOrCreateTopic() goes through getTopic(), not getTopicCreatingIfAllowed(),
+     * so the stub does not affect the load.
+     */
+    private Topic spiedTopicBehindStubbedLookup() throws Exception {
+        var topicRef = new AtomicReference<Topic>();
+        doAnswer(__ -> CompletableFuture.completedFuture(Optional.of(topicRef.get())))
+                .when(brokerService).getTopicCreatingIfAllowed(eq(TopicName.get(successTopicName)), any());
+        Topic topic = ownMock(spy(brokerService.getOrCreateTopic(successTopicName).get()));
+        topicRef.set(topic);
+        return topic;
+    }
+
+    private ClusterPoliciesResources migrationUrlLookup() {
+        var clusterResources = mock(ClusterResources.class);
+        var clusterPolicies = mock(ClusterPoliciesResources.class);
+        var localPolicies = mock(LocalPoliciesResources.class);
+        var resources = pulsar.getPulsarResources();
+        doReturn(clusterResources).when(resources).getClusterResources();
+        doReturn(localPolicies).when(resources).getLocalPolicies();
+        when(clusterResources.getClusterPoliciesResources()).thenReturn(clusterPolicies);
+        var policies = ClusterPoliciesImpl.builder().migrated(true)
+                .migratedClusterUrl(new ClusterPolicies.ClusterUrl(null, null, "pulsar://green-proxy:6650", null))
+                .build();
+        when(clusterPolicies.getClusterPoliciesAsync(svcConfig.getClusterName()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
+        when(localPolicies.getLocalPoliciesAsync(any()))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        return clusterPolicies;
     }
 
     private ClusterPoliciesResources failMigrationUrlLookup() {

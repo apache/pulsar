@@ -22,23 +22,32 @@ import static java.lang.Thread.sleep;
 import static org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest.retryStrategically;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Sets;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.MetaStore;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -65,6 +74,8 @@ import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.tests.TestRetrySupport;
 import org.awaitility.Awaitility;
+import org.mockito.AdditionalAnswers;
+import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -571,10 +582,12 @@ public class ClusterMigrationTest extends TestRetrySupport {
                 .newUniqueName("persistent://" + namespace + "/migrationTopic");
 
         // The producers retry while the replication backlog holds back their migration: cap the backoff so that they
-        // reach the green cluster soon after the backlog drains
+        // reach the green cluster soon after the backlog drains, and give a producer created in the migration window
+        // time to get through the whole backlog phase
         @Cleanup
         PulsarClient client1 = PulsarClient.builder().serviceUrl(url1.toString()).statsInterval(0, TimeUnit.SECONDS)
                 .maxBackoffInterval(1, TimeUnit.SECONDS)
+                .operationTimeout(3, TimeUnit.MINUTES)
                 .sharedResources(clientResources)
                 .build();
         @Cleanup
@@ -632,22 +645,42 @@ public class ClusterMigrationTest extends TestRetrySupport {
 
         ClusterUrl migratedUrl = new ClusterUrl(pulsar2.getWebServiceAddress(), pulsar2.getWebServiceAddressTls(),
                 pulsar2.getBrokerServiceUrl(), pulsar2.getBrokerServiceUrlTls());
-        admin1.clusters().updateClusterMigration("r1", true, migratedUrl);
-        log.info("update cluster migration called");
 
-        Awaitility.await().untilAsserted(() -> {
-            topic1.checkClusterMigration().get();
-            assertTrue(topic1.isMigrated());
-        });
+        // Hold the migration marker back: with the backlog, the check stops the ledger but has to wait for the marker
+        // before it can redirect anything, and producers that hit that window have to keep retrying
+        CompletableFuture<MessageId> sent;
+        CompletableFuture<Producer<byte[]>> created;
+        try (MigrationMarkerGate marker = MigrationMarkerGate.hold((PersistentTopic) topic1)) {
+            admin1.clusters().updateClusterMigration("r1", true, migratedUrl);
+            log.info("update cluster migration called");
 
-        producer1.sendAsync("test1".getBytes());
+            topic1.checkClusterMigration();
+            Awaitility.await().untilAsserted(() -> {
+                assertTrue(((ManagedLedgerImpl) ((PersistentTopic) topic1).getManagedLedger()).isTerminated());
+                assertFalse(topic1.isMigrated());
+            });
 
-        // producer is disconnected from cluster-1
-        Awaitility.await()
-                .untilAsserted(() -> assertTrue(topic1.getProducers().isEmpty()));
+            // Neither a publish nor a producer creation fails for good while the marker is pending
+            sent = producer1.sendAsync("test1".getBytes());
+            created = client1.newProducer().topic(topicName).producerName("cluster1-2").enableBatching(false)
+                    .messageRoutingMode(MessageRoutingMode.SinglePartition).createAsync();
+            Awaitility.await().during(3, TimeUnit.SECONDS).atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(sent).isNotCompletedExceptionally();
+                assertThat(created).isNotCompletedExceptionally();
+            });
 
-        // verify that the disconnected producer is not redirected
-        // to replication cluster since there is replication backlog.
+            // producer is disconnected from cluster-1
+            Awaitility.await()
+                    .untilAsserted(() -> assertTrue(topic1.getProducers().isEmpty()));
+            // The marker write follows the termination asynchronously; the gate has to be holding it before it is
+            // closed, otherwise the marker reaches the store without ever being held and the release is never
+            // exercised
+            marker.captured().get(30, TimeUnit.SECONDS);
+        }
+
+        // The marker is stored with the backlog still there, so the disconnected producer is not redirected to
+        // the replication cluster yet
+        Awaitility.await().untilAsserted(() -> assertTrue(topic1.isMigrated()));
         assertEquals(topic2.getProducers().size(), 1);
 
         // Restart the service in cluster "r3".
@@ -662,18 +695,88 @@ public class ClusterMigrationTest extends TestRetrySupport {
         Awaitility.await().atMost(60, TimeUnit.SECONDS)
                 .untilAsserted(() -> assertFalse(topic1.isReplicationBacklogExist()));
 
-        // verify that the producer1 is now connected to migrated cluster "r2" since backlog is cleared.
         topic1.checkClusterMigration().get();
 
-        // verify that the producer1 is now connected to migrated cluster "r2" since backlog is cleared.
-        // The producer reconnection uses exponential backoff after TopicMigratedException, so
-        // it may take a while for the producer to reconnect to the migrated cluster.
+        // Both producers from cluster-1 move to cluster "r2" once the backlog is cleared (next to cluster2-1), and
+        // the publish that hit the window went through. The reconnection uses exponential backoff, so it may take a
+        // while.
         Awaitility.await().atMost(90, TimeUnit.SECONDS)
-                .untilAsserted(() -> assertEquals(topic2.getProducers().size(), 2));
+                .untilAsserted(() -> assertEquals(topic2.getProducers().size(), 3));
+        sent.get(10, TimeUnit.SECONDS);
+        created.get(10, TimeUnit.SECONDS);
 
         client1.close();
         client2.close();
         client3.close();
+    }
+
+    /**
+     * Holds the write of the migration marker back until closed. By then {@code asyncMigrate()} has terminated the
+     * ledger, so the topic sits in the window where writes fail while the marker is not visible yet.
+     * {@link #captured()} completes once the marker write has reached the gate; a write that reaches the gate after
+     * it was closed goes straight to the store instead of being held with nothing left to release it.
+     */
+    private static final class MigrationMarkerGate implements AutoCloseable {
+        private final ManagedLedgerImpl ledger;
+        private final Field storeField;
+        private final MetaStore store;
+        private final Object handoff = new Object();
+        private final List<Runnable> held = new ArrayList<>();
+        private final CompletableFuture<Void> captured = new CompletableFuture<>();
+        private boolean released;
+
+        private MigrationMarkerGate(PersistentTopic topic) throws Exception {
+            ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+            storeField = ManagedLedgerImpl.class.getDeclaredField("store");
+            storeField.setAccessible(true);
+            store = (MetaStore) storeField.get(ledger);
+            MetaStore gate = mock(MetaStore.class, AdditionalAnswers.delegatesTo(store));
+            doAnswer(invocation -> {
+                ManagedLedgerInfo info = invocation.getArgument(1);
+                boolean isMarker = info.getPropertiesList().stream()
+                        .anyMatch(property -> "migrated".equals(property.getKey()));
+                if (!isMarker) {
+                    forward(invocation);
+                    return null;
+                }
+                Runnable write = () -> forward(invocation);
+                synchronized (handoff) {
+                    if (!released) {
+                        held.add(write);
+                        captured.complete(null);
+                        return null;
+                    }
+                }
+                write.run();
+                return null;
+            }).when(gate).asyncUpdateLedgerIds(any(), any(), any(), any());
+            storeField.set(ledger, gate);
+        }
+
+        private void forward(InvocationOnMock invocation) {
+            store.asyncUpdateLedgerIds(invocation.getArgument(0), invocation.getArgument(1),
+                    invocation.getArgument(2), invocation.getArgument(3));
+        }
+
+        static MigrationMarkerGate hold(PersistentTopic topic) throws Exception {
+            return new MigrationMarkerGate(topic);
+        }
+
+        CompletableFuture<Void> captured() {
+            return captured;
+        }
+
+        @Override
+        public void close() throws Exception {
+            storeField.set(ledger, store);
+            List<Runnable> writes;
+            synchronized (handoff) {
+                released = true;
+                writes = new ArrayList<>(held);
+                held.clear();
+            }
+            writes.forEach(Runnable::run);
+        }
     }
 
     /**
