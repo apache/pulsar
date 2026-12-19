@@ -58,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -1306,10 +1307,18 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         log.warn().attr("retry", counter.get())
                                 .attr("retryLimit", NamespaceService.BUNDLE_SPLIT_RETRY_LIMIT).exception(ex)
                                 .log("Failed to update bundle range in metadata store. Retrying");
-                        pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
-                                        namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
-                                        boundaries, parentData, counter, startTime, completionFuture),
-                                100, MILLISECONDS);
+                        try {
+                            pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
+                                            namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
+                                            boundaries, parentData, counter, startTime, completionFuture),
+                                    100, MILLISECONDS);
+                        } catch (RejectedExecutionException e) {
+                            // The executor is shut down (the broker is closing), so the retry can't run.
+                            // Nothing observes this stage, so fail the split here instead of leaving it pending.
+                            log.warn().attr("parentBundle", parentBundle).exception(e)
+                                    .log("Failed to schedule the retry of the bundle split");
+                            completionFuture.completeExceptionally(e);
+                        }
                     } else {
                         // Retry enough, or meet other exception
                         String msg = format("Failed to split bundle %s, Retried %d th / %d limit, reason %s",
