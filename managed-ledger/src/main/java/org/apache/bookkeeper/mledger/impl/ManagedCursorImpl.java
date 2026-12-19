@@ -325,6 +325,13 @@ public class ManagedCursorImpl implements ManagedCursor {
             this.alignAcknowledgeStatusAfterPersisted = alignAcknowledgeStatusAfterPersisted;
         }
 
+        MarkDeleteEntry withProperties(Map<String, Long> newProperties) {
+            MarkDeleteEntry entry = new MarkDeleteEntry(newPosition, newProperties, callback, ctx);
+            entry.callbackGroup = callbackGroup;
+            entry.inheritsCursorProperties = inheritsCursorProperties;
+            return entry;
+        }
+
         public void triggerComplete() {
             // Trigger the final callback after having (eventually) triggered the switchin-ledger operation. This
             // will ensure that no race condition will happen between the next mark-delete and the switching
@@ -763,43 +770,57 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public boolean putProperty(String key, Long value) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
-                newProperties.put(key, value);
-
-                MarkDeleteEntry newLastMarkDeleteEntry = new MarkDeleteEntry(last.newPosition, newProperties,
-                        last.callback, last.ctx);
-                newLastMarkDeleteEntry.callbackGroup = last.callbackGroup;
-
-                return newLastMarkDeleteEntry;
-            });
-            return true;
-        }
-        return false;
+        return updateProperties(properties -> {
+            Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
+            newProperties.put(key, value);
+            return newProperties;
+        });
     }
 
     @Override
     public boolean removeProperty(String key) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                if (properties != null && properties.containsKey(key)) {
-                    Map<String, Long> newProperties = new HashMap<>(properties);
-                    newProperties.remove(key);
+        return updateProperties(properties -> {
+            if (properties != null && properties.containsKey(key)) {
+                Map<String, Long> newProperties = new HashMap<>(properties);
+                newProperties.remove(key);
+                return newProperties;
+            }
+            return properties;
+        });
+    }
 
-                    MarkDeleteEntry newLastMarkDeleteEntry = new MarkDeleteEntry(last.newPosition, newProperties,
-                            last.callback, last.ctx);
-                    newLastMarkDeleteEntry.callbackGroup = last.callbackGroup;
-
-                    return newLastMarkDeleteEntry;
+    /**
+     * Applies a change of the cursor properties to the last mark-delete entry and to the mark-deletes queued behind
+     * a read or a metadata ledger switch. Queued entries can carry their own properties or inherit them from
+     * the cursor when flushed. A queued reset replaces the acknowledgment state, including its properties,
+     * so leave its snapshot unchanged.
+     *
+     * @param update returns the new properties for the given ones, or the given instance when nothing changes
+     * @return false if the cursor has no mark-delete entry yet
+     */
+    private boolean updateProperties(Function<Map<String, Long>, Map<String, Long>> update) {
+        synchronized (pendingMarkDeleteOps) {
+            if (lastMarkDeleteEntry == null) {
+                return false;
+            }
+            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> withUpdatedProperties(last, update));
+            if (!pendingMarkDeleteOps.isEmpty()) {
+                List<MarkDeleteEntry> queued = drainPendingMarkDeletes();
+                for (MarkDeleteEntry entry : queued) {
+                    pendingMarkDeleteOps.add(withUpdatedProperties(entry, update));
                 }
-                return last;
-            });
+            }
             return true;
         }
-        return false;
+    }
+
+    private MarkDeleteEntry withUpdatedProperties(MarkDeleteEntry entry,
+                                                  Function<Map<String, Long>, Map<String, Long>> update) {
+        if (entry.resetsCursor) {
+            return entry;
+        }
+        Map<String, Long> newProperties = update.apply(entry.properties);
+        return newProperties == entry.properties ? entry : entry.withProperties(newProperties);
     }
 
     /**
@@ -2976,11 +2997,12 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             // A flush retries an existing snapshot. Publishing it again could undo a newer ACK.
             if (!(ctx instanceof FlushContext)) {
                 updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties);
             }
+            // Publish the deferred entry first because flush() clears the flag before reading the entry.
+            isDirty = true;
             callback.markDeleteComplete(ctx);
             return;
         }
@@ -3436,8 +3458,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (batchAckChanged) {
                     // A partial batch ACK changes cursor state without creating an individual-delete range
                     // that would otherwise schedule a mark-delete write.
-                    isDirty = true;
                     updateLastMarkDeleteEntryToLatest(markDeletePosition, null);
+                    isDirty = true;
                 }
                 callback.deleteComplete(ctx);
             }
@@ -3445,8 +3467,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
+            isDirty = true;
             callback.deleteComplete(ctx);
             return;
         }
@@ -4309,15 +4331,13 @@ public class ManagedCursorImpl implements ManagedCursor {
                 entryToPersist = entry;
             }
         }
-        // A throttled ACK or property edit may have arrived while the write was queued.
-        Map<String, Long> properties = inheritedProperties(entryToPersist.newPosition, entryToPersist);
-        if (properties != entryToPersist.properties) {
-            entryToPersist = new MarkDeleteEntry(entryToPersist.newPosition, properties, null, null);
-        }
         entryToPersist.callbackGroup = Lists.newArrayList(pendingMarkDeleteOps);
         pendingMarkDeleteOps.clear();
 
-        internalMarkDelete(entryToPersist);
+        // A throttled ACK or property edit may have arrived while the write was queued.
+        Map<String, Long> properties = inheritedProperties(entryToPersist.newPosition, entryToPersist);
+        internalMarkDelete(properties == entryToPersist.properties
+                ? entryToPersist : entryToPersist.withProperties(properties));
     }
 
     void createNewMetadataLedger(final VoidCallback callback) {

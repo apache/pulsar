@@ -971,7 +971,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Enable subscription message redelivery tracker to send redelivery "
                     + "count to consumer (default is enabled)"
         )
-    private boolean subscriptionRedeliveryTrackerEnabled = true;
+    private volatile boolean subscriptionRedeliveryTrackerEnabled = true;
     @FieldContext(
         category = CATEGORY_POLICIES,
         doc = "How frequently to proactively check and purge expired subscription"
@@ -1722,7 +1722,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "Max size in bytes of entries to read from bookkeeper. By default it is 5MB."
     )
-    private int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
+    private volatile int dispatcherMaxReadSizeBytes = 5 * 1024 * 1024;
 
     @FieldContext(
         dynamic = true,
@@ -1738,21 +1738,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "The read failure backoff initial time in milliseconds. By default it is 15s."
     )
-    private int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
+    private volatile int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff max time in milliseconds. By default it is 60s."
     )
-    private int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
+    private volatile int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff mandatory stop time in milliseconds. By default it is 0s."
     )
-    private int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
+    private volatile int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
 
     @FieldContext(
             category = CATEGORY_POLICIES,
@@ -1787,7 +1787,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
          category = CATEGORY_SERVER,
          doc = "Precise dispatcher flow control according to history message number of each entry"
     )
-    private boolean preciseDispatcherFlowControl = false;
+    private volatile boolean preciseDispatcherFlowControl = false;
 
     @FieldContext(
          dynamic = true,

@@ -189,6 +189,9 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int filteredMessageCount = 0;
         int filteredEntryCount = 0;
         long filteredBytesCount = 0;
+        // The entry filters can be refreshed while this batch is processed, so use one snapshot of them for all of it.
+        final List<EntryFilter> filters = entryFilters;
+        final boolean hasFilter = CollectionUtils.isNotEmpty(filters);
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
         try {
@@ -234,7 +237,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 this.filterProcessedMsgs.add(entryMsgCnt);
             }
 
-            EntryFilter.FilterResult filterResult = runFiltersForEntry(entry, msgMetadata, consumer);
+            EntryFilter.FilterResult filterResult = runFiltersForEntry(filters, entry, msgMetadata, consumer);
             if (filterResult == EntryFilter.FilterResult.REJECT) {
                 entriesToFiltered.add(entry.getPosition());
                 entries.set(i, null);
@@ -248,6 +251,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 continue;
             } else if (filterResult == EntryFilter.FilterResult.RESCHEDULE) {
                 entriesToRedeliver.add(entry.getPosition());
+                onEntryRescheduled(msgMetadata, consumer);
                 entries.set(i, null);
                 // FilterResult will be always `ACCEPTED` when there is No Filter
                 // dont need to judge whether `hasFilter` is true or not.
@@ -400,6 +404,13 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         sendMessageInfo.setTotalBytes(totalBytes);
         sendMessageInfo.setTotalChunkedMessages(totalChunkedMessages);
         return totalEntries;
+    }
+
+    /**
+     * Called when an entry filter returned RESCHEDULE for an entry that was about to be dispatched to the consumer.
+     * The entry is added to the replay queue later by {@link #settleFilteredEntries}.
+     */
+    protected void onEntryRescheduled(@Nullable MessageMetadata msgMetadata, Consumer consumer) {
     }
 
     /**

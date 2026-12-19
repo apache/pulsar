@@ -56,6 +56,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata.PendingLayoutTransition;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.service.AbstractReplicator;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
 import org.apache.pulsar.broker.service.TransportCnx;
@@ -1264,7 +1265,8 @@ public class ScalableTopicController {
                     for (String cursor : names) {
                         // The cursors that aren't subscriptions, as in PersistentTopic.
                         if (cursor.equals(PersistentTopic.DEDUPLICATION_CURSOR_NAME)
-                                || (config != null && cursor.startsWith(config.getReplicatorPrefix()))) {
+                                || (config != null
+                                    && AbstractReplicator.isReplicatorCursor(config.getReplicatorPrefix(), cursor))) {
                             continue;
                         }
                         String subscription = Codec.decode(cursor);
@@ -1974,6 +1976,10 @@ public class ScalableTopicController {
      * (STREAM only). The coordinator's setting is fixed at first
      * registration (a subscription's type doesn't change in practice); subsequent
      * registers with a different type still work but won't change the ordering policy.
+     *
+     * <p>A subscription named {@code .} or {@code ..} is rejected: its segment cursors can't be
+     * created on every metadata store, and the REST paths that seek, clear and delete segment
+     * subscriptions reject dot segments.
      */
     public CompletableFuture<ConsumerAssignment> registerConsumer(String subscription,
                                                                    String consumerName,
@@ -1981,6 +1987,10 @@ public class ScalableTopicController {
                                                                    ScalableConsumerType
                                                                            consumerType,
                                                                    TransportCnx cnx) {
+        if (".".equals(subscription) || "..".equals(subscription)) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Invalid subscription name '" + subscription + "': '.' and '..' aren't allowed"));
+        }
         checkLeader();
         return serializeSessionChange(() -> registerConsumerInOrder(subscription, consumerName, consumerId,
                 consumerType, cnx)).thenApply(assignment -> {

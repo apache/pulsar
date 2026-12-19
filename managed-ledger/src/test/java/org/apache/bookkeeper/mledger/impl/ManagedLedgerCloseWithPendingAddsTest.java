@@ -47,7 +47,9 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -146,6 +148,37 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(completed).as("positions of the adds completed when the close completed")
                 .containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
         assertThat(failed).as("adds that the close failed").hasSize(ADDS - 1);
+    }
+
+    @Test(timeOut = 30000)
+    public void traceLedgerCloseWaitEndsBeforeRolloverHandoff() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+        record Sample(PublishTrace getPublishTrace) implements PublishTrace.Context { }
+        var trace = new PublishTrace(0);
+        ledger.asyncAddEntry(new byte[]{1}, recordResult(() -> { }), new Sample(trace));
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).hasSize(1));
+
+        CountDownLatch release = new CountDownLatch(1);
+        block("managed ledger executor", ledger.getExecutor()::execute, release);
+        long beforeCallback = System.nanoTime();
+        long afterCallback;
+        try {
+            closeCallbacks.getFirst().run();
+            afterCallback = System.nanoTime();
+            assertThat(completed).isEmpty();
+        } finally {
+            release.countDown();
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(completed).hasSize(1));
+
+        long now = System.nanoTime();
+        var event = ObjectMapperFactory.getMapper().reader().readTree(trace.receipt(ledger.getName(), now, now));
+        var close = event.get("spans").findParents("stage").stream()
+                .filter(span -> "ledger_close_wait".equals(span.get("stage").asText())).findFirst().orElseThrow();
+        assertThat(close.get("start_ns").longValue())
+                .isBetween(event.get("trace_start_ns").longValue(), beforeCallback);
+        assertThat(close.get("end_ns").longValue()).isBetween(beforeCallback, afterCallback);
     }
 
     @DataProvider
@@ -313,6 +346,66 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
         assertThat(completed).containsExactly(PositionFactory.create(ledger.currentLedger.getId(), 0));
         assertThat(addsCompletedAtFailure).isCompletedWithValue(1);
         assertThat(failed).hasSize(1);
+    }
+
+    /**
+     * An add that arrives while the close of the managed ledger is still waiting for the add that filled its ledger
+     * must not be failed before that earlier add got its success callback: a producer drops the receipts that arrive
+     * after a rejection, and fails the messages they are for.
+     */
+    @Test(timeOut = 30000)
+    public void anAddThatArrivesDuringTheCloseIsFailedAfterTheAcknowledgedAddCompletes() throws Exception {
+        List<String> events = addDuringTheCloseOfTheLedgerOfAFullAdd(false);
+
+        assertThat(events).as("the earlier add completes before the later add is failed")
+                .containsExactly("first-complete", "second-failed");
+    }
+
+    /**
+     * Same as above, when BookKeeper answers the close of the managed ledger before the close that the add made.
+     */
+    @Test(timeOut = 30000)
+    public void anAddThatArrivesDuringTheCloseIsFailedAfterTheAcknowledgedAddCompletesWhenTheCloseAnswersFirst()
+            throws Exception {
+        List<String> events = addDuringTheCloseOfTheLedgerOfAFullAdd(true);
+
+        assertThat(events).as("the earlier add completes before the later add is failed")
+                .containsExactly("first-complete", "second-failed");
+    }
+
+    private List<String> addDuringTheCloseOfTheLedgerOfAFullAdd(boolean closeOfManagedLedgerAnswersFirst)
+            throws Exception {
+        ManagedLedgerImpl ledger = openLedgerOffTheBookKeeperThread(factory);
+        // Hold the closes of the ledger: the add that fills it does not complete until the test releases its close
+        List<Runnable> closeCallbacks = holdFullLedgerClose(ledger);
+
+        List<String> events = new CopyOnWriteArrayList<>();
+
+        // The first add fills the ledger: it leaves pendingAddEntries, and its success callback waits for the close
+        ledger.asyncAddEntry("entry-1".getBytes(), recordEvent(events, "first"), null);
+        Awaitility.await().untilAsserted(() -> assertThat(closeCallbacks).as("closes of the full ledger").hasSize(1));
+
+        // The close of the managed ledger starts: the state becomes Closed and the close of the ledger is held too
+        CompletableFuture<Void> closed = closeAsync(ledger);
+        assertThat(closeCallbacks).as("closes of the full ledger").hasSize(2);
+
+        // The second add arrives while the first add has not completed yet. Hand it over to the managed ledger
+        // executor, so that it is handled before the first add completes
+        ledger.asyncAddEntry("entry-2".getBytes(), recordEvent(events, "second"), null);
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+
+        if (closeOfManagedLedgerAnswersFirst) {
+            // LedgerHandle runs the callback of the later close first. The executor then runs the task that the
+            // close of the managed ledger queued
+            closeCallbacks.get(1).run();
+            CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+            closeCallbacks.get(0).run();
+        } else {
+            closeCallbacks.get(0).run();
+            closeCallbacks.get(1).run();
+        }
+        closed.get(10, TimeUnit.SECONDS);
+        return events;
     }
 
     /**
@@ -506,6 +599,20 @@ public class ManagedLedgerCloseWithPendingAddsTest extends MockedBookKeeperTestC
             public void addFailed(ManagedLedgerException exception, Object ctx) {
                 failed.add(Thread.currentThread().getName() + ": " + exception.getMessage());
                 onFailure.run();
+            }
+        };
+    }
+
+    private AddEntryCallback recordEvent(List<String> events, String name) {
+        return new AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                events.add(name + "-complete");
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                events.add(name + "-failed");
             }
         };
     }

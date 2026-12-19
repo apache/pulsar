@@ -18,8 +18,12 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
+import io.prometheus.metrics.model.registry.Collector;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -37,13 +41,22 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
     private static Counter abortTxnCounter;
     private static Summary commitTxnLatency;
     private static boolean exposeTopicLevelMetrics0;
+    /**
+     * The number of open handles per namespace. It is only used with the namespace-level layout, whose series are
+     * shared by all handles of a namespace and can be removed only when the last one is closed.
+     */
+    private static final ConcurrentHashMap<String, Integer> NAMESPACE_HANDLES = new ConcurrentHashMap<>();
 
     private final String[] labelSucceed;
     private final String[] labelFailed;
     private final String[] commitLatencyLabel;
 
+    private final String namespace;
     private final String topic;
     private final String subscription;
+
+    /** Set when this handle released its namespace-level series, so that closing it twice releases them only once. */
+    private final AtomicBoolean namespaceReleased = new AtomicBoolean();
 
     private final LongAdder commitTxnSucceedCounter = new LongAdder();
     private final LongAdder commitTxnFailedCounter = new LongAdder();
@@ -78,6 +91,7 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
             }
         }
 
+        this.namespace = namespace;
         this.topic = topic;
         this.subscription = subscription;
 
@@ -87,6 +101,10 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
                 ? new String[]{namespace, topic, subscription, "failed"} : new String[]{namespace, "failed"};
         commitLatencyLabel = exposeTopicLevelMetrics0
                 ? new String[]{namespace, topic, subscription} : new String[]{namespace};
+
+        if (!exposeTopicLevelMetrics0) {
+            NAMESPACE_HANDLES.merge(namespace, 1, Integer::sum);
+        }
     }
 
     @Override
@@ -100,26 +118,42 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
             labels = labelFailed;
             counter = commitTxnFailedCounter;
         }
-        synchronized (closeLock) {
-            if (!closed) {
-                if (success) {
-                    commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
-                }
-                commitTxnCounter.labelValues(labels).inc();
+        recordIfOpen(() -> {
+            if (success) {
+                commitTxnLatency.labelValues(commitLatencyLabel).observe(TimeUnit.NANOSECONDS.toMicros(nanos));
             }
-        }
+            commitTxnCounter.labelValues(labels).inc();
+        });
         counter.increment();
     }
 
     @Override
     public void recordAbortTxn(boolean success) {
-        synchronized (closeLock) {
-            if (!closed) {
-                abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc();
-            }
-        }
+        recordIfOpen(() -> abortTxnCounter.labelValues(success ? labelSucceed : labelFailed).inc());
         var counter = success ? abortTxnSucceedCounter : abortTxnFailedCounter;
         counter.increment();
+    }
+
+    /**
+     * Writes to the Prometheus series of this handle. With the topic-level layout the write runs under
+     * {@link #closeLock} and only while the handle is open. With the namespace-level layout it runs under the lock
+     * of the namespace entry, which {@link #close()} also holds while it removes the shared series, and only while
+     * the namespace has an open handle, so that a record never creates a series that was removed. A record of a
+     * closed handle still counts as long as another handle keeps the shared series of the namespace.
+     */
+    private void recordIfOpen(Runnable record) {
+        if (exposeTopicLevelMetrics0) {
+            synchronized (closeLock) {
+                if (!closed) {
+                    record.run();
+                }
+            }
+            return;
+        }
+        NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
+            record.run();
+            return handles;
+        });
     }
 
     @Override
@@ -133,6 +167,19 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
                 abortTxnCounter.remove(this.labelFailed);
                 commitTxnLatency.remove(this.commitLatencyLabel);
             }
+        } else if (namespaceReleased.compareAndSet(false, true)) {
+            // The namespace-level series are shared by all handles of the namespace: remove them with the last one.
+            NAMESPACE_HANDLES.computeIfPresent(namespace, (ns, handles) -> {
+                if (handles > 1) {
+                    return handles - 1;
+                }
+                commitTxnCounter.remove(ns, "succeed");
+                commitTxnCounter.remove(ns, "failed");
+                abortTxnCounter.remove(ns, "succeed");
+                abortTxnCounter.remove(ns, "failed");
+                commitTxnLatency.remove(ns);
+                return null;
+            });
         }
     }
 
@@ -163,6 +210,22 @@ public class PendingAckHandleStatsImpl implements PendingAckHandleStats {
         }
         return ATTRIBUTES_UPDATER.updateAndGet(PendingAckHandleStatsImpl.this,
                 old -> old != null ? old : new PendingAckHandleAttributes(topic, subscription));
+    }
+
+    /**
+     * Unregisters the static metrics and forgets the open handles, so that the next handle registers them again
+     * with the layout it asks for.
+     */
+    @VisibleForTesting
+    static void resetForTest() {
+        for (var metric : new Collector[]{
+                commitTxnCounter, abortTxnCounter, commitTxnLatency}) {
+            if (metric != null) {
+                PrometheusRegistry.defaultRegistry.unregister(metric);
+            }
+        }
+        NAMESPACE_HANDLES.clear();
+        INITIALIZED.set(false);
     }
 
     static void initialize(boolean exposeTopicLevelMetrics) {

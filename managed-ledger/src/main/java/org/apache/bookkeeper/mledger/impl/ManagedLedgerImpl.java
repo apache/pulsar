@@ -133,6 +133,8 @@ import org.apache.bookkeeper.mledger.OffloadedLedgerHandle;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.bookkeeper.mledger.WaitingEntryCallBack;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
@@ -160,6 +162,7 @@ import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
 import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.apache.pulsar.common.util.DateFormatter;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.LazyLoadableValue;
@@ -1099,7 +1102,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // Jump to specific thread to avoid contention from writers writing from different threads, handing the adds
         // over in batches unless batching is disabled.
         try {
-            addEntryBatchingExecutor.execute(new AddEntryHandover(buffer, numberOfMessages, callback, ctx));
+            var handover = new AddEntryHandover(buffer, numberOfMessages, callback, ctx);
+            if (handover.trace != null && !(addEntryBatchingExecutor instanceof BatchingExecutorWrapper)) {
+                handover.beforeOffer();
+            }
+            addEntryBatchingExecutor.execute(handover);
         } catch (RuntimeException e) {
             // The add will not run: release the buffer retained for it, and fail the caller as before.
             buffer.release();
@@ -1115,17 +1122,34 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     /**
      * An add handed over to the executor, weighing the size of its entry in the handover batch that runs it.
      */
-    private final class AddEntryHandover implements BatchingExecutorWrapper.WeightedRunnable {
+    private final class AddEntryHandover implements BatchingExecutorWrapper.BatchHandover {
         private final ByteBuf buffer;
         private final int numberOfMessages;
         private final AddEntryCallback callback;
         private final Object ctx;
+        private final PublishTrace trace;
+        private long enqueued;
 
         AddEntryHandover(ByteBuf buffer, int numberOfMessages, AddEntryCallback callback, Object ctx) {
             this.buffer = buffer;
             this.numberOfMessages = numberOfMessages;
             this.callback = callback;
             this.ctx = ctx;
+            trace = PublishTrace.from(ctx);
+        }
+
+        @Override
+        public void beforeOffer() {
+            enqueued = PublishTrace.now(trace);
+        }
+
+        @Override
+        public void runInBatch(long submitted, long started) {
+            if (trace != null) {
+                trace.interval(Stage.ML_BATCH_QUEUE, enqueued, System.nanoTime());
+                trace.interval(Stage.ML_BATCH_DRAIN_QUEUE, submitted, started);
+            }
+            addEntry();
         }
 
         @Override
@@ -1135,6 +1159,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         @Override
         public void run() {
+            PublishTrace.finish(trace, Stage.ML_QUEUE, enqueued);
+            addEntry();
+        }
+
+        private void addEntry() {
             OpAddEntry addOperation = OpAddEntry.createNoRetainBuffer(ManagedLedgerImpl.this, buffer, numberOfMessages,
                     callback, ctx, currentLedgerTimeoutTriggered);
             internalAsyncAddEntry(addOperation);
@@ -1174,6 +1203,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             addOperation.failed(new ManagedLedgerTerminatedException("Managed ledger was already terminated"));
             return;
         } else if (state == State.Closed) {
+            if (!pendingAddEntries.isEmpty() || !addsClosingTheirLedger.isDone()) {
+                // The close of the managed ledger still completes the adds ahead of this one: it fails this one after
+                // them, so that a writer never sees an add rejected before the earlier ones are confirmed
+                pendingAddEntries.add(addOperation);
+                return;
+            }
             addOperation.failed(new ManagedLedgerAlreadyClosedException("Managed ledger was already closed"));
             return;
         } else if (state == State.WriteFailed) {
@@ -1182,6 +1217,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
         pendingAddEntries.add(addOperation);
 
+        if (addOperation.trace != null && state != State.LedgerOpened) {
+            addOperation.waitingForLedger = true;
+            addOperation.ledgerWaitStart = System.nanoTime();
+        }
         if (state == State.ClosingLedger || state == State.CreatingLedger) {
             // We don't have a ready ledger to write into
             // We are waiting for a new ledger to be created
@@ -1243,7 +1282,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return true;
         }
         try {
+            long start = PublishTrace.now(addOperation.trace);
             managedLedgerInterceptor.beforeAddEntry(addOperation, addOperation.getNumberOfMessages());
+            PublishTrace.finish(addOperation.trace, Stage.ML_INTERCEPTOR_ADD_ENTRY, start);
             return true;
         } catch (Exception e) {
             addOperation.failed(
@@ -2689,6 +2730,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     protected synchronized void updateLedgersIdsComplete(@Nullable LedgerHandle originalCurrentLedger) {
         STATE_UPDATER.set(this, State.LedgerOpened);
+        long opened = System.nanoTime();
         // Delete original "currentLedger" if it has been removed from "ledgers".
         if (originalCurrentLedger != null && !ledgers.containsKey(originalCurrentLedger.getId())){
             asyncDeleteLedgerWithConcurrencyLimit(originalCurrentLedger.getId(), (rc, ctx) -> {
@@ -2713,13 +2755,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (currentLedgerIsFull()) {
                 STATE_UPDATER.set(this, State.ClosingLedger);
                 op.setCloseWhenDone(true);
-                op.initiate();
+                op.initiateAfterOpen(opened);
                 log.debug().attr("ledgerId", currentLedger.getId())
                         .attr("queueSize", pendingAddEntries.size())
                         .log("Stop writing into ledger");
                 break;
             } else {
-                op.initiate();
+                op.initiateAfterOpen(opened);
             }
         }
     }
@@ -5563,12 +5605,24 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 cb.deleteComplete(rc, ctx1);
             };
             try {
-                deleteLedgerExecutor.execute(() -> {
+                // A CleanupTask, so that an executor shut down with shutdownNow() (see ExecutorProvider) runs it
+                // after the executor has terminated instead of discarding it with its callback never invoked.
+                deleteLedgerExecutor.execute((CleanupTask) () -> {
+                    if (deleteLedgerExecutor.isTerminated()) {
+                        // The task was queued when the executor was shut down. No permit was acquired.
+                        log.warn().attr("ledgerId", ledgerId)
+                                .log("The ledger deletion executor was shut down before deleting the ledger");
+                        cb.deleteComplete(BKException.Code.ClientClosedException, ctx);
+                        return;
+                    }
                     try {
                         deleteLedgerSemaphore.acquire();
                         bookKeeper.asyncDeleteLedger(ledgerId, cbWrapper, ctx);
                     } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         log.error().attr("ledgerId", ledgerId).log("Interrupted while waiting to delete ledger");
+                        // No permit was acquired, so report to the caller directly instead of through cbWrapper.
+                        cb.deleteComplete(BKException.Code.ClientClosedException, ctx);
                     }
                 });
             } catch (RejectedExecutionException e) {
@@ -5903,7 +5957,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     static final Predicate<Throwable> FAIL_ON_CONFLICT = (throwable) -> {
-        return !(throwable instanceof OffloadConflict) && Retries.NonFatalPredicate.test(throwable);
+        // The future of the offload completion fails with a CompletionException, which Retries.NonFatalPredicate
+        // treats as fatal, so the cause has to be tested. A BadVersionException is final as well: the metadata
+        // version is stale and the managed ledger is fenced, so a retry could not succeed.
+        Throwable cause = FutureUtil.unwrapCompletionException(throwable);
+        return !(cause instanceof OffloadConflict) && !(cause instanceof BadVersionException)
+                && Retries.NonFatalPredicate.test(cause);
     };
 
     static class OffloadConflict extends ManagedLedgerException {
@@ -6951,6 +7010,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             boolean isTimedOut = opAddEntry.lastInitTime != -1
                     && TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - opAddEntry.lastInitTime) >= timeoutSec;
             if (isTimedOut) {
+                if (opAddEntry.trace != null) {
+                    opAddEntry.trace.completeWrite(opAddEntry.traceAttempt, System.nanoTime(), "timeout");
+                }
                 log.warn().attr("ledgerId", opAddEntry.ledger != null ? opAddEntry.ledger.getId() : -1)
                         .attr("entryId", opAddEntry.entryId)
                         .attr("timeoutSec", timeoutSec)
