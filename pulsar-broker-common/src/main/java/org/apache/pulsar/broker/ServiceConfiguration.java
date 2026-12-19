@@ -1374,7 +1374,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
