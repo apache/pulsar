@@ -170,7 +170,8 @@ public class ModularLoadManagerImplTest {
             "testLoadSheddingPassesBundleNameAndCompletesAttempt",
             "testNamespaceIsolationPoliciesForPrimaryAndSecondaryBrokers",
             "testNeedBrokerDataUpdate",
-            "testOwnBrokerZnodeByMultipleBroker");
+            "testOwnBrokerZnodeByMultipleBroker",
+            "testSynchronousWriteRejectsUpdateWorker");
 
     public static class RecordingLoadSheddingStrategy implements LoadSheddingStrategy, ModularLoadManagerStrategy {
         private static final AtomicReference<RecordingLoadSheddingStrategy> INSTANCE = new AtomicReference<>();
@@ -555,6 +556,15 @@ public class ModularLoadManagerImplTest {
 
         assertTrue(loadManagerSpy.getLoadData().getBundleData().containsKey(bundle));
         assertTrue(metadataCache.get(bundleDataPath).join().isPresent());
+    }
+
+    @Test
+    public void testSynchronousWriteRejectsUpdateWorker() throws Exception {
+        CompletableFuture<Void> round = primaryLoadManager.getUpdateExecutor().submit(() -> {
+            expectThrows(IllegalStateException.class, primaryLoadManager::writeBundleDataOnZooKeeper);
+            return primaryLoadManager.writeBundleDataOnZooKeeperAsync();
+        }).get(10, TimeUnit.SECONDS);
+        round.get(10, TimeUnit.SECONDS);
     }
 
     @Test

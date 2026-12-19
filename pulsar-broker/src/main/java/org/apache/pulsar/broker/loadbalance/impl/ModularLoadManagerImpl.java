@@ -161,7 +161,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     private PulsarResources pulsarResources;
 
-    // Executor service used to update broker data.
+    // Executor service used to update broker data. It also runs the load data write batches.
+    private final ExecutorProvider.ExtendedThreadFactory updateThreadFactory =
+            new ExecutorProvider.ExtendedThreadFactory("pulsar-modular-load-manager");
     private final ExecutorService executors;
 
     // check if given broker can load persistent/non-persistent topic
@@ -185,10 +187,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     private long unloadBundleCount = 0;
 
     private final Lock lock = new ReentrantLock();
-    // Serializes the removals of bundles from loadData, with the deletions of their data from the metadata store, and
-    // writeBundleDataOnZooKeeper(). Otherwise a write that collected a bundle before its removal can recreate the
-    // bundle's data after the deletion, and nothing deletes it again.
+    // Order aggregation and removal against batch selection and submission.
     private final Object bundleDataLock = new Object();
+    private LoadDataWriter loadDataWriter;
     private final Set<String> knownBrokers = new HashSet<>();
     private Map<String, String> bundleBrokerAffinityMap;
     // array used for sorting and select topK bundles
@@ -206,8 +207,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         filterPipeline = new ArrayList<>();
         loadData = new LoadData();
         preallocatedBundleToBroker = new ConcurrentHashMap<>();
-        executors = PulsarExecutors.newSingleThreadExecutor(
-                new ExecutorProvider.ExtendedThreadFactory("pulsar-modular-load-manager"), false);
+        executors = PulsarExecutors.newSingleThreadExecutor(updateThreadFactory, false);
         this.brokerToFailureDomainMap = new HashMap<>();
         this.bundleBrokerAffinityMap = new ConcurrentHashMap<>();
         this.brokerTopicLoadingPredicate = new BrokerTopicLoadingPredicate() {
@@ -237,6 +237,15 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     public void initialize(final PulsarService pulsar) {
         this.pulsar = pulsar;
         this.pulsarResources = pulsar.getPulsarResources();
+        loadDataWriter = LoadDataWriter.builder()
+                .data(loadData)
+                .resources(pulsarResources.getLoadBalanceResources())
+                .bundleDataLock(bundleDataLock)
+                .worker(executors)
+                .nextBatchExecutor(LoadDataWriter.delayed(executors,
+                        pulsar.getConfiguration().getLoadBalancerLoadDataWriteBatchDelayMillis()))
+                .batchSize(pulsar.getConfiguration().getLoadBalancerLoadDataWriteBatchSize())
+                .build();
         brokersData = pulsar.getCoordinationService().getLockManager(LocalBrokerData.class);
         metadataStoreListenerCleanups.add(
                 pulsar.getLocalMetadataStore().registerCancellableListener(this::handleDataNotification));
@@ -1271,6 +1280,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     public void stop() throws PulsarServerException {
         metadataStoreListenerCleanups.forEach(Runnable::run);
         metadataStoreListenerCleanups.clear();
+        if (loadDataWriter != null) {
+            loadDataWriter.stop();
+        }
         executors.shutdownNow();
 
         try {
@@ -1431,74 +1443,52 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     /**
-     * As the leader broker, write bundle data aggregated from all brokers to metadata store.
+     * Wait for the full write round, including the delays between batches. If a round is already
+     * queued or running, wait for that round without refreshing its selection.
+     *
+     * @throws IllegalStateException on the update worker, which must remain free to run the batches.
+     *         Use {@link #writeBundleDataOnZooKeeperAsync()} there without blocking on the result.
      */
     @Override
     public void writeBundleDataOnZooKeeper() {
-        if (!isLeader()) {
-            return;
+        if (Thread.currentThread() == updateThreadFactory.getThread()) {
+            throw new IllegalStateException("Use writeBundleDataOnZooKeeperAsync() on the load manager update worker");
         }
-        // Hold the lock until the writes complete, so that the bundles removed meanwhile are deleted after them
-        synchronized (bundleDataLock) {
+        try {
+            writeBundleDataOnZooKeeperAsync().join();
+        } catch (CompletionException e) {
+            log.warn().exception(e).log("Failed to persist load data");
+        }
+    }
+
+    // Start a write round without waiting for it. The round runs on the update worker.
+    CompletableFuture<Void> writeBundleDataOnZooKeeperAsync() {
+        // Pass the callbacks per call, not at construction, so they act on the instance this is called on,
+        // such as a Mockito spy that stubs isLeader().
+        return loadDataWriter.write(this::isLeader, () -> {
             updateBundleData();
-            if (!isLeader()) {
-                return;
-            }
-            // Write the bundle data to metadata store.
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
-            boolean leadershipLost = false;
-
-            // use synchronized to protect bundleArr.
-            synchronized (bundleArr) {
-                int updateBundleCount = selectTopKBundle();
-                for (Map.Entry<String, ? extends Comparable> entry : bundleArr.subList(0, updateBundleCount)) {
-                    if (!isLeader()) {
-                        leadershipLost = true;
-                        break;
-                    }
-                    futures.add(pulsarResources.getLoadBalanceResources().getBundleDataResources().updateBundleData(
-                            entry.getKey(), (BundleData) entry.getValue()));
-                }
-            }
-
-            // Write the time average broker data to metadata store.
-            if (!leadershipLost) {
-                for (Map.Entry<String, BrokerData> entry : loadData.getBrokerData().entrySet()) {
-                    if (!isLeader()) {
-                        break;
-                    }
-                    final String broker = entry.getKey();
-                    final TimeAverageBrokerData data = entry.getValue().getTimeAverageData();
-                    futures.add(pulsarResources.getLoadBalanceResources()
-                            .getBrokerTimeAverageDataResources().updateTimeAverageBrokerData(broker, data));
-                }
-            }
-            try {
-                FutureUtil.waitForAll(futures).join();
-            } catch (Exception e) {
-                log.warn().exception(e).log("Error when writing metadata data to store");
-            }
-        }
+            int count = selectTopKBundle();
+            return bundleArr.subList(0, count).stream().map(Map.Entry::getKey).toList();
+        });
     }
 
     private void deleteBundleDataFromMetadataStore(String bundle) {
         try {
-            pulsarResources.getLoadBalanceResources().getBundleDataResources().deleteBundleData(bundle).join();
+            loadDataWriter.deleteBundle(bundle).join();
         } catch (Exception e) {
-            if (!(e.getCause() instanceof NotFoundException)) {
+            if (!(FutureUtil.unwrapCompletionException(e) instanceof NotFoundException)) {
                 log.warn().attr("bundle", bundle).exception(e).log("Failed to delete bundle-data from metadata store");
             }
         }
     }
 
     private void deleteTimeAverageDataFromMetadataStoreAsync(String broker) {
-        pulsarResources.getLoadBalanceResources()
-                .getBrokerTimeAverageDataResources().deleteTimeAverageBrokerData(broker).whenComplete((__, ex) -> {
-                    if (ex != null && !(ex.getCause() instanceof MetadataStoreException.NotFoundException)) {
-                        log.warn().attr("broker", broker).exception(ex)
-                                .log("Failed to delete dead broker time " + "average data from metadata store");
-                    }
-                });
+        loadDataWriter.deleteBroker(broker).whenComplete((ignored, error) -> {
+            if (error != null && !(FutureUtil.unwrapCompletionException(error) instanceof NotFoundException)) {
+                log.warn().attr("broker", broker).exception(error)
+                        .log("Failed to delete dead broker time average data from metadata store");
+            }
+        });
     }
 
     @Override
