@@ -1719,6 +1719,54 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public Object[][] trimCandidateLedgerIds() {
+        return new Object[][] {{1L}, {2L}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "trimCandidateLedgerIds")
+    public void testTrimSyncRollbackPreservesConcurrentLedgerProperty(long ledgerId) throws Exception {
+        MetaStore store = mock(MetaStore.class);
+        AtomicReference<MetaStoreCallback<Void>> pendingPropertyCb = new AtomicReference<>();
+        doAnswer(inv -> {
+            pendingPropertyCb.set(inv.getArgument(3));
+            return null;
+        }).doAnswer(inv -> {
+            throw new IllegalStateException("injected synchronous trim store failure");
+        }).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
+
+        @Cleanup ManagedLedgerImpl ledger = spy(new ManagedLedgerImpl(
+                factory, bkc, store, defaultConfig(), factory.scheduledExecutor, "trim-preserve-prop"));
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+        ledger.getConfig().setLedgerOffloader(offloader).setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        ledger.ledgers.put(1L, new LedgerInfo().setLedgerId(1));
+        LedgerInfo offloaded = new LedgerInfo().setLedgerId(2).setTimestamp(ledger.getClock().millis());
+        offloaded.setOffloadContext().setComplete(true);
+        ledger.ledgers.put(2L, offloaded);
+        ledger.ledgers.put(3L, new LedgerInfo().setLedgerId(3));
+
+        CompletableFuture<Void> propertyUpdate = ledger.asyncAddLedgerProperty(ledgerId, "key", "value");
+        // Complete the in-flight property update after candidate selection and right before metadataMutex.tryLock().
+        doAnswer(inv -> {
+            MetaStoreCallback<Void> cb = pendingPropertyCb.getAndSet(null);
+            if (cb != null) {
+                cb.operationComplete(null, mock(Stat.class));
+            }
+            return inv.callRealMethod();
+        }).when(ledger).isOffloadedNeedsDelete(any(), any());
+
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        ledger.internalTrimLedgers(false, trim);
+        propertyUpdate.get(5, TimeUnit.SECONDS);
+        expectThrows(ExecutionException.class, () -> trim.get(5, TimeUnit.SECONDS));
+
+        assertEquals(ledger.asyncGetLedgerProperty(ledgerId, "key").get(5, TimeUnit.SECONDS), "value");
+        assertFalse(ledger.ledgers.get(2L).getOffloadContext().isBookkeeperDeleted());
+        assertMutexReleasedExactlyOnce(ledger.metadataMutex, "metadataMutex");
+        assertMutexReleasedExactlyOnce(ledger.trimmerMutex, "trimmerMutex");
+    }
+
     private ManagedLedgerFactoryImpl factoryWithScheduler(FaultInjectionMetadataStore store,
                                                           OrderedScheduler scheduler) throws Exception {
         return new ManagedLedgerFactoryImpl(store, bkc) {

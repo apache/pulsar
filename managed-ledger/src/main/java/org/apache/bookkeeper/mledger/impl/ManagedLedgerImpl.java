@@ -1606,6 +1606,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // and added to the managed ledger after `internalTrimLedgers`.
         // For more details, see https://github.com/apache/pulsar/pull/23951.
         synchronized (this) {
+            checkManagedLedgerIsOpen();
+            checkFenced();
             cachedNonDurableCursor = getCachedNonDurableCursor(cursorName);
             if (cachedNonDurableCursor != null) {
                 return cachedNonDurableCursor;
@@ -2643,7 +2645,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private synchronized void failRollover(long generation, ManagedLedgerException error) {
         lastLedgerCreationFailureTimestamp = clock.millis();
-        // Fencing already failed the pending adds. Never fail adds belonging to a newer creation.
+        // Close and fencing handle pending adds on their own paths. Never fail adds belonging to a newer creation.
         if (generation != ledgerCreationGeneration || state == State.Closed || state.isFenced()) {
             return;
         }
@@ -5246,6 +5248,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
 
             try {
+                // Refresh candidates in case a property update or shadow source callback modified ledgers before
+                // metadataMutex was acquired.
+                ledgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                offloadedLedgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                ledgersToDelete.removeIf(Objects::isNull);
+                offloadedLedgersToDelete.removeIf(Objects::isNull);
                 advanceCursorsIfNecessary(ledgersToDelete);
             } catch (Exception e) {
                 log.info().exceptionMessage(e).log("Failed to advance cursors while trimming ledgers");
@@ -5366,6 +5374,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
                                                List<LedgerInfo> offloadedLedgersToDelete) {
+        if (!ownsLedgerData()) {
+            return;
+        }
         for (LedgerInfo ls : ledgersToDelete) {
             if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
