@@ -74,6 +74,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -3130,6 +3131,39 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         boolean isAwaitingInit() {
             beforeAwaitingInitCheck.run();
             return !serviceUnitsAwaitingInit.isEmpty();
+        }
+    }
+
+    @Test
+    public void testHealthCheckFailsFastWhenPulsarExecutorIsShutDown() throws Exception {
+        // A channel of its own that is never started, whose PulsarService has a shut-down executor, as in
+        // PulsarService.closeAsync before the load manager is stopped
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var channel = spy(new ServiceUnitStateChannelImpl(pulsar1));
+        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+        doReturn(pulsarAdmin).when(channel).getPulsarAdmin();
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        failBrokerHealthChecks.set(true);
+        try {
+            var method = ServiceUnitStateChannelImpl.class.getDeclaredMethod("healthCheckBrokerAsync", String.class);
+            method.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var future = (CompletableFuture<Void>) method.invoke(channel, "broker-x");
+
+            // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
+            // caller's timeout.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(future.isDone(),
+                            "The health-check future is never completed when the executor rejects the retry"));
+            var e = expectThrows(ExecutionException.class, future::get);
+            assertTrue(e.getCause() instanceof RejectedExecutionException, "" + e.getCause());
+        } finally {
+            failBrokerHealthChecks.set(false);
         }
     }
 }
