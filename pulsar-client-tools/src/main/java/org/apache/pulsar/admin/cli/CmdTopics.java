@@ -43,7 +43,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -1896,7 +1895,7 @@ public class CmdTopics extends CmdBase {
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
             final int retentionTimeInMin = retentionTimeInSec != -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
