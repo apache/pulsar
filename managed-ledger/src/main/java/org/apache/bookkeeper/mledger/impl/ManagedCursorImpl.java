@@ -762,7 +762,12 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public boolean putProperty(String key, Long value) {
-        if (lastMarkDeleteEntry != null) {
+        if (lastMarkDeleteEntry == null) {
+            return false;
+        }
+        // One lock for both steps: admitting a mark-delete that keeps the properties, flushing the queue and
+        // installing the flushed entry as lastMarkDeleteEntry all run under it, so the change lands on one of them.
+        synchronized (pendingMarkDeleteOps) {
             updateQueuedMarkDeleteProperties(properties -> {
                 Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
                 newProperties.put(key, value);
@@ -779,14 +784,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
                 return newLastMarkDeleteEntry;
             });
-            return true;
         }
-        return false;
+        return true;
     }
 
     @Override
     public boolean removeProperty(String key) {
-        if (lastMarkDeleteEntry != null) {
+        if (lastMarkDeleteEntry == null) {
+            return false;
+        }
+        // See putProperty: both steps run under the pendingMarkDeleteOps lock.
+        synchronized (pendingMarkDeleteOps) {
             updateQueuedMarkDeleteProperties(properties -> {
                 if (properties != null && properties.containsKey(key)) {
                     Map<String, Long> newProperties = new HashMap<>(properties);
@@ -809,9 +817,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
                 return last;
             });
-            return true;
         }
-        return false;
+        return true;
     }
 
     /**

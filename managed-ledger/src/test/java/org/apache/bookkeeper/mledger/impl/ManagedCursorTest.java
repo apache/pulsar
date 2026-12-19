@@ -9695,6 +9695,22 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedLedger ledger = factory.open("my_test_ledger_28312", config);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1",
                 CommandSubscribe.InitialPosition.Earliest, Map.of("removed", 1L, "kept", 2L), Map.of());
+        // The cursor ledger is created by the first mark-delete; until then a mark-delete is queued for that instead
+        Position p0 = ledger.addEntry(new byte[]{0});
+        CompletableFuture<Void> opened = new CompletableFuture<>();
+        cursor.asyncMarkDelete(p0, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                opened.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                opened.completeExceptionally(exception);
+            }
+        }, null);
+        opened.get(5, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
         Position p1 = ledger.addEntry(new byte[]{1});
         assertEquals(cursor.getProperties(), Map.of("removed", 1L, "kept", 2L));
 
@@ -9727,6 +9743,78 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.close();
         ManagedCursorImpl reopened = (ManagedCursorImpl) ledger.openCursor("c1");
         assertEquals(reopened.getProperties(), expected);
+    }
+
+    @Test
+    public void testRemovePropertyWhileMarkDeleteIsAdmittedConcurrently() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setThrottleMarkDelete(0);
+        ManagedLedger ledger = factory.open("my_test_ledger_28312_concurrent", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1",
+                CommandSubscribe.InitialPosition.Earliest, Map.of("removed", 1L, "kept", 2L), Map.of());
+        // The cursor ledger is created by the first mark-delete; until then a mark-delete is queued for that instead
+        Position p0 = ledger.addEntry(new byte[]{0});
+        CompletableFuture<Void> opened = new CompletableFuture<>();
+        cursor.asyncMarkDelete(p0, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                opened.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                opened.completeExceptionally(exception);
+            }
+        }, null);
+        opened.get(5, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+        Position p1 = ledger.addEntry(new byte[]{1});
+
+        CompletableFuture<Void> markDeleted = new CompletableFuture<>();
+        Thread markDeleteThread = new Thread(() -> cursor.asyncMarkDelete(p1, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                markDeleted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                markDeleted.completeExceptionally(exception);
+            }
+        }, null));
+
+        // While removeProperty is between the update of the queued entries and the update of lastMarkDeleteEntry,
+        // another thread tries to queue a mark-delete that keeps the properties. It either queues (and snapshots the
+        // properties with the removed key) or has to wait for removeProperty, which must then cover it.
+        AtomicBoolean hookRan = new AtomicBoolean();
+        Map<String, Long> hookedProperties = new HashMap<>(Map.of("removed", 1L, "kept", 2L)) {
+            @Override
+            public boolean containsKey(Object key) {
+                if (hookRan.compareAndSet(false, true)) {
+                    markDeleteThread.start();
+                    Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() ->
+                            markDeleteThread.getState() == Thread.State.BLOCKED
+                                    || markDeleteThread.getState() == Thread.State.TERMINATED);
+                }
+                return super.containsKey(key);
+            }
+        };
+        cursor.readOperationStarted();
+        cursor.lastMarkDeleteEntry = cursor.new MarkDeleteEntry(cursor.getMarkDeletedPosition(), hookedProperties,
+                null, null);
+
+        assertTrue(cursor.removeProperty("removed"));
+        assertTrue(hookRan.get());
+        markDeleteThread.join(10_000);
+        assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
+
+        cursor.readOperationCompleted();
+        markDeleted.get(5, TimeUnit.SECONDS);
+        assertEquals(cursor.getProperties(), Map.of("kept", 2L));
+
+        cursor.close();
+        ManagedCursorImpl reopened = (ManagedCursorImpl) ledger.openCursor("c1");
+        assertEquals(reopened.getProperties(), Map.of("kept", 2L));
     }
 
 }
