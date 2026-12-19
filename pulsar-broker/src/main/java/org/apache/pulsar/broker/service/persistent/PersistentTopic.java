@@ -2161,15 +2161,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
 
         //close entry filters
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach((filter) -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-                }
-            });
-        }
+        closeEntryFilters();
 
         if (topicCompactionService != null) {
             try {

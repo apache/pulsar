@@ -206,6 +206,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
     private final Object entryFiltersUpdateLock = new Object();
+    // guarded by entryFiltersUpdateLock
+    private boolean entryFiltersClosed;
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1418,6 +1420,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     public void updateEntryFilters() {
         final List<EntryFilter> replaced;
         synchronized (entryFiltersUpdateLock) {
+            if (entryFiltersClosed) {
+                // The topic is closed, so a list loaded now would never be closed.
+                return;
+            }
             final Pair<String, List<EntryFilter>> previous = entryFilters;
             final EntryFilters entryFiltersPolicy = isSystemTopic() ? null : getEntryFiltersPolicy();
             if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
@@ -1440,8 +1446,43 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
             replaced = previous == null ? Collections.emptyList() : previous.getRight();
         }
-        // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
+        // The existing dispatchers cache the filters, so they have to switch to the new ones before the replaced
+        // filters are closed.
+        refreshSubscriptionEntryFilters();
+        // A dispatcher may be filtering a batch with the replaced filters, so they are closed after a delay.
         brokerService.closeReplacedEntryFilters(replaced);
+    }
+
+    private void refreshSubscriptionEntryFilters() {
+        final Map<String, ? extends Subscription> subscriptions = getSubscriptions();
+        if (subscriptions == null) {
+            // The entry filters are also updated while the topic is constructed, before it has any subscription.
+            return;
+        }
+        subscriptions.values().forEach(subscription -> {
+            if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                entryFilterSupport.refreshEntryFilters();
+            }
+        });
+    }
+
+    /**
+     * Close the entry filters of the topic and stop loading new ones. It is synchronized with
+     * {@link #updateEntryFilters()}, so that a filter list is closed either here or as a replaced list, never both.
+     */
+    protected void closeEntryFilters() {
+        final List<EntryFilter> filters;
+        synchronized (entryFiltersUpdateLock) {
+            entryFiltersClosed = true;
+            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
+        }
+        filters.forEach(filter -> {
+            try {
+                filter.close();
+            } catch (Throwable e) {
+                log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
+            }
+        });
     }
 
     public long getMsgInCounter() {

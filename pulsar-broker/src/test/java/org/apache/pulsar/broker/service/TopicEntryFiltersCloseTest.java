@@ -18,10 +18,14 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,7 +39,10 @@ import org.apache.pulsar.broker.service.plugin.EntryFilterMetaData;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
 import org.apache.pulsar.broker.service.plugin.EntryFilterTest;
 import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
+import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -118,6 +125,81 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
                 verify(filterA, times(1)).close();
                 verify(filterB, times(1)).close();
             });
+        } finally {
+            FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", oldProvider, true);
+        }
+    }
+
+    @Test(timeOut = 300_000)
+    public void testExistingDispatcherSwitchesToNewFiltersBeforeReplacedFiltersAreClosed() throws Exception {
+        final RecordingProvider provider = new RecordingProvider(conf);
+        provider.setMockEntryFilters(
+                new EntryFilterDefinition("filterA", null, EntryFilterTest.class.getName()),
+                new EntryFilterDefinition("filterB", null, EntryFilterTest.class.getName()));
+        final EntryFilterProvider oldProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", provider, true);
+        try {
+            final String topic = newTopicName();
+            admin.topics().createNonPartitionedTopic(topic);
+            admin.topicPolicies().setEntryFiltersPerTopic(topic, new EntryFilters("filterA"));
+            Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterA", List.of())
+                    .size(), 1));
+            final EntryFilter filterA = provider.loaded.get("filterA").get(0);
+
+            // The subscription, and so its dispatcher, exists before the policy changes.
+            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                    .subscriptionName("sub").subscribe();
+                 Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create()) {
+                producer.send("before");
+                assertNotNull(consumer.receive(10, TimeUnit.SECONDS));
+
+                admin.topicPolicies().setEntryFiltersPerTopic(topic, new EntryFilters("filterB"));
+                Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterB",
+                        List.of()).size(), 1));
+                final EntryFilter filterB = provider.loaded.get("filterB").get(0);
+
+                // filterA is closed after a delay, and the dispatcher must not use it after that.
+                Awaitility.await().atMost(120, TimeUnit.SECONDS).untilAsserted(() -> verify(filterA, times(1))
+                        .close());
+                clearInvocations(filterA, filterB);
+                producer.send("after");
+                assertNotNull(consumer.receive(10, TimeUnit.SECONDS));
+                verify(filterA, never()).filterEntry(any(), any());
+                verify(filterB, times(1)).filterEntry(any(), any());
+            }
+        } finally {
+            FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", oldProvider, true);
+        }
+    }
+
+    @Test(timeOut = 300_000)
+    public void testEntryFiltersAreNotLoadedAfterTopicClose() throws Exception {
+        final RecordingProvider provider = new RecordingProvider(conf);
+        provider.setMockEntryFilters(
+                new EntryFilterDefinition("filterA", null, EntryFilterTest.class.getName()),
+                new EntryFilterDefinition("filterB", null, EntryFilterTest.class.getName()));
+        final EntryFilterProvider oldProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", provider, true);
+        try {
+            final String topic = newTopicName();
+            admin.topics().createNonPartitionedTopic(topic);
+            final AbstractTopic abstractTopic =
+                    (AbstractTopic) pulsar.getBrokerService().getTopic(topic, false).get().orElseThrow();
+            admin.topicPolicies().setEntryFiltersPerTopic(topic, new EntryFilters("filterA"));
+            Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterA", List.of())
+                    .size(), 1));
+            final EntryFilter filterA = provider.loaded.get("filterA").get(0);
+
+            abstractTopic.close(false).get(30, TimeUnit.SECONDS);
+            verify(filterA, times(1)).close();
+
+            // A policy update that races with the topic close must not load filters that nothing closes, nor
+            // schedule another close of the filters the topic close already closed.
+            abstractTopic.getHierarchyTopicPolicies().getEntryFilters()
+                    .updateTopicValue(new EntryFilters("filterB"));
+            abstractTopic.updateEntryFilters();
+            assertEquals(provider.loaded.getOrDefault("filterB", List.of()).size(), 0);
+            verify(filterA, times(1)).close();
         } finally {
             FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", oldProvider, true);
         }

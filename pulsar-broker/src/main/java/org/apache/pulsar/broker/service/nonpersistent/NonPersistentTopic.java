@@ -569,15 +569,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach(filter -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-                }
-            });
-        }
+        closeEntryFilters();
 
         CompletableFuture<Void> clientCloseFuture =
                 closeWithoutWaitingClientDisconnect ? CompletableFuture.completedFuture(null)
