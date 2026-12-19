@@ -446,4 +446,27 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
             admin.brokers().deleteDynamicConfiguration("topicsPatternRegexImplementation");
         }
     }
+
+    @Test
+    public void testSubscriptionTypesEnabledRejectsInvalidValues() throws Exception {
+        try {
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "shared"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "foo"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared,foo"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", " "));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared,,Failover"));
+
+            admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared, Key_Shared");
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.brokers().getAllDynamicConfigurations().get("subscriptionTypesEnabled"),
+                    "Shared, Key_Shared"));
+        } finally {
+            admin.brokers().deleteDynamicConfiguration("subscriptionTypesEnabled");
+        }
+    }
 }
