@@ -306,11 +306,14 @@ class OpReadEntry implements ReadEntriesCallback {
      * settled. Must only be invoked without holding a batch callback's monitor.
      */
     void readEntriesFailedGuarded(List<Entry> prefix, ManagedLedgerException exception, Object ctx) {
+        List<Entry> filteredPrefix = prefix;
         try {
             // Entries that were individually deleted while the range reads were in flight must not be
             // delivered; filterReadEntries releases the entries it drops. Matches the sequential path,
             // which filters every delivered batch in internalReadEntriesComplete.
-            List<Entry> filteredPrefix = prefix.isEmpty() ? prefix : cursor.filterReadEntries(prefix);
+            if (!prefix.isEmpty()) {
+                filteredPrefix = cursor.filterReadEntries(prefix);
+            }
             if (!filteredPrefix.isEmpty()) {
                 // Move the read position of the cursor to the next position of the last read entry,
                 // or the same entry would be delivered to the consumer more than once.
@@ -318,6 +321,14 @@ class OpReadEntry implements ReadEntriesCallback {
                 Position nextReadPosition = cursor.getNextAvailablePosition(entry.getPosition());
                 updateReadPosition(nextReadPosition);
             }
+        } catch (Throwable error) {
+            // The prefix has not been handed off. Discard it and use the ordinary failure path to
+            // settle the pending read once, so it cannot hold a queued cursor reset indefinitely.
+            EntryImpl.releaseDiscarded(filteredPrefix);
+            filteredPrefix = Collections.emptyList();
+            exception = ManagedLedgerException.getManagedLedgerException(error);
+        }
+        try {
             internalReadEntriesFailed(filteredPrefix, exception, ctx);
         } catch (Throwable throwable) {
             log.error().attr("op", this).exception(throwable)
