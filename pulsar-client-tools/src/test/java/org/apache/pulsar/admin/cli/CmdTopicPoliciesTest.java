@@ -19,7 +19,10 @@
 package org.apache.pulsar.admin.cli;
 
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -46,6 +49,32 @@ public class CmdTopicPoliciesTest {
 
         verify(topicPolicies, times(1)).setRetention("persistent://public/default/topic",
                 new RetentionPolicies(200 * 24 * 60, 2 * 1024 * 1024));
+    }
+
+    @Test
+    public void testSetMessageTTLCmd() throws Exception {
+        TopicPolicies topicPolicies = mock(TopicPolicies.class);
+
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topicPolicies(anyBoolean())).thenReturn(topicPolicies);
+
+        CmdTopicPolicies cmd = new CmdTopicPolicies(() -> admin);
+
+        cmd.run("set-message-ttl public/default/topic -t 2h".split("\\s+"));
+        verify(topicPolicies, times(1)).setMessageTTL("persistent://public/default/topic", 7200);
+    }
+
+    @Test
+    public void testSetMessageTTLRejectsValueThatDoesNotFitInInt() throws Exception {
+        TopicPolicies topicPolicies = mock(TopicPolicies.class);
+
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topicPolicies(anyBoolean())).thenReturn(topicPolicies);
+
+        CmdTopicPolicies cmd = new CmdTopicPolicies(() -> admin);
+
+        cmd.run("set-message-ttl public/default/topic -t 4294967296s".split("\\s+"));
+        verify(topicPolicies, never()).setMessageTTL(anyString(), anyInt());
     }
 
     @Test
