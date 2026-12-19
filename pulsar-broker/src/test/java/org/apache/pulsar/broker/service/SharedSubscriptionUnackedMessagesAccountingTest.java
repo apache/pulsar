@@ -225,6 +225,51 @@ public class SharedSubscriptionUnackedMessagesAccountingTest extends ProducerCon
         }
     }
 
+    // An entry that the pending acks map refuses (for example a Key_Shared hash that is still draining) is skipped,
+    // never sent, and never enters the map, so nothing would ever debit it. It must not be counted as unacked.
+    @Test(timeOut = 60_000)
+    public void testEntriesRefusedByPendingAcksAreNotCountedAsUnacked() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "refused-pending-acks-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topicName).enableBatching(false).create();
+             var client = pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topicName)
+                     .subscriptionName(subscriptionName)
+                     .subscriptionType(SubscriptionType.Shared)
+                     .receiverQueueSize(10)
+                     .subscribe()) {
+            BrokerService brokerService = pulsar.getBrokerService();
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            Subscription subscription = topic.getSubscription(subscriptionName);
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    (PersistentDispatcherMultipleConsumers) subscription.getDispatcher();
+            Consumer brokerConsumer = dispatcher.getConsumers().get(0);
+            // The client's initial flow command arrives asynchronously, wait for it before taking the baseline.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertEquals(brokerConsumer.getAvailablePermits(), 10));
+            int permitsBefore = brokerConsumer.getAvailablePermits();
+
+            brokerConsumer.setPendingAcksAddHandler((c, ledgerId, entryId, stickyKeyHash) -> false);
+            for (int i = 0; i < 5; i++) {
+                producer.send("m-" + i);
+            }
+
+            // The dispatcher consumes permits for the skipped entries even though nothing is sent.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertThat(brokerConsumer.getAvailablePermits()).isLessThan(permitsBefore));
+
+            // Dispatch holds the dispatcher monitor while it counts, so this waits for it to finish.
+            synchronized (dispatcher) {
+                assertEquals(brokerConsumer.getPendingAcks().size(), 0);
+                assertEquals(brokerConsumer.getUnackedMessages(), 0);
+                assertEquals(dispatcher.getTotalUnackedMessages(), 0);
+                assertEquals(brokerService.getTotalUnackedMessages(), 0);
+            }
+        }
+    }
+
     @DataProvider
     public Object[][] subscriptionTypes() {
         return new Object[][] {
