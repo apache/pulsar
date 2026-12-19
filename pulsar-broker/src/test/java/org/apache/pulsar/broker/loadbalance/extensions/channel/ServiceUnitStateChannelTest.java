@@ -3150,10 +3150,7 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         brokerHealthCheck.set(FAILED_HEALTH_CHECK);
         failBrokerHealthChecks.set(true);
         try {
-            var method = ServiceUnitStateChannelImpl.class.getDeclaredMethod("healthCheckBrokerAsync", String.class);
-            method.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            var future = (CompletableFuture<Void>) method.invoke(channel, "broker-x");
+            var future = channel.healthCheckBrokerAsync("broker-x");
 
             // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
             // caller's timeout.

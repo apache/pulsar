@@ -1677,7 +1677,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 .log("Finished cleanup waiting for orphan broker: . Elapsed ms");
     }
 
-    private CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
+    @VisibleForTesting
+    CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         doHealthCheckBrokerAsyncWithRetries(brokerId, 0, future);
         return future;
