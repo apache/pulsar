@@ -70,6 +70,7 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.LongStream;
 import lombok.Getter;
 import org.apache.bookkeeper.client.AsyncCallback.CloseCallback;
@@ -282,7 +283,12 @@ public class ManagedCursorImpl implements ManagedCursor {
         final Position newPosition;
         final MarkDeleteCallback callback;
         final Object ctx;
-        final Map<String, Long> properties;
+        // Replaced in place only while the entry is queued in pendingMarkDeleteOps, under that lock, so that
+        // putProperty and removeProperty also apply to a queued entry that keeps the cursor properties
+        volatile Map<String, Long> properties;
+        // The caller passed no properties, so the entry carries the cursor properties as they were when it was
+        // queued. Properties given explicitly by the caller are not changed by putProperty and removeProperty.
+        boolean keepsCursorProperties;
         final Runnable alignAcknowledgeStatusAfterPersisted;
         // Only a cursor reset supplies its own alignAcknowledgeStatusAfterPersisted, which replaces the whole
         // acknowledgment state, so it must be persisted and applied even when other entries are queued behind it.
@@ -756,7 +762,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public boolean putProperty(String key, Long value) {
-        if (lastMarkDeleteEntry != null) {
+        if (lastMarkDeleteEntry == null) {
+            return false;
+        }
+        // One lock for both steps: admitting a mark-delete that keeps the properties, flushing the queue and
+        // installing the flushed entry as lastMarkDeleteEntry all run under it, so the change lands on one of them.
+        synchronized (pendingMarkDeleteOps) {
+            updateQueuedMarkDeleteProperties(properties -> {
+                Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
+                newProperties.put(key, value);
+                return newProperties;
+            });
             LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
                 Map<String, Long> properties = last.properties;
                 Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
@@ -768,14 +784,25 @@ public class ManagedCursorImpl implements ManagedCursor {
 
                 return newLastMarkDeleteEntry;
             });
-            return true;
         }
-        return false;
+        return true;
     }
 
     @Override
     public boolean removeProperty(String key) {
-        if (lastMarkDeleteEntry != null) {
+        if (lastMarkDeleteEntry == null) {
+            return false;
+        }
+        // See putProperty: both steps run under the pendingMarkDeleteOps lock.
+        synchronized (pendingMarkDeleteOps) {
+            updateQueuedMarkDeleteProperties(properties -> {
+                if (properties != null && properties.containsKey(key)) {
+                    Map<String, Long> newProperties = new HashMap<>(properties);
+                    newProperties.remove(key);
+                    return newProperties;
+                }
+                return properties;
+            });
             LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
                 Map<String, Long> properties = last.properties;
                 if (properties != null && properties.containsKey(key)) {
@@ -790,9 +817,23 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
                 return last;
             });
-            return true;
         }
-        return false;
+        return true;
+    }
+
+    /**
+     * Applies a property change to the queued mark-delete entries that keep the cursor properties. They were queued
+     * behind a pending read or a cursor ledger switch with the properties the cursor had at that time, and these
+     * become the cursor properties when they run, so a change made in the meantime would otherwise be overwritten.
+     */
+    private void updateQueuedMarkDeleteProperties(UnaryOperator<Map<String, Long>> update) {
+        synchronized (pendingMarkDeleteOps) {
+            for (MarkDeleteEntry entry : pendingMarkDeleteOps) {
+                if (entry.keepsCursorProperties) {
+                    entry.properties = update.apply(entry.properties);
+                }
+            }
+        }
     }
 
     /**
@@ -3019,6 +3060,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     properties != null ? properties : (last != null ? last.properties : getProperties());
             MarkDeleteEntry mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, ctx,
                     alignAcknowledgeStatusAfterPersisted);
+            mdEntry.keepsCursorProperties = properties == null;
 
             // The state might have changed while we were waiting on the queue mutex
             switch (state) {
