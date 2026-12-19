@@ -1765,16 +1765,22 @@ public class PulsarClientImpl implements PulsarClient {
     public synchronized void updateServiceUrl(String serviceUrl) throws PulsarClientException {
         log.info().attr("serviceUrl", serviceUrl).log("Updating service URL");
 
+        // A failover provider also calls this with the same URL, to apply new authentication or TLS settings: the
+        // consumers then reconnect to the same cluster and keep their state. Different URLs are assumed to be
+        // different clusters, since the client cannot tell that two URLs lead to the same one.
+        final boolean clusterChanged = !serviceUrl.equals(conf.getServiceUrl());
         conf.setServiceUrl(serviceUrl);
         lookup.updateServiceUrl(serviceUrl);
-        // Before closing the connections, so the reconnections see the new generation
-        clusterGeneration++;
+        if (clusterChanged) {
+            // Before closing the connections, so the reconnections see the new generation
+            clusterGeneration++;
+        }
         cnxPool.closeAllConnections();
     }
 
     /**
-     * The number of the cluster the client connects to: it starts at 1 and each {@link #updateServiceUrl} increments
-     * it.
+     * The number of the cluster the client connects to: it starts at 1 and each {@link #updateServiceUrl} to another
+     * URL increments it.
      */
     long getClusterGeneration() {
         return clusterGeneration;

@@ -316,6 +316,68 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
         assertThat(onB).hasSize(MESSAGES);
     }
 
+    @DataProvider
+    public Object[][] readerStarts() {
+        return new Object[][] {{MessageId.earliest}, {MessageId.latest}};
+    }
+
+    /**
+     * An update to the same service URL, which a failover provider makes to apply new authentication or TLS settings,
+     * only reconnects: a reader goes on after the last message it read, rather than restarting from its start position.
+     */
+    @Test(dataProvider = "readerStarts")
+    public void testReaderKeepsPositionWhenServiceUrlIsUnchanged(MessageId start) throws Exception {
+        String topic = newTopic();
+        String serviceUrl = pulsar1.getBrokerServiceUrl();
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(serviceUrl).build();
+             Reader<String> reader = client.newReader(Schema.STRING).topic(topic).subscriptionName("reader")
+                     .startMessageId(start).create()) {
+            Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
+            assertThat(reader.readNext((int) TIMEOUT.toMillis(), MILLISECONDS)).isNotNull()
+                    .extracting(Message::getValue).isEqualTo("a-0");
+            String address = consumerAddress(admin1, topic, "reader");
+
+            client.updateServiceUrl(serviceUrl);
+            await().atMost(TIMEOUT).until(() -> {
+                String reconnected = consumerAddress(admin1, topic, "reader");
+                return reconnected != null && !reconnected.equals(address);
+            });
+
+            onA.remove("a-0");
+            assertThat(receive(reader::readNext, onA).keySet()).as("messages read after the reconnection")
+                    .isEqualTo(onA.keySet());
+        }
+    }
+
+    /**
+     * An update to the same service URL keeps the pending acks: they are sent after the reconnection.
+     */
+    @Test
+    public void testPendingAcksAreSentWhenServiceUrlIsUnchanged() throws Exception {
+        String topic = newTopic();
+        Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
+        String serviceUrl = pulsar1.getBrokerServiceUrl();
+
+        List<CompletableFuture<Void>> receipts = new ArrayList<>();
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(serviceUrl).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .isAckReceiptEnabled(true)
+                     // The acks wait for a flush that only comes with the reconnection
+                     .acknowledgmentGroupTime(3600_000, MILLISECONDS).subscribe()) {
+            Map<String, Message<String>> fromA = receive(consumer, onA);
+            assertThat(fromA.keySet()).isEqualTo(onA.keySet());
+            for (int i = 0; i < ACKED; i++) {
+                receipts.add(consumer.acknowledgeAsync(fromA.get("a-" + i)));
+            }
+
+            client.updateServiceUrl(serviceUrl);
+
+            FutureUtil.waitForAll(receipts).get(TIMEOUT.toMillis(), MILLISECONDS);
+        }
+        assertThat(backlog(admin1, topic)).as("backlog of A").isEqualTo(MESSAGES - ACKED);
+    }
+
     /**
      * Publish one of the 2 chunks of a message, as its producer would, on the cluster of {@code broker} only.
      */
@@ -404,6 +466,15 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
 
     private static long backlog(PulsarAdmin admin, String topic) throws Exception {
         return admin.topics().getStats(topic).getSubscriptions().get(SUBSCRIPTION).getMsgBacklog();
+    }
+
+    /**
+     * The address of the connection of the first consumer of {@code subscription}, which changes when the consumer
+     * reconnects, or null if the subscription has no consumer.
+     */
+    private static String consumerAddress(PulsarAdmin admin, String topic, String subscription) throws Exception {
+        var stats = admin.topics().getStats(topic).getSubscriptions().get(subscription);
+        return stats == null || stats.getConsumers().isEmpty() ? null : stats.getConsumers().get(0).getAddress();
     }
 
     /**
