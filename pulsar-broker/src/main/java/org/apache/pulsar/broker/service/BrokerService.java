@@ -4438,6 +4438,10 @@ public class BrokerService implements Closeable {
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMode",
+                (brokerDeleteInactiveTopicsMode) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds",
+                (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds) -> updateBrokerInactiveTopicPolicies());
 
         // add listener to notify partitioned topic defaultNumPartitions changed
         registerConfigurationListener("defaultNumPartitions", defaultNumPartitions -> {
