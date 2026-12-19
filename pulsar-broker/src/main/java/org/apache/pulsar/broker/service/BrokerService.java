@@ -209,6 +209,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.impl.AutoSubscriptionCreationOverrideImpl;
+import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.scalable.SegmentLoadStats;
@@ -4367,6 +4368,10 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("dispatchThrottlingRatePerTopicInByte", (dispatchRatePerTopicInByte) -> {
             updateTopicMessageDispatchRate();
         });
+        // add listener to update the dispatch rate limiters of topics, subscriptions and replicators
+        registerConfigurationListener("dispatchThrottlingRateRelativeToPublishRate", (relativeToPublishRate) -> {
+            updateRelativeToPublishRateDispatchRates();
+        });
         // add listener to update managed-ledger config to skipNonRecoverableLedgers
         registerConfigurationListener("autoSkipNonRecoverableData", (skipNonRecoverableLedger) -> {
             updateManagedLedgerConfig();
@@ -4536,6 +4541,44 @@ public class BrokerService implements Closeable {
                 }
             });
         });
+    }
+
+    /**
+     * Applies a changed {@code dispatchThrottlingRateRelativeToPublishRate} to the dispatch rate limiters of all
+     * loaded topics, subscriptions and replicators. A limiter is only rebuilt when its effective dispatch rate
+     * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
+     */
+    private void updateRelativeToPublishRateDispatchRates() {
+        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+            if (!(topic instanceof AbstractTopic abstractTopic)) {
+                return;
+            }
+            // topic
+            DispatchRateImpl topicRate = abstractTopic.getDispatchRate();
+            abstractTopic.updateBrokerDispatchRate();
+            if (!Objects.equals(topicRate, abstractTopic.getDispatchRate())) {
+                abstractTopic.updateDispatchRateLimiter();
+            }
+            // subscriptions
+            Map<String, DispatchRateImpl> subscriptionRates = new HashMap<>();
+            topic.getSubscriptions().forEach((subName, subscription) ->
+                    subscriptionRates.put(subName, abstractTopic.getSubscriptionDispatchRate(subName)));
+            abstractTopic.updateBrokerSubscriptionDispatchRate();
+            topic.getSubscriptions().forEach((subName, subscription) -> {
+                Dispatcher dispatcher = subscription.getDispatcher();
+                if (dispatcher != null && !Objects.equals(subscriptionRates.get(subName),
+                        abstractTopic.getSubscriptionDispatchRate(subName))) {
+                    dispatcher.updateRateLimiter();
+                }
+            });
+            // replicators
+            DispatchRateImpl replicatorRate = abstractTopic.getReplicatorDispatchRate();
+            abstractTopic.updateBrokerReplicatorDispatchRate();
+            if (!Objects.equals(replicatorRate, abstractTopic.getReplicatorDispatchRate())) {
+                topic.getReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+                topic.getShadowReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+            }
+        }));
     }
 
     private void updateDispatchPauseOnAckStatePersistentEnabled() {
