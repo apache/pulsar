@@ -9684,4 +9684,49 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    /**
+     * Regression test for https://github.com/apache/pulsar/issues/28312 : a property changed while a mark-delete
+     * that keeps the cursor properties is queued must keep its new value when the queued entry runs.
+     */
+    @Test
+    public void testPropertyChangesWhileMarkDeleteQueuedAreKept() throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setThrottleMarkDelete(0);
+        ManagedLedger ledger = factory.open("my_test_ledger_28312", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1",
+                CommandSubscribe.InitialPosition.Earliest, Map.of("removed", 1L, "kept", 2L), Map.of());
+        Position p1 = ledger.addEntry(new byte[]{1});
+        assertEquals(cursor.getProperties(), Map.of("removed", 1L, "kept", 2L));
+
+        // A pending read makes the mark-delete queue instead of running immediately
+        cursor.readOperationStarted();
+        CompletableFuture<Void> markDeleted = new CompletableFuture<>();
+        cursor.asyncMarkDelete(p1, null, new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+                markDeleted.complete(null);
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                markDeleted.completeExceptionally(exception);
+            }
+        }, null);
+        assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
+
+        assertTrue(cursor.removeProperty("removed"));
+        assertTrue(cursor.putProperty("added", 3L));
+        Map<String, Long> expected = Map.of("kept", 2L, "added", 3L);
+        assertEquals(cursor.getProperties(), expected);
+
+        cursor.readOperationCompleted();
+        markDeleted.get(5, TimeUnit.SECONDS);
+        assertEquals(cursor.getProperties(), expected);
+
+        // The persisted state has the changes too
+        cursor.close();
+        ManagedCursorImpl reopened = (ManagedCursorImpl) ledger.openCursor("c1");
+        assertEquals(reopened.getProperties(), expected);
+    }
+
 }
