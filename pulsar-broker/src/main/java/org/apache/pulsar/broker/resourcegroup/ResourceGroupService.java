@@ -150,7 +150,10 @@ public class ResourceGroupService implements AutoCloseable{
         if (rg == null) {
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
-        rg.updateResourceGroup(rgConfig);
+        if (!rg.updateResourceGroup(rgConfig)) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
         rgUpdates.labelValues(rgName).inc();
     }
 
@@ -446,7 +449,8 @@ public class ResourceGroupService implements AutoCloseable{
     /**
      * Get the RG with the given name. For internal operations only.
      */
-    private ResourceGroup getResourceGroupInternal(String resourceGroupName) {
+    @VisibleForTesting
+    ResourceGroup getResourceGroupInternal(String resourceGroupName) {
         if (resourceGroupName == null) {
             throw new IllegalArgumentException("Invalid null resource group name: " + resourceGroupName);
         }
@@ -528,7 +532,12 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
 
-        return rg.getRgPublishRateLimiterValues();
+        final BytesAndMessagesCount values = rg.getRgPublishRateLimiterValues();
+        if (values == null) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
+        return values;
     }
 
     // Visibility for testing.

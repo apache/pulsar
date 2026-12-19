@@ -145,12 +145,23 @@ public class ResourceGroup {
         }
     }
 
-    protected void updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+    /**
+     * Applies the config to the group.
+     *
+     * @return false if the group is being deleted (its publish limiter is already cleared), true otherwise
+     */
+    protected boolean updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+        // resourceGroupDelete clears the limiter before it removes the group from the map.
+        final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+        if (publishLimiter == null) {
+            return false;
+        }
         this.setResourceGroupConfigParameters(rgConfig);
         val pubBmc = new BytesAndMessagesCount();
         pubBmc.messages = rgConfig.getPublishRateInMsgs();
         pubBmc.bytes = rgConfig.getPublishRateInBytes();
-        this.resourceGroupPublishLimiter.update(pubBmc);
+        publishLimiter.update(pubBmc);
+        return true;
     }
 
     protected long getResourceGroupNumOfNSRefs() {
@@ -418,13 +429,17 @@ public class ResourceGroup {
                 return oldBMCount;
     }
 
+    /**
+     * @return the publish rate of the limiter, or null if the group is being deleted (its limiter is already cleared)
+     */
     protected BytesAndMessagesCount getRgPublishRateLimiterValues() {
         BytesAndMessagesCount retVal;
         final PerMonitoringClassFields monEntity =
                                         this.monitoringClassFields[ResourceGroupMonitoringClass.Publish.ordinal()];
         monEntity.localUsageStatsLock.lock();
         try {
-            retVal = this.resourceGroupPublishLimiter.getResourceGroupPublishValues();
+            final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+            retVal = publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
         } finally {
             monEntity.localUsageStatsLock.unlock();
         }
