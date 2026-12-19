@@ -2457,8 +2457,11 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && canDeferAckPersistence() && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             updateLastMarkDeleteEntryToLatest(newPosition, properties);
+            // Set the flag only after the entry holds the deferred position: a concurrent flush() clears the flag
+            // and reads the entry, so setting it first lets flush() read the older entry, get rejected and leave
+            // the cursor clean while the deferred position is not persisted.
+            isDirty = true;
             callback.markDeleteComplete(ctx);
             return;
         }
@@ -2839,8 +2842,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (batchAckChanged) {
                     // A partial batch ACK changes cursor state without creating an individual-delete range
                     // that would otherwise schedule a mark-delete write.
-                    isDirty = true;
                     updateLastMarkDeleteEntryToLatest(markDeletePosition, null);
+                    isDirty = true;
                 }
                 callback.deleteComplete(ctx);
             }
@@ -2848,8 +2851,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && canDeferAckPersistence() && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
+            isDirty = true;
             callback.deleteComplete(ctx);
             return;
         }
