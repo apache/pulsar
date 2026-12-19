@@ -21,11 +21,15 @@ package org.apache.pulsar.functions.runtime.kubernetes;
 import static org.apache.pulsar.functions.runtime.RuntimeUtils.FUNCTIONS_INSTANCE_CLASSPATH;
 import static org.apache.pulsar.functions.utils.FunctionCommon.roundDecimal;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -45,12 +49,14 @@ import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.AppsV1Api;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
 import io.kubernetes.client.openapi.models.V1Container;
+import io.kubernetes.client.openapi.models.V1LabelSelector;
 import io.kubernetes.client.openapi.models.V1PodList;
 import io.kubernetes.client.openapi.models.V1PodSpec;
 import io.kubernetes.client.openapi.models.V1PodTemplateSpec;
 import io.kubernetes.client.openapi.models.V1ResourceRequirements;
 import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.openapi.models.V1StatefulSet;
+import io.kubernetes.client.openapi.models.V1StatefulSetSpec;
 import io.kubernetes.client.openapi.models.V1Status;
 import io.kubernetes.client.openapi.models.V1Toleration;
 import java.lang.reflect.Type;
@@ -86,12 +92,14 @@ import org.apache.pulsar.functions.utils.FunctionCommon;
 import org.apache.pulsar.functions.worker.ConnectorsManager;
 import org.apache.pulsar.functions.worker.FunctionsManager;
 import org.apache.pulsar.functions.worker.WorkerConfig;
+import org.mockito.Answers;
 import org.mockito.ArgumentMatcher;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -1476,7 +1484,9 @@ public class KubernetesRuntimeTest {
         ApiException notFoundException = mock(ApiException.class);
         when(notFoundException.getCode()).thenReturn(HttpURLConnection.HTTP_NOT_FOUND);
 
-        when(request2.execute()).thenThrow(notFoundException);
+        V1StatefulSet statefulSet = new V1StatefulSet().spec(new V1StatefulSetSpec().selector(new V1LabelSelector()
+                .matchLabels(Map.of("tenant", "c-tenant", "namespace", "c-ns", "name", "c-fn"))));
+        when(request2.execute()).thenReturn(statefulSet).thenThrow(notFoundException);
 
         V1PodList podList = mock(V1PodList.class);
         when(podList.getItems()).thenReturn(Collections.emptyList());
@@ -1493,8 +1503,204 @@ public class KubernetesRuntimeTest {
                 "/test/transforms", "transform.yml", Long.MIN_VALUE);
         kr.deleteStatefulSet();
 
+        verify(request).execute();
         verify(coreApi).listNamespacedPod(anyString());
         verify(listNamespacedPodRequest).labelSelector(eq(expectedLabels));
+    }
+
+    /**
+     * Mocked clients of a Kubernetes API that keeps the created services and statefulsets by name.
+     */
+    private static class KubernetesResources {
+        final CoreV1Api coreApi = mock(CoreV1Api.class);
+        final AppsV1Api appsApi = mock(AppsV1Api.class);
+        final Map<String, V1Service> services = new HashMap<>();
+        final Map<String, V1StatefulSet> statefulSets = new HashMap<>();
+        // number of the next reads that fail
+        int failingReads;
+
+        KubernetesResources() throws Exception {
+            when(coreApi.createNamespacedService(any(), any())).thenAnswer(invocation -> {
+                V1Service service = invocation.getArgument(1);
+                CoreV1Api.APIcreateNamespacedServiceRequest request = mock();
+                when(request.execute()).thenAnswer(ignored -> create(services, service.getMetadata().getName(),
+                        service));
+                return request;
+            });
+            when(coreApi.readNamespacedService(any(), any())).thenAnswer(invocation -> {
+                CoreV1Api.APIreadNamespacedServiceRequest request = mock();
+                when(request.execute()).thenAnswer(ignored -> read(services, invocation.getArgument(0)));
+                return request;
+            });
+            when(coreApi.deleteNamespacedService(any(), any())).thenAnswer(invocation -> {
+                CoreV1Api.APIdeleteNamespacedServiceRequest request = mock(Answers.RETURNS_SELF);
+                doAnswer(ignored -> delete(services, invocation.getArgument(0))).when(request).execute();
+                return request;
+            });
+            when(appsApi.createNamespacedStatefulSet(any(), any())).thenAnswer(invocation -> {
+                V1StatefulSet statefulSet = invocation.getArgument(1);
+                AppsV1Api.APIcreateNamespacedStatefulSetRequest request = mock();
+                when(request.execute()).thenAnswer(ignored -> create(statefulSets,
+                        statefulSet.getMetadata().getName(), statefulSet));
+                return request;
+            });
+            when(appsApi.readNamespacedStatefulSet(any(), any())).thenAnswer(invocation -> {
+                AppsV1Api.APIreadNamespacedStatefulSetRequest request = mock();
+                when(request.execute()).thenAnswer(ignored -> read(statefulSets, invocation.getArgument(0)));
+                return request;
+            });
+            when(appsApi.deleteNamespacedStatefulSet(any(), any())).thenAnswer(invocation -> {
+                AppsV1Api.APIdeleteNamespacedStatefulSetRequest request = mock(Answers.RETURNS_SELF);
+                doAnswer(ignored -> delete(statefulSets, invocation.getArgument(0))).when(request).execute();
+                return request;
+            });
+            CoreV1Api.APIlistNamespacedPodRequest listPods = mock(Answers.RETURNS_SELF);
+            doReturn(new V1PodList()).when(listPods).execute();
+            when(coreApi.listNamespacedPod(any())).thenReturn(listPods);
+        }
+
+        private static <T> T create(Map<String, T> resources, String name, T resource) throws ApiException {
+            if (resources.putIfAbsent(name, resource) != null) {
+                throw new ApiException(HttpURLConnection.HTTP_CONFLICT, name + " already exists");
+            }
+            return resource;
+        }
+
+        private <T> T read(Map<String, T> resources, String name) throws ApiException {
+            if (failingReads > 0) {
+                failingReads--;
+                throw new ApiException(HttpURLConnection.HTTP_UNAVAILABLE, "unavailable");
+            }
+            T resource = resources.get(name);
+            if (resource == null) {
+                throw new ApiException(HttpURLConnection.HTTP_NOT_FOUND, name + " not found");
+            }
+            return resource;
+        }
+
+        private <T> Object delete(Map<String, T> resources, String name) throws ApiException {
+            read(resources, name);
+            resources.remove(name);
+            // the response isn't used
+            return null;
+        }
+    }
+
+    private static final String SHARED_RESOURCE_NAME = "pf-a-b-c-fn";
+
+    private KubernetesRuntime createRuntime(KubernetesResources resources, String tenant, String namespace,
+                                            String name) throws Exception {
+        factory.setCoreClient(resources.coreApi);
+        factory.setAppsClient(resources.appsApi);
+        InstanceConfig config = createJavaInstanceConfig(FunctionDetails.Runtime.JAVA, false);
+        config.getFunctionDetails().setTenant(tenant).setNamespace(namespace).setName(name);
+        return factory.createContainer(config, userJarFile, userJarFile, null, null, 30L);
+    }
+
+    @Test
+    public void testFunctionsWithSameResourceName() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime first = createRuntime(resources, "a-b", "c", "fn");
+        KubernetesRuntime second = createRuntime(resources, "a", "b-c", "fn");
+
+        first.start();
+        V1Service service = resources.services.get(SHARED_RESOURCE_NAME);
+        V1StatefulSet statefulSet = resources.statefulSets.get(SHARED_RESOURCE_NAME);
+        assertThat(service).isNotNull();
+        assertThat(statefulSet).isNotNull();
+
+        // the resources are kept when starting and stopping the other function
+        assertThatThrownBy(second::start).hasMessageContaining("Failed to create service for function a/b-c/fn");
+        second.stop();
+        assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+        assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
+
+        // the name is available after the first function has been stopped
+        first.stop();
+        assertThat(resources.services).isEmpty();
+        assertThat(resources.statefulSets).isEmpty();
+        second.start();
+        assertThat(resources.statefulSets.get(SHARED_RESOURCE_NAME).getMetadata().getLabels())
+                .containsEntry("tenant", "a").containsEntry("namespace", "b-c").containsEntry("name", "fn");
+        second.stop();
+    }
+
+    @Test
+    public void testStartWithStatefulSetOfAnotherFunction() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        V1StatefulSet statefulSet = createRuntime(resources, "a-b", "c", "fn").createStatefulSet();
+        resources.statefulSets.put(SHARED_RESOURCE_NAME, statefulSet);
+
+        KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create statefulset for function a/b-c/fn");
+        assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
+        // the service created for this function is removed
+        assertThat(resources.services).isEmpty();
+    }
+
+    @Test
+    public void testExistingResourcesAreCheckedBySelector() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        V1Service service = createRuntime(resources, "a-b", "c", "fn").createService();
+        service.getMetadata().labels(Map.of("tenant", "a", "namespace", "b-c", "name", "fn"));
+        resources.services.put(SHARED_RESOURCE_NAME, service);
+
+        KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create service for function a/b-c/fn");
+        assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+    }
+
+    @DataProvider
+    public static Object[][] convertedLabels() {
+        // older versions didn't convert the label values
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "convertedLabels")
+    public void testStartAndStopWithExistingResourcesOfSameFunction(boolean convertedLabels) throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime previous = createRuntime(resources, "Tenant", "ns", "Fn");
+        V1Service service = previous.createService();
+        V1StatefulSet statefulSet = previous.createStatefulSet();
+        if (!convertedLabels) {
+            Map<String, String> labels = Map.of("tenant", "Tenant", "namespace", "ns", "name", "Fn");
+            service.getSpec().selector(labels);
+            statefulSet.getSpec().getSelector().matchLabels(labels);
+            statefulSet.getSpec().getTemplate().getMetadata().labels(labels);
+        }
+        String resourceName = service.getMetadata().getName();
+        resources.services.put(resourceName, service);
+        resources.statefulSets.put(resourceName, statefulSet);
+
+        KubernetesRuntime runtime = createRuntime(resources, "Tenant", "ns", "Fn");
+        runtime.start();
+        assertThat(resources.services).containsOnly(Map.entry(resourceName, service));
+        assertThat(resources.statefulSets).containsOnly(Map.entry(resourceName, statefulSet));
+
+        runtime.stop();
+        assertThat(resources.services).isEmpty();
+        assertThat(resources.statefulSets).isEmpty();
+    }
+
+    @Test
+    public void testStartKeepsExistingResourcesThatCannotBeRead() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime previous = createRuntime(resources, "a-b", "c", "fn");
+        previous.start();
+
+        // the reads fail until the start has used its retries
+        resources.failingReads = KubernetesRuntimeFactory.numRetries;
+        KubernetesRuntime runtime = createRuntime(resources, "a-b", "c", "fn");
+        assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create service for function a-b/c/fn");
+        assertThat(resources.failingReads).isZero();
+        assertThat(resources.services).containsOnlyKeys(SHARED_RESOURCE_NAME);
+        assertThat(resources.statefulSets).containsOnlyKeys(SHARED_RESOURCE_NAME);
+        previous.stop();
     }
 
     @Test
