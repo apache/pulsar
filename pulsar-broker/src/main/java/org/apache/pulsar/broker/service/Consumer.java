@@ -739,10 +739,8 @@ public class Consumer {
                 }
                 txnPositions.add(Pair.of(ackOwnerConsumer, MutablePair.of(position, batchSize)));
 
-                // TODO: If the transaction is later aborted, the unacked count is NOT restored, leading
-                // to an incorrect (lower) unacked message count. Fixing this requires coordinating
-                // with PendingAckHandle's commit/abort callbacks to defer consumer-level state
-                // updates until the transaction outcome is determined.
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (hasAckSet && ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);

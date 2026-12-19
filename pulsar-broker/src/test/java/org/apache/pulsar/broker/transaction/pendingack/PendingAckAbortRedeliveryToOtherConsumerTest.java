@@ -129,7 +129,7 @@ public class PendingAckAbortRedeliveryToOtherConsumerTest extends TransactionTes
     }
 
     @Test
-    public void testAbortedPartialBatchAckRedeliveredToSameConsumerKeepsUnackedCount() throws Exception {
+    public void testAbortedPartialBatchAckRedeliveredToSameConsumerReleasesUnackedCount() throws Exception {
         String topic = NAMESPACE1 + "/testAbortedPartialBatchAckRedeliveryToSameConsumer";
         String subName = "sub";
         int batchSize = 6;
