@@ -26,7 +26,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
-import java.lang.reflect.Method;
 import java.util.EnumSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -65,9 +64,7 @@ public class BrokerRegistryRetryAfterShutdownTest {
             var registry = new BrokerRegistryImpl(pulsar, cache);
             registry.state.set(BrokerRegistryImpl.State.Started);
 
-            Method registerAsyncWithRetries = BrokerRegistryImpl.class.getDeclaredMethod("registerAsyncWithRetries");
-            registerAsyncWithRetries.setAccessible(true);
-            var future = (CompletableFuture<Void>) registerAsyncWithRetries.invoke(registry);
+            var future = registry.registerAsyncWithRetries();
 
             // Wait until the first attempt is in flight, then shut the executor down like PulsarService.closeAsync
             // does, and fail the in-flight attempt so that the next retry can no longer be scheduled.
