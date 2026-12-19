@@ -255,6 +255,9 @@ public class TopicStatsImpl implements TopicStats {
         this.publishRateLimitedTimes = 0L;
         this.earliestMsgPublishTimeInBacklogs = 0L;
         this.delayedMessageIndexSizeInBytes = 0;
+        this.ongoingTxnCount = 0;
+        this.abortedTxnCount = 0;
+        this.committedTxnCount = 0;
         this.compaction.reset();
         this.ownerBroker = null;
         this.bucketDelayedIndexStats.clear();
@@ -290,9 +293,9 @@ public class TopicStatsImpl implements TopicStats {
         this.nonContiguousDeletedMessagesRanges += stats.nonContiguousDeletedMessagesRanges;
         this.nonContiguousDeletedMessagesRangesSerializedSize += stats.nonContiguousDeletedMessagesRangesSerializedSize;
         this.delayedMessageIndexSizeInBytes += stats.delayedMessageIndexSizeInBytes;
-        this.ongoingTxnCount = stats.ongoingTxnCount;
-        this.abortedTxnCount = stats.abortedTxnCount;
-        this.committedTxnCount = stats.committedTxnCount;
+        this.ongoingTxnCount += stats.ongoingTxnCount;
+        this.abortedTxnCount += stats.abortedTxnCount;
+        this.committedTxnCount += stats.committedTxnCount;
         this.backlogQuotaLimitTime = stats.backlogQuotaLimitTime;
         this.backlogQuotaLimitSize = stats.backlogQuotaLimitSize;
         if (stats.oldestBacklogMessageAgeSeconds > this.oldestBacklogMessageAgeSeconds) {
