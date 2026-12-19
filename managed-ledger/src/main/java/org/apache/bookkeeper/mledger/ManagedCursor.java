@@ -536,13 +536,9 @@ public interface ManagedCursor {
     void delete(Position position) throws InterruptedException, ManagedLedgerException;
 
     /**
-     * Delete a single message asynchronously
+     * Delete a single message asynchronously.
      *
-     * <p/>Mark a single message for deletion. When all the previous messages are all deleted, then markDelete() will be
-     * called internally to advance the persistent acknowledged position.
-     *
-     * <p/>The deletion of the message is not persisted into the durable storage and cannot be recovered upon the
-     * reopening of the ManagedLedger
+     * <p>The same callback rules as {@link #asyncDelete(Iterable, DeleteCallback, Object)} apply.
      *
      * @param position
      *            the position of the message to be deleted
@@ -571,15 +567,14 @@ public interface ManagedCursor {
     void delete(Iterable<Position> positions) throws InterruptedException, ManagedLedgerException;
 
     /**
-     * Delete a group of messages asynchronously
+     * Delete a group of messages asynchronously. The mark-delete position advances when all preceding messages
+     * have been deleted.
      *
-     * <p/>
-     * Mark a group of messages for deletion. When all the previous messages are all deleted, then markDelete() will be
-     * called internally to advance the persistent acknowledged position.
-     *
-     * <p/>
-     * The deletion of the messages is not persisted into the durable storage and cannot be recovered upon the reopening
-     * of the ManagedLedger
+     * <p>If a durable cursor rejects the request because a reset is in progress, it must invoke
+     * {@link DeleteCallback#deleteFailed(ManagedLedgerException, Object)} with
+     * {@link ManagedLedgerException.CursorResetInProgressException} on the calling thread before returning,
+     * without applying any of the positions. This lets callers avoid publishing rejected batch acknowledgments.
+     * Accepted requests may complete inline or asynchronously.
      *
      * @param position
      *            the positions of the messages to be deleted

@@ -22,10 +22,12 @@ import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPER
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyIterable;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -399,6 +401,72 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testExclusiveAttachmentDoesNotWaitForTimestampLookup() throws Exception {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        CompletableFuture<Void> attached = new CompletableFuture<>();
+        doReturn(attached).when(testDispatcher).addConsumer(consumerMock);
+        doReturn(CommandSubscribe.SubType.Exclusive).when(consumerMock).subType();
+        persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+            @Override
+            protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                return testDispatcher;
+            }
+        };
+        CompletableFuture<Runnable> failLookup = delayTimestampLookup();
+
+        CompletableFuture<Void> subscribing = persistentSubscription.addConsumer(consumerMock);
+        verify(testDispatcher).addConsumer(consumerMock);
+        CompletableFuture<Void> seek = persistentSubscription.resetCursor(123L);
+        Runnable fail = failLookup.get(5, TimeUnit.SECONDS);
+        try {
+            // A successful lookup will disconnect the active consumer. Finish its in-flight subscribe first.
+            attached.complete(null);
+            assertThat(seek).isNotDone();
+            assertThat(subscribing).isCompleted();
+        } finally {
+            fail.run();
+        }
+    }
+
+    private CompletableFuture<Runnable> delayTimestampLookup() {
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        CompletableFuture<Runnable> failLookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            failLookup.complete(() -> callback.findEntryFailed(new ManagedLedgerException("lookup failed"),
+                    Optional.empty(), context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+        return failLookup;
+    }
+
+    @Test
+    public void testIndividualAckDuringFailedTimestampLookup() throws Exception {
+        doThrow(new IllegalStateException("ledger lookup failed")).when(ledgerMock).getLedgersInfo();
+        assertThat(persistentSubscription.resetCursor(123L)).isCompletedExceptionally();
+        CompletableFuture<Runnable> failLookup = delayTimestampLookup();
+        doAnswer(invocation -> {
+            AsyncCallbacks.DeleteCallback callback = invocation.getArgument(1);
+            callback.deleteComplete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncDelete(anyIterable(), any(AsyncCallbacks.DeleteCallback.class), any());
+
+        long generation = persistentSubscription.getPendingAckHandle().getOrdinaryAckGeneration();
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(123L);
+        Runnable fail = failLookup.get(5, TimeUnit.SECONDS);
+        assertThat(reset).isNotDone();
+        persistentSubscription.acknowledgeIndividualMessagesFromConsumer(
+                List.of(PositionFactory.create(1, 51)), Map.of(), generation, false).get(5, TimeUnit.SECONDS);
+
+        fail.run();
+        assertThat(reset).isCompletedExceptionally();
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+        assertThat(persistentSubscription.getPendingAckHandle().getOrdinaryAckGeneration()).isEqualTo(generation);
+    }
+
+    @Test
     public void testNonDurableSubscriptionResetFencesQueuedAndNewConsumers() throws Exception {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         List<Consumer> consumers = new ArrayList<>();
@@ -431,6 +499,9 @@ public class PersistentSubscriptionTest {
         doReturn(CommandSubscribe.SubType.Exclusive).when(firstConsumer).subType();
         doReturn(new ConsumerStatsImpl()).when(firstConsumer).getStats();
         persistentSubscription.addConsumer(firstConsumer).get(5, TimeUnit.SECONDS);
+        // A failure during disconnect must release the reset fence so that the next seek can proceed.
+        doThrow(new IllegalStateException("disconnect failed")).when(testDispatcher).disconnectActiveConsumers(true);
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 20))).isCompletedExceptionally();
         doAnswer(invocation -> {
             persistentSubscription.removeConsumer(firstConsumer, true);
             return CompletableFuture.completedFuture(null);
@@ -862,6 +933,26 @@ public class PersistentSubscriptionTest {
         assertThat(resetFuture).succeedsWithin(5, TimeUnit.SECONDS);
 
         verify(bucketFactory).cleanResidualSnapshots(cursorMock);
+    }
+
+    @Test
+    public void testResetCompletionKeepsClosedSubscriptionFenced() throws Exception {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false);
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> callback = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            callback.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        AsyncCallbacks.ResetCursorCallback pending = callback.get(5, TimeUnit.SECONDS);
+        persistentSubscription.close(false, Optional.empty()).get(5, TimeUnit.SECONDS);
+        pending.resetComplete(null);
+        reset.get(5, TimeUnit.SECONDS);
+
+        assertThat(persistentSubscription.addConsumer(consumerMock)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionFencedException.class);
     }
 
     @Test

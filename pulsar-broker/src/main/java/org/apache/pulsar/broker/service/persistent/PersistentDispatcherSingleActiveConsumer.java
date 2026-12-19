@@ -103,7 +103,24 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         this.initializeDispatchRateLimiterIfNeeded();
     }
 
+    // A Failover standby can stay connected across seek. All read, retry and redelivery paths must wait
+    // for PersistentSubscription.releaseCursorResetFence() to resume dispatch after the generation update.
+    private boolean isPausedForCursorReset() {
+        return subscriptionType == SubType.Failover && subscription instanceof PersistentSubscription persistent
+                && persistent.isConsumerAckResetInProgress();
+    }
+
+    // Called while the subscription releases the ACK fence under the dispatcher monitor.
+    synchronized void resumeAfterCursorReset() {
+        if (!isClosed() && closeFuture == null && !consumers.isEmpty() && !pickAndScheduleActiveConsumer()) {
+            scheduleReadOnActiveConsumer();
+        }
+    }
+
     protected synchronized void scheduleReadOnActiveConsumer() {
+        if (isPausedForCursorReset()) {
+            return;
+        }
         cancelPendingRead();
 
         if (havePendingRead) {
@@ -132,12 +149,15 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         readOnActiveConsumerTask = topic.getBrokerService().executor().schedule(() -> {
             synchronized (this) {
-                log.debug()
-                        .attr("activeConsumerFailoverDelayTimeMillis",
-                                serviceConfig.getActiveConsumerFailoverDelayTimeMillis())
-                        .log("Rewind cursor and read more entries after ms delay");
                 Consumer activeConsumer = getActiveConsumer();
                 try {
+                    if (isPausedForCursorReset()) {
+                        return;
+                    }
+                    log.debug()
+                            .attr("activeConsumerFailoverDelayTimeMillis",
+                                    serviceConfig.getActiveConsumerFailoverDelayTimeMillis())
+                            .log("Rewind cursor and read more entries after ms delay");
                     cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
                 } finally {
                     // Keep the handoff marker set until the cursor has been rewound. This prevents a concurrent
@@ -193,6 +213,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .log("Got messages");
 
         havePendingRead = false;
+        if (isPausedForCursorReset()) {
+            entries.forEach(Entry::release);
+            return;
+        }
         isFirstRead = false;
         if (originalLedgerReadPosition != null) {
             this.originalLedgerReadPosition = originalLedgerReadPosition;
@@ -357,6 +381,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             consumer.setConsumerEpoch(consumerEpoch);
         }
 
+        if (isPausedForCursorReset()) {
+            return;
+        }
         if (consumer != getActiveConsumer()) {
             log.info()
                     .attr("consumer", consumer)
@@ -408,6 +435,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         if (consumer.getAvailablePermits() > 0) {
             synchronized (this) {
+                if (isPausedForCursorReset()) {
+                    return;
+                }
                 final Consumer activeConsumer = getActiveConsumer();
                 if (consumer != activeConsumer) {
                     log.info()
@@ -561,6 +591,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             return;
         }
         havePendingRead = false;
+        if (isPausedForCursorReset()) {
+            return;
+        }
         final var exception = FutureUtil.unwrapCompletionException(throwable);
 
         // Do not keep reading messages from a closed cursor.
@@ -686,7 +719,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     @Override
     public synchronized boolean checkAndUnblockIfStuck() {
         Consumer consumer = getActiveConsumer();
-        if (consumer == null || readOnActiveConsumerTask != null || cursor.checkAndUpdateReadPositionChanged()) {
+        if (consumer == null || readOnActiveConsumerTask != null || isPausedForCursorReset()
+                || cursor.checkAndUpdateReadPositionChanged()) {
             return false;
         }
         boolean isConsumerAvailable = !consumer.isBlocked() && consumer.getAvailablePermits() > 0;
