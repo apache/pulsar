@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,6 +35,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -175,6 +179,20 @@ public class MetadataPendingAckStoreTest {
         closed.get(5, TimeUnit.SECONDS);
         assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(MetadataStoreException.class);
+    }
+
+    @Test
+    public void replayAsync_failsTheHandleWhenTheExecutorIsShutDown() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        executor.shutdownNow();
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        // The handle future must not stay pending: the hand-off to the shut down executor is rejected.
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).exceptionHandleFuture(any(RejectedExecutionException.class)));
+        verify(handle, never()).completeHandleFuture();
     }
 
     @Test

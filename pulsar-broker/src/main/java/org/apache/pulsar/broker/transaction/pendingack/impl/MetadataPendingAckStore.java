@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.MutablePair;
@@ -177,16 +178,22 @@ public class MetadataPendingAckStore implements PendingAckStore {
             // future, so skipping it hangs every subscribe on a segment topic — then drain any
             // ack requests queued during recovery. Run on the pinned executor so the
             // state-machine transition and the cache drain stay single-threaded.
-            executorService.execute(() -> {
-                if (pendingAckHandle.changeToReadyState()) {
-                    pendingAckHandle.completeHandleFuture();
-                } else {
-                    pendingAckHandle.exceptionHandleFuture(
-                            new BrokerServiceException.ServiceUnitNotReadyException(
-                                    "Failed to change PendingAckHandle state to Ready"));
-                }
-                pendingAckHandle.handleCacheRequest();
-            });
+            try {
+                executorService.execute(() -> {
+                    if (pendingAckHandle.changeToReadyState()) {
+                        pendingAckHandle.completeHandleFuture();
+                    } else {
+                        pendingAckHandle.exceptionHandleFuture(
+                                new BrokerServiceException.ServiceUnitNotReadyException(
+                                        "Failed to change PendingAckHandle state to Ready"));
+                    }
+                    pendingAckHandle.handleCacheRequest();
+                });
+            } catch (RejectedExecutionException e) {
+                // The executor was shut down (the broker is closing) after the recovery scan finished. Fail the
+                // handle on this thread, otherwise its future and the requests queued during recovery stay pending.
+                pendingAckHandle.exceptionHandleFuture(e);
+            }
             // Drain any events that fired during recovery.
             triggerReconcile();
         });
