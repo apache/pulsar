@@ -1086,8 +1086,7 @@ public class Producer {
     public CompletableFuture<Void> checkPermissionsAsync() {
         TopicName topicName = TopicName.get(topic.getName());
         if (cnx.getBrokerService().getAuthorizationService() != null) {
-            return cnx.getBrokerService().getAuthorizationService()
-                    .allowTopicOperationAsync(topicName, TopicOperation.PRODUCE, appId, cnx.getAuthenticationData())
+            return cnx.isTopicOperationStillAllowed(topicName, null, TopicOperation.PRODUCE, appId)
                     .handle((ok, ex) -> {
                         if (ex != null) {
                             log.warn()

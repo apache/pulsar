@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service;
 
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations;
+import static org.apache.pulsar.common.naming.Constants.WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -31,6 +32,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -80,6 +82,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -114,6 +117,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.mutable.MutableInt;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
@@ -176,6 +180,7 @@ import org.apache.pulsar.common.api.proto.CommandAckResponse;
 import org.apache.pulsar.common.api.proto.CommandAddPartitionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAddSubscriptionToTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandAuthChallenge;
+import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
 import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
@@ -1904,6 +1909,145 @@ public class ServerCnxTest {
                     assertEquals(arg.getSubscription(), subscriptionName);
                     return true;
                 }));
+    }
+
+    @DataProvider
+    public Object[][] rolesOfConnection() {
+        return new Object[][]{
+                // original principal of the connection, role that is no longer allowed, credentials have expired
+                {"pass.client", "pass.proxy", false},
+                {"pass.client", "pass.client", false},
+                {"pass.client", "pass.proxy", true},
+                {"pass.client", "pass.client", true},
+                {WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE, "pass.proxy", false},
+                {null, "pass.direct", false},
+                {null, "pass.direct", true},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "rolesOfConnection")
+    public void testCheckPermissionsRequiresAllRolesOfConnection(String originalPrincipal, String removedRole,
+                                                                 boolean expired) throws Exception {
+        AuthenticationService authenticationService = mock(AuthenticationService.class);
+        AuthenticationProvider authenticationProvider =
+                expired ? new MockAlwaysExpiredAuthenticationProvider() : new MockAuthenticationProvider();
+        String authMethodName = authenticationProvider.getAuthMethodName();
+        when(brokerService.getAuthenticationService()).thenReturn(authenticationService);
+        when(authenticationService.getAuthenticationProvider(authMethodName)).thenReturn(authenticationProvider);
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthenticateOriginalAuthData(true);
+        svcConfig.setProxyRoles(Set.of("pass.proxy"));
+        svcConfig.setAuthorizationProvider(MockAuthorizationProvider.class.getName());
+        AuthorizationService authorizationService =
+                ownMock(spyWithClassAndConstructorArgsRecordingInvocations(AuthorizationService.class, svcConfig,
+                        pulsarTestContext.getPulsarResources()));
+        when(brokerService.getAuthorizationService()).thenReturn(authorizationService);
+        svcConfig.setAuthorizationEnabled(true);
+
+        String role = originalPrincipal == null ? "pass.direct" : "pass.proxy";
+        // The placeholder of the WebSocket service has no permissions of its own.
+        boolean checksOriginalPrincipal = "pass.client".equals(originalPrincipal);
+        Set<String> allowedRoles = ConcurrentHashMap.newKeySet();
+        allowedRoles.add(role);
+        if (checksOriginalPrincipal) {
+            allowedRoles.add(originalPrincipal);
+        }
+        // Once set, the proxy role is refused with the credentials it connected with.
+        AtomicBoolean refuseProxyCredentials = new AtomicBoolean();
+        doAnswer(invocation -> {
+            String checkedRole = invocation.getArgument(2);
+            boolean refused = refuseProxyCredentials.get() && checkedRole.equals("pass.proxy")
+                    && !isForwardedData(invocation.getArgument(3));
+            return CompletableFuture.completedFuture(!refused && allowedRoles.contains(checkedRole));
+        })
+                .when(authorizationService).allowTopicOperationAsync(any(TopicName.class), any(TopicOperation.class),
+                        anyString(), any(AuthenticationDataSource.class));
+
+        resetChannel();
+        serverCnx.cancelKeepAliveTask();
+        channel.writeInbound(originalPrincipal == null
+                ? Commands.newConnect(authMethodName, role, "test")
+                : Commands.newConnect(authMethodName, role, "test", "localhost", originalPrincipal,
+                        originalPrincipal, authMethodName));
+        assertThat(getResponse()).isInstanceOf(CommandConnected.class);
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertThat(getResponse()).isInstanceOf(CommandProducerSuccess.class);
+        channel.writeInbound(Commands.newSubscribe(successTopicName, successSubName, 1 /* consumer id */,
+                2 /* request id */, SubType.Exclusive, 0, "test" /* consumer name */, 0));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+
+        PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(successTopicName).get();
+        Producer producer = topic.getProducers().get("prod-name");
+        Consumer consumer = topic.getSubscription(successSubName).getConsumers().get(0);
+
+        @Cleanup
+        TestLogAppender logAppender = TestLogAppender.create(ServerCnx.class);
+
+        // Nothing changes while all roles are allowed.
+        clearInvocations(authorizationService);
+        refuseProxyCredentials.set(expired);
+        producer.checkPermissionsAsync().get();
+        consumer.checkPermissionsAsync().get();
+        channel.runPendingTasks();
+        assertThat(channel.outboundMessages()).isEmpty();
+        assertThat(topic.getProducers()).containsKey("prod-name");
+        assertThat(topic.getSubscription(successSubName).getConsumers()).containsExactly(consumer);
+        assertThat(countNotAuthorizedWarnings(logAppender)).isZero();
+
+        // Each role is checked with its own authentication data. The proxy role is also checked by its name when it is
+        // refused after its credentials have expired.
+        TopicName topicName = TopicName.get(successTopicName);
+        verifyPermissionChecks(authorizationService, topicName, role, serverCnx.getAuthData());
+        if (checksOriginalPrincipal && expired) {
+            verifyPermissionChecks(authorizationService, topicName, role, AuthenticationDataForwarded.INSTANCE);
+        }
+        if (checksOriginalPrincipal) {
+            verifyPermissionChecks(authorizationService, topicName, originalPrincipal,
+                    serverCnx.getOriginalAuthData());
+        } else if (originalPrincipal != null) {
+            verify(authorizationService, never()).allowTopicOperationAsync(any(), any(), eq(originalPrincipal), any());
+        }
+
+        allowedRoles.remove(removedRole);
+        producer.checkPermissionsAsync().get();
+        assertThat(getResponse()).isInstanceOf(CommandCloseProducer.class);
+        assertThat(countNotAuthorizedWarnings(logAppender)).isEqualTo(1);
+        consumer.checkPermissionsAsync().get();
+        assertThat(getResponse()).isInstanceOf(CommandCloseConsumer.class);
+        assertThat(countNotAuthorizedWarnings(logAppender)).isEqualTo(2);
+        assertThat(topic.getProducers()).isEmpty();
+        assertThat(topic.getSubscription(successSubName).getConsumers()).isEmpty();
+        if (!checksOriginalPrincipal || !expired) {
+            verify(authorizationService, never()).allowTopicOperationAsync(any(), any(), any(),
+                    argThat(ServerCnxTest::isForwardedData));
+        }
+        channel.finish();
+    }
+
+    private static long countNotAuthorizedWarnings(TestLogAppender logAppender) {
+        return logAppender.getEvents().stream()
+                .filter(event -> event.getLevel() == Level.WARN && event.getMessage().getFormattedMessage()
+                        .contains("Role or OriginalRole is not authorized to perform operation on topic"))
+                .count();
+    }
+
+    private static boolean isForwardedData(AuthenticationDataSource authData) {
+        return authData == AuthenticationDataForwarded.INSTANCE
+                || authData instanceof AuthenticationDataSubscription subscriptionData
+                && subscriptionData.getAuthData() == AuthenticationDataForwarded.INSTANCE;
+    }
+
+    private void verifyPermissionChecks(AuthorizationService authorizationService, TopicName topicName, String role,
+                                        AuthenticationDataSource authData) {
+        verify(authorizationService, atLeastOnce()).allowTopicOperationAsync(eq(topicName),
+                eq(TopicOperation.PRODUCE), eq(role),
+                same(authData));
+        verify(authorizationService, atLeastOnce()).allowTopicOperationAsync(eq(topicName),
+                eq(TopicOperation.CONSUME), eq(role),
+                argThat(arg -> arg instanceof AuthenticationDataSubscription subscriptionData
+                        && subscriptionData.getAuthData() == authData
+                        && successSubName.equals(subscriptionData.getSubscription())));
     }
 
     /**

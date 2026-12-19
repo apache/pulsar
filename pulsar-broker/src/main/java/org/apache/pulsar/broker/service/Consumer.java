@@ -51,7 +51,6 @@ import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.commons.lang3.tuple.Pair;
-import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -1416,10 +1415,7 @@ public class Consumer {
     public CompletableFuture<Void> checkPermissionsAsync() {
         TopicName topicName = TopicName.get(subscription.getTopicName());
         if (cnx.getBrokerService().getAuthorizationService() != null) {
-            AuthenticationDataSubscription authData =
-                    new AuthenticationDataSubscription(cnx.getAuthenticationData(), subscription.getName());
-            return cnx.getBrokerService().getAuthorizationService()
-                    .allowTopicOperationAsync(topicName, TopicOperation.CONSUME, appId, authData)
+            return cnx.isTopicOperationStillAllowed(topicName, subscription.getName(), TopicOperation.CONSUME, appId)
                     .handle((ok, e) -> {
                         if (e != null) {
                             log.warn()
