@@ -48,9 +48,9 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
@@ -207,7 +207,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSubscriptions = new LongAdder();
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
-    private final AtomicBoolean entryFiltersClosed = new AtomicBoolean();
+    private final AtomicReference<List<EntryFilter>> closedEntryFilters = new AtomicReference<>();
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1444,12 +1444,13 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     /**
-     * Close the entry filters loaded by this topic, once. It is called when the topic is closed and when it is
-     * deleted, which both release the topic.
+     * Close the entry filters loaded by this topic. It is called when the topic is closed and when it is deleted,
+     * which both release the topic. A list is closed once, and a list that replaced it in between is closed by the
+     * next call.
      */
     protected void closeEntryFilters() {
         final Pair<String, List<EntryFilter>> current = entryFilters;
-        if (current != null && entryFiltersClosed.compareAndSet(false, true)) {
+        if (current != null && closedEntryFilters.getAndSet(current.getRight()) != current.getRight()) {
             EntryFilterProvider.closeEntryFilters(current.getRight());
         }
     }
