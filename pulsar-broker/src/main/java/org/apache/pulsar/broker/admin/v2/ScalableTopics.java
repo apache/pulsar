@@ -58,6 +58,8 @@ import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.service.BrokerServiceException.AlreadyRunningException;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.AutoScaleConfig;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicController;
@@ -65,7 +67,9 @@ import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
 import org.apache.pulsar.broker.service.scalable.SegmentTopicStatsBuilder;
 import org.apache.pulsar.broker.topiclistlimit.TopicListing;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.client.admin.OffloadProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
@@ -1031,34 +1035,11 @@ public class ScalableTopics extends AdminResource {
         validateNamespaceName(tenant, namespace);
         TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
-        validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
-                .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
-                .thenCompose(optMd -> {
-                    if (optMd.isEmpty()) {
-                        throw new RestException(Response.Status.NOT_FOUND,
-                                "Scalable topic not found: " + tn);
-                    }
-                    SegmentInfo segment = optMd.get().getSegments().get(segmentId);
-                    if (segment == null) {
-                        throw new RestException(Response.Status.NOT_FOUND,
-                                "Segment " + segmentId + " not found in scalable topic " + tn);
-                    }
-                    TopicName backingTopic = TopicName.get(SegmentTopicName.backingTopicName(tn, segment));
-                    return validateTopicOwnershipAsync(backingTopic, authoritative)
-                            .thenCompose(__ -> pulsar().getBrokerService()
-                                    .getTopicIfExists(backingTopic.toString()))
-                            .thenCompose(optTopic -> {
-                                if (optTopic.isEmpty()) {
-                                    throw new RestException(Response.Status.NOT_FOUND,
-                                            "Segment topic not found: " + backingTopic);
-                                }
-                                return optTopic.get().asyncGetStats(ScalableTopicService.SEGMENT_STATS_OPTIONS)
-                                        .thenApply(stats -> SegmentTopicStatsBuilder.fromTopicStats(stats,
-                                                optTopic.get() instanceof PersistentTopic persistentTopic
-                                                        && persistentTopic.getManagedLedger().isTerminated(),
-                                                optTopic.get().getSubscriptions()));
-                            });
-                })
+        resolveSegment(tn, segmentId, authoritative, TopicOperation.GET_STATS)
+                .thenCompose(topic -> topic.asyncGetStats(ScalableTopicService.SEGMENT_STATS_OPTIONS)
+                        .thenApply(stats -> SegmentTopicStatsBuilder.fromTopicStats(stats,
+                                topic instanceof PersistentTopic pt && pt.getManagedLedger().isTerminated(),
+                                topic.getSubscriptions())))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     if (isNot307And4xxException(ex)) {
@@ -1067,6 +1048,163 @@ public class ScalableTopics extends AdminResource {
                                 .exception(ex).log("Failed to get segment stats for scalable topic");
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
+                    return null;
+                });
+    }
+
+    private CompletableFuture<ScalableTopicMetadata> authorizedLayout(TopicName tn, TopicOperation operation) {
+        return validateTopicOperationAsync(tn, operation)
+                .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
+                .thenApply(metadata -> metadata.orElseThrow(() ->
+                        new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn)));
+    }
+
+    private CompletableFuture<Topic> resolveSegment(TopicName tn, long segmentId, boolean authoritative,
+                                                     TopicOperation operation) {
+        return authorizedLayout(tn, operation).thenCompose(metadata -> {
+            SegmentInfo segment = metadata.getSegments().get(segmentId);
+            if (segment == null) {
+                throw new RestException(Response.Status.NOT_FOUND,
+                        "Segment " + segmentId + " not found in scalable topic " + tn);
+            }
+            TopicName backing = TopicName.get(SegmentTopicName.backingTopicName(tn, segment));
+            return validateTopicOwnershipAsync(backing, authoritative)
+                    .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(backing.toString()))
+                    .thenApply(topic -> topic.orElseThrow(() ->
+                            new RestException(Response.Status.NOT_FOUND, "Segment topic not found: " + backing)));
+        });
+    }
+
+    // --- Manual offload ---
+
+    private CompletableFuture<PersistentTopic> offloadTarget(TopicName tn, long segmentId, boolean authoritative) {
+        return resolveSegment(tn, segmentId, authoritative, TopicOperation.OFFLOAD)
+                .thenApply(PersistentTopic.class::cast);
+    }
+
+    private static void triggerClosedLedgers(PersistentTopic topic) {
+        var ledger = topic.getManagedLedger();
+        // A new writable ledger can be empty, with the last confirmed entry still in the previous ledger.
+        // For a terminated ledger the final confirmed position includes the sealed tail in the offload.
+        MessageIdImpl boundary;
+        if (ledger.isTerminated()) {
+            var last = ledger.getLastConfirmedEntry();
+            if (last.getEntryId() < 0) {
+                return;
+            }
+            boundary = new MessageIdImpl(last.getLedgerId(), last.getEntryId(), -1);
+        } else {
+            boundary = new MessageIdImpl(ledger.getLedgersInfo().lastKey(), 0, -1);
+        }
+        try {
+            topic.triggerOffload(boundary);
+        } catch (AlreadyRunningException e) {
+            throw new RestException(Response.Status.CONFLICT, e.getMessage());
+        }
+    }
+
+    @PUT
+    @Path("/{tenant}/{namespace}/{topic}/segments/{segmentId}/offload")
+    @Operation(summary = "Offload closed ledgers for one segment")
+    public void triggerSegmentOffload(
+            @Suspended AsyncResponse response,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @PathParam("topic") @Encoded String encodedTopic,
+            @PathParam("segmentId") long segmentId,
+            @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
+        validateNamespaceName(tenant, namespace);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        offloadTarget(tn, segmentId, authoritative)
+                .thenAccept(ScalableTopics::triggerClosedLedgers)
+                .thenAccept(__ -> response.resume(Response.noContent().build()))
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(response, ex);
+                    return null;
+                });
+    }
+
+    @GET
+    @Path("/{tenant}/{namespace}/{topic}/segments/{segmentId}/offload")
+    @Operation(summary = "Get manual offload status for one segment")
+    public void getSegmentOffloadStatus(
+            @Suspended AsyncResponse response,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @PathParam("topic") @Encoded String encodedTopic,
+            @PathParam("segmentId") long segmentId,
+            @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
+        validateNamespaceName(tenant, namespace);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        offloadTarget(tn, segmentId, authoritative)
+                .thenApply(PersistentTopic::offloadStatus)
+                .thenAccept(response::resume)
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(response, ex);
+                    return null;
+                });
+    }
+
+    @PUT
+    @Path("/{tenant}/{namespace}/{topic}/offload")
+    @Operation(summary = "Offload closed ledgers for all segments in the current layout")
+    public void triggerOffload(
+            @Suspended AsyncResponse response,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @PathParam("topic") @Encoded String encodedTopic) {
+        validateNamespaceName(tenant, namespace);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        authorizedLayout(tn, TopicOperation.OFFLOAD)
+                .thenCompose(layout -> {
+                    try {
+                        var admin = pulsar().getAdminClient().scalableTopics();
+                        List<CompletableFuture<Void>> requests = new ArrayList<>();
+                        for (long id : layout.getSegments().keySet()) {
+                            requests.add(admin.triggerSegmentOffloadAsync(tn.toString(), id));
+                        }
+                        return FutureUtil.waitForAll(requests);
+                    } catch (Exception e) {
+                        return CompletableFuture.failedFuture(e);
+                    }
+                })
+                .thenAccept(__ -> response.resume(Response.noContent().build()))
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(response, ex);
+                    return null;
+                });
+    }
+
+    @GET
+    @Path("/{tenant}/{namespace}/{topic}/offload")
+    @Operation(summary = "Get manual offload status for all segments in the current layout")
+    public void getOffloadStatus(
+            @Suspended AsyncResponse response,
+            @PathParam("tenant") String tenant,
+            @PathParam("namespace") String namespace,
+            @PathParam("topic") @Encoded String encodedTopic) {
+        validateNamespaceName(tenant, namespace);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        authorizedLayout(tn, TopicOperation.OFFLOAD)
+                .thenCompose(layout -> {
+                    try {
+                        var admin = pulsar().getAdminClient().scalableTopics();
+                        Map<Long, CompletableFuture<OffloadProcessStatus>> requests = new LinkedHashMap<>();
+                        for (long id : layout.getSegments().keySet()) {
+                            requests.put(id, admin.segmentOffloadStatusAsync(tn.toString(), id));
+                        }
+                        return FutureUtil.waitForAll(requests.values()).thenApply(__ -> {
+                            Map<Long, OffloadProcessStatus> statuses = new LinkedHashMap<>();
+                            requests.forEach((id, future) -> statuses.put(id, future.join()));
+                            return statuses;
+                        });
+                    } catch (Exception e) {
+                        return CompletableFuture.failedFuture(e);
+                    }
+                })
+                .thenAccept(response::resume)
+                .exceptionally(ex -> {
+                    resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
     }
