@@ -1579,6 +1579,22 @@ public class Consumer {
         }
     }
 
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        int removed = removePendingAckAndGetRemainingUnacked(ledgerId, entryId);
+        if (removed != PENDING_ACK_NOT_FOUND) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed);
+        }
+    }
+
     public int getPriorityLevel() {
         return priorityLevel;
     }
