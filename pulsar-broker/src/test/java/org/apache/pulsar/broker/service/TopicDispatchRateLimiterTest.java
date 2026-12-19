@@ -151,6 +151,52 @@ public class TopicDispatchRateLimiterTest extends BrokerTestBase {
     }
 
     @Test
+    public void testDynamicUpdateDispatchThrottlingRateRelativeToPublishRateKeepsQuotaOfExplicitTopicPolicy()
+            throws Exception {
+        final String policyTopicName = "persistent://" + newTopicName();
+        final String brokerRateTopicName = "persistent://" + newTopicName();
+
+        @Cleanup
+        Producer<byte[]> policyProducer = pulsarClient.newProducer().topic(policyTopicName).create();
+        @Cleanup
+        Producer<byte[]> brokerRateProducer = pulsarClient.newProducer().topic(brokerRateTopicName).create();
+        PersistentTopic policyTopic =
+                (PersistentTopic) pulsar.getBrokerService().getOrCreateTopic(policyTopicName).get();
+        PersistentTopic brokerRateTopic =
+                (PersistentTopic) pulsar.getBrokerService().getOrCreateTopic(brokerRateTopicName).get();
+
+        admin.brokers().updateDynamicConfiguration("dispatchThrottlingRatePerTopicInMsg", "100");
+        Awaitility.await().untilAsserted(() ->
+            assertTrue(brokerRateTopic.getDispatchRateLimiter().isPresent()));
+        DispatchRateLimiter brokerRateLimiter = brokerRateTopic.getDispatchRateLimiter().get();
+        Field lastUpdatedAvgPublishRateInMsg =
+                PersistentTopic.class.getDeclaredField("lastUpdatedAvgPublishRateInMsg");
+        lastUpdatedAvgPublishRateInMsg.setAccessible(true);
+        lastUpdatedAvgPublishRateInMsg.setDouble(brokerRateTopic, 1000);
+
+        // an explicit topic policy takes precedence over the broker-level dispatch rate and the flag
+        admin.topicPolicies().setDispatchRate(policyTopicName, DispatchRateImpl.builder()
+                .dispatchThrottlingRateInMsg(100)
+                .dispatchThrottlingRateInByte(-1)
+                .ratePeriodInSecond(3600)
+                .relativeToPublishRate(false)
+                .build());
+        Awaitility.await().untilAsserted(() ->
+            assertTrue(policyTopic.getDispatchRateLimiter().isPresent()));
+        DispatchRateLimiter policyLimiter = policyTopic.getDispatchRateLimiter().get();
+        policyLimiter.consumeDispatchQuota(100, 0);
+        assertEquals(policyLimiter.getAvailableDispatchRateLimitOnMsg(), 0L);
+
+        admin.brokers().updateDynamicConfiguration("dispatchThrottlingRateRelativeToPublishRate", "true");
+        // the limiter that follows the broker-level rate is refreshed ...
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+            assertEquals(brokerRateLimiter.getDispatchRateOnMsg(), 1100L));
+        // ... while the limiter of the explicit policy is not rebuilt, so its consumed quota is not refilled
+        Awaitility.await().pollDelay(2, TimeUnit.SECONDS).untilAsserted(() ->
+            assertEquals(policyLimiter.getAvailableDispatchRateLimitOnMsg(), 0L));
+    }
+
+    @Test
     public void testAppliedDispatchRateReportsRelativeToPublishRate() throws Exception {
         final String topicName = "persistent://" + newTopicName();
         admin.topics().createNonPartitionedTopic(topicName);
