@@ -28,6 +28,7 @@ import java.util.function.Supplier;
 import org.apache.pulsar.admin.cli.utils.SchemaExtractor;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
+import org.apache.pulsar.common.protocol.schema.IsCompatibilityResponse;
 import org.apache.pulsar.common.protocol.schema.PostSchemaPayload;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import picocli.CommandLine.Command;
@@ -200,11 +201,22 @@ public class CmdSchemas extends CmdBase {
         @Option(names = { "-f", "--filename" }, description = "filename", required = true)
         private String schemaFileName;
 
+        private boolean compatible = true;
+
         @Override
         void run() throws Exception {
             String topic = validateTopicName(topicName);
             PostSchemaPayload input = MAPPER.readValue(new File(schemaFileName), PostSchemaPayload.class);
-            getAdmin().schemas().testCompatibility(topic, input);
+            IsCompatibilityResponse response = getAdmin().schemas().testCompatibility(topic, input);
+            print(response);
+            compatible = response.isCompatibility();
+        }
+
+        // An incompatible schema keeps the non-zero exit code it had when the broker failed the request.
+        @Override
+        public Integer call() throws Exception {
+            super.call();
+            return compatible ? 0 : 1;
         }
     }
 
