@@ -833,7 +833,6 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         var closingPulsar = mock(PulsarService.class);
         doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
         var originalPulsar = FieldUtils.readDeclaredField(channel, "pulsar", true);
-        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
         try {
             var parent = mock(NamespaceBundle.class);
             doReturn("tenant/ns/0x00000000_0xffffffff").when(parent).toString();
@@ -841,6 +840,9 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             doReturn("tenant/ns/0x00000000_0x7fffffff").when(child).toString();
             // The child is already owned, so the split goes straight to the bundle lookup, which fails with BadVersion.
             overrideTableView(channel, child.toString(), new ServiceUnitStateData(Owned, brokerId1, 1));
+            // Swap the PulsarService only after the seeding, so that the channel does not handle the seeded event
+            // against the mock.
+            FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
             var bundleFactory = mock(NamespaceBundleFactory.class);
             doReturn(FutureUtil.failedFuture(new MetadataStoreException.BadVersionException("bad version")))
                     .when(bundleFactory).getBundlesAsync(any());
