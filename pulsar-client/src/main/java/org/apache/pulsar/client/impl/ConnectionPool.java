@@ -241,6 +241,12 @@ public class ConnectionPool implements AutoCloseable {
 
     private static final Random random = new Random();
 
+    /**
+     * Connection key of the TC assignments watch. {@link #genRandomKeyToSelectCon()} only returns -1 or a value in
+     * [0, connectionsPerBroker), so no producer, consumer or lookup shares this connection.
+     */
+    static final int TC_WATCH_CONNECTION_KEY = -2;
+
     public int genRandomKeyToSelectCon() {
         if (maxConnectionsPerHosts == 0) {
             return -1;
