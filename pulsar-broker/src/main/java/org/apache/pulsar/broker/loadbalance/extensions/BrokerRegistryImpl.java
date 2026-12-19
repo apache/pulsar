@@ -163,15 +163,20 @@ public class BrokerRegistryImpl implements BrokerRegistry {
     }
 
     private void doRegisterAsyncWithRetries(int retry, CompletableFuture<Void> future) {
-        pulsar.getExecutor().schedule(() -> {
-            registerAsync().whenComplete((__, e) -> {
-                if (e != null) {
-                    doRegisterAsyncWithRetries(retry + 1, future);
-                } else {
-                    future.complete(null);
-                }
-            });
-        }, Math.min(MAX_REGISTER_RETRY_DELAY_IN_MILLIS, retry * retry * 50), TimeUnit.MILLISECONDS);
+        try {
+            pulsar.getExecutor().schedule(() -> {
+                registerAsync().whenComplete((__, e) -> {
+                    if (e != null) {
+                        doRegisterAsyncWithRetries(retry + 1, future);
+                    } else {
+                        future.complete(null);
+                    }
+                });
+            }, Math.min(MAX_REGISTER_RETRY_DELAY_IN_MILLIS, retry * retry * 50), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            // The executor is shut down (the broker is closing), so the retry can no longer be scheduled.
+            future.completeExceptionally(e);
+        }
     }
 
     private CompletableFuture<Void> registerAsyncWithRetries() {
