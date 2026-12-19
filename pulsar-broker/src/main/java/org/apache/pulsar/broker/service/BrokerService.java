@@ -4263,8 +4263,13 @@ public class BrokerService implements Closeable {
         });
         // reject an entry filter name that is not an installed entry filter, otherwise every topic load fails
         addDynamicConfigValidator("entryFilterNames", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
             try {
-                entryFilterProvider.validateEntryFilters(value);
+                // validate the names the way the broker configuration parses them: trimmed around the commas
+                entryFilterProvider.validateEntryFilters(
+                        String.join(",", FieldParser.stringToList(value, String.class)));
             } catch (InvalidEntryFilterException e) {
                 log.warn()
                         .attr("entryFilterNames", value)
