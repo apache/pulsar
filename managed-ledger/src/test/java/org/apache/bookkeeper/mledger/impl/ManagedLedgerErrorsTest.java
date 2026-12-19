@@ -1249,6 +1249,8 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         String name = "transform-ledger-info-offload-put";
         OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
         AtomicBoolean failCompletion = new AtomicBoolean();
+        AtomicBoolean completionStarted = new AtomicBoolean();
+        AtomicInteger completionPuts = new AtomicInteger();
         offloader.inject = () -> failCompletion.set(true);
         FaultInjectionMetadataStore store = spy(metadataStore);
         AtomicReference<CompletableFuture<?>> completionPut = new AtomicReference<>();
@@ -1257,8 +1259,13 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             CompletableFuture<?> put = (CompletableFuture<?>) invocation.callRealMethod();
             if (failCompletion.compareAndSet(true, false)) {
                 // The offload completion PUT reached the store, but the caller never got its future.
+                completionStarted.set(true);
+                completionPuts.incrementAndGet();
                 completionPut.set(put);
                 throw failure;
+            }
+            if (completionStarted.get()) {
+                completionPuts.incrementAndGet();
             }
             return put;
         }).when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
@@ -1275,8 +1282,12 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         Position next = ledger.addEntry("third".getBytes(UTF_8));
         OffloadPrefixTest.OffloadCallbackPromise result = new OffloadPrefixTest.OffloadCallbackPromise();
         ledger.asyncOffloadPrefix(next, result, null);
+        // The failure of the offload completion is retried. The first PUT was applied, so the retry carries a stale
+        // version: the managed ledger is fenced and the offload fails, and the offload data must be kept.
         assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
-                .isInstanceOf(ExecutionException.class).hasRootCause(failure);
+                .isInstanceOf(ExecutionException.class).hasRootCauseInstanceOf(ManagedLedgerFencedException.class);
+        assertEquals(completionPuts.get(), 2, "the failed offload completion must be retried exactly once");
+        assertTrue(((ManagedLedgerImpl) ledger).getState().isFenced());
         assertNotNull(completionPut.get());
         completionPut.get().get(5, TimeUnit.SECONDS);
         var persisted = gatedFactory.getManagedLedgerInfo(name).ledgers.stream()
