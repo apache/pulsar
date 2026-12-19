@@ -108,6 +108,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.UnAckedMessageTracker.RedeliverySet;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -235,10 +236,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final String topicNameWithoutPartition;
 
     private final Map<MessageIdAdv, List<MessageImpl<T>>> possibleSendToDeadLetterTopicMessages;
-    // Chunk sequences whose removal was deferred by a local tracker for DLQ processing.
-    // Kept separate from possibleSendToDeadLetterTopicMessages and preserved across reconnects so a
-    // redelivery that runs after connectionOpened() still releases the old sequence.
-    private final Map<MessageIdAdv, MessageIdImpl[]> deferredChunkSequenceRemovals;
 
     private final DeadLetterPolicy deadLetterPolicy;
 
@@ -490,7 +487,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (conf.getDeadLetterPolicy() != null) {
             possibleSendToDeadLetterTopicMessages = new ConcurrentHashMap<>();
-            deferredChunkSequenceRemovals = new ConcurrentHashMap<>();
             if (StringUtils.isNotBlank(conf.getDeadLetterPolicy().getDeadLetterTopic())) {
                 this.deadLetterPolicy = DeadLetterPolicy.builder()
                         .maxRedeliverCount(conf.getDeadLetterPolicy().getMaxRedeliverCount())
@@ -518,7 +514,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         } else {
             deadLetterPolicy = null;
             possibleSendToDeadLetterTopicMessages = null;
-            deferredChunkSequenceRemovals = null;
         }
 
         topicNameWithoutPartition = topicName.getPartitionedTopicName();
@@ -1501,7 +1496,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         synchronized (this) {
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
-                deferredChunkSequenceRemovals.clear();
             }
         }
         acknowledgmentsGroupingTracker.close();
@@ -2787,22 +2781,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    private boolean supportsIndividualRedelivery() {
-        return conf.getSubscriptionType() == SubscriptionType.Shared
-                || conf.getSubscriptionType() == SubscriptionType.Key_Shared;
-    }
-
-    boolean deferChunkSequenceRemoval(MessageId messageId) {
-        if (possibleSendToDeadLetterTopicMessages == null || !supportsIndividualRedelivery()
-                || !(messageId instanceof MessageIdAdv chunked) || chunked.getFirstChunkMessageId() == null
-                || !possibleSendToDeadLetterTopicMessages.containsKey(chunked)) {
-            return false;
-        }
-        MessageIdImpl[] chunks = unAckedChunkedMessageIdSequenceMap.get(chunked);
-        if (chunks != null) {
-            deferredChunkSequenceRemovals.put(chunked, chunks);
-        }
-        return true;
+    PersistentAcknowledgmentsGroupingTracker chunkRedeliveryTracker() {
+        // A multi-topic consumer coordinates redelivery and chunk expansion in the parent.
+        return !hasParentConsumer && deadLetterPolicy != null
+                && (conf.getSubscriptionType() == SubscriptionType.Shared
+                    || conf.getSubscriptionType() == SubscriptionType.Key_Shared)
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker
+                ? tracker : null;
     }
 
     @Override
@@ -2811,17 +2796,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
-        if (!supportsIndividualRedelivery()) {
+        if (conf.getSubscriptionType() != SubscriptionType.Shared
+                && conf.getSubscriptionType() != SubscriptionType.Key_Shared) {
+            // We cannot redeliver single messages if subscription type is not Shared
             redeliverUnacknowledgedMessages();
             return;
         }
+        var tracker = chunkRedeliveryTracker();
+        var deferred = tracker != null && messageIds instanceof RedeliverySet batch ? batch.takeDeferredChunks() : null;
         ClientCnx cnx = cnx();
         if (isConnected() && cnx.getRemoteEndpointProtocolVersion() >= ProtocolVersion.v2.getValue()) {
-            int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
+            // A queued copy of an assembled message can be a different delivery after a reconnect.
+            int messagesFromQueue = removeExpiredMessagesFromQueue(deferred == null || deferred.isEmpty()
+                    ? messageIds : Sets.difference(messageIds, deferred.keySet()));
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
-                getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    // A failed DLQ send can expand one message into many chunk IDs.
-                    for (List<MessageIdData> batch : Lists.partition(messageIdData, MAX_REDELIVER_UNACKNOWLEDGED)) {
+                getRedeliveryMessageIdData(ids, deferred).thenAccept(messageIdData -> {
+                    // Deferred chunks may expand beyond the original batch size on DLQ failure.
+                    int batchSize = deferred == null ? Integer.MAX_VALUE : MAX_REDELIVER_UNACKNOWLEDGED;
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, batchSize)) {
                         ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
@@ -2834,13 +2826,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Redeliver unacked messages and increase permits");
             return;
         }
-        // No DLQ send will run to release the sequences deferred by the timeout or negative-ack tracker.
-        if (deferredChunkSequenceRemovals != null && !deferredChunkSequenceRemovals.isEmpty()) {
-            for (MessageId id : messageIds) {
-                if (id instanceof MessageIdAdv messageId) {
-                    releaseChunkSequence(messageId, deferredChunkSequenceRemovals.remove(messageId));
-                }
-            }
+        if (deferred != null) {
+            deferred.forEach(tracker::removeChunkSequenceIfNotPending);
         }
         if (cnx == null || (getState() == State.Connecting)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
@@ -2869,14 +2856,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         notifyPendingBatchReceivedCallBack(op.future);
     }
 
-    private void releaseChunkSequence(MessageIdAdv messageId, MessageIdImpl[] chunks) {
-        if (chunks != null
-                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker) {
-            tracker.removeChunkSequenceIfNotPending(messageId, chunks);
-        }
-    }
-
-    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
+    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(
+            List<MessageId> messageIds, Map<MessageIdAdv, MessageIdImpl[]> deferred) {
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
@@ -2886,21 +2867,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
             // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
             // of the id it wraps.
-            final MessageIdImpl[] deferred = deferredChunkSequenceRemovals == null
-                    ? null : deferredChunkSequenceRemovals.remove(messageId);
+            var tracker = messageId instanceof ChunkMessageIdImpl ? chunkRedeliveryTracker() : null;
             final MessageIdImpl[] chunkMessageIds = deferred != null
-                    ? deferred : unAckedChunkedMessageIdSequenceMap.get(messageId);
+                    ? deferred.get(messageId) : unAckedChunkedMessageIdSequenceMap.get(messageId);
+            if (tracker != null && !tracker.beginChunkRedelivery(messageId, chunkMessageIds)) {
+                return CompletableFuture.completedFuture(Collections.<MessageIdData>emptyList());
+            }
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
+            if (tracker != null) {
+                // Direct redelivery can be retried by the application. Only release tracker-owned sequences.
+                future = future.whenComplete((sent, error) -> tracker.endChunkRedelivery(messageId, chunkMessageIds,
+                        deferred != null && !Boolean.TRUE.equals(sent)));
+            }
             return future.thenApply(sendToDLQ -> {
                 if (sendToDLQ) {
                     return Collections.<MessageIdData>emptyList();
                 }
-                releaseChunkSequence(messageId, deferred);
                 if (chunkMessageIds == null || chunkMessageIds.length == 0) {
                     return Collections.singletonList(toRedeliveryMessageIdData(messageId));
                 }
                 return Arrays.stream(chunkMessageIds)
-                        .filter(Objects::nonNull)
                         .map(ConsumerImpl::toRedeliveryMessageIdData)
                         .collect(Collectors.toList());
             });
@@ -2921,9 +2907,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (possibleSendToDeadLetterTopicMessages == null) {
             return CompletableFuture.completedFuture(false);
         }
-        // Keep the assembled ID even when a multi-topic consumer wraps it in a TopicMessageId.
-        MessageIdAdv deadLetterKey = messageId.getFirstChunkMessageId() != null
-                ? messageId : MessageIdAdvUtils.discardBatch(messageId);
+        MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
         List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
         if (cachedMessages == null) {
             return CompletableFuture.completedFuture(false);

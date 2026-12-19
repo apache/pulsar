@@ -76,7 +76,6 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
-import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
@@ -104,7 +103,7 @@ public class ConsumerDeadLetterProcessingTest {
     private static final int MAX_REDELIVERIES = 2;
 
     private enum ChunkTimeout {
-        SINGLE_TOPIC, WITH_BACKOFF, MULTI_TOPIC
+        SINGLE_TOPIC, WITH_BACKOFF
     }
 
     private enum SendCompletion {
@@ -180,7 +179,7 @@ public class ConsumerDeadLetterProcessingTest {
     public void testDisconnectedChunkTimeoutReleasesSequence(ChunkTimeout timeout) throws Exception {
         try (Fixture fixture = new Fixture(timeout, false)) {
             fixture.deliverChunks(MAX_REDELIVERIES);
-            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            MessageId id = fixture.receiveChunk();
             ConsumerImpl<byte[]> consumer = fixture.consumer;
             consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
             assertThat(consumer.isConnected()).isFalse();
@@ -194,83 +193,32 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testMultiTopicNegativeAckAcknowledgesAllChunksAfterDeadLetterSend() throws Exception {
-        try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, false)) {
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testChunkedNegativeAckDuringDeadLetterSend(boolean deserialize) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, true)) {
             fixture.deliverChunks(MAX_REDELIVERIES);
-            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
-            fixture.consumer.negativeAcknowledge(TopicMessageId.create(TOPIC, id));
-            Timeout nack = fixture.lastTimeout;
-            nack.task().run(nack);
-
+            MessageId original = fixture.receiveChunk();
+            MessageId id = deserialize ? MessageId.fromByteArray(original.toByteArray()) : original;
+            fixture.nack(id);
+            fixture.nack(id);
             assertThat(fixture.sends).hasSize(1);
             fixture.completeSend(0, SendCompletion.SUCCESS);
-            assertThat(fixture.redeliveries).isZero();
+            fixture.nack(id);
+            assertThat(fixture.writtenEntries).isEmpty();
+            fixture.consumer.closeAsync().get(1, TimeUnit.SECONDS);
             assertThat(fixture.acknowledgments).hasSize(1);
-            assertThat(fixture.consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
-        }
-    }
-
-    @DataProvider
-    public Object[][] multiTopicChunkTimeouts() {
-        return new Object[][] {
-                {MAX_REDELIVERIES - 1, null, false},
-                {MAX_REDELIVERIES, SendCompletion.SUCCESS, false},
-                {MAX_REDELIVERIES, SendCompletion.FAILURE, false},
-                {MAX_REDELIVERIES, SendCompletion.FAILURE, true}
-        };
-    }
-
-    @Test(dataProvider = "multiTopicChunkTimeouts", timeOut = 30000)
-    public void testMultiTopicChunkTimeout(int redeliveryCount, SendCompletion completion, boolean pendingAck)
-            throws Exception {
-        try (Fixture fixture = new Fixture(ChunkTimeout.MULTI_TOPIC, pendingAck)) {
-            ConsumerImpl<byte[]> child = fixture.consumer;
-            ConsumerConfigurationData<byte[]> conf = child.conf.clone();
-            conf.setAutoUpdatePartitions(false);
-            try (var parent = new MultiTopicsConsumerImpl<>(fixture.client, conf, child.executorProvider,
-                    new CompletableFuture<>(), Schema.BYTES, null, true)) {
-                parent.consumers.put(TOPIC, child);
-                fixture.deliverChunks(redeliveryCount);
-                Message<byte[]> message = child.receive(1, TimeUnit.SECONDS);
-                assertThat(message).isNotNull();
-                parent.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(TOPIC, message, child));
-                Message<byte[]> received = parent.receive(1, TimeUnit.SECONDS);
-                assertThat(received).isNotNull();
-                MessageId id = received.getMessageId();
-                received.release();
-
-                expireMessage(parent, id);
-                if (completion == null) {
-                    assertThat(fixture.sends).isEmpty();
-                } else {
-                    assertThat(fixture.sends).hasSize(1);
-                    assertThat(fixture.redeliveries).isZero();
-                    if (pendingAck) {
-                        MessageId ackId = TopicMessageId.create(TOPIC, MessageId.fromByteArray(id.toByteArray()));
-                        parent.acknowledgeAsync(ackId).get(1, TimeUnit.SECONDS);
-                    }
-                    fixture.completeSend(0, completion);
-                }
-                assertThat(fixture.redeliveries).isEqualTo(completion == SendCompletion.SUCCESS ? 0 : 1);
-                assertThat(child.unAckedChunkedMessageIdSequenceMap).hasSize(pendingAck ? 1 : 0);
-                if (pendingAck) {
-                    assertThat(fixture.acknowledgments).isEmpty();
-                }
-            }
-            // Closing the parent flushes any grouped acknowledgments.
-            assertThat(fixture.acknowledgments).hasSize(pendingAck || completion == SendCompletion.SUCCESS ? 1 : 0);
-            assertThat(child.unAckedChunkedMessageIdSequenceMap).isEmpty();
+            assertThat(fixture.redeliveries).isZero();
         }
     }
 
     @DataProvider
     public Object[][] reconsumeRedeliveryCounts() {
-        return new Object[][] {{0}, {MAX_REDELIVERIES}};
+        return new Object[][] {{0, false}, {MAX_REDELIVERIES, false}, {MAX_REDELIVERIES, true}};
     }
 
     @Test(dataProvider = "reconsumeRedeliveryCounts", timeOut = 30000)
-    public void testReconsumeLaterFailureThenRetryAcksAllChunks(int redeliveryCount) throws Exception {
+    public void testReconsumeLaterFailureThenRetryAcksAllChunks(int redeliveryCount, boolean redeliverBeforeRetry)
+            throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false, true)) {
             fixture.deliverChunks(redeliveryCount);
             Message<byte[]> message = fixture.consumer.receive(1, TimeUnit.SECONDS);
@@ -286,6 +234,12 @@ public class ConsumerDeadLetterProcessingTest {
                     nextSendIndex = 2;
                 }
                 assertThat(fixture.redeliveries).isEqualTo(1);
+                if (redeliverBeforeRetry) {
+                    fixture.deliverChunks(MAX_REDELIVERIES + 1);
+                    assertThat(fixture.sends).hasSize(3);
+                    fixture.completeSend(nextSendIndex++, SendCompletion.FAILURE);
+                    assertThat(fixture.redeliveries).isEqualTo(2);
+                }
                 assertThat(fixture.acknowledgments).isEmpty();
 
                 CompletableFuture<Void> second = fixture.consumer.reconsumeLaterAsync(message, 1, TimeUnit.SECONDS);
@@ -303,7 +257,7 @@ public class ConsumerDeadLetterProcessingTest {
     public void testReconnectBetweenAckTimeoutAndRedelivery(ChunkTimeout timeout) throws Exception {
         try (Fixture fixture = new Fixture(timeout, false)) {
             fixture.deliverChunks(MAX_REDELIVERIES);
-            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            MessageId id = fixture.receiveChunk();
             ConsumerImpl<byte[]> consumer = fixture.consumer;
             fixture.onTimeout = () -> {
                 consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
@@ -322,7 +276,7 @@ public class ConsumerDeadLetterProcessingTest {
     public void testFailedDeadLetterSendKeepsChunksForPendingAck() throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, true)) {
             fixture.deliverChunks(MAX_REDELIVERIES);
-            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            MessageId id = fixture.receiveChunk();
             expireMessage(fixture.consumer, id);
             assertThat(fixture.sends).hasSize(1);
 
@@ -335,12 +289,90 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(dataProvider = "messageTypes", timeOut = 30000)
+    public void testOldNegativeAckLeavesNewDeliveryQueued(boolean deserialize) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId original = fixture.receiveChunk();
+            consumer.negativeAcknowledge(deserialize ? MessageId.fromByteArray(original.toByteArray()) : original);
+            Timeout oldNack = fixture.lastTimeout;
+
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            oldNack.task().run(oldNack);
+
+            fixture.assertNewDeliveryCanBeAcknowledged(original);
+        }
+    }
+
+    @DataProvider
+    public Object[][] queuedRedeliveries() {
+        return new Object[][] {
+                {ChunkTimeout.SINGLE_TOPIC, true}, {ChunkTimeout.SINGLE_TOPIC, false},
+                {ChunkTimeout.WITH_BACKOFF, true}, {ChunkTimeout.WITH_BACKOFF, false}
+        };
+    }
+
+    @Test(dataProvider = "queuedRedeliveries", timeOut = 30000)
+    public void testOldTimeoutLeavesNewDeliveryQueued(ChunkTimeout timeout, boolean beforeTimeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId original = fixture.receiveChunk();
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            ClientCnx next = fixture.newConnection();
+            if (beforeTimeout) {
+                consumer.connectionOpened(next).get(1, TimeUnit.SECONDS);
+                fixture.deliverChunks(MAX_REDELIVERIES);
+            } else {
+                fixture.onTimeout = () -> {
+                    consumer.connectionOpened(next).join();
+                    // Queue a fresh delivery after the timeout interceptor and before the queue scan.
+                    when(next.getRemoteEndpointProtocolVersion()).thenAnswer(invocation -> {
+                        fixture.deliverChunks(0);
+                        return ProtocolVersion.v12_VALUE;
+                    }).thenReturn(ProtocolVersion.v12_VALUE);
+                };
+            }
+            expireMessage(consumer, original);
+            fixture.assertNewDeliveryCanBeAcknowledged(original);
+        }
+    }
+
+    @Test(dataProvider = "chunkTimeouts", timeOut = 30000)
+    public void testRedeliveredChunksGetTheirOwnAckTimeout(ChunkTimeout timeout) throws Exception {
+        try (Fixture fixture = new Fixture(timeout, false)) {
+            ConsumerImpl<byte[]> consumer = fixture.consumer;
+            UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
+            fixture.deliverChunks(MAX_REDELIVERIES - 1);
+            MessageId original = fixture.receiveChunk();
+            tick(tracker);
+            consumer.connectionClosed(consumer.getClientCnx(), Optional.of(1000L), Optional.empty());
+            consumer.connectionOpened(fixture.newConnection()).get(1, TimeUnit.SECONDS);
+            fixture.deliverChunks(MAX_REDELIVERIES);
+            MessageId redelivery = fixture.receiveChunk();
+            assertThat(redelivery).isEqualTo(original).isNotSameAs(original);
+            tick(tracker);
+            assertThat(fixture.sends).isEmpty();
+            assertThat(tracker.contains(redelivery)).isTrue();
+            tick(tracker);
+            assertThat(fixture.sends).hasSize(1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+        }
+    }
+
+    private static void tick(UnAckedMessageTracker tracker) throws Exception {
+        tracker.timeout.task().run(tracker.timeout);
+    }
+
     private static void expireMessage(ConsumerBase<?> consumer, MessageId id) throws Exception {
         UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
         assertThat(tracker.contains(id)).isTrue();
-        // One tick rotates the partition, the next expires it.
-        tracker.timeout.task().run(tracker.timeout);
-        tracker.timeout.task().run(tracker.timeout);
+        tick(tracker);
+        tick(tracker);
         assertThat(tracker.contains(id)).isFalse();
     }
 
@@ -349,7 +381,7 @@ public class ConsumerDeadLetterProcessingTest {
             throws Exception {
         try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, groupAcknowledgments)) {
             fixture.deliverChunks(MAX_REDELIVERIES);
-            MessageId id = fixture.receiveAndReleaseApplicationMessages().get(0);
+            MessageId id = fixture.receiveChunk();
             expireMessage(fixture.consumer, id);
 
             assertThat(fixture.sends).hasSize(1);
@@ -1486,7 +1518,7 @@ public class ConsumerDeadLetterProcessingTest {
                     }
                     : null;
             consumer = ConsumerImpl.newConsumerImpl(client, TOPIC, conf, external, -1,
-                    timeoutMode == ChunkTimeout.MULTI_TOPIC, new CompletableFuture<>(), null, Schema.BYTES,
+                    false, new CompletableFuture<>(), null, Schema.BYTES,
                     interceptors, true);
             consumer.connectionOpened(newConnection()).get(1, TimeUnit.SECONDS);
         }
@@ -1581,6 +1613,24 @@ public class ConsumerDeadLetterProcessingTest {
             assertThat(acknowledgment.getAck().getMessageIdAt(0).getAckSetsCount())
                     .as("DLQ completes the whole source entry, including a batch-index redelivery request")
                     .isZero();
+        }
+
+        private MessageId receiveChunk() throws Exception {
+            return receiveAndReleaseApplicationMessages().get(0);
+        }
+
+        private void assertNewDeliveryCanBeAcknowledged(MessageId original) throws Exception {
+            assertThat(sends).isEmpty();
+            assertThat(writtenEntries).isEmpty();
+            MessageId redelivery = receiveChunk();
+            assertThat(redelivery).isEqualTo(original).isNotSameAs(original);
+            consumer.acknowledgeAsync(redelivery).get(1, TimeUnit.SECONDS);
+            assertThat(acknowledgments).hasSize(1);
+        }
+
+        private void nack(MessageId id) throws Exception {
+            consumer.negativeAcknowledge(id);
+            lastTimeout.task().run(lastTimeout);
         }
 
         private void deliverChunks(int redeliveryCount) {

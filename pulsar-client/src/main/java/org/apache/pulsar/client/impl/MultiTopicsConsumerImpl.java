@@ -872,10 +872,6 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     private static Set<MessageId> expandChunkedMessageIds(ConsumerImpl<?> consumer, Set<MessageId> messageIds) {
         Set<MessageId> expanded = new HashSet<>(messageIds.size());
         for (MessageId messageId : messageIds) {
-            if (consumer.deferChunkSequenceRemoval(messageId)) {
-                expanded.add(messageId);
-                continue;
-            }
             MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.remove((MessageIdAdv) messageId);
             if (chunkMsgIds != null && chunkMsgIds.length > 0) {
                 Collections.addAll(expanded, chunkMsgIds);
