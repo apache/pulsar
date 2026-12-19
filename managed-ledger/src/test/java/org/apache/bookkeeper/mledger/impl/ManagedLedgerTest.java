@@ -162,6 +162,7 @@ import org.apache.bookkeeper.mledger.impl.cache.EntryCacheManager;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.util.CallbackMutex;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.net.BookieId;
@@ -6138,6 +6139,126 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertThat(callbackFailure.get(5, TimeUnit.SECONDS))
                 .as("cursor advance failure received by the trim callback")
                 .isSameAs(failure);
+    }
+
+    private ManagedLedgerImpl newLedgerForTrim(MetaStore store) {
+        ManagedLedgerImpl ledger = new ManagedLedgerImpl(factory, bkc, store,
+                defaultConfig(), factory.scheduledExecutor, "trim");
+        // Truncate the older ledger while keeping the current one.
+        ledger.ledgers.put(1L, new LedgerInfo().setLedgerId(1));
+        ledger.ledgers.put(2L, new LedgerInfo().setLedgerId(2));
+        return ledger;
+    }
+
+    @Test(timeOut = 10000)
+    public void testTrimCallbackThenThrow() throws Exception {
+        MetaStore store = mock(MetaStore.class);
+        Stat version = mock(Stat.class);
+        doAnswer(inv -> {
+            MetaStoreCallback<Void> cb = inv.getArgument(3);
+            cb.operationComplete(null, version);
+            cb.operationFailed(new MetaStoreException("late failure"));
+            throw new IllegalStateException("after callback");
+        }).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
+        @Cleanup ManagedLedgerImpl ledger = newLedgerForTrim(store);
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        CompletableFuture<Boolean> callbackHeldLock = trim.thenApply(ignored -> Thread.holdsLock(ledger));
+        ledger.internalTrimLedgers(true, trim);
+        assertSame(ledger.ledgersStat, version);
+        assertThat(ledger.ledgers.keySet()).containsExactly(2L);
+        assertExclusiveUnlocked(ledger.metadataMutex);
+        assertExclusiveUnlocked(ledger.trimmerMutex);
+        assertFalse(callbackHeldLock.get(5, TimeUnit.SECONDS));
+    }
+
+    @DataProvider
+    public Object[][] trimStoreFailures() {
+        return new Object[][] {{new IllegalStateException("store threw")}, {new MetaStoreException("failed write")}};
+    }
+
+    @Test(dataProvider = "trimStoreFailures", timeOut = 10000)
+    public void testTrimStoreFailure(Exception failure) throws Exception {
+        MetaStore store = mock(MetaStore.class);
+        AtomicReference<MetaStoreCallback<Void>> pending = new AtomicReference<>();
+        AtomicReference<ManagedLedgerInfo> propertyUpdate = new AtomicReference<>();
+        doAnswer(inv -> {
+            if (failure instanceof RuntimeException) {
+                throw failure;
+            }
+            pending.set(inv.getArgument(3));
+            return null;
+        }).doAnswer(inv -> {
+            propertyUpdate.set(inv.getArgument(1));
+            MetaStoreCallback<Void> cb = inv.getArgument(3);
+            cb.operationComplete(null, mock(Stat.class));
+            return null;
+        }).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
+        @Cleanup ManagedLedgerImpl ledger = newLedgerForTrim(store);
+        ledger.ledgers.get(1L).setEntries(2).setSize(20);
+        ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.set(ledger, 2);
+        ManagedLedgerImpl.TOTAL_SIZE_UPDATER.set(ledger, 20);
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        ledger.internalTrimLedgers(true, trim);
+        if (failure instanceof MetaStoreException error) {
+            assertThat(trim).isNotDone();
+            pending.get().operationFailed(error);
+        }
+        assertThat(trim.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+        assertExclusiveUnlocked(ledger.metadataMutex);
+        assertExclusiveUnlocked(ledger.trimmerMutex);
+        assertEquals(ledger.getNumberOfEntries(), 2L);
+        assertEquals(ledger.getTotalSize(), 20L);
+
+        // A later metadata write must not drop the ledger whose trim failed.
+        ledger.setProperty("after-failure", "value");
+        assertThat(propertyUpdate.get().getLedgerInfosList()).extracting(LedgerInfo::getLedgerId)
+                .containsExactly(1L, 2L);
+    }
+
+    @DataProvider
+    public Object[][] trimCandidateLedgerIds() {
+        return new Object[][] {{1L}, {2L}};
+    }
+
+    @Test(dataProvider = "trimCandidateLedgerIds", timeOut = 10000)
+    public void testTrimRollbackPreservesConcurrentLedgerProperty(long ledgerId) throws Exception {
+        MetaStore store = mock(MetaStore.class);
+        AtomicReference<MetaStoreCallback<Void>> pending = new AtomicReference<>();
+        doAnswer(inv -> {
+            pending.set(inv.getArgument(3));
+            return null;
+        }).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
+        @Cleanup ManagedLedgerImpl ledger = spy(newLedgerForTrim(store));
+        // Ledger 1 expires, ledger 2 only loses its BookKeeper copy, and ledger 3 is current.
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+        ledger.getConfig().setLedgerOffloader(offloader).setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        ledger.ledgers.get(2L).setTimestamp(ledger.getClock().millis()).setOffloadContext().setComplete(true);
+        ledger.ledgers.put(3L, new LedgerInfo().setLedgerId(3));
+
+        CompletableFuture<Void> property = ledger.asyncAddLedgerProperty(ledgerId, "key", "value");
+        // Complete the property write after trim has read both candidates but before it takes metadataMutex.
+        doAnswer(inv -> {
+            pending.getAndSet(null).operationComplete(null, mock(Stat.class));
+            return inv.callRealMethod();
+        }).when(ledger).isOffloadedNeedsDelete(any(), any());
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        ledger.internalTrimLedgers(false, trim);
+        property.get(5, TimeUnit.SECONDS);
+        MetaStoreException failure = new MetaStoreException("failed trim");
+        pending.get().operationFailed(failure);
+        assertThat(trim.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+        assertEquals(ledger.asyncGetLedgerProperty(ledgerId, "key").get(5, TimeUnit.SECONDS), "value");
+        assertFalse(ledger.ledgers.get(2L).getOffloadContext().isBookkeeperDeleted());
+    }
+
+    private static void assertExclusiveUnlocked(CallbackMutex mutex) {
+        assertTrue(mutex.tryLock(), "CallbackMutex was not released");
+        try {
+            assertFalse(mutex.tryLock(), "CallbackMutex permit count exceeded 1");
+        } finally {
+            mutex.unlock();
+        }
     }
 
     @Test
