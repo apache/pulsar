@@ -9795,6 +9795,15 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
 
         assertTrue(cursor.putProperty("rs", 1L));
 
+        // The queued reset entry itself must stay as admitted. Checking it here, before the flush, matters: once the
+        // reset is persisted, a clean close writes the aligned in-memory state again and hides a diverged entry.
+        synchronized (cursor.pendingMarkDeleteOps) {
+            assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
+            ManagedCursorImpl.MarkDeleteEntry queuedReset = cursor.pendingMarkDeleteOps.getFirst();
+            assertTrue(queuedReset.resetsCursor);
+            assertEquals(queuedReset.properties, Map.of());
+        }
+
         cursor.readOperationCompleted();
         resetDone.get(10, TimeUnit.SECONDS);
 
