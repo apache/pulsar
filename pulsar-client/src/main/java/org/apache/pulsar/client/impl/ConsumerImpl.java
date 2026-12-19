@@ -182,6 +182,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     protected volatile MessageId lastDequeuedMessageId = MessageId.earliest;
     private volatile MessageId lastMessageIdInBroker = MessageId.earliest;
+    // The last entry that was acknowledged and dropped without being delivered to the application, e.g. a message that
+    // could not be decrypted with ConsumerCryptoFailureAction.DISCARD. It is set on the internal pinned executor, after
+    // the messages received before it have been enqueued, and reset by a seek and by a reconnection, unless the
+    // subscription is durable (see clearReceiverQueue).
+    private volatile MessageIdAdv lastDiscardedEntryId = null;
+    // The last message that was in the receiver queue when it was cleared on a reconnection of a durable subscription.
+    // It is redelivered, so lastDiscardedEntryId is not relied upon until it has been dequeued again.
+    private volatile MessageIdAdv lastMessageToRedeliver = null;
 
     private final long lookupDeadline;
     private final long maxMessageUncompressedSize;
@@ -1318,6 +1326,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     void clearReceiverQueue(boolean updateStartMessageId) {
         List<Message<?>> currentMessageQueue = new ArrayList<>(incomingMessages.size());
         incomingMessages.drainTo(currentMessageQueue);
+        // A non-durable subscription restarts from startMessageId, so the entries that were discarded on the previous
+        // connection are redelivered and discarded again. A durable subscription keeps their acknowledgments and
+        // doesn't redeliver them, so the record stays valid, but the messages that were in the receiver queue are
+        // redelivered and are still to come until the last of them has been dequeued.
+        if (subscriptionMode != SubscriptionMode.Durable || seekStatus.get() != SeekStatus.NOT_STARTED) {
+            lastDiscardedEntryId = null;
+            lastMessageToRedeliver = null;
+        } else if (!currentMessageQueue.isEmpty()) {
+            MessageIdAdv lastMessageInQueue =
+                    (MessageIdAdv) currentMessageQueue.get(currentMessageQueue.size() - 1).getMessageId();
+            if (lastMessageToRedeliver == null || lastMessageInQueue.compareTo(lastMessageToRedeliver) > 0) {
+                lastMessageToRedeliver = lastMessageInQueue;
+            }
+        }
         MessageIdAdv nextMessageInQueue =
                 currentMessageQueue.isEmpty() ? null : (MessageIdAdv) currentMessageQueue.get(0).getMessageId();
         // release messages if they are pooled messages
@@ -2672,6 +2694,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
         increaseAvailablePermits(currentCnx);
         stats.incrementNumReceiveFailed();
+        recordDiscardedEntry(messageId.getLedgerId(), messageId.getEntryId(), currentCnx);
     }
 
     private void discardCorruptedMessage(MessageIdData messageId, ClientCnx currentCnx,
@@ -2688,6 +2711,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
         increaseAvailablePermits(currentCnx, batchMessages);
         stats.incrementNumReceiveFailed();
+        recordDiscardedEntry(messageId.getLedgerId(), messageId.getEntryId(), currentCnx);
+    }
+
+    /**
+     * Records an entry that was acknowledged without being delivered, so that {@link #hasMessageAvailableAsync()}
+     * doesn't count it as a message that is still to come. The entry is recorded on the internal pinned executor, after
+     * the messages received before it have been enqueued, and only if no seek or reconnection happened in between.
+     */
+    private void recordDiscardedEntry(long ledgerId, long entryId, ClientCnx currentCnx) {
+        final long seekCountOnDiscard = seekCount.get();
+        final long epochOnDiscard = getConnectionHandler().getEpoch();
+        final MessageIdAdv discardedEntryId = new MessageIdImpl(ledgerId, entryId, getPartitionIndex());
+        internalPinnedExecutor.execute(() -> {
+            synchronized (this) {
+                if (currentCnx == cnx() && epochOnDiscard == getConnectionHandler().getEpoch()
+                        && seekCountOnDiscard == seekCount.get()) {
+                    lastDiscardedEntryId = discardedEntryId;
+                }
+            }
+        });
     }
 
     @Override
@@ -3327,6 +3370,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     startMessageId = seekMessageId;
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
+                lastDiscardedEntryId = null;
+                lastMessageToRedeliver = null;
             }
             if (future != null) {
                 future.complete(null);
@@ -3399,8 +3444,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     public CompletableFuture<Boolean> hasMessageAvailableAsync() {
         final CompletableFuture<Boolean> booleanFuture = new CompletableFuture<>();
 
-        if (incomingMessages != null && !incomingMessages.isEmpty()) {
-            return CompletableFuture.completedFuture(true);
+        final MessageIdAdv lastDiscardedEntryId;
+        // A reconnection clears the receiver queue under the same lock
+        synchronized (this) {
+            // Read it before checking the queue: the messages received before the discarded entry are enqueued before
+            // the entry is recorded. It isn't used while messages that were in the receiver queue on a reconnection are
+            // still to be redelivered.
+            lastDiscardedEntryId = lastMessageToRedeliver != null
+                    && lastMessageToRedeliver.compareTo(lastDequeuedMessageId) > 0 ? null : this.lastDiscardedEntryId;
+            if (incomingMessages != null && !incomingMessages.isEmpty()) {
+                return CompletableFuture.completedFuture(true);
+            }
         }
 
         // we haven't read yet. use startMessageId for comparison
@@ -3447,7 +3501,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return booleanFuture;
             }
 
-            if (hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead)) {
+            if (hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead, lastDiscardedEntryId)) {
                 completehasMessageAvailableWithValue(booleanFuture, true);
                 return booleanFuture;
             }
@@ -3455,7 +3509,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             getLastMessageIdAsync().thenAccept(messageId -> {
                 lastMessageIdInBroker = messageId;
                 completehasMessageAvailableWithValue(booleanFuture,
-                        hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead));
+                        hasMoreMessages(lastMessageIdInBroker, startMessageId, resetIncludeHead, lastDiscardedEntryId));
             }).exceptionally(e -> {
                 log.error().exception(e)
                         .log("Failed getLastMessageId command");
@@ -3465,7 +3519,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         } else {
             // read before, use lastDequeueMessage for comparison
-            if (hasMoreMessages(lastMessageIdInBroker, lastDequeuedMessageId, false)) {
+            if (hasMoreMessages(lastMessageIdInBroker, lastDequeuedMessageId, false, lastDiscardedEntryId)) {
                 completehasMessageAvailableWithValue(booleanFuture, true);
                 return booleanFuture;
             }
@@ -3473,7 +3527,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             getLastMessageIdAsync().thenAccept(messageId -> {
                 lastMessageIdInBroker = messageId;
                 completehasMessageAvailableWithValue(booleanFuture,
-                        hasMoreMessages(lastMessageIdInBroker, lastDequeuedMessageId, false));
+                        hasMoreMessages(lastMessageIdInBroker, lastDequeuedMessageId, false, lastDiscardedEntryId));
             }).exceptionally(e -> {
                 log.error().exception(e)
                         .log("Failed getLastMessageId command");
@@ -3489,6 +3543,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         internalPinnedExecutor.execute(() -> {
             future.complete(value);
         });
+    }
+
+    private boolean hasMoreMessages(MessageId lastMessageIdInBroker, MessageId messageId, boolean inclusive,
+                                    MessageIdAdv lastDiscardedEntryId) {
+        // The messages up to the last discarded entry were all either delivered or discarded
+        if (lastDiscardedEntryId != null) {
+            MessageIdAdv lastInBroker = (MessageIdAdv) lastMessageIdInBroker;
+            if (lastInBroker.getLedgerId() < lastDiscardedEntryId.getLedgerId()
+                    || (lastInBroker.getLedgerId() == lastDiscardedEntryId.getLedgerId()
+                    && lastInBroker.getEntryId() <= lastDiscardedEntryId.getEntryId())) {
+                return false;
+            }
+        }
+        return hasMoreMessages(lastMessageIdInBroker, messageId, inclusive);
     }
 
     private boolean hasMoreMessages(MessageId lastMessageIdInBroker, MessageId messageId, boolean inclusive) {
