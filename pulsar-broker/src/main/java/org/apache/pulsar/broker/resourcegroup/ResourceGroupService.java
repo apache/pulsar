@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.resourcegroup;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.client.Counter;
+import io.prometheus.client.SimpleCollector;
 import io.prometheus.client.Summary;
 import java.util.Map;
 import java.util.Set;
@@ -176,6 +177,21 @@ public class ResourceGroupService implements AutoCloseable{
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
         rg.removeRemoteUsageMetrics();
+        removeMetricSeries(name);
+    }
+
+    /**
+     * Removes the series of the deleted resource group from the static counters. A child created by
+     * {@code labels(...)} stays registered (and exported) until it is removed explicitly, so otherwise the
+     * series of a deleted group would be exported with their last value for the lifetime of the JVM.
+     */
+    private static void removeMetricSeries(String rgName) {
+        for (SimpleCollector<?> counter : new SimpleCollector<?>[] {rgCalculatedQuotaBytes,
+                rgCalculatedQuotaMessages, rgLocalUsageBytes, rgLocalUsageMessages, rgUpdates, rgTenantRegisters,
+                rgTenantUnRegisters, rgNamespaceRegisters, rgNamespaceUnRegisters}) {
+            ResourceGroup.removeSeriesOfResourceGroup(counter, rgName);
+        }
+        ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
 
     /**
