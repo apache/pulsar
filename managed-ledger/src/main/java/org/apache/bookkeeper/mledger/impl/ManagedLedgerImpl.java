@@ -135,6 +135,7 @@ import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
+import org.apache.bookkeeper.mledger.SeekResult;
 import org.apache.bookkeeper.mledger.WaitingEntryCallBack;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
@@ -3033,6 +3034,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
+    public CompletableFuture<SeekResult> asyncFindSeekPosition(
+            Range<Position> range, Predicate<Entry> atOrAfterTarget) {
+        return OpFindSeekPosition.find(this, range, atOrAfterTarget);
+    }
+
+    @Override
     public CompletableFuture<Position> asyncFindPosition(Predicate<Entry> predicate) {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
         if (firstLedger == null) {
@@ -3148,9 +3155,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } else {
             LedgerInfo ledgerInfo = ledgers.get(ledgerId);
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
-                // Cursor is pointing to an empty ledger, there's no need to try opening it. Skip this ledger and
-                // move to the next one
-                opReadEntry.updateReadPosition(PositionFactory.create(opReadEntry.readPosition.getLedgerId() + 1, 0));
+                // Rollover publishes the new ledger in the map before switching the write handle.
+                // A reader at its first entry must not skip the ledger while it still looks empty.
+                if (ledgerInfo != null && currentLedger != null && ledgerId > currentLedger.getId()) {
+                    opReadEntry.updateReadPosition(opReadEntry.readPosition);
+                } else {
+                    opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
+                }
                 opReadEntry.checkReadCompletion();
                 return;
             }
@@ -3594,6 +3605,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long firstEntry = opReadEntry.readPosition.getEntryId();
         long lastEntryInLedger;
 
+        // Sample the writer first. A rollover after reading the confirmed tail must not make
+        // that old tail look final and skip entries appended just before rollover.
+        LedgerHandle writer = currentLedger;
         Position lastPosition = lastConfirmedEntry;
 
         if (ledger.getId() == lastPosition.getLedgerId()) {
@@ -3616,7 +3630,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .attr("readEntry", firstEntry)
                     .log("No more messages to read from ledger");
 
-            if (currentLedger == null || ledger.getId() != currentLedger.getId()) {
+            if (writer == null || ledger.getId() != writer.getId()) {
                 // Cursor was placed past the end of one ledger, move it to the
                 // beginning of the next ledger
                 Long nextLedgerId = ledgers.ceilingKey(ledger.getId() + 1);

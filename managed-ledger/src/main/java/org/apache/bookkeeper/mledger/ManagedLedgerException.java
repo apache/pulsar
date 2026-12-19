@@ -18,8 +18,10 @@
  */
 package org.apache.bookkeeper.mledger;
 
+import com.google.common.collect.Range;
 import org.apache.bookkeeper.common.annotation.InterfaceAudience;
 import org.apache.bookkeeper.common.annotation.InterfaceStability;
+import org.jspecify.annotations.Nullable;
 
 @InterfaceAudience.LimitedPrivate
 @InterfaceStability.Stable
@@ -130,6 +132,123 @@ public class ManagedLedgerException extends Exception {
     public static class ConcurrentFindCursorPositionException extends ManagedLedgerException {
         public ConcurrentFindCursorPositionException(String msg) {
             super(msg);
+        }
+    }
+
+    /**
+     * A probe of {@link ManagedLedger#asyncFindSeekPosition} failed before it could narrow the search.
+     * The cause is the read or predicate failure with asynchronous completion wrappers removed.
+     * A failed probe never counts as a match or as evidence that earlier entries can be skipped.
+     *
+     * <p>Decide how to recover from the top-level exception after unwrapping the future. If the
+     * range changed during the failure, {@link RangeChangedException} carries this exception as
+     * its cause. If the managed ledger closed or was fenced concurrently, the lifecycle exception
+     * lists this exception in {@link Throwable#getSuppressed()}. In both cases the probe details
+     * describe the old search and its remaining range is for diagnostics only.
+     *
+     * <p>For example, a caller can retry once if a read handle was closed. This preserves the
+     * predicate and searches the entire remaining range, including the failed position.
+     * <pre>{@code
+     * return ledger.asyncFindSeekPosition(range, reached).exceptionallyCompose(error -> {
+     *     Throwable cause = FutureUtil.unwrapCompletionException(error);
+     *     if (cause instanceof ManagedLedgerException.FindPositionException failure
+     *             && failure.getStage() == ManagedLedgerException.FindPositionException.Stage.READ
+     *             && failure.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+     *         return ledger.asyncFindSeekPosition(failure.getRemaining(), reached);
+     *     }
+     *     return CompletableFuture.failedFuture(error);
+     * });
+     * }</pre>
+     *
+     * <p>For {@link Stage#EVALUATE}, repeating the same predicate may fail at the same entry. If
+     * the cause indicates missing metadata and the application permits skipping such entries, the
+     * caller can scan {@link #getRemaining()} in order and apply that policy explicitly. Starting
+     * after {@link #getFailedAt()} could skip an earlier, unexamined match.
+     */
+    public static final class FindPositionException extends ManagedLedgerException {
+        /** The operation that failed at the probe position. */
+        public enum Stage {
+            /** Obtaining a read handle, selecting an indexed entry or reading an entry. */
+            READ,
+            /** Evaluating the caller's predicate. */
+            EVALUATE
+        }
+
+        private final Stage stage;
+        private final Position failedAt;
+        private final Range<Position> remaining;
+
+        public FindPositionException(Stage stage, Position failedAt, Range<Position> remaining, Throwable cause) {
+            super("Seek failed at " + failedAt + " during " + stage, cause);
+            this.stage = stage;
+            this.failedAt = failedAt;
+            this.remaining = remaining;
+        }
+
+        /** @return the failed operation */
+        public Stage getStage() {
+            return stage;
+        }
+
+        /**
+         * A probe can share a larger read or fail before reading any data. The position alone
+         * does not establish that an entry is corrupt or safe to skip.
+         *
+         * @return the position being probed, even if opening its ledger failed before any entry was read
+         */
+        public Position getFailedAt() {
+            return failedAt;
+        }
+
+        /**
+         * The lower endpoint follows the last entry proved to precede the target. The upper endpoint
+         * includes the earliest known match, since it may still be the answer. With no such observations
+         * the respective endpoints are the first and last entries of the captured range.
+         *
+         * <p>For example, if P1 returned false, P4 returned true and P3 failed, retry P2 through P4,
+         * including both endpoints. A retry is an independent search. Reuse this range only while the
+         * target, ordering and earlier observations remain valid. It can fail again without making progress.
+         * If both endpoints must still be present, compare the retry's {@link SeekResult.Matched#effectiveRange()}
+         * or {@link SeekResult.Exhausted#effectiveRange()} with this range. A smaller range or
+         * {@link SeekResult.Empty} means the retry no longer covers all the original candidates.
+         *
+         * @return a closed range of physical positions containing the failed probe
+         */
+        public Range<Position> getRemaining() {
+            return remaining;
+        }
+    }
+
+    /**
+     * Trimming, truncation or a change to the confirmed position invalidated range capture or a seek
+     * in progress. There is no reliable narrowed range. If a probe also failed, the cause is a
+     * {@link FindPositionException} with the stage, position and underlying error.
+     *
+     * <p>If searching the currently retained entries is acceptable, start a fresh search with the
+     * original bounds. The result may differ because the retained entries have changed. This example
+     * propagates a concurrent probe failure so the caller can decide how to handle it.
+     * <pre>{@code
+     * return ledger.asyncFindSeekPosition(range, reached).exceptionallyCompose(error -> {
+     *     Throwable cause = FutureUtil.unwrapCompletionException(error);
+     *     if (cause instanceof ManagedLedgerException.RangeChangedException changed
+     *             && changed.getCause() == null) {
+     *         return ledger.asyncFindSeekPosition(changed.getRange(), reached);
+     *     }
+     *     return CompletableFuture.failedFuture(error);
+     * });
+     * }</pre>
+     */
+    public static final class RangeChangedException extends ManagedLedgerException {
+        private final Range<Position> range;
+
+        public RangeChangedException(Range<Position> range, @Nullable Throwable cause) {
+            super("Search range is no longer valid for seek in " + range, cause);
+            this.range = range;
+        }
+
+        /** @return the requested bounds, including any open or unbounded endpoints */
+        public Range<Position> getRange() {
+            return range;
         }
     }
 

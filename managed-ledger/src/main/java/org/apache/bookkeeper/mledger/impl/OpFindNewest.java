@@ -333,24 +333,28 @@ class OpFindNewest implements ReadEntryCallback {
         // Entries of a ledger are contiguous, so the offset from the start position shifts by the same amount
         long lowestMid = Math.max(min + 1, min + (mid - min) / 2);
         long highestMid = mid + (max - mid) / 2;
-        long bestMid = mid;
+        long bestEntryId = selectIndexedEntry(midEntryId, floorEntryId, ceilingEntryId,
+                mid - lowestMid, highestMid - mid);
+        if (bestEntryId != midEntryId) {
+            mid += bestEntryId - midEntryId;
+            searchPosition = PositionFactory.create(midPosition.getLedgerId(), bestEntryId);
+        }
+    }
+
+    /** Prefer the nearest indexed entry in the same ledger, within the caller's allowed shifts. */
+    static long selectIndexedEntry(long midEntryId, long floorEntryId, long ceilingEntryId,
+                                   long maxBackward, long maxForward) {
         long bestEntryId = midEntryId;
         long bestDistance = Long.MAX_VALUE;
-        if (floorEntryId >= 0 && mid - (midEntryId - floorEntryId) >= lowestMid) {
+        if (floorEntryId >= 0 && floorEntryId <= midEntryId && midEntryId - floorEntryId <= maxBackward) {
             bestDistance = midEntryId - floorEntryId;
-            bestMid = mid - bestDistance;
             bestEntryId = floorEntryId;
         }
-        if (ceilingEntryId > midEntryId && mid + (ceilingEntryId - midEntryId) <= highestMid
+        if (ceilingEntryId > midEntryId && ceilingEntryId - midEntryId <= maxForward
                 && ceilingEntryId - midEntryId < bestDistance) {
-            bestMid = mid + (ceilingEntryId - midEntryId);
             bestEntryId = ceilingEntryId;
         }
-        if (bestEntryId == midEntryId) {
-            return;
-        }
-        mid = bestMid;
-        searchPosition = PositionFactory.create(midPosition.getLedgerId(), bestEntryId);
+        return bestEntryId;
     }
 
     private boolean hasMoreEntries(Position position) {
