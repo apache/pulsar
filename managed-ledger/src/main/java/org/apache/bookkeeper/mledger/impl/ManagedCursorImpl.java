@@ -5436,7 +5436,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return the number of cursors at the same position or before, or a negative value for no caching
      */
     public int getNumberOfCursorsAtSamePositionOrBefore() {
-        if (ledger.getConfig().isCacheEvictionByExpectedReadCount()) {
+        if (ledger.isCacheEvictionByExpectedReadCount()) {
             // 0 is the count of an inactive cursor, which doesn't cache the entries it reads
             int numberOfCursors = ledger.getNumberOfCursorsAtSamePositionOrBefore(this);
             return numberOfCursors > 0 ? numberOfCursors : EntryImpl.NO_EXPECTED_READ_COUNT;
