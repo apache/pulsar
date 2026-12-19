@@ -382,6 +382,31 @@ public class OffloadPoliciesTest {
     }
 
     @Test
+    public void testMergeConfigurationFallsBackToBrokerPropertiesForFieldsUnsetInStoredPolicy() {
+        // The namespace policies that set-offload-threshold creates.
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadThresholdInBytes(100L * M);
+
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("offloadersDirectory", "/opt/pulsar/offloaders");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadMaxBlockSizeInBytes", "" + (128 * M));
+        brokerProperties.setProperty("s3ManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadMaxBlockSizeInBytes", "" + (256 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+
+        OffloadPoliciesImpl merged =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(merged);
+        Assert.assertEquals(merged.getManagedLedgerOffloadThresholdInBytes(), Long.valueOf(100L * M));
+        Assert.assertEquals(merged.getOffloadersDirectory(), "/opt/pulsar/offloaders");
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(128 * M));
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(256 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+    }
+
+    @Test
     public void brokerMaxThreadsAndPrefetchRoundsMergeTest() {
         Properties brokerProperties = new Properties();
         brokerProperties.setProperty("managedLedgerOffloadMaxThreads", "20");
