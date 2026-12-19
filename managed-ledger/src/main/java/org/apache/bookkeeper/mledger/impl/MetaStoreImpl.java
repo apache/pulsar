@@ -23,6 +23,7 @@ import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,6 +65,9 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     private final MetadataStore store;
     private final OrderedExecutor executor;
     private final Runnable cancelListener;
+    // Guarded by queuedCursorRemovals. The factory calls close() before shutdownNow() on the ordered executor.
+    private final Set<Runnable> queuedCursorRemovals = new HashSet<>();
+    private boolean closed;
 
     private static final int MAGIC_MANAGED_INFO_METADATA = 0x4778; // 0100 0111 0111 1000
     private final MetadataCompressionConfig ledgerInfoCompressionConfig;
@@ -102,6 +106,13 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     @Override
     public void close() {
         cancelListener.run();
+        List<Runnable> pending;
+        synchronized (queuedCursorRemovals) {
+            closed = true;
+            pending = new ArrayList<>(queuedCursorRemovals);
+            queuedCursorRemovals.clear();
+        }
+        pending.forEach(CompletableFuture::runAsync);
     }
 
     @Override
@@ -306,6 +317,26 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 });
     }
 
+    // A deletion result can be accepted by the executor and still be discarded by shutdownNow().
+    // Either the worker or close() claims the callback by removing it from the set.
+    private void dispatchCursorRemoval(String ledgerName, Runnable callback) {
+        synchronized (queuedCursorRemovals) {
+            if (closed) {
+                CompletableFuture.runAsync(callback);
+                return;
+            }
+            queuedCursorRemovals.add(callback);
+        }
+        executeOrderedOrAsync(ledgerName, () -> {
+            synchronized (queuedCursorRemovals) {
+                if (!queuedCursorRemovals.remove(callback)) {
+                    return;
+                }
+            }
+            callback.run();
+        });
+    }
+
     @Override
     public void asyncRemoveCursor(String ledgerName, String cursorName, MetaStoreCallback<Void> callback) {
         String path = PREFIX + ledgerName + "/" + cursorName;
@@ -313,7 +344,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
         // A rejected callback dispatch must not turn a successful deletion into a failed one.
         store.delete(path, Optional.empty()).whenComplete((ignored, error) ->
-                executeOrderedOrAsync(ledgerName, () -> {
+                dispatchCursorRemoval(ledgerName, () -> {
                     if (error == null) {
                         log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
                                 .log("Cursor delete done");

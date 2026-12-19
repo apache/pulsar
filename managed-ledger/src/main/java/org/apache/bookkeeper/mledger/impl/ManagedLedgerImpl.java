@@ -1517,8 +1517,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
 
                 log.info().attr("cursorName", consumerName).log("Deleted cursor");
-                notifyDeleteCursorCallback(consumerName, callback, ctx, null);
-                deleteFuture.complete(null);
+                try {
+                    notifyDeleteCursorCallback(consumerName, callback, ctx, null);
+                } finally {
+                    deleteFuture.complete(null);
+                }
             }
 
             @Override
@@ -1530,8 +1533,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // Unload skips normal cursor cleanup in the DeletingFailed state.
                 cursor.closeReadOnlyCursorLedger();
                 cursor.failPendingMarkDeletesOnDelete();
-                notifyDeleteCursorCallback(consumerName, callback, ctx, e);
-                deleteFuture.completeExceptionally(e);
+                try {
+                    notifyDeleteCursorCallback(consumerName, callback, ctx, e);
+                } finally {
+                    deleteFuture.completeExceptionally(e);
+                }
             }
 
         });

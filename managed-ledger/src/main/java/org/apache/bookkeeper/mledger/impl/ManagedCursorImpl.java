@@ -4994,14 +4994,22 @@ public class ManagedCursorImpl implements ManagedCursor {
                         .attr("errorMessage", BKException.getMessage(rc))
                         .log("Failed to delete cursor ledger");
                 if (!isNoSuchLedgerExistsException(rc)) {
-                    ledger.getScheduledExecutor().schedule(() -> asyncDeleteLedger(lh, retry - 1),
-                        DEFAULT_LEDGER_DELETE_BACKOFF_TIME_SEC, TimeUnit.SECONDS);
+                    scheduleCursorLedgerDeleteRetry(lh.getId(), () -> asyncDeleteLedger(lh, retry - 1));
                 }
                 return;
             } else {
                 log.info().attr("ledgerId", lh.getId()).log("Successfully closed and deleted cursor ledger");
             }
         }, null);
+    }
+
+    private void scheduleCursorLedgerDeleteRetry(long ledgerId, Runnable retry) {
+        try {
+            ledger.getScheduledExecutor().schedule(retry, DEFAULT_LEDGER_DELETE_BACKOFF_TIME_SEC, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException e) {
+            // A closed BookKeeper client calls back inline. A stopped scheduler must not interrupt cursor deletion.
+            log.debug().attr("ledgerId", ledgerId).exception(e).log("Cursor ledger deletion retry rejected");
+        }
     }
 
     void asyncDeleteCursorLedger() {
@@ -5045,8 +5053,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         .log("Failed to delete cursor ledger");
                 if (!isNoSuchLedgerExistsException(rc)) {
                     state = State.DeletingFailed;
-                    ledger.getScheduledExecutor().schedule(() -> asyncDeleteCursorLedger(retry - 1),
-                            DEFAULT_LEDGER_DELETE_BACKOFF_TIME_SEC, TimeUnit.SECONDS);
+                    scheduleCursorLedgerDeleteRetry(cursorLedger.getId(), () -> asyncDeleteCursorLedger(retry - 1));
                 } else {
                     state = State.Deleted;
                 }

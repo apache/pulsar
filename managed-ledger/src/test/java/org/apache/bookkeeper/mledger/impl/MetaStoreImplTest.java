@@ -387,6 +387,39 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
                 callback -> store.removeManagedLedger(ledgerName, callback));
     }
 
+    @Test(timeOut = 20000)
+    void testQueuedCursorRemovalSurvivesCloseExactlyOnce() throws Exception {
+        OrderedScheduler scheduler = mock(OrderedScheduler.class);
+        CompletableFuture<Runnable> queued = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            queued.complete(invocation.getArgument(1));
+            return null;
+        }).when(scheduler).executeOrdered(eq("ledger"), any(Runnable.class));
+        MetaStoreImpl store = new MetaStoreImpl(metadataStore, scheduler);
+        CompletableFuture<Void> removed = new CompletableFuture<>();
+        AtomicInteger callbacks = new AtomicInteger();
+        store.asyncRemoveCursor("ledger", "missing", new MetaStoreCallback<>() {
+            @Override
+            public void operationComplete(Void result, Stat version) {
+                callbacks.incrementAndGet();
+                removed.complete(null);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                callbacks.incrementAndGet();
+                removed.completeExceptionally(e);
+            }
+        });
+        // The scheduler accepted the result but shutdownNow may discard it before it starts.
+        Runnable accepted = queued.get(5, TimeUnit.SECONDS);
+        store.close();
+        removed.get(5, TimeUnit.SECONDS);
+        // A worker that did pick the task up during close must not complete it again.
+        accepted.run();
+        assertThat(callbacks.get()).isEqualTo(1);
+    }
+
     private static <T> void assertCallbackInvoked(String operation, Consumer<MetaStoreCallback<T>> call)
             throws Exception {
         CompletableFuture<Void> invoked = new CompletableFuture<>();

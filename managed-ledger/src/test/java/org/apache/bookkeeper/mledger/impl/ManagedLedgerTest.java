@@ -7189,11 +7189,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public Object[][] cursorRemovalOutcomes() {
-        return new Object[][] {{true}, {false}};
+        return new Object[][] {{true, false}, {false, false}, {true, true}, {false, true}};
     }
 
     @Test(dataProvider = "cursorRemovalOutcomes", timeOut = 30000)
-    public void testConcurrentDeleteCursorWhenFirstCallbackThrows(boolean success) throws Exception {
+    public void testConcurrentDeleteCursorWhenFirstCallbackThrows(boolean success, boolean throwError)
+            throws Exception {
         String mlName = "delete-callback-throws-" + success;
         String cursorName = "cursor";
         CompletableFuture<Void> gate = new CompletableFuture<>();
@@ -7205,8 +7206,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
         DeleteCursorCallback first = mock(DeleteCursorCallback.class);
         DeleteCursorCallback second = mock(DeleteCursorCallback.class);
-        doThrow(new IllegalStateException("first callback")).when(first).deleteCursorComplete(1);
-        doThrow(new IllegalStateException("first callback")).when(first).deleteCursorFailed(any(), eq(1));
+        Throwable thrown = throwError ? new AssertionError("first callback") : new IllegalStateException("callback");
+        doThrow(thrown).when(first).deleteCursorComplete(1);
+        doThrow(thrown).when(first).deleteCursorFailed(any(), eq(1));
         ledger.asyncDeleteCursor(cursorName, first, 1);
         ledger.asyncDeleteCursor(cursorName, second, 2);
         verifyNoInteractions(first, second);
@@ -7222,6 +7224,43 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             verify(second, timeout(5000)).deleteCursorFailed(failure.getValue(), 2);
         }
         verifyNoMoreInteractions(first, second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenLedgerDeleteRetryRejected() throws Exception {
+        String name = "delete-ledger-retry-rejected";
+        String cursorName = "cursor";
+        CompletableFuture<Void> response = new CompletableFuture<>();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doReturn(response).when(store).delete(eq("/managed-ledgers/" + name + "/" + cursorName), any());
+        BookKeeper client = spy(bkc);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(store, client);
+        factory.setShutdownLedgerCloseTimeoutMillis(100);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+            cursor.markDelete(ledger.addEntry(new byte[] {1}));
+            long ledgerId = cursor.cursorLedger.getId();
+            CompletableFuture<Void> first = deleteCursor(ledger, cursorName);
+            CompletableFuture<Void> second = deleteCursor(ledger, cursorName);
+            factory.shutdown();
+
+            // A closed BookKeeper client fails the ledger delete inline. The retry scheduler has stopped.
+            doAnswer(inv -> {
+                AsyncCallback.DeleteCallback callback = inv.getArgument(1);
+                callback.deleteComplete(BKException.Code.ClientClosedException, inv.getArgument(2));
+                return null;
+            }).when(client).asyncDeleteLedger(eq(ledgerId), any(), any());
+            response.complete(null);
+            CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+            verify(client).asyncDeleteLedger(eq(ledgerId), any(), any());
+            assertThat(ledger.getCursors().get(cursorName)).isNull();
+        } finally {
+            response.complete(null);
+            if (!factory.getScheduledExecutor().isShutdown()) {
+                factory.shutdown();
+            }
+        }
     }
 
     @Test(timeOut = 30000)
