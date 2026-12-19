@@ -2969,8 +2969,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
-            updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties);
+            recordMarkDeleteForFlush(moveForwardPosition, properties);
             callback.markDeleteComplete(ctx);
             return;
         }
@@ -3395,8 +3394,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (batchAckChanged) {
                     // A partial batch ACK changes cursor state without creating an individual-delete range
                     // that would otherwise schedule a mark-delete write.
-                    isDirty = true;
-                    updateLastMarkDeleteEntryToLatest(markDeletePosition, null);
+                    recordMarkDeleteForFlush(markDeletePosition, null);
                 }
                 callback.deleteComplete(ctx);
             }
@@ -3404,8 +3402,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
-            updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
+            recordMarkDeleteForFlush(newMarkDeletePosition, null);
             callback.deleteComplete(ctx);
             return;
         }
@@ -3435,9 +3432,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    // update lastMarkDeleteEntry field if newPosition is later than the current lastMarkDeleteEntry.newPosition
-    private void updateLastMarkDeleteEntryToLatest(final Position newPosition,
-                                                   final Map<String, Long> properties) {
+    private void recordMarkDeleteForFlush(Position newPosition, Map<String, Long> properties) {
         synchronized (pendingMarkDeleteOps) {
             // use given properties or when missing, use the properties from the previous field value
             MarkDeleteEntry lastPending = pendingMarkDeleteOps.peekLast();
@@ -3451,6 +3446,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                     return new MarkDeleteEntry(newPosition, propertiesToUse, null, null);
                 }
             });
+            // Publish the entry first. Otherwise flush() can clear the flag and submit a stale position
+            // that is rejected before persistence, leaving no dirty flag for the next flush.
+            isDirty = true;
         }
     }
 
