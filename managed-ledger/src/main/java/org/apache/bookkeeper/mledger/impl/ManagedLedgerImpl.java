@@ -1481,18 +1481,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        // If the cursor is active, we need to deactivate it first
-        cursor.setInactive();
-        // Set the state to deleting (which is a closed state) to avoid any new writes
-        ManagedCursorImpl.State beforeChangingState = cursor.changeStateToDeletingIfNotDeleted();
-        if (beforeChangingState.isDeletingOrDeleted()) {
-            // A cursor stays listed until its delete in progress completes, such as the delete of a subscription that
-            // two clients unsubscribe at the same time: complete with that delete
+        // Cursor ledger cleanup can already have set DeletingFailed while the metadata delete is still finishing.
+        // Join that delete until it has removed the cursor or released the name for a retry.
+        CompletableFuture<Void> pendingDelete = deletingCursors.get(consumerName);
+        if (pendingDelete != null) {
             log.debug().attr("cursorName", consumerName).log("Cursor is already being deleted");
-            deletingCursors.get(consumerName).whenComplete((__, ex) ->
-                    notifyDeleteCursorCallback(consumerName, callback, ctx, ex));
+            pendingDelete.whenComplete((__, ex) -> notifyDeleteCursorCallback(consumerName, callback, ctx, ex));
             return;
         }
+        cursor.setInactive();
+        cursor.changeStateToDeletingIfNotDeleted();
         CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
         deletingCursors.put(consumerName, deleteFuture);
 
@@ -1502,11 +1500,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationComplete(Void result, Stat stat) {
                 cursor.asyncDeleteCursorLedger();
-                cursors.removeCursor(consumerName);
-                cursor.failPendingMarkDeletesOnDelete();
                 synchronized (ManagedLedgerImpl.this) {
+                    // A new cursor with this name must never see the previous cursor's pending delete.
+                    if (cursors.get(consumerName) == cursor) {
+                        cursors.removeCursor(consumerName);
+                    }
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
+                cursor.failPendingMarkDeletesOnDelete();
 
                 try {
                     trimConsumedLedgersInBackground();

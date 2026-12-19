@@ -7291,6 +7291,40 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         verifyNoMoreInteractions(first, second);
     }
 
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorDoesNotRemoveReopenedCursor() throws Exception {
+        String name = "overlapping-delete-recreate";
+        String cursorName = "cursor";
+        String path = "/managed-ledgers/" + name + "/" + cursorName;
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        CompletableFuture<Void> lateResponse = new CompletableFuture<>();
+        Mockito.doCallRealMethod().doReturn(lateResponse).when(store).delete(eq(path), any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, defaultConfig()));
+        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq(cursorName));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        assertThat(cursor.cursorLedger).isNull();
+
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        doAnswer(inv -> {
+            Object result = inv.callRealMethod();
+            // With no cursor ledger to delete, cleanup has already set DeletingFailed while the cursor is listed.
+            ledger.asyncDeleteCursor(cursorName, second, null);
+            return result;
+        }).doCallRealMethod().when(cursor).asyncDeleteCursorLedger();
+        deleteCursor(ledger, cursorName).get(5, TimeUnit.SECONDS);
+        ManagedCursor reopened = ledger.openCursor(cursorName);
+        assertThat(reopened).isNotSameAs(cursor);
+
+        // A duplicate removal would see the missing node and return after the new cursor was registered.
+        lateResponse.completeExceptionally(new MetadataStoreException.NotFoundException());
+        verify(second, timeout(5000)).deleteCursorComplete(null);
+        verifyNoMoreInteractions(second);
+        assertThat(ledger.getCursors().get(cursorName)).isSameAs(reopened);
+        verify(store).delete(eq(path), any());
+    }
+
     // A metadata store whose first removal of the cursor completes once the gate does
     private FaultInjectionMetadataStore gateCursorRemoval(String mlName, String cursorName,
                                                           CompletableFuture<Void> gate) {
