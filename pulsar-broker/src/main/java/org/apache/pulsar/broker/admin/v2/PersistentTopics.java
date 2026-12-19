@@ -4619,6 +4619,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             responseCode = "200",
             description = "Get max consumers per subscription configuration for specified topic.",
             content = @Content(schema = @Schema(implementation = Integer.class))),
+            @ApiResponse(responseCode = "204", description = "No topic override is configured and applied is false"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Namespace or topic doesn't exist"),
             @ApiResponse(responseCode = "405",
@@ -4629,12 +4630,14 @@ public class PersistentTopics extends PersistentTopicsBase {
             @PathParam("namespace") String namespace,
             @PathParam("topic") @Encoded String encodedTopic,
             @QueryParam("isGlobal") @DefaultValue("false") boolean isGlobal,
+            @Parameter(description = "Return the effective limit, including namespace and broker defaults.")
+            @QueryParam("applied") @DefaultValue("false") boolean applied,
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.MAX_CONSUMERS, PolicyOperation.READ)
             .thenCompose(__ -> preValidation(authoritative))
-            .thenCompose(__ -> internalGetMaxConsumersPerSubscription(isGlobal))
+            .thenCompose(__ -> internalGetMaxConsumersPerSubscription(applied, isGlobal))
             .thenAccept(op -> asyncResponse.resume(op.isPresent() ? op.get()
                     : Response.noContent().build()))
             .exceptionally(ex -> {
