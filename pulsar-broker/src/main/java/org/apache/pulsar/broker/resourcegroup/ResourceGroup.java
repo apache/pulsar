@@ -432,6 +432,13 @@ public class ResourceGroup {
         return retVal;
     }
 
+    // Removes the series of the static local-usage-report counter that belong to the given resource group.
+    // Called when the resource group is deleted: the counter is static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    static void removeLocalUsageReportMetrics(String rgName) {
+        removeSeriesOfResourceGroup(rgLocalUsageReportCount, rgName);
+    }
+
     // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
     // Called when the resource group is deleted: the counters are static, so otherwise the series would stay
     // exported for the lifetime of the JVM.
@@ -441,7 +448,8 @@ public class ResourceGroup {
         removeSeriesOfResourceGroup(rgRemoteUsageReportsMessages, rgName);
     }
 
-    private static void removeSeriesOfResourceGroup(Counter counter, String rgName) {
+    // Removes the series of the given resource group. The first label of the counter must be the resource group.
+    static void removeSeriesOfResourceGroup(Counter counter, String rgName) {
         counter.collect().stream()
                 .flatMap(family -> family.samples.stream())
                 .map(sample -> sample.labelValues)
