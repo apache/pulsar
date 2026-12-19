@@ -20,7 +20,6 @@ package org.apache.pulsar.broker.service;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
-import java.lang.reflect.Field;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Optional;
@@ -49,16 +48,12 @@ public class DynamicConfigTopicLoadingTest extends BrokerTestBase {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void testDynamicConfigAppliedToTopicLoadedAfterUpdate() throws Exception {
         String topicName = "persistent://prop/ns-abc/topic-" + System.nanoTime();
         admin.topics().createNonPartitionedTopic(topicName);
         PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).get();
 
-        Field f = BrokerService.class.getDeclaredField("topics");
-        f.setAccessible(true);
-        Map<String, CompletableFuture<Optional<Topic>>> topics =
-                (Map<String, CompletableFuture<Optional<Topic>>>) f.get(pulsar.getBrokerService());
+        Map<String, CompletableFuture<Optional<Topic>>> topics = pulsar.getBrokerService().getTopicsMap();
 
         // Simulate a topic whose object already exists (it read the old broker config) but whose
         // load future is not yet completed.

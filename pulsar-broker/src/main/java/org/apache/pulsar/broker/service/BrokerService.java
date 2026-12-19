@@ -5154,6 +5154,11 @@ public class BrokerService implements Closeable {
     }
 
     @VisibleForTesting
+    Map<String, CompletableFuture<Optional<Topic>>> getTopicsMap() {
+        return topics;
+    }
+
+    @VisibleForTesting
     long getTotalUnackedMessages() {
         return totalUnackedMessages.sum();
     }
