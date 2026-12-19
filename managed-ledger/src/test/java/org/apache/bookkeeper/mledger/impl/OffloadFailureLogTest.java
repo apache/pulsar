@@ -49,6 +49,8 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -194,18 +196,16 @@ public class OffloadFailureLogTest extends MockedBookKeeperTestCase {
         for (int i = 0; i < 25; i++) {
             ledger.addEntry(("entry-" + i).getBytes());
         }
-        offloader.inject = () -> {
-            try {
-                stopMetadataStore();
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        };
+        // A failure of the offload completion is retried with a backoff of up to an hour, except for a BadVersion,
+        // which is final. Fail the PUT that completes the offload with one, so that the failure is logged at once.
+        offloader.inject = () -> metadataStore.failConditional(
+                new MetadataStoreException.BadVersionException("mock completion error"),
+                (op, path) -> op == FaultInjectionMetadataStore.OperationType.PUT);
 
         try {
             ledger.offloadPrefix(ledger.getLastConfirmedEntry());
         } catch (ManagedLedgerException expected) {
-            // the metadata store is down on purpose
+            // the completion of the offload fails on purpose
         }
 
         assertNamesTheAttemptUuid("Failed to update offloaded metadata, the offloaded data will not be cleaned up");
