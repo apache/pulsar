@@ -5119,6 +5119,74 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertAckStateIsPublishedWithoutRetainedCandidates(ledger, cursorName, ledgersBeforeAcks, positions.get(1));
     }
 
+    private enum PublicationStep {
+        READ_IDENTITY, WRITE, READ_BACK
+    }
+
+    @DataProvider(name = "publicationSteps")
+    public Object[][] publicationSteps() {
+        return new Object[][]{{PublicationStep.READ_IDENTITY}, {PublicationStep.WRITE}, {PublicationStep.READ_BACK}};
+    }
+
+    @Test(dataProvider = "publicationSteps", timeOut = 30000)
+    public void testResetCallbackOnPublicationSubmissionFailure(PublicationStep step) throws Exception {
+        String ledgerName = "reset-publication-" + step;
+        String path = "/managed-ledgers/" + ledgerName + "/cursor";
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        if (step == PublicationStep.READ_IDENTITY) {
+            reportNoCreationTimestampOnCreate(spyStore, path);
+        }
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl testFactory = new ManagedLedgerFactoryImpl(spyStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return new ManagedLedgerImpl(this, bk, spy(store), config, scheduledExecutor, name, ownershipChecker);
+            }
+        };
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) testFactory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position target = ledger.addEntry("first".getBytes(Encoding));
+        ledger.addEntry("second".getBytes(Encoding));
+
+        // The first reset must publish a new cursor ledger before its queued write can run.
+        MetaStore store = ledger.getStore();
+        Mockito.clearInvocations(store);
+        CompletableFuture<MetaStoreCallback<?>> submitted = new CompletableFuture<>();
+        Answer<Void> reject = invocation -> {
+            submitted.complete(invocation.getArgument(invocation.getArguments().length - 1));
+            throw new RejectedExecutionException("metadata submission rejected");
+        };
+        if (step == PublicationStep.WRITE) {
+            doAnswer(reject).doCallRealMethod()
+                    .when(store).asyncUpdateCursorInfo(eq(ledgerName), eq("cursor"), any(), any(), any());
+        } else {
+            if (step == PublicationStep.READ_BACK) {
+                spyStore.failConditional(new MetadataStoreException("publication failed"),
+                        (op, key) -> op == FaultInjectionMetadataStore.OperationType.PUT && path.equals(key));
+            }
+            doAnswer(reject).doCallRealMethod()
+                    .when(store).asyncGetCursorInfo(eq(ledgerName), eq("cursor"), any());
+        }
+        AsyncCallbacks.ResetCursorCallback failed = mock(AsyncCallbacks.ResetCursorCallback.class);
+        cursor.asyncResetCursor(target, false, failed);
+        MetaStoreCallback<?> pending = submitted.get(5, TimeUnit.SECONDS);
+        try {
+            verify(failed, Mockito.timeout(5000)).resetFailed(any(ManagedLedgerException.class), eq(target));
+        } finally {
+            // A late store response must not complete the reset again. This also releases a stalled
+            // publication on regression so that closing the test ledger cannot mask a missing callback.
+            pending.operationFailed(new MetaStoreException("late failure"));
+        }
+        // Each path has one read: either the identity check or the verification of the failed write.
+        verify(store).asyncGetCursorInfo(eq(ledgerName), eq("cursor"), any());
+        AsyncCallbacks.ResetCursorCallback retry = mock(AsyncCallbacks.ResetCursorCallback.class);
+        cursor.asyncResetCursor(target, false, retry);
+        verify(retry, Mockito.timeout(5000)).resetComplete(target);
+        Mockito.verifyNoMoreInteractions(failed, retry);
+    }
+
     private void reportNoCreationTimestampOnCreate(FaultInjectionMetadataStore spyStore, String path) {
         // Like ZooKeeper, report no creation timestamp for the node that a put has just created.
         doAnswer(invocation -> {

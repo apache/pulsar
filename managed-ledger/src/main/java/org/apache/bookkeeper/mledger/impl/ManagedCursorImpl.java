@@ -66,6 +66,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongUnaryOperator;
@@ -3821,6 +3822,38 @@ public class ManagedCursorImpl implements ManagedCursor {
         void uncertain(MetaStoreException exception, long expectedVersion);
     }
 
+    // Publication runs after the original reset submission has returned. A synchronous rejection must
+    // follow the same failure path as an asynchronous error, even if a late callback races with it.
+    private static <T> void submitPublicationOperation(Consumer<MetaStoreCallback<T>> submit,
+                                                       MetaStoreCallback<T> callback) {
+        MetaStoreCallback<T> guarded = new MetaStoreCallback<>() {
+            private final AtomicBoolean completed = new AtomicBoolean();
+
+            @Override
+            public void operationComplete(T result, Stat stat) {
+                if (completed.compareAndSet(false, true)) {
+                    callback.operationComplete(result, stat);
+                }
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException error) {
+                if (completed.compareAndSet(false, true)) {
+                    callback.operationFailed(error);
+                }
+            }
+        };
+        try {
+            submit.accept(guarded);
+        } catch (RuntimeException error) {
+            guarded.operationFailed(new MetaStoreException(error));
+        }
+    }
+
+    private void readCursorForPublication(MetaStoreCallback<ManagedCursorInfo> callback) {
+        submitPublicationOperation(cb -> ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, cb), callback);
+    }
+
     private void publishCursorLedger(long cursorsLedgerId, Position position, Map<String, Long> properties,
                                      CursorLedgerPublicationCallback callback) {
         // A closing cursor waits for an in-flight ledger switch to finish, so let that switch publish its ledger.
@@ -3846,7 +3879,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         // with the complete attempted bytes, which must include the ID.
         info.setPublication(UUID.randomUUID().toString());
         byte[] attemptedBytes = info.toByteArray();
-        ledger.getStore().asyncUpdateCursorInfo(ledger.getName(), name, info, expectedStat,
+        submitPublicationOperation(
+                cb -> ledger.getStore().asyncUpdateCursorInfo(ledger.getName(), name, info, expectedStat, cb),
                 new MetaStoreCallback<Void>() {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
@@ -3869,7 +3903,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                                  MetaStoreException originalError,
                                                  CursorLedgerPublicationCallback callback) {
         long expectedVersion = expectedStat != null ? expectedStat.getVersion() : -1L;
-        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+        readCursorForPublication(new MetaStoreCallback<>() {
             @Override
             public void operationComplete(ManagedCursorInfo current, Stat stat) {
                 boolean advancedSameNode = expectedStat != null && expectedStat.getCreationTimestamp() > 0
@@ -4833,7 +4867,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             publish.run();
             return;
         }
-        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+        readCursorForPublication(new MetaStoreCallback<>() {
             @Override
             public void operationComplete(ManagedCursorInfo info, Stat stat) {
                 boolean sameVersion = stat.getVersion() == localStat.getVersion()
