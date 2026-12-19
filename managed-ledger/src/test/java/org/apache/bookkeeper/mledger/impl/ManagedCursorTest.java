@@ -6987,6 +6987,46 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void testFlushWhilePublishingThrottledMarkDelete() throws Exception {
+        ManagedLedger ledger = factory.open("flush-during-mark-delete-publication",
+                defaultConfig().setThrottleMarkDelete(0.001));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = spy(ledger.addEntry(new byte[] {1}));
+        Position second = ledger.addEntry(new byte[] {2});
+        cursor.markDelete(first, Map.of("version", 1L));
+
+        // Pause the throttled ACK inside the queue lock, just before it publishes the entry read by flush().
+        CompletableFuture<Void> publishing = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            if (Thread.holdsLock(cursor.pendingMarkDeleteOps)) {
+                publishing.complete(null);
+                resume.get(5, TimeUnit.SECONDS);
+            }
+            return invocation.callRealMethod();
+        }).when(first).compareTo(second);
+
+        FutureTask<Void> ack = new FutureTask<>(() -> {
+            cursor.markDelete(second, Map.of("version", 2L));
+            return null;
+        });
+        new DefaultThreadFactory("throttled-ack").newThread(ack).start();
+        try {
+            publishing.get(5, TimeUnit.SECONDS);
+            cursor.flush();
+        } finally {
+            resume.complete(null);
+        }
+        ack.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.isDirty()).as("The flush must not consume the unpublished ACK").isTrue();
+
+        cursor.setThrottleMarkDelete(0);
+        cursor.flush();
+        Awaitility.await().atMost(Duration.ofSeconds(5))
+                .until(() -> second.equals(cursor.getPersistentMarkDeletedPosition()));
+    }
+
     @Test
     public void testFlushCursorAfterInactivity() throws Exception {
         ManagedLedgerConfig config = defaultConfig();
