@@ -232,14 +232,12 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 });
     }
 
-    private void notifyCursorFailure(String ledgerName, MetaStoreCallback<?> callback, Throwable error) {
-        Runnable failure = () -> callback.operationFailed(getException(error));
+    private void dispatchCursorCallback(String ledgerName, Runnable callback) {
         try {
-            executor.executeOrdered(ledgerName, failure);
+            executor.executeOrdered(ledgerName, callback);
         } catch (RejectedExecutionException rejected) {
-            // A store response can outlive the factory's close timeout. The cursor still has to
-            // finish its ledger switch and notify any reset waiting for it.
-            CompletableFuture.runAsync(failure);
+            // A late store response must still release resets waiting for a ledger switch or cursor deletion.
+            CompletableFuture.runAsync(callback);
         }
     }
 
@@ -263,7 +261,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    notifyCursorFailure(ledgerName, callback, ex);
+                    dispatchCursorCallback(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -307,7 +305,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    notifyCursorFailure(ledgerName, callback, ex);
+                    dispatchCursorCallback(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -317,25 +315,21 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         String path = PREFIX + ledgerName + "/" + cursorName;
         log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
-        store.delete(path, Optional.empty())
-                .thenAcceptAsync(v -> {
-                    log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Cursor delete done");
+        store.delete(path, Optional.empty()).whenComplete((ignored, error) ->
+                dispatchCursorCallback(ledgerName, () -> {
+                    if (error == null) {
+                        log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
+                                .log("Cursor delete done");
+                    } else if (FutureUtil.unwrapCompletionException(error)
+                            instanceof MetadataStoreException.NotFoundException) {
+                        log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
+                                .log("Cursor delete done because it did not exist");
+                    } else {
+                        callback.operationFailed(getException(error));
+                        return;
+                    }
                     callback.operationComplete(null, null);
-                }, executor.chooseThread(ledgerName))
-                .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName, () -> {
-                        Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                        if (actEx instanceof MetadataStoreException.NotFoundException){
-                            log.info().attr("ledgerName", ledgerName)
-                                    .attr("cursorName", cursorName)
-                                    .log("Cursor delete done because it did not exist");
-                            callback.operationComplete(null, null);
-                            return;
-                        }
-                        callback.operationFailed(getException(ex));
-                    });
-                    return null;
-                });
+                }));
     }
 
     @Override
