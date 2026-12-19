@@ -42,6 +42,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -182,6 +183,7 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 import org.testng.Assert;
@@ -7183,6 +7185,71 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
         assertThat(deleteCursor(ml, cursorName)).succeedsWithin(Duration.ofSeconds(10));
         assertNull(ml.getCursors().get(cursorName));
+    }
+
+    @DataProvider
+    public Object[][] cursorRemovalOutcomes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "cursorRemovalOutcomes", timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenFirstCallbackThrows(boolean success) throws Exception {
+        String mlName = "delete-callback-throws-" + success;
+        String cursorName = "cursor";
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(
+                gateCursorRemoval(mlName, cursorName, gate), bkc);
+        ManagedLedger ledger = factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        ledger.openCursor(cursorName);
+
+        DeleteCursorCallback first = mock(DeleteCursorCallback.class);
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        doThrow(new IllegalStateException("first callback")).when(first).deleteCursorComplete(1);
+        doThrow(new IllegalStateException("first callback")).when(first).deleteCursorFailed(any(), eq(1));
+        ledger.asyncDeleteCursor(cursorName, first, 1);
+        ledger.asyncDeleteCursor(cursorName, second, 2);
+        verifyNoInteractions(first, second);
+
+        if (success) {
+            gate.complete(null);
+            verify(first, timeout(5000)).deleteCursorComplete(1);
+            verify(second, timeout(5000)).deleteCursorComplete(2);
+        } else {
+            gate.completeExceptionally(new MetadataStoreException("failed"));
+            ArgumentCaptor<MetaStoreException> failure = ArgumentCaptor.forClass(MetaStoreException.class);
+            verify(first, timeout(5000)).deleteCursorFailed(failure.capture(), eq(1));
+            verify(second, timeout(5000)).deleteCursorFailed(failure.getValue(), 2);
+        }
+        verifyNoMoreInteractions(first, second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenTrimRejected() throws Exception {
+        String mlName = "delete-trim-rejected";
+        String cursorName = "cursor";
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        @Cleanup("shutdownNow")
+        OrderedExecutor worker = OrderedExecutor.newBuilder().numThreads(1).name("rejecting-bk").build();
+        BookKeeper bookKeeper = spy(bkc);
+        doReturn(worker).when(bookKeeper).getMainWorkerPool();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(
+                gateCursorRemoval(mlName, cursorName, gate), bookKeeper);
+        factory.setShutdownLedgerCloseTimeoutMillis(100);
+        ManagedLedger ledger = factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        ledger.openCursor(cursorName);
+
+        DeleteCursorCallback first = mock(DeleteCursorCallback.class);
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        ledger.asyncDeleteCursor(cursorName, first, 1);
+        ledger.asyncDeleteCursor(cursorName, second, 2);
+        // Deliver the successful delete response after the BookKeeper worker stops accepting trim tasks.
+        worker.shutdown();
+        gate.complete(null);
+        verify(first, timeout(5000)).deleteCursorComplete(1);
+        verify(second, timeout(5000)).deleteCursorComplete(2);
+        verifyNoMoreInteractions(first, second);
     }
 
     // A metadata store whose first removal of the cursor completes once the gate does

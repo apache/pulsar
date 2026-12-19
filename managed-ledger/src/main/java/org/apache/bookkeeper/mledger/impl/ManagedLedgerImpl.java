@@ -1489,14 +1489,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // A cursor stays listed until its delete in progress completes, such as the delete of a subscription that
             // two clients unsubscribe at the same time: complete with that delete
             log.debug().attr("cursorName", consumerName).log("Cursor is already being deleted");
-            deletingCursors.get(consumerName).whenComplete((__, ex) -> {
-                if (ex == null) {
-                    callback.deleteCursorComplete(ctx);
-                } else {
-                    callback.deleteCursorFailed(ManagedLedgerException
-                            .getManagedLedgerException(FutureUtil.unwrapCompletionException(ex)), ctx);
-                }
-            });
+            deletingCursors.get(consumerName).whenComplete((__, ex) ->
+                    notifyDeleteCursorCallback(consumerName, callback, ctx, ex));
             return;
         }
         CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
@@ -1514,10 +1508,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
 
-                trimConsumedLedgersInBackground();
+                try {
+                    trimConsumedLedgersInBackground();
+                } catch (RejectedExecutionException e) {
+                    // The metadata deletion already succeeded even if the BookKeeper worker has shut down.
+                    log.debug().attr("cursorName", consumerName).exception(e)
+                            .log("Trim rejected after cursor deletion");
+                }
 
                 log.info().attr("cursorName", consumerName).log("Deleted cursor");
-                callback.deleteCursorComplete(ctx);
+                notifyDeleteCursorCallback(consumerName, callback, ctx, null);
                 deleteFuture.complete(null);
             }
 
@@ -1530,11 +1530,26 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // Unload skips normal cursor cleanup in the DeletingFailed state.
                 cursor.closeReadOnlyCursorLedger();
                 cursor.failPendingMarkDeletesOnDelete();
-                callback.deleteCursorFailed(e, ctx);
+                notifyDeleteCursorCallback(consumerName, callback, ctx, e);
                 deleteFuture.completeExceptionally(e);
             }
 
         });
+    }
+
+    private void notifyDeleteCursorCallback(String cursorName, DeleteCursorCallback callback, Object ctx,
+                                            @Nullable Throwable error) {
+        try {
+            if (error == null) {
+                callback.deleteCursorComplete(ctx);
+            } else {
+                callback.deleteCursorFailed(ManagedLedgerException.getManagedLedgerException(
+                        FutureUtil.unwrapCompletionException(error)), ctx);
+            }
+        } catch (RuntimeException e) {
+            // A throwing callback must not prevent other callers from receiving the same delete result.
+            log.warn().attr("cursorName", cursorName).exception(e).log("Delete cursor callback failed");
+        }
     }
 
     @Override
