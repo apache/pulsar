@@ -2997,8 +2997,9 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            // A flush retries an existing snapshot. Publishing it again could undo a newer ACK.
-            if (!(ctx instanceof FlushContext)) {
+            if (ctx instanceof FlushContext flush) {
+                advanceThrottledFlush(flush.originalPosition(), moveForwardPosition);
+            } else {
                 updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties);
             }
             // Publish the deferred entry first because flush() clears the flag before reading the entry.
@@ -3007,6 +3008,38 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
         internalAsyncMarkDelete(moveForwardPosition, properties, callback, ctx, null);
+    }
+
+    private void advanceThrottledFlush(Position originalPosition, Position newPosition) {
+        if (newPosition.compareTo(originalPosition) <= 0) {
+            return;
+        }
+        // Rollover can advance the cursor even when the flush is throttled. Retry at the new position
+        // because the original ledger may be trimmed before the next flush.
+        synchronized (pendingMarkDeleteOps) {
+            MarkDeleteEntry current = lastMarkDeleteEntry;
+            if (activeReset != null || current.resetsCursor || !current.newPosition.equals(originalPosition)
+                    || !markDeletePosition.equals(newPosition)) {
+                return;
+            }
+            // A queued ACK or property edit may have superseded the flush's snapshot.
+            MarkDeleteEntry pending = pendingMarkDeleteOps.peekLast();
+            if (pending != null && pending.newPosition.compareTo(newPosition) > 0) {
+                return;
+            }
+            Map<String, Long> properties = pending != null && pending.newPosition.compareTo(originalPosition) >= 0
+                    ? inheritedProperties(newPosition, pending) : current.properties;
+            if (!LAST_MARK_DELETE_ENTRY_UPDATER.compareAndSet(this, current,
+                    new MarkDeleteEntry(newPosition, properties, null, null))) {
+                return;
+            }
+            // Once the cursor is ahead, a queued write at the old position can no longer inherit from it.
+            if (pending != null && pending.inheritsCursorProperties && pending.newPosition.equals(originalPosition)
+                    && pending.properties != properties) {
+                pendingMarkDeleteOps.removeLast();
+                pendingMarkDeleteOps.addLast(pending.withProperties(properties));
+            }
+        }
     }
 
     private Position ackBatchPosition(Position position) {

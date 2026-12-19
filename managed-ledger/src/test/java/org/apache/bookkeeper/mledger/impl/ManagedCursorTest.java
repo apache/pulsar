@@ -2109,18 +2109,79 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertRecoveredCheckpoint(ledger, first, add ? withFlag : withoutFlag);
     }
 
-    @Test(timeOut = 20000)
-    public void testFlushPreservesPendingPropertiesAcrossDataLedgerRollover() throws Exception {
-        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0.001);
+    private ManagedLedgerImpl openLedgerForFlushDuringRollover(String name, double throttle) throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(throttle);
         config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
         config.setRetentionTime(1, TimeUnit.MINUTES);
         config.setRetentionSizeInMB(5);
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("flush-across-rollover", config);
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, config));
+        // Let the flush itself advance the cursor to the next ledger.
+        Mockito.doReturn(CompletableFuture.completedFuture(null))
+                .when(ledger).maybeUpdateCursorBeforeTrimmingConsumedLedger();
+        return ledger;
+    }
+
+    private static Position rollDataLedgerBeforeFlush(ManagedLedgerImpl ledger, ManagedCursorImpl cursor) {
+        Position first = cursor.getMarkDeletedPosition();
+        ledger.getConfig().setMaxEntriesPerLedger(1);
+        ledger.rollCurrentLedgerIfFull();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> ledger.getLedgersInfo().lastKey() > first.getLedgerId());
+        ledger.getConfig().setMaxEntriesPerLedger(10);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+        return PositionFactory.create(ledger.getLedgersInfo().lastKey(), -1);
+    }
+
+    @Test(timeOut = 20000)
+    public void testThrottledFlushRetriesAfterRolloverAndTrim() throws Exception {
+        ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("retry-after-trim", 0.001);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        Map<String, Long> latest = Map.of("version", 2L);
+        cursor.markDelete(first, Map.of("version", 1L));
+        cursor.markDelete(first, latest);
+        assertThat(cursor.isDirty()).isTrue();
+
+        Position next = rollDataLedgerBeforeFlush(ledger, cursor);
+        cursor.flush();
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(next);
+        assertThat(cursor.isDirty()).isTrue();
+
+        assertThat(ledger.addEntry(new byte[] {2}).getLedgerId()).isEqualTo(next.getLedgerId());
+        ledger.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ledger.getConfig().setRetentionSizeInMB(0);
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        ledger.trimConsumedLedgersInBackground(trim);
+        trim.get(5, TimeUnit.SECONDS);
+        assertThat(ledger.ledgerExists(first.getLedgerId())).isFalse();
+
+        cursor.setThrottleMarkDelete(0);
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(next));
+        assertThat(cursor.isDirty()).isFalse();
+        assertRecoveredCheckpoint(ledger, next, latest);
+    }
+
+    @DataProvider
+    public static Object[][] markDeleteOrderDuringRollover() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "markDeleteOrderDuringRollover", timeOut = 20000)
+    public void testFlushPreservesPendingPropertiesAcrossDataLedgerRollover(
+            boolean throttledLast, boolean throttleFlush) throws Exception {
+        ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("flush-across-rollover", throttledLast ? 0 : 0.001);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         Position first = ledger.addEntry(new byte[] {1});
         cursor.markDelete(first, Map.of("version", 1L));
-        cursor.markDelete(first, Map.of("version", 2L));
-        cursor.setThrottleMarkDelete(0);
+        Map<String, Long> v2 = Map.of("version", 2L);
+        if (!throttledLast) {
+            cursor.markDelete(first, v2);
+            cursor.setThrottleMarkDelete(0);
+        }
+        // Give the queued ACK the only permit.
+        cursor.setThrottleMarkDelete(0.001);
 
         Map<String, Long> latest = Map.of("version", 3L);
         CompletableFuture<Void> seedResponse = bkc.addEntryResponseGate();
@@ -2128,25 +2189,27 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         Position next;
         try {
             cursor.startCreatingNewMetadataLedger();
-            pending = ManagedLedgerUtils.markDelete(cursor, first, latest);
-            // Keep rollover's automatic cursor advance behind the flush.
-            synchronized (cursor.pendingMarkDeleteOps) {
-                ledger.getConfig().setMaxEntriesPerLedger(1);
-                ledger.rollCurrentLedgerIfFull();
-                Awaitility.await().atMost(5, TimeUnit.SECONDS)
-                        .until(() -> ledger.getLedgersInfo().lastKey() > first.getLedgerId());
-                next = PositionFactory.create(ledger.getLedgersInfo().lastKey(), -1);
-                cursor.flush();
-                assertThat(cursor.getMarkDeletedPosition()).isEqualTo(next);
-                assertThat(pending).isNotDone();
+            pending = ManagedLedgerUtils.markDelete(cursor, first, throttledLast ? v2 : latest);
+            if (throttledLast) {
+                cursor.markDelete(first, latest);
             }
+            if (!throttleFlush) {
+                cursor.setThrottleMarkDelete(0);
+            }
+            next = rollDataLedgerBeforeFlush(ledger, cursor);
+            cursor.flush();
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(next);
+            assertThat(cursor.isDirty()).isEqualTo(throttleFlush);
+            assertThat(pending).isNotDone();
         } finally {
             seedResponse.complete(null);
         }
         pending.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.lastMarkDeleteEntry.newPosition).isEqualTo(next);
+        assertThat(cursor.getProperties()).isEqualTo(latest);
         // Recovery replaces an empty ledger. Keep this one so we can check the exact position.
-        ledger.getConfig().setMaxEntriesPerLedger(10);
         assertThat(ledger.addEntry(new byte[] {2}).getLedgerId()).isEqualTo(next.getLedgerId());
+        // Check the queued write before a retry can repair stale properties.
         assertRecoveredCheckpoint(ledger, next, latest);
     }
 
@@ -2402,14 +2465,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(dataProvider = "updateAtOriginalPosition", timeOut = 20000)
     public void testOvertakenFlushRefreshesPropertiesAcrossRolloverWithEmptyQueue(
             boolean atOriginalPosition) throws Exception {
-        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0.001);
-        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
-        config.setRetentionTime(1, TimeUnit.MINUTES);
-        config.setRetentionSizeInMB(5);
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("empty-queue-rollover", config));
-        // Let the flush itself advance the cursor to the next ledger.
-        Mockito.doReturn(CompletableFuture.completedFuture(null))
-                .when(ledger).maybeUpdateCursorBeforeTrimmingConsumedLedger();
+        ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("empty-queue-rollover", 0.001);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         Position first = ledger.addEntry(new byte[] {1});
         cursor.markDelete(first, Map.of("version", 1L));
@@ -2417,13 +2473,8 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.setThrottleMarkDelete(0);
         cursor.setThrottleMarkDelete(0.001);
 
-        ledger.getConfig().setMaxEntriesPerLedger(1);
-        ledger.rollCurrentLedgerIfFull();
-        Awaitility.await().atMost(5, TimeUnit.SECONDS)
-                .until(() -> ledger.getLedgersInfo().lastKey() > first.getLedgerId());
-        ledger.getConfig().setMaxEntriesPerLedger(10);
-        Position next = PositionFactory.create(ledger.addEntry(new byte[] {2}).getLedgerId(), -1);
-        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+        Position next = rollDataLedgerBeforeFlush(ledger, cursor);
+        assertThat(ledger.addEntry(new byte[] {2}).getLedgerId()).isEqualTo(next.getLedgerId());
 
         Map<String, Long> v3 = Map.of("version", 3L);
         FutureTask<Void> flush;
