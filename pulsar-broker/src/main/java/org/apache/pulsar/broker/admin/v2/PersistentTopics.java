@@ -5100,7 +5100,9 @@ public class PersistentTopics extends PersistentTopicsBase {
                     + "subscriber is not authorized to access this operation"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Topic or subscription does not exist"),
-            @ApiResponse(responseCode = "405", description = "Operation not allowed on this topic"),
+            @ApiResponse(responseCode = "405",
+                    description = "Operation not allowed on this topic or subscription, "
+                    + "or replicated subscriptions are disabled on the broker"),
             @ApiResponse(responseCode = "412", description = "Can't find owner for topic"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "503", description = "Failed to validate global cluster configuration")})

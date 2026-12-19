@@ -231,18 +231,39 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     /**
-     * A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for it,
-     * which stays after this one is gone.
+     * Returns why this subscription cannot have the replicated status, or empty if it can.
      *
-     * @return true if the replicated property of the cursor was updated
+     * <p>A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for
+     * it, which stays after this one is gone.
+     */
+    public Optional<String> getReplicatedStatusRejectionReason() {
+        if (!config.isEnableReplicatedSubscriptions()) {
+            return Optional.of("Cannot enable replicated subscriptions because enableReplicatedSubscriptions is false "
+                    + "on the broker");
+        }
+        if (cursor != null && !cursor.isDurable()) {
+            return Optional.of("Cannot enable replicated subscriptions on non-durable subscriptions");
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Enables or disables the replicated status. Changes nothing and returns {@code false} if the status is enabled
+     * while there is a {@link #getReplicatedStatusRejectionReason() reason to reject it}.
+     *
+     * @return {@code false} if the status was rejected or the cursor property could not be updated
      */
     public boolean setReplicated(boolean replicated) {
-        if (replicated && cursor != null && !cursor.isDurable()) {
-            return false;
+        if (replicated) {
+            Optional<String> rejectionReason = getReplicatedStatusRejectionReason();
+            if (rejectionReason.isPresent()) {
+                log.warn().attr("reason", rejectionReason.get()).log("Rejected the replicated status");
+                return false;
+            }
         }
         replicatedControlled = replicated;
 
-        if (!replicated || !config.isEnableReplicatedSubscriptions()) {
+        if (!replicated) {
             this.replicatedSubscriptionSnapshotCache = null;
         } else if (this.replicatedSubscriptionSnapshotCache == null) {
             this.replicatedSubscriptionSnapshotCache = new ReplicatedSubscriptionSnapshotCache(subName,
@@ -252,17 +273,10 @@ public class PersistentSubscription extends AbstractSubscription {
 
         if (this.cursor != null) {
             if (replicated) {
-                if (!config.isEnableReplicatedSubscriptions()) {
-                    log.warn()
-                            .attr("replicated", replicated)
-                            .log("Failed set replicated subscription status to, please enable the "
-                                    + "configuration enableReplicatedSubscriptions");
-                } else {
-                    return this.cursor.putProperty(REPLICATED_SUBSCRIPTION_PROPERTY, 1L);
-                }
-            } else {
-                return this.cursor.removeProperty(REPLICATED_SUBSCRIPTION_PROPERTY);
+                return this.cursor.putProperty(REPLICATED_SUBSCRIPTION_PROPERTY, 1L);
             }
+            // A non-durable cursor never has the property, and fails to remove it before its first mark-delete
+            return !this.cursor.isDurable() || this.cursor.removeProperty(REPLICATED_SUBSCRIPTION_PROPERTY);
         }
 
         return false;
