@@ -205,6 +205,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSubscriptions = new LongAdder();
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
+    private final Object entryFiltersUpdateLock = new Object();
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1415,29 +1416,32 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     public void updateEntryFilters() {
-        if (isSystemTopic()) {
-            entryFilters = Pair.of(null, Collections.emptyList());
-            return;
+        final List<EntryFilter> replaced;
+        synchronized (entryFiltersUpdateLock) {
+            final Pair<String, List<EntryFilter>> previous = entryFilters;
+            final EntryFilters entryFiltersPolicy = isSystemTopic() ? null : getEntryFiltersPolicy();
+            if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
+                entryFilters = Pair.of(null, Collections.emptyList());
+            } else {
+                final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
+                if (previous != null && entryFilterNames.equals(previous.getLeft())) {
+                    return;
+                }
+                try {
+                    final List<EntryFilter> filters =
+                            brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
+                    entryFilters = Pair.of(entryFilterNames, filters);
+                } catch (Throwable e) {
+                    log.error()
+                            .exceptionMessage(e)
+                            .log("Failed to load entry filters on topic");
+                    throw new RuntimeException(e);
+                }
+            }
+            replaced = previous == null ? Collections.emptyList() : previous.getRight();
         }
-        final EntryFilters entryFiltersPolicy = getEntryFiltersPolicy();
-        if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
-            entryFilters = Pair.of(null, Collections.emptyList());
-            return;
-        }
-        final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
-        if (entryFilters != null && entryFilterNames.equals(entryFilters.getLeft())) {
-            return;
-        }
-        try {
-            final List<EntryFilter> filters =
-                    brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
-            entryFilters = Pair.of(entryFilterNames, filters);
-        } catch (Throwable e) {
-            log.error()
-                    .exceptionMessage(e)
-                    .log("Failed to load entry filters on topic");
-            throw new RuntimeException(e);
-        }
+        // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
+        brokerService.closeReplacedEntryFilters(replaced);
     }
 
     public long getMsgInCounter() {
