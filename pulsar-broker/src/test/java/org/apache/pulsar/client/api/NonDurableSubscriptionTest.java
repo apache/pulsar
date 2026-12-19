@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
@@ -42,6 +44,7 @@ import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.apache.pulsar.common.policies.data.SubscriptionStats;
+import org.apache.pulsar.common.util.Codec;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
 import org.testng.Assert;
@@ -165,6 +168,44 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
         } catch (PulsarClientException.NotAllowedException exception) {
             //ignore
         }
+    }
+
+    @Test
+    public void testNonDurableCursorIsNamedByEncodedSubscriptionName() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://" + getNamespace() + "/tp");
+        String subscriptionName = "tenant/ns/my reader";
+        String cursorName = Codec.encode(subscriptionName);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
+        for (int i = 0; i < 3; i++) {
+            producer.send("message" + i);
+        }
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionName(subscriptionName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        for (int i = 0; i < 3; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getValue(), "message" + i);
+            consumer.acknowledge(message);
+        }
+
+        PersistentTopic topic =
+                (PersistentTopic) getPulsar().getBrokerService().getTopic(topicName, false).join().get();
+        ManagedCursor cursor = topic.getSubscription(subscriptionName).getCursor();
+        assertFalse(cursor.isDurable());
+        assertEquals(cursor.getName(), cursorName);
+        assertThat(admin.topics().getInternalStats(topicName).cursors).containsOnlyKeys(cursorName);
+
+        // Unsubscribing deletes the cursor together with the subscription
+        consumer.unsubscribe();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(topic.getSubscriptions()).doesNotContainKey(subscriptionName);
+            assertThat(admin.topics().getInternalStats(topicName).cursors).isEmpty();
+        });
     }
 
     private void trimLedgers(final String tpName) {

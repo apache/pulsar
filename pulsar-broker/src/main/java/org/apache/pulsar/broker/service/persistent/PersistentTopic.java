@@ -1460,8 +1460,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 Position startPosition = PositionFactory.create(ledgerId, entryId);
                 ManagedCursor cursor = null;
                 try {
-                    cursor = ledger.newNonDurableCursor(startPosition, subscriptionName, initialPosition,
-                            isReadCompacted);
+                    // Use the same cursor naming convention as durable subscriptions
+                    cursor = ledger.newNonDurableCursor(startPosition, Codec.encode(subscriptionName),
+                            initialPosition, isReadCompacted);
                 } catch (ManagedLedgerException e) {
                     return FutureUtil.failedFuture(e);
                 }
