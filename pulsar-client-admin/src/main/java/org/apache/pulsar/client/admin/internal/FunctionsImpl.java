@@ -541,42 +541,51 @@ public class FunctionsImpl extends ComponentResource implements Functions {
             }
             FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
 
-            RequestBuilder builder = get(url);
+            try {
+                RequestBuilder builder = get(url);
 
-            CompletableFuture<org.asynchttpclient.Response> responseFuture =
-                    asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build(),
-                            () -> new AsyncCompletionHandlerBase() {
+                CompletableFuture<org.asynchttpclient.Response> responseFuture =
+                        asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build(),
+                                () -> new AsyncCompletionHandlerBase() {
 
-                            @Override
-                            public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
-                                os.write(bodyPart.getBodyByteBuffer());
-                                return State.CONTINUE;
+                                @Override
+                                public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
+                                    os.write(bodyPart.getBodyByteBuffer());
+                                    return State.CONTINUE;
+                                }
+                            });
+
+                responseFuture
+                        .whenComplete((response, throwable) -> {
+                            try {
+                                os.close();
+                            } catch (IOException e) {
+                                future.completeExceptionally(getApiException(e));
                             }
+                        })
+                        .thenAccept(response -> {
+                            if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
+                                future.completeExceptionally(
+                                        getApiException(Response
+                                                .status(response.getStatusCode())
+                                                .entity(response.getStatusText())
+                                                .build()));
+                            } else {
+                                future.complete(null);
+                            }
+                        })
+                        .exceptionally(throwable -> {
+                            future.completeExceptionally(getApiException(throwable));
+                            return null;
                         });
-
-            responseFuture
-                    .whenComplete((response, throwable) -> {
-                        try {
-                            os.close();
-                        } catch (IOException e) {
-                            future.completeExceptionally(getApiException(e));
-                        }
-                    })
-                    .thenAccept(response -> {
-                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                            future.completeExceptionally(
-                                    getApiException(Response
-                                            .status(response.getStatusCode())
-                                            .entity(response.getStatusText())
-                                            .build()));
-                        } else {
-                            future.complete(null);
-                        }
-                    })
-                    .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
-                        return null;
-                    });
+            } catch (Exception syncEx) {
+                try {
+                    os.close();
+                } catch (IOException ioe) {
+                    syncEx.addSuppressed(ioe);
+                }
+                throw syncEx;
+            }
         } catch (Exception e) {
             future.completeExceptionally(getApiException(e));
         }
@@ -754,3 +763,4 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
 }
+

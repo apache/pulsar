@@ -135,41 +135,51 @@ public class PackagesImpl extends ComponentResource implements Packages {
             }
 
             FileChannel os = new FileOutputStream(destinyPath.toFile()).getChannel();
-            RequestBuilder builder = get(webTarget.getUri().toASCIIString());
 
-            CompletableFuture<org.asynchttpclient.Response> responseFuture =
-                asyncHttpRequestExecutor.executeRequest(addAuthHeaders(webTarget, builder).build(),
-                        () -> new AsyncCompletionHandlerBase() {
+            try {
+                RequestBuilder builder = get(webTarget.getUri().toASCIIString());
 
-                            @Override
-                            public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
-                                os.write(bodyPart.getBodyByteBuffer());
-                                return State.CONTINUE;
-                            }
-                    });
-            responseFuture
-                .whenComplete((response, throwable) -> {
-                    try {
-                        os.close();
-                    } catch (IOException e) {
+                CompletableFuture<org.asynchttpclient.Response> responseFuture =
+                    asyncHttpRequestExecutor.executeRequest(addAuthHeaders(webTarget, builder).build(),
+                            () -> new AsyncCompletionHandlerBase() {
+
+                                @Override
+                                public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
+                                    os.write(bodyPart.getBodyByteBuffer());
+                                    return State.CONTINUE;
+                                }
+                        });
+                responseFuture
+                    .whenComplete((response, throwable) -> {
+                        try {
+                            os.close();
+                        } catch (IOException e) {
+                            future.completeExceptionally(getApiException(throwable));
+                        }
+                    })
+                    .thenAccept(response -> {
+                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
+                            future.completeExceptionally(
+                                getApiException(Response
+                                    .status(response.getStatusCode())
+                                    .entity(response.getStatusText())
+                                    .build()));
+                        } else {
+                            future.complete(null);
+                        }
+                    })
+                    .exceptionally(throwable -> {
                         future.completeExceptionally(getApiException(throwable));
-                    }
-                })
-                .thenAccept(response -> {
-                    if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                        future.completeExceptionally(
-                            getApiException(Response
-                                .status(response.getStatusCode())
-                                .entity(response.getStatusText())
-                                .build()));
-                    } else {
-                        future.complete(null);
-                    }
-                })
-                .exceptionally(throwable -> {
-                    future.completeExceptionally(getApiException(throwable));
-                    return null;
-                });
+                        return null;
+                    });
+            } catch (Exception syncEx) {
+                try {
+                    os.close();
+                } catch (IOException ioe) {
+                    syncEx.addSuppressed(ioe);
+                }
+                throw syncEx;
+            }
         } catch (Exception e) {
             future.completeExceptionally(getApiException(e));
         }
@@ -213,3 +223,4 @@ public class PackagesImpl extends ComponentResource implements Packages {
         return asyncGetRequest(path, new FutureCallback<List<String>>(){});
     }
 }
+
