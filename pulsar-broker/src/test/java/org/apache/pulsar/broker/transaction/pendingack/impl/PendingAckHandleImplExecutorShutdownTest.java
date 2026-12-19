@@ -130,6 +130,21 @@ public class PendingAckHandleImplExecutorShutdownTest {
         assertAckFutureCompletes(ackFuture);
     }
 
+    @Test
+    public void testCumulativeAckFutureCompletesWhenAppendFailsAndExecutorShutDown() throws Exception {
+        CompletableFuture<Void> appended = new CompletableFuture<>();
+        when(store.appendCumulativeAck(any(), any())).thenReturn(appended);
+        TxnID txnID = new TxnID(1, 4);
+        CompletableFuture<Void> ackFuture =
+                handle.cumulativeAcknowledgeMessage(txnID, List.of(PositionFactory.create(5, 1)));
+        verify(store, timeout(10000)).appendCumulativeAck(eq(txnID), any());
+
+        pinnedExecutor.shutdownNow();
+        appended.completeExceptionally(new IllegalStateException("append failed"));
+
+        assertAckFutureCompletes(ackFuture);
+    }
+
     private static void assertAckFutureCompletes(CompletableFuture<Void> ackFuture) throws Exception {
         try {
             ackFuture.get(5, TimeUnit.SECONDS);
