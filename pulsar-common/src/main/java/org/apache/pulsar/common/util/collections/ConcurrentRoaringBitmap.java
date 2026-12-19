@@ -50,7 +50,7 @@ import org.roaringbitmap.RoaringBitmap;
  * {@code BitmapDataProvider}, so the type system does not separate readers from mutators here — the
  * split below is maintained by audit rather than by the compiler. Under the READ lock this class
  * calls only {@code contains(int)}, {@code contains(long, long)}, {@code getLongCardinality()},
- * {@code isEmpty()}, {@code rank(int)}, {@code nextValue(int)}, {@code previousValue(int)},
+ * {@code isEmpty()}, {@code rankLong(int)}, {@code nextValue(int)}, {@code previousValue(int)},
  * {@code nextAbsentValue(int)}, {@code previousAbsentValue(int)}, {@code serializedSizeInBytes()},
  * {@code clone()} and {@link BitSetUtil#toLongArray(RoaringBitmap)}; each was verified to read
  * {@code highLowContainer} and its containers without writing to either. Everything that mutates —
@@ -331,7 +331,7 @@ class ConcurrentRoaringBitmap implements LongBitmap {
         }
         long stamp = lock.readLock();
         try {
-            return bitmap.rank((int) (value - 1));
+            return bitmap.rankLong((int) (value - 1));
         } finally {
             lock.unlockRead(stamp);
         }
