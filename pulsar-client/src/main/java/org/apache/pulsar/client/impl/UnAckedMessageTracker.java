@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +37,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.Counter;
@@ -58,6 +60,7 @@ public class UnAckedMessageTracker implements Closeable {
     // An Exclusive or Failover consumer cannot redeliver single messages: when some of its messages time out, it
     // redelivers all of its unacked messages and clears this tracker.
     protected final boolean redeliversAllOnAckTimeout;
+    protected final boolean trackChunkDeliveries;
 
     private final Counter consumerAckTimeoutsCounter;
 
@@ -111,14 +114,40 @@ public class UnAckedMessageTracker implements Closeable {
         this.ackTimeoutMillis = 0;
         this.tickDurationInMs = 0;
         this.redeliversAllOnAckTimeout = false;
+        this.trackChunkDeliveries = false;
         this.consumerAckTimeoutsCounter = null;
+    }
+
+    // Interceptors can run across a reconnect. Keep the selected sequences with this redelivery only.
+    static final class RedeliverySet extends HashSet<MessageId> {
+        private transient Map<MessageIdAdv, MessageIdImpl[]> deferred = Collections.emptyMap();
+
+        void defer(ChunkMessageIdImpl id, MessageIdImpl[] chunks) {
+            add(id);
+            if (deferred.isEmpty()) {
+                deferred = new HashMap<>();
+            }
+            deferred.put(id, chunks);
+        }
+
+        Map<MessageIdAdv, MessageIdImpl[]> takeDeferredChunks() {
+            var result = deferred;
+            deferred = Collections.emptyMap();
+            return result;
+        }
+
+        @Override
+        public void clear() {
+            super.clear();
+            deferred = Collections.emptyMap();
+        }
     }
 
     protected static final FastThreadLocal<HashSet<MessageId>> TL_MESSAGE_IDS_SET =
             new FastThreadLocal<HashSet<MessageId>>() {
         @Override
         protected HashSet<MessageId> initialValue() throws Exception {
-            return new HashSet<>();
+            return new RedeliverySet();
         }
     };
 
@@ -129,6 +158,7 @@ public class UnAckedMessageTracker implements Closeable {
         checkArgument(tickDurationInMs > 0 && ackTimeoutMillis >= tickDurationInMs);
         this.redeliversAllOnAckTimeout = conf.getSubscriptionType() != SubscriptionType.Shared
                 && conf.getSubscriptionType() != SubscriptionType.Key_Shared;
+        this.trackChunkDeliveries = !redeliversAllOnAckTimeout && conf.getDeadLetterPolicy() != null;
         ReentrantReadWriteLock readWriteLock = new ReentrantReadWriteLock();
         this.readLock = readWriteLock.readLock();
         this.writeLock = readWriteLock.writeLock();
@@ -218,6 +248,19 @@ public class UnAckedMessageTracker implements Closeable {
 
     public static void addChunkedMessageIdsAndRemoveFromSequenceMap(MessageId messageId, Set<MessageId> messageIds,
                                                                     ConsumerBase<?> consumerBase) {
+        var acks = consumerBase instanceof ConsumerImpl<?> consumer ? consumer.chunkRedeliveryTracker() : null;
+        if (acks != null && messageId instanceof ChunkMessageIdImpl id && messageIds instanceof RedeliverySet batch) {
+            MessageIdImpl[] chunks = consumerBase.unAckedChunkedMessageIdSequenceMap.get(id);
+            // A reconnect can replace the delivery while the timeout or negative ack is pending.
+            if (chunks == null || chunks[0] != id.getFirstChunkMessageId()) {
+                batch.defer(id, null);
+            } else if (acks.shouldDeferChunkExpansion(id, chunks)) {
+                batch.defer(id, chunks);
+            } else if (consumerBase.unAckedChunkedMessageIdSequenceMap.remove(id, chunks)) {
+                Collections.addAll(messageIds, chunks);
+            }
+            return;
+        }
         addChunkedMessageIds(messageId, messageIds, consumerBase);
         consumerBase.unAckedChunkedMessageIdSequenceMap.remove(messageId);
     }
@@ -247,6 +290,10 @@ public class UnAckedMessageTracker implements Closeable {
         writeLock.lock();
         try {
             HashSet<MessageId> partition = timePartitions.peekLast();
+            if (trackChunkDeliveries && messageId instanceof ChunkMessageIdImpl) {
+                // The new delivery needs its own timeout even if the previous delivery has not expired.
+                removeFromPartition(messageIdPartitionMap, messageId);
+            }
             HashSet<MessageId> previousPartition = messageIdPartitionMap.putIfAbsent(messageId, partition);
             if (previousPartition == null) {
                 return partition.add(messageId);
@@ -271,6 +318,11 @@ public class UnAckedMessageTracker implements Closeable {
         }
     }
 
+    static <T> boolean removeFromPartition(Map<T, HashSet<T>> partitions, T id) {
+        var partition = partitions.remove(id);
+        return partition != null && partition.remove(id);
+    }
+
     public boolean remove(MessageId messageId) {
         if (messageId == null) {
             return false;
@@ -278,12 +330,7 @@ public class UnAckedMessageTracker implements Closeable {
 
         writeLock.lock();
         try {
-            boolean removed = false;
-            HashSet<MessageId> exist = messageIdPartitionMap.remove(messageId);
-            if (exist != null) {
-                removed = exist.remove(messageId);
-            }
-            return removed;
+            return removeFromPartition(messageIdPartitionMap, messageId);
         } finally {
             writeLock.unlock();
         }

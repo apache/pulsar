@@ -27,6 +27,7 @@ import static org.apache.pulsar.common.util.SafeCollectionUtils.longArrayToList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.github.merlimat.slog.Logger;
@@ -107,6 +108,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.UnAckedMessageTracker.RedeliverySet;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -2779,6 +2781,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    PersistentAcknowledgmentsGroupingTracker chunkRedeliveryTracker() {
+        // A multi-topic consumer coordinates redelivery and chunk expansion in the parent.
+        return !hasParentConsumer && deadLetterPolicy != null
+                && (conf.getSubscriptionType() == SubscriptionType.Shared
+                    || conf.getSubscriptionType() == SubscriptionType.Key_Shared)
+                && acknowledgmentsGroupingTracker instanceof PersistentAcknowledgmentsGroupingTracker tracker
+                ? tracker : null;
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages(Set<MessageId> messageIds) {
         if (messageIds.isEmpty()) {
@@ -2791,13 +2802,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             redeliverUnacknowledgedMessages();
             return;
         }
+        var tracker = chunkRedeliveryTracker();
+        var deferred = tracker != null && messageIds instanceof RedeliverySet batch ? batch.takeDeferredChunks() : null;
         ClientCnx cnx = cnx();
         if (isConnected() && cnx.getRemoteEndpointProtocolVersion() >= ProtocolVersion.v2.getValue()) {
-            int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
+            // A queued copy of an assembled message can be a different delivery after a reconnect.
+            int messagesFromQueue = removeExpiredMessagesFromQueue(deferred == null || deferred.isEmpty()
+                    ? messageIds : Sets.difference(messageIds, deferred.keySet()));
             Iterables.partition(messageIds, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
-                getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
-                    if (!messageIdData.isEmpty()) {
-                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, messageIdData);
+                getRedeliveryMessageIdData(ids, deferred).thenAccept(messageIdData -> {
+                    // Deferred chunks may expand beyond the original batch size on DLQ failure.
+                    int batchSize = deferred == null ? Integer.MAX_VALUE : MAX_REDELIVER_UNACKNOWLEDGED;
+                    for (List<MessageIdData> batch : Lists.partition(messageIdData, batchSize)) {
+                        ByteBuf cmd = Commands.newRedeliverUnacknowledgedMessages(consumerId, batch);
                         cnx.ctx().writeAndFlush(cmd, cnx.ctx().voidPromise());
                     }
                 });
@@ -2808,6 +2825,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.debug().attr("increase", messagesFromQueue)
                     .log("Redeliver unacked messages and increase permits");
             return;
+        }
+        if (deferred != null) {
+            deferred.forEach(tracker::removeChunkSequenceIfNotPending);
         }
         if (cnx == null || (getState() == State.Connecting)) {
             log.warn("Client Connection needs to be established for redelivery of unacknowledged messages");
@@ -2836,7 +2856,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         notifyPendingBatchReceivedCallBack(op.future);
     }
 
-    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
+    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(
+            List<MessageId> messageIds, Map<MessageIdAdv, MessageIdImpl[]> deferred) {
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
@@ -2846,8 +2867,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             // before processPossibleToDLQ, because acknowledging the message removes it from the map even when the
             // acknowledgement fails. The id may be wrapped (TopicMessageIdImpl), which shares the hash and equality
             // of the id it wraps.
-            final MessageIdImpl[] chunkMessageIds = unAckedChunkedMessageIdSequenceMap.get(messageId);
+            var tracker = messageId instanceof ChunkMessageIdImpl ? chunkRedeliveryTracker() : null;
+            final MessageIdImpl[] chunkMessageIds = deferred != null
+                    ? deferred.get(messageId) : unAckedChunkedMessageIdSequenceMap.get(messageId);
+            if (tracker != null && !tracker.beginChunkRedelivery(messageId, chunkMessageIds)) {
+                return CompletableFuture.completedFuture(Collections.<MessageIdData>emptyList());
+            }
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
+            if (tracker != null) {
+                // Direct redelivery can be retried by the application. Only release tracker-owned sequences.
+                future = future.whenComplete((sent, error) -> tracker.endChunkRedelivery(messageId, chunkMessageIds,
+                        deferred != null && !Boolean.TRUE.equals(sent)));
+            }
             return future.thenApply(sendToDLQ -> {
                 if (sendToDLQ) {
                     return Collections.<MessageIdData>emptyList();
