@@ -48,6 +48,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import javax.ws.rs.BadRequestException;
 import javax.ws.rs.client.Entity;
+import javax.ws.rs.client.WebTarget;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import lombok.Cleanup;
@@ -2162,6 +2163,38 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                         .getMaxConsumersPerSubscription(testTopic), maxConsumersPerSubscription));
 
         admin.topics().deletePartitionedTopic(testTopic, true);
+    }
+
+    @Test
+    public void testGetMaxConsumersPerSubscriptionApplied() throws Exception {
+        conf.setMaxConsumersPerSubscription(12);
+        JerseyClient client = JerseyClientBuilder.createClient();
+        try {
+            WebTarget target = client.target(pulsar.getWebServiceAddress())
+                    .path("/admin/v2/persistent/" + myNamespace + "/" + TopicName.get(testTopic).getLocalName()
+                            + "/maxConsumersPerSubscription");
+            WebTarget applied = target.queryParam("applied", true);
+            try (Response response = target.request().get()) {
+                assertEquals(response.getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+            }
+            assertEquals(applied.request().get(Integer.class), Integer.valueOf(12));
+
+            admin.namespaces().setMaxConsumersPerSubscription(myNamespace, 7);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(applied.request().get(Integer.class), Integer.valueOf(7)));
+            try (Response response = target.queryParam("applied", false).request().get()) {
+                assertEquals(response.getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+            }
+
+            admin.topicPolicies().setMaxConsumersPerSubscription(testTopic, 0);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(applied.request().get(Integer.class), Integer.valueOf(0)));
+            admin.topicPolicies().removeMaxConsumersPerSubscription(testTopic);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(applied.request().get(Integer.class), Integer.valueOf(7)));
+        } finally {
+            client.close();
+        }
     }
 
     @Test
