@@ -2684,7 +2684,7 @@ public class BacklogQuotaManagerTest {
     }
 
     @Test
-    public void testConsumerBacklogEvictionSizeQuotaCleansPendingAcks() throws Exception {
+    public void testConsumerBacklogEvictionSizeQuotaPreservesKeySharedPendingAcks() throws Exception {
         final int msgSize = 1024;
         final int quotaSizeLimit = 10 * 1024;
         final int numMsgs = 20;
@@ -2719,9 +2719,9 @@ public class BacklogQuotaManagerTest {
             producer.send(content);
         }
 
-        // Receive all messages but don't ack — pending acks accumulate.
+        List<MessageId> pending = new ArrayList<>();
         for (int i = 0; i < numMsgs; i++) {
-            consumer.receive();
+            pending.add(consumer.receive().getMessageId());
         }
 
         PersistentTopic topicRef =
@@ -2740,11 +2740,15 @@ public class BacklogQuotaManagerTest {
         admin.brokers().backlogQuotaCheck();
         Awaitility.await()
                 .pollInterval(100, MILLISECONDS)
-                .untilAsserted(() -> assertPendingAcks(brokerConsumer, expectedRemaining));
+                .untilAsserted(() -> assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true))
+                        .isEqualTo(expectedRemaining));
+        assertPendingAcks(brokerConsumer, numMsgs);
+        consumer.acknowledge(pending);
+        Awaitility.await().untilAsserted(() -> assertPendingAcks(brokerConsumer, 0));
     }
 
     @Test
-    public void testConsumerBacklogEvictionTimeQuotaNotPreciseCleansPendingAcks()
+    public void testConsumerBacklogEvictionTimeQuotaNotPrecisePreservesKeySharedPendingAcks()
             throws Exception {
         admin.namespaces().setBacklogQuota("prop/ns-quota",
                 BacklogQuota.builder()
@@ -2777,9 +2781,9 @@ public class BacklogQuotaManagerTest {
             producer.send(content);
         }
 
-        // Receive all messages but don't ack — pending acks accumulate.
+        List<MessageId> pending = new ArrayList<>();
         for (int i = 0; i < numMsgs; i++) {
-            consumer.receive();
+            pending.add(consumer.receive().getMessageId());
         }
 
         PersistentTopic topicRef =
@@ -2801,11 +2805,14 @@ public class BacklogQuotaManagerTest {
                 .pollInterval(100, MILLISECONDS)
                 .untilAsserted(() -> {
                     admin.brokers().backlogQuotaCheck();
-                    assertPendingAcks(brokerConsumer, expectedRemaining);
+                    assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isEqualTo(expectedRemaining);
                 });
         // and a later check leaves the open ledger alone
         admin.brokers().backlogQuotaCheck();
-        assertPendingAcks(brokerConsumer, expectedRemaining);
+        assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isEqualTo(expectedRemaining);
+        assertPendingAcks(brokerConsumer, numMsgs);
+        consumer.acknowledge(pending);
+        Awaitility.await().untilAsserted(() -> assertPendingAcks(brokerConsumer, 0));
     }
 
     /**
