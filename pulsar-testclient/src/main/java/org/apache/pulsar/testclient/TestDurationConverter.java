@@ -25,10 +25,12 @@ import picocli.CommandLine.TypeConversionException;
 /**
  * Converts the {@code --test-duration} option (in seconds) and rejects values that cannot be converted to
  * nanoseconds (or milliseconds) without overflowing a {@code long}, which would otherwise end the test immediately
- * or make it fail with an unrelated error. Values <= 0 are accepted: they mean "run until stopped".
+ * or make it fail with an unrelated error. The limit leaves half of the {@code long} range as headroom for the
+ * {@link System#nanoTime()} value that the deadline is added to. Values <= 0 are accepted: they mean "run until
+ * stopped".
  */
 public class TestDurationConverter implements ITypeConverter<Long> {
-    static final long MAX_TEST_DURATION_SECONDS = Long.MAX_VALUE / TimeUnit.SECONDS.toNanos(1);
+    static final long MAX_TEST_DURATION_SECONDS = (Long.MAX_VALUE / 2) / TimeUnit.SECONDS.toNanos(1);
 
     @Override
     public Long convert(String value) {
