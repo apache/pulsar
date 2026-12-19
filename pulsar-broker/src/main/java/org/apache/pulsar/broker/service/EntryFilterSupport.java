@@ -32,6 +32,8 @@ public class EntryFilterSupport {
     protected volatile boolean hasFilter;
     protected final FilterContext filterContext;
     protected final Subscription subscription;
+    // Serializes the refreshes. It is not the dispatcher monitor, so a refresh does not wait for a dispatch batch.
+    private final Object refreshLock = new Object();
 
     public EntryFilterSupport(Subscription subscription) {
         this.subscription = subscription;
@@ -47,13 +49,15 @@ public class EntryFilterSupport {
     /**
      * Re-resolves the entry filters of the subscription from the current broker configuration and the current
      * entry filters of the topic. It is called when the entry filters of the topic or the dynamic
-     * {@code allowOverrideEntryFilters} configuration change. It is synchronized so that concurrent refreshes
-     * cannot publish an older resolution after a newer one.
+     * {@code allowOverrideEntryFilters} configuration change. It is serialized by a private lock so that
+     * concurrent refreshes cannot publish an older resolution after a newer one.
      */
-    public synchronized void refreshEntryFilters() {
-        final List<EntryFilter> resolved = resolveEntryFilters();
-        this.entryFilters = resolved;
-        this.hasFilter = CollectionUtils.isNotEmpty(resolved);
+    public void refreshEntryFilters() {
+        synchronized (refreshLock) {
+            final List<EntryFilter> resolved = resolveEntryFilters();
+            this.entryFilters = resolved;
+            this.hasFilter = CollectionUtils.isNotEmpty(resolved);
+        }
     }
 
     private List<EntryFilter> resolveEntryFilters() {
