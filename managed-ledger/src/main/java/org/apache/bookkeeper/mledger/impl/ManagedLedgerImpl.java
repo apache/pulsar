@@ -162,6 +162,7 @@ import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
 import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.apache.pulsar.common.util.DateFormatter;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.LazyLoadableValue;
@@ -1202,6 +1203,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             addOperation.failed(new ManagedLedgerTerminatedException("Managed ledger was already terminated"));
             return;
         } else if (state == State.Closed) {
+            if (!pendingAddEntries.isEmpty() || !addsClosingTheirLedger.isDone()) {
+                // The close of the managed ledger still completes the adds ahead of this one: it fails this one after
+                // them, so that a writer never sees an add rejected before the earlier ones are confirmed
+                pendingAddEntries.add(addOperation);
+                return;
+            }
             addOperation.failed(new ManagedLedgerAlreadyClosedException("Managed ledger was already closed"));
             return;
         } else if (state == State.WriteFailed) {
@@ -5598,12 +5605,24 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 cb.deleteComplete(rc, ctx1);
             };
             try {
-                deleteLedgerExecutor.execute(() -> {
+                // A CleanupTask, so that an executor shut down with shutdownNow() (see ExecutorProvider) runs it
+                // after the executor has terminated instead of discarding it with its callback never invoked.
+                deleteLedgerExecutor.execute((CleanupTask) () -> {
+                    if (deleteLedgerExecutor.isTerminated()) {
+                        // The task was queued when the executor was shut down. No permit was acquired.
+                        log.warn().attr("ledgerId", ledgerId)
+                                .log("The ledger deletion executor was shut down before deleting the ledger");
+                        cb.deleteComplete(BKException.Code.ClientClosedException, ctx);
+                        return;
+                    }
                     try {
                         deleteLedgerSemaphore.acquire();
                         bookKeeper.asyncDeleteLedger(ledgerId, cbWrapper, ctx);
                     } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         log.error().attr("ledgerId", ledgerId).log("Interrupted while waiting to delete ledger");
+                        // No permit was acquired, so report to the caller directly instead of through cbWrapper.
+                        cb.deleteComplete(BKException.Code.ClientClosedException, ctx);
                     }
                 });
             } catch (RejectedExecutionException e) {

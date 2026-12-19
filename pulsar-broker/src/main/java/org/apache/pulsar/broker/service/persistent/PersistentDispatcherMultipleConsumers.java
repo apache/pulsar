@@ -70,10 +70,10 @@ import org.apache.pulsar.broker.service.EntryBatchIndexesAcks;
 import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.service.InMemoryRedeliveryTracker;
 import org.apache.pulsar.broker.service.RedeliveryTracker;
-import org.apache.pulsar.broker.service.RedeliveryTrackerDisabled;
 import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.SharedConsumerAssignor;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.SwitchableRedeliveryTracker;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -145,7 +145,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                     "totalAvailablePermits");
     protected volatile int totalAvailablePermits = 0;
     protected volatile int readBatchSize;
-    protected final Backoff readFailureBackoff;
+    protected final DispatcherReadFailureBackoff readFailureBackoff;
     private static final AtomicIntegerFieldUpdater<PersistentDispatcherMultipleConsumers>
             TOTAL_UNACKED_MESSAGES_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(PersistentDispatcherMultipleConsumers.class,
@@ -202,19 +202,16 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .build();
         this.dispatchMessagesThread = topic.getBrokerService().getTopicOrderedExecutor().chooseThread();
         this.redeliveryMessages = new MessageRedeliveryController(allowOutOfOrderDelivery);
-        this.redeliveryTracker = this.serviceConfig.isSubscriptionRedeliveryTrackerEnabled()
-                ? new InMemoryRedeliveryTracker()
-                : RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
+        // subscriptionRedeliveryTrackerEnabled is dynamic, so it is checked on every use instead of once here.
+        this.redeliveryTracker = new SwitchableRedeliveryTracker(new InMemoryRedeliveryTracker(),
+                serviceConfig::isSubscriptionRedeliveryTrackerEnabled);
         this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
         this.maxReplayPriorityDurationNanos =
                 TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
         this.assignor = new SharedConsumerAssignor(this::getNextConsumer, this::addEntryToReplay, subscription);
         ServiceConfiguration serviceConfiguration = topic.getBrokerService().pulsar().getConfiguration();
-        this.readFailureBackoff = Backoff.builder()
-                .initialDelay(Duration.ofMillis(serviceConfiguration
-                        .getDispatcherReadFailureBackoffInitialTimeInMs()))
-                .build();
+        this.readFailureBackoff = new DispatcherReadFailureBackoff(serviceConfiguration);
         retryBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffInitialTimeInMs()))
                 .maxBackoff(Duration.ofMillis(serviceConfiguration.getDispatcherRetryBackoffMaxTimeInMs()))
