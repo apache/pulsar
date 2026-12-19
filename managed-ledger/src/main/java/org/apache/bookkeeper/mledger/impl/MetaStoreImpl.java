@@ -232,6 +232,15 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 });
     }
 
+    private void dispatchCursorCallback(String ledgerName, Runnable callback) {
+        try {
+            executor.executeOrdered(ledgerName, callback);
+        } catch (RejectedExecutionException rejected) {
+            // A late store response must still release resets waiting for a ledger switch or cursor deletion.
+            CompletableFuture.runAsync(callback);
+        }
+    }
+
     @Override
     public void asyncGetCursorInfo(String ledgerName, String cursorName,
             MetaStoreCallback<ManagedCursorInfo> callback) {
@@ -252,8 +261,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    dispatchCursorCallback(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -297,8 +305,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    dispatchCursorCallback(ledgerName, () -> callback.operationFailed(getException(ex)));
                     return null;
                 });
     }
@@ -308,25 +315,21 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         String path = PREFIX + ledgerName + "/" + cursorName;
         log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
-        store.delete(path, Optional.empty())
-                .thenAcceptAsync(v -> {
-                    log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Cursor delete done");
+        store.delete(path, Optional.empty()).whenComplete((ignored, error) ->
+                dispatchCursorCallback(ledgerName, () -> {
+                    if (error == null) {
+                        log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
+                                .log("Cursor delete done");
+                    } else if (FutureUtil.unwrapCompletionException(error)
+                            instanceof MetadataStoreException.NotFoundException) {
+                        log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
+                                .log("Cursor delete done because it did not exist");
+                    } else {
+                        callback.operationFailed(getException(error));
+                        return;
+                    }
                     callback.operationComplete(null, null);
-                }, executor.chooseThread(ledgerName))
-                .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName, () -> {
-                        Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                        if (actEx instanceof MetadataStoreException.NotFoundException){
-                            log.info().attr("ledgerName", ledgerName)
-                                    .attr("cursorName", cursorName)
-                                    .log("Cursor delete done because it did not exist");
-                            callback.operationComplete(null, null);
-                            return;
-                        }
-                        callback.operationFailed(getException(ex));
-                    });
-                    return null;
-                });
+                }));
     }
 
     @Override

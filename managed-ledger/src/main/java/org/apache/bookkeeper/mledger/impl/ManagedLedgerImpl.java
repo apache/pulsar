@@ -1509,6 +1509,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             public void operationComplete(Void result, Stat stat) {
                 cursor.asyncDeleteCursorLedger();
                 cursors.removeCursor(consumerName);
+                cursor.failPendingMarkDeletesOnDelete();
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
@@ -1528,6 +1529,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
                 // Unload skips normal cursor cleanup in the DeletingFailed state.
                 cursor.closeReadOnlyCursorLedger();
+                cursor.failPendingMarkDeletesOnDelete();
                 callback.deleteCursorFailed(e, ctx);
                 deleteFuture.completeExceptionally(e);
             }

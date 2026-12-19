@@ -319,17 +319,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         public void triggerComplete() {
-            // Trigger the final callback after having (eventually) triggered the switchin-ledger operation. This
-            // will ensure that no race condition will happen between the next mark-delete and the switching
-            // operation.
+            // Notify the caller after starting any ledger switch so the next mark-delete observes it.
             if (callbackGroup != null) {
-                // Trigger the callback for every request in the group
-                for (MarkDeleteEntry e : callbackGroup) {
-                    e.callback.markDeleteComplete(e.ctx);
-                }
-            } else if (callback != null) {
-                // Only trigger the callback for the current request
-                callback.markDeleteComplete(ctx);
+                notifyMarkDeleteCallbacks(callbackGroup, null);
+            } else {
+                notifyCallback(null);
             }
         }
 
@@ -339,11 +333,26 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         public void triggerFailed(ManagedLedgerException exception) {
             if (callbackGroup != null) {
-                for (MarkDeleteEntry e : callbackGroup) {
-                    e.callback.markDeleteFailed(exception, e.ctx);
+                notifyMarkDeleteCallbacks(callbackGroup, exception);
+            } else {
+                notifyCallback(exception);
+            }
+        }
+
+        private void notifyCallback(@Nullable ManagedLedgerException failure) {
+            if (callback == null) {
+                return;
+            }
+            try {
+                if (failure == null) {
+                    callback.markDeleteComplete(ctx);
+                } else {
+                    callback.markDeleteFailed(failure, ctx);
                 }
-            } else if (callback != null) {
-                callback.markDeleteFailed(exception, ctx);
+            } catch (RuntimeException t) {
+                // A callback must not skip the rest of a batch or turn a successful metadata write into a
+                // second completion that decrements the pending write count again.
+                log.warn().attr("position", newPosition).exception(t).log("Mark delete callback failed");
             }
         }
     }
@@ -2068,8 +2077,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         };
 
-        persistentMarkDeletePosition = null;
-        inProgressMarkDeletePersistPosition = null;
+        // A queued reset can fail before submission. Keep the last durable position until it succeeds.
         internalAsyncMarkDelete(newMarkDeletePosition, isCompactionCursor() ? null : Collections.emptyMap(),
                 new MarkDeleteCallback() {
             @Override
@@ -2089,7 +2097,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         final Position newPosition = newPos;
 
         // order trim and reset operations on a ledger
-        ledger.getExecutor().execute(() -> {
+        Runnable reset = () -> {
             Position actualPosition = newPosition;
 
             if (!ledger.isValidPosition(actualPosition)
@@ -2106,7 +2114,12 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
 
             internalResetCursor(actualPosition, callback);
-        });
+        };
+        try {
+            ledger.getExecutor().execute(reset);
+        } catch (RejectedExecutionException rejected) {
+            callback.resetFailed(getManagedLedgerException(rejected), newPos);
+        }
     }
 
     @Override
@@ -3998,10 +4011,16 @@ public class ManagedCursorImpl implements ManagedCursor {
     @Override
     public void asyncClose(final AsyncCallbacks.CloseCallback callback, final Object ctx) {
         CompletableFuture<Void> switchFuture;
+        List<MarkDeleteEntry> failedMarkDeletes = Collections.emptyList();
         boolean alreadyClosing;
         synchronized (pendingMarkDeleteOps) {
             State previousState = changeStateIfNotClosed(State.Closing);
             alreadyClosing = previousState.isClosed();
+            // A switch owns its queued writes. Writes waiting only for reads can no longer be
+            // submitted once the cursor is closing, even if the last read completes later.
+            if (previousState == State.Open || previousState == State.NoLedger) {
+                failedMarkDeletes = drainPendingMarkDeletes();
+            }
             // The state can already be Open after the new ledger is installed while mark-deletes queued during
             // the switch are still being persisted. Keep waiting until the entire switch barrier is complete.
             switchFuture = ledgerSwitchFuture.isDone()
@@ -4014,6 +4033,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         closeWaitingCursor();
         setInactive();
+        failUnsubmittedMarkDeletes(failedMarkDeletes);
         switchFuture.thenRun(() -> persistPositionAndCompleteClose(callback, ctx));
     }
 
@@ -4158,26 +4178,28 @@ public class ManagedCursorImpl implements ManagedCursor {
     // //////////////////////////////////////////////////
 
     void startCreatingNewMetadataLedger() {
-        boolean createLedger = false;
+        Runnable afterUnlock;
         synchronized (pendingMarkDeleteOps) {
-            // Change the state so that new mark-delete ops will be queued and not immediately submitted
-            State oldState = changeStateIfNotClosed(State.SwitchingLedger);
-            if (oldState == State.SwitchingLedger || oldState.isClosed()) {
-                // Ignore double request
-                return;
-            }
-            ledgerSwitchFuture = new CompletableFuture<>();
-            ledgerSwitchPhase = LedgerSwitchPhase.WAITING_FOR_PENDING_WRITES;
+            afterUnlock = beginLedgerSwitch();
+        }
+        if (afterUnlock != null) {
+            afterUnlock.run();
+        }
+    }
 
-            // Check if we can immediately switch to a new metadata ledger
-            if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) == 0) {
-                ledgerSwitchPhase = LedgerSwitchPhase.CREATING_LEDGER;
-                createLedger = true;
-            }
+    // Called under pendingMarkDeleteOps. Start creation after unlocking or let the last outstanding write start it.
+    private @Nullable Runnable beginLedgerSwitch() {
+        State oldState = changeStateIfNotClosed(State.SwitchingLedger);
+        if (oldState == State.SwitchingLedger || oldState.isClosed()) {
+            return null;
         }
-        if (createLedger) {
-            createNewMetadataLedger();
+        ledgerSwitchFuture = new CompletableFuture<>();
+        if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) == 0) {
+            ledgerSwitchPhase = LedgerSwitchPhase.CREATING_LEDGER;
+            return this::createNewMetadataLedger;
         }
+        ledgerSwitchPhase = LedgerSwitchPhase.WAITING_FOR_PENDING_WRITES;
+        return null;
     }
 
     void createNewMetadataLedger() {
@@ -4211,16 +4233,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     CompletableFuture<Void> switchFuture = ledgerSwitchFuture;
                     // At this point we don't have a ledger ready
                     changeStateIfNotClosed(State.NoLedger);
-                    // There are two case may cause switch ledger fails.
-                    // 1. No enough BKs; BKs are in read-only mode...
-                    // 2. Write ZK fails.
-                    // Regarding the case "No enough BKs", try to persist the position in the metadata store before
-                    // giving up.
-                    if (!(exception instanceof MetaStoreException) && !state.isClosed()) {
-                        flushPendingMarkDeletes();
+                    // Keep normal ACKs on the existing persistence path. A reset with unread messages
+                    // cannot fall back to the metadata store, so fail it outside the queue lock.
+                    MarkDeleteEntry pending = pendingMarkDeleteOps.isEmpty() ? null : pendingEntryToPersist();
+                    if (!(exception instanceof MetaStoreException) && !state.isClosed() && pending != null
+                            && (!pending.resetsCursor || ledger.isNoMessagesAfterPos(pending.newPosition))) {
+                        internalFlushPendingMarkDeletes(pending);
                     } else {
-                        failedMarkDeletes = new ArrayList<>(pendingMarkDeleteOps);
-                        pendingMarkDeleteOps.clear();
+                        failedMarkDeletes = drainPendingMarkDeletes();
                     }
                     if (ledgerSwitchFuture == switchFuture) {
                         ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
@@ -4229,33 +4249,51 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                     }
                 }
-                for (MarkDeleteEntry entry : failedMarkDeletes) {
-                    entry.callback.markDeleteFailed(exception, entry.ctx);
-                }
+                notifyMarkDeleteCallbacks(failedMarkDeletes, exception);
                 completeLedgerSwitch(completedSwitch);
             }
         });
     }
 
+    // Called under pendingMarkDeleteOps. A write already submitted to storage is no longer in this queue.
     private List<MarkDeleteEntry> drainPendingMarkDeletes() {
+        if (pendingMarkDeleteOps.isEmpty()) {
+            return Collections.emptyList();
+        }
         List<MarkDeleteEntry> entries = new ArrayList<>(pendingMarkDeleteOps);
         pendingMarkDeleteOps.clear();
         return entries;
     }
 
-    private void failMarkDeletes(List<MarkDeleteEntry> entries, ManagedLedgerException exception) {
+    void failPendingMarkDeletesOnDelete() {
+        // Unlike a graceful close, deletion does not wait for a ledger switch to persist queued writes.
+        List<MarkDeleteEntry> entries;
+        synchronized (pendingMarkDeleteOps) {
+            entries = drainPendingMarkDeletes();
+        }
+        failUnsubmittedMarkDeletes(entries);
+    }
+
+    private void failUnsubmittedMarkDeletes(List<MarkDeleteEntry> entries) {
+        if (!entries.isEmpty()) {
+            notifyMarkDeleteCallbacks(entries,
+                    new CursorAlreadyClosedException("Cursor closed before write submission"));
+        }
+    }
+
+    private void notifyMarkDeleteCallbacks(List<MarkDeleteEntry> entries, @Nullable ManagedLedgerException failure) {
         for (MarkDeleteEntry entry : entries) {
-            entry.callback.markDeleteFailed(exception, entry.ctx);
+            entry.notifyCallback(failure);
         }
     }
 
     private void flushPendingMarkDeletes() {
         if (!pendingMarkDeleteOps.isEmpty()) {
-            internalFlushPendingMarkDeletes();
+            internalFlushPendingMarkDeletes(pendingEntryToPersist());
         }
     }
 
-    void internalFlushPendingMarkDeletes() {
+    private MarkDeleteEntry pendingEntryToPersist() {
         // Persist the last entry, unless a cursor reset is queued: the entries queued behind it were computed
         // from the acknowledgment state before the reset, which the reset replaces once it is persisted
         MarkDeleteEntry entryToPersist = pendingMarkDeleteOps.getLast();
@@ -4264,6 +4302,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                 entryToPersist = entry;
             }
         }
+        return entryToPersist;
+    }
+
+    private void internalFlushPendingMarkDeletes(MarkDeleteEntry entryToPersist) {
         entryToPersist.callbackGroup = Lists.newArrayList(pendingMarkDeleteOps);
         pendingMarkDeleteOps.clear();
 
@@ -4847,8 +4889,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
             }
         }
-        failMarkDeletes(failedMarkDeletes, new ManagedLedgerException.CursorAlreadyClosedException(
-                "Cursor closed before the metadata ledger switch started"));
+        failUnsubmittedMarkDeletes(failedMarkDeletes);
         if (createLedger) {
             createNewMetadataLedger();
         }
@@ -4868,15 +4909,27 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     void readOperationCompleted() {
         if (PENDING_READ_OPS_UPDATER.decrementAndGet(this) == 0) {
+            Runnable afterUnlock = null;
             synchronized (pendingMarkDeleteOps) {
                 if (state == State.Open) {
-                    // Flush the pending writes only if the state is open.
                     flushPendingMarkDeletes();
+                } else if (state == State.NoLedger && !pendingMarkDeleteOps.isEmpty()) {
+                    // An earlier write lost the cursor ledger while these writes waited for reads.
+                    // A queued reset prevents subsequent mark-deletes from starting a switch for us.
+                    afterUnlock = beginLedgerSwitch();
+                } else if (state == State.Deleting) {
+                    // The read can finish before the metadata store answers the delete. Whichever
+                    // completes first takes the queue, so each callback is notified only once.
+                    List<MarkDeleteEntry> failedMarkDeletes = drainPendingMarkDeletes();
+                    afterUnlock = () -> failUnsubmittedMarkDeletes(failedMarkDeletes);
                 } else if (PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.get(this) != 0) {
                     log.info()
                             .log("Read operation completed and cursor was closed,"
                                     + " need to call any queued cursor close");
                 }
+            }
+            if (afterUnlock != null) {
+                afterUnlock.run();
             }
         }
     }
