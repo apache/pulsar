@@ -41,19 +41,19 @@ pulsar_compaction_succeed_count{cluster="cluster",namespace="tenant/ns",topic="p
 # TYPE pulsar_compaction_write_throughput gauge
 pulsar_compaction_write_throughput{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a"} 0.0
 # TYPE pulsar_consumer_available_permits gauge
-pulsar_consumer_available_permits{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0
+pulsar_consumer_available_permits{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0
 # TYPE pulsar_consumer_blocked_on_unacked_messages gauge
-pulsar_consumer_blocked_on_unacked_messages{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0
+pulsar_consumer_blocked_on_unacked_messages{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0
 # TYPE pulsar_consumer_msg_ack_rate gauge
-pulsar_consumer_msg_ack_rate{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0.0
+pulsar_consumer_msg_ack_rate{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0.0
 # TYPE pulsar_consumer_msg_rate_out gauge
-pulsar_consumer_msg_rate_out{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 5.250
+pulsar_consumer_msg_rate_out{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 5.250
 # TYPE pulsar_consumer_msg_rate_redeliver gauge
-pulsar_consumer_msg_rate_redeliver{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0.0
+pulsar_consumer_msg_rate_redeliver{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0.0
 # TYPE pulsar_consumer_msg_throughput_out gauge
-pulsar_consumer_msg_throughput_out{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0.0
+pulsar_consumer_msg_throughput_out{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0.0
 # TYPE pulsar_consumer_unacked_messages gauge
-pulsar_consumer_unacked_messages{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 9007199254740993
+pulsar_consumer_unacked_messages{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 9007199254740993
 # TYPE pulsar_consumers_count gauge
 pulsar_consumers_count{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a"} 0
 # TYPE pulsar_delayed_message_index_size_bytes gauge
@@ -88,10 +88,10 @@ pulsar_in_messages_total{cluster="cluster",namespace="tenant/ns",topic="persiste
 pulsar_msg_backlog{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a"} 0
 # TYPE pulsar_out_bytes_total gauge
 pulsar_out_bytes_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a"} 9007199254740993
-pulsar_out_bytes_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 9223372036854775807
+pulsar_out_bytes_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 9223372036854775807
 # TYPE pulsar_out_messages_total gauge
 pulsar_out_messages_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a"} 0
-pulsar_out_messages_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210"} 0
+pulsar_out_messages_total{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",subscription="sub\"a",consumer_name="consumer\"a",consumer_id="9876543210",consumer_address="10.0.0.1"} 0
 # TYPE pulsar_producer_msg_average_Size gauge
 pulsar_producer_msg_average_Size{cluster="cluster",namespace="tenant/ns",topic="persistent://tenant/ns/topic",partition="7",rack="rack-a",producer_name="producer\"a",producer_id="1234567890"} 4.0
 # TYPE pulsar_producer_msg_rate_in gauge
