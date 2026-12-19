@@ -166,6 +166,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.internal.PropertiesUtils;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.configuration.BindAddress;
 import org.apache.pulsar.common.configuration.FieldContext;
 import org.apache.pulsar.common.configuration.FieldContextValidator;
@@ -3493,6 +3494,22 @@ public class BrokerService implements Closeable {
             } catch (NumberFormatException e) {
                 return false;
             }
+        });
+
+        // an invalid name is ignored when the broker level value is applied, so a list without a valid name would
+        // reject every subscription
+        addDynamicConfigValidator("subscriptionTypesEnabled", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return false;
+            }
+            for (String subType : value.split(",", -1)) {
+                try {
+                    SubType.valueOf(subType.trim());
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
+            }
+            return true;
         });
 
         // (2) Listener Registration
