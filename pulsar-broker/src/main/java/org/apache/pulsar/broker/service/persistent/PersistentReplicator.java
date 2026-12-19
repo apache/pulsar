@@ -176,7 +176,9 @@ public abstract class PersistentReplicator extends AbstractReplicator
     }
 
     private int getMaxReadSizeBytes() {
-        return brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes();
+        // a non-positive value would make ReadLimits unreadable and stall the replicator; the dispatchers
+        // guard against it the same way
+        return Math.max(brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes(), 1);
     }
 
     private int getMaxReadBatchSize() {
