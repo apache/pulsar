@@ -288,29 +288,29 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public int drainTo(Collection<? super T> c, int maxElements) {
+        int drainedItems = 0;
         headLock.lock();
 
         try {
-            int drainedItems = 0;
             int size = SIZE_UPDATER.get(this);
 
             while (size > 0 && drainedItems < maxElements) {
                 T item = data[headIndex.value];
-                data[headIndex.value] = null;
                 c.add(item);
 
+                data[headIndex.value] = null;
                 headIndex.value = (headIndex.value + 1) & (data.length - 1);
                 --size;
                 ++drainedItems;
             }
 
+            return drainedItems;
+        } finally {
+            // Account for completed transfers even if the destination throws on a later add.
             if (SIZE_UPDATER.addAndGet(this, -drainedItems) > 0) {
                 // There are still entries to consume
                 isNotEmpty.signal();
             }
-
-            return drainedItems;
-        } finally {
             headLock.unlock();
         }
     }

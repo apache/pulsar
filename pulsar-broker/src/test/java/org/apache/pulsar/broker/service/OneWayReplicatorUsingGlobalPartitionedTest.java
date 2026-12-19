@@ -350,15 +350,20 @@ public class OneWayReplicatorUsingGlobalPartitionedTest extends OneWayReplicator
                 "Remote cluster should have local policies: publish rate.");
         });
 
+        if ("namespace".equals(removeClusterLevel)) {
+            // The broker unloads the bundle in its own admin request, after the topics are gone.
+            Awaitility.await().untilAsserted(() -> assertFalse(pulsar1.getNamespaceService()
+                    .isServiceUnitOwnedAsync(TopicName.get(topicP1)).get(5, TimeUnit.SECONDS)));
+        }
         CompletableFuture<Optional<Topic>> future = pulsar1.getBrokerService().getTopic(topicP1, true);
         if ("topic".equals(removeClusterLevel)) {
             future.get(90, TimeUnit.SECONDS);
         } else {
             try {
                 future.get(90, TimeUnit.SECONDS);
-                fail("Should have thrown an exception since the __change_event topic can not be access anymore");
+                fail("Should have thrown an exception since the namespace is not served in the local cluster anymore");
             } catch (Exception e) {
-                assertTrue(e.getMessage().contains("Namespace missing local cluster name"));
+                assertTrue(e.getMessage().contains("not served by this instance"), e.getMessage());
             }
         }
         // cleanup.
