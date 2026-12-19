@@ -2812,6 +2812,16 @@ public class BacklogQuotaManagerTest {
 
     @Test
     public void testTimeBacklogEvictionNotPreciseKeepsCursorProperties() throws Exception {
+        verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(false);
+    }
+
+    @Test
+    public void testTimeBacklogEvictionNotPreciseKeepsCursorPropertiesWhenLedgerIsGone() throws Exception {
+        verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(true);
+    }
+
+    private void verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(boolean removeMarkDeleteLedgerInfo)
+            throws Exception {
         admin.namespaces().setBacklogQuota("prop/ns-quota",
                 BacklogQuota.builder()
                         .limitTime(TIME_TO_CHECK_BACKLOG_QUOTA)
@@ -2848,6 +2858,11 @@ public class BacklogQuotaManagerTest {
         cursor.markDelete(PositionFactory.create(firstId.getLedgerId(), firstId.getEntryId()), properties);
         assertEquals(cursor.getProperties(), properties);
         Position markDeleteBeforeEviction = cursor.getMarkDeletedPosition();
+        if (removeMarkDeleteLedgerInfo) {
+            // Make the ledger of the mark-delete position unknown to the managed ledger, so the eviction takes the
+            // branch that moves the cursor to the next existing ledger.
+            assertNotNull(topicRef.getManagedLedger().getLedgersInfo().remove(firstId.getLedgerId()));
+        }
 
         // Non-precise eviction skips whole closed ledgers older than the limit.
         Awaitility.await()
