@@ -9690,13 +9690,13 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }, null);
         Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
 
-        // putProperty updates only the in-memory lastMarkDeleteEntry, not the queued entry.
+        // putProperty applies to the in-memory lastMarkDeleteEntry and to the queued entry.
         assertTrue(cursor.putProperty("rs", 1L));
         Map<String, Long> expectedProperties = new HashMap<>(properties);
         expectedProperties.put("rs", 1L);
         assertEquals(cursor.getProperties(), expectedProperties);
 
-        // Completing the read flushes the queued mark-delete, persisting the entry captured above.
+        // Completing the read flushes the queued mark-delete, which now carries the new property.
         cursor.readOperationCompleted();
         queuedMarkDeletePersisted.get(10, TimeUnit.SECONDS);
 
@@ -9761,6 +9761,50 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
         assertEquals(reopenedCursor.getMarkDeletedPosition(), queuedPosition);
         assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
+        reopenedLedger.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testPutPropertyDoesNotChangeQueuedCursorReset() throws Exception {
+        String ledgerName = "testPutPropertyDoesNotChangeQueuedCursorReset";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+
+        cursor.markDelete(positions.get(3), Map.of("a", 1L));
+
+        // With a read in flight, the reset is queued instead of persisted immediately.
+        cursor.readOperationStarted();
+        CompletableFuture<Void> resetDone = new CompletableFuture<>();
+        cursor.asyncResetCursor(positions.get(1), false, new AsyncCallbacks.ResetCursorCallback() {
+            @Override
+            public void resetComplete(Object ctx) {
+                resetDone.complete(null);
+            }
+
+            @Override
+            public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                resetDone.completeExceptionally(exception);
+            }
+        });
+        Awaitility.await().until(() -> cursor.pendingMarkDeleteOps.size() == 1);
+
+        assertTrue(cursor.putProperty("rs", 1L));
+
+        cursor.readOperationCompleted();
+        resetDone.get(10, TimeUnit.SECONDS);
+
+        // The reset replaces the properties, and the entry it persisted must match the state it installed.
+        assertEquals(cursor.getProperties(), Map.of());
+
+        ledger.close();
+        ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
+        assertEquals(reopenedCursor.getProperties(), Map.of());
         reopenedLedger.close();
     }
 

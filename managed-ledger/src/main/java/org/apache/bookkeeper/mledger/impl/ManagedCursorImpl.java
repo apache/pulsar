@@ -319,8 +319,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         MarkDeleteEntry withProperties(Map<String, Long> newProperties) {
-            MarkDeleteEntry entry = new MarkDeleteEntry(newPosition, newProperties, callback, ctx,
-                    resetsCursor ? alignAcknowledgeStatusAfterPersisted : null);
+            MarkDeleteEntry entry = new MarkDeleteEntry(newPosition, newProperties, callback, ctx);
             entry.callbackGroup = callbackGroup;
             return entry;
         }
@@ -785,7 +784,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     /**
      * Applies a change of the cursor properties to the last mark-delete entry and to the mark-deletes queued behind
      * a read or a metadata ledger switch. A queued entry captured its properties when it was admitted and is
-     * persisted as it is, so a change that skipped it would be overwritten when the queue is flushed.
+     * persisted as it is, so a change that skipped it would be overwritten when the queue is flushed. A queued
+     * cursor reset is left as it is: it replaces the acknowledgment state, including the properties, once it is
+     * persisted, so the entry it persists has to match the state it installs.
      *
      * @param update returns the new properties for the given ones, or the given instance when nothing changes
      * @return false if the cursor has no mark-delete entry yet
@@ -808,6 +809,9 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private MarkDeleteEntry withUpdatedProperties(MarkDeleteEntry entry,
                                                   Function<Map<String, Long>, Map<String, Long>> update) {
+        if (entry.resetsCursor) {
+            return entry;
+        }
         Map<String, Long> newProperties = update.apply(entry.properties);
         return newProperties == entry.properties ? entry : entry.withProperties(newProperties);
     }
