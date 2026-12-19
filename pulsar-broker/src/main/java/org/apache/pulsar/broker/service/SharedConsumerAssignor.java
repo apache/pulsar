@@ -149,6 +149,18 @@ public class SharedConsumerAssignor {
     }
 
     /**
+     * Pin the uuid of the last chunk of a chunked message to the consumer it was assigned to. {@link #assign} removes
+     * the mapping once the last chunk is assigned, but when that chunk is not dispatched and goes back to the replay
+     * queue, the replay read must reach the consumer that holds the earlier chunks of the message.
+     */
+    public void pinLastChunk(final MessageMetadata metadata, final Consumer consumer) {
+        if (metadata.hasUuid() && metadata.hasChunkId() && metadata.hasNumChunksFromMsg()
+                && metadata.getChunkId() > 0 && metadata.getChunkId() == metadata.getNumChunksFromMsg() - 1) {
+            uuidToConsumer.put(metadata.getUuid(), consumer);
+        }
+    }
+
+    /**
      * Pin the uuid of the chunks that the dispatcher takes back from the given consumer, to that consumer again.
      * {@link #assign} removes the mapping when it assigns the last chunk of a message, so without this the last chunk
      * of a message whose earlier chunks were already dispatched to the consumer would be replayed as an orphan chunk
