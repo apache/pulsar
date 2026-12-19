@@ -258,8 +258,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private RequestFrameMemoryController requestMemory;
     private PulsarFlowControlHandler requestFlowControl;
 
-    private boolean preciseDispatcherFlowControl;
-
     private boolean encryptionRequireOnProducer;
 
     @Getter
@@ -385,7 +383,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxMessageSize = conf.getMaxMessageSize();
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
-        this.preciseDispatcherFlowControl = conf.isPreciseDispatcherFlowControl();
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
         // Assign a portion of max-pending bytes to each IO thread
         this.maxPendingBytesPerThread = conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L
@@ -4071,7 +4068,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return conf.isPreciseDispatcherFlowControl();
     }
 
     public AuthenticationState getAuthState() {
