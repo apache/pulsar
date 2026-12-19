@@ -118,7 +118,7 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
             lock.writeLock().unlock();
         }
         // it is important to advance cursor so the retention can kick in as expected.
-        notifyMarkDeletePositionUpdated(mdEntry.newPosition);
+        ledger.onCursorMarkDeletePositionUpdated(NonDurableCursorImpl.this, mdEntry.newPosition);
 
         callback.markDeleteComplete(ctx);
     }

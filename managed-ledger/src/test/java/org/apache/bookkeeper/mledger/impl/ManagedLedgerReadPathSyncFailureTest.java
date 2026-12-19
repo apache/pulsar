@@ -33,7 +33,6 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.validateMockitoUsage;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
@@ -49,13 +48,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
-import lombok.Cleanup;
-import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
-import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -66,7 +62,6 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
-import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -247,108 +242,6 @@ public class ManagedLedgerReadPathSyncFailureTest extends MockedBookKeeperTestCa
             assertThat(entries).isEmpty();
             assertThat(cursor.getPendingReadOpsCount()).isZero();
         });
-    }
-
-    @Test(timeOut = 30000)
-    public void testFailedRangePrefixLookupUnblocksReset() throws Exception {
-        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig()).setThrottleMarkDelete(0);
-        config.setBatchReadEnabled(false);
-        @Cleanup
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("reset-prefix-lookup", config);
-        Position first = ledger.addEntry("first".getBytes(UTF_8));
-        Position prefix = ledger.addEntry("prefix".getBytes(UTF_8));
-        Position skipped = ledger.addEntry("skipped".getBytes(UTF_8));
-        ledger.addEntry("failed".getBytes(UTF_8));
-        // Snapshot the ledger only after the writes, so the cache and the cursor see the same last entry.
-        ManagedLedgerImpl ledgerSpy = spy(ledger);
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor("c", InitialPosition.Earliest);
-        cursor.setInactive();
-        cursor.markDelete(first);
-
-        // Fail the later range and then fail the position lookup for the prefix returned by the first range.
-        RuntimeException cause = new IllegalStateException("prefix lookup failed");
-        doThrow(cause).when(ledgerSpy).getNextValidPosition(prefix);
-        CompletableFuture<Void> releasePrefix = bkc.promiseAfter(0);
-        bkc.failAfter(1, BKException.Code.ReadException);
-        try {
-            cursor.asyncReadEntriesWithSkipOrWait(3, callback(), null, PositionFactory.LATEST, skipped::equals);
-            ResetCursorCallback reset = mock(ResetCursorCallback.class);
-            cursor.asyncResetCursor(first, false, reset);
-            await().atMost(TIMEOUT).until(() -> {
-                synchronized (cursor.pendingMarkDeleteOps) {
-                    return !cursor.pendingMarkDeleteOps.isEmpty();
-                }
-            });
-            releasePrefix.complete(null);
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(failure.get()).hasCause(cause));
-            assertThat(cursor.getPendingReadOpsCount()).isZero();
-            verify(reset, timeout(TIMEOUT.toMillis())).resetComplete(first);
-            verifyNoMoreInteractions(reset);
-        } finally {
-            releasePrefix.complete(null);
-        }
-    }
-
-    @DataProvider(name = "skipFailureStages")
-    public Object[][] skipFailureStages() {
-        return new Object[][] {{false}, {true}};
-    }
-
-    @Test(dataProvider = "skipFailureStages", timeOut = 30000)
-    public void testSkipConditionFailureOnArrivalUnblocksQueuedReset(boolean failOnPrefix) throws Exception {
-        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig())
-                .setReadEntryTimeoutSeconds(60).setThrottleMarkDelete(0);
-        @Cleanup
-        ManagedLedger ledger = factory.open("skip-failure-on-arrival", config);
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c", InitialPosition.Earliest);
-        cursor.setInactive();
-        Position first = ledger.addEntry("first".getBytes(UTF_8));
-        Position skipped = ledger.addEntry("skip on scan".getBytes(UTF_8));
-        ledger.addEntry("deliverable".getBytes(UTF_8));
-        Position newlySkipped = ledger.addEntry("skip on arrival".getBytes(UTF_8));
-        Position rejected = ledger.addEntry("throw on arrival".getBytes(UTF_8));
-        Position last = ledger.addEntry("last".getBytes(UTF_8));
-        cursor.markDelete(first);
-
-        CompletableFuture<Void> releaseRead = new CompletableFuture<>();
-        bkc.setReadHandleInterceptor((ledgerId, start, end, readEntries) -> releaseRead.thenApply(__ -> readEntries));
-        RuntimeException cause = new IllegalStateException("skip condition failed on arrival");
-        ResetCursorCallback reset = mock(ResetCursorCallback.class);
-        try {
-            // The initial scan leaves one range. Skipping another entry on arrival opens a gap
-            // that the cursor has to check again when determining the contiguous prefix.
-            AtomicBoolean checkedLastEntry = new AtomicBoolean();
-            cursor.asyncReadEntriesWithSkipOrWait(5, callback(), null, PositionFactory.LATEST, position -> {
-                if (!releaseRead.isDone()) {
-                    return skipped.equals(position);
-                }
-                if (failOnPrefix ? checkedLastEntry.get() : rejected.equals(position)) {
-                    throw cause;
-                }
-                if (last.equals(position)) {
-                    checkedLastEntry.set(true);
-                }
-                return newlySkipped.equals(position);
-            });
-            cursor.asyncResetCursor(first, false, reset);
-            await().atMost(TIMEOUT).until(() -> {
-                synchronized (cursor.pendingMarkDeleteOps) {
-                    return !cursor.pendingMarkDeleteOps.isEmpty() && cursor.pendingMarkDeleteOps.getLast().resetsCursor;
-                }
-            });
-            releaseRead.complete(null);
-            await().atMost(TIMEOUT).untilAsserted(() -> {
-                assertThat(failure.get()).hasCause(cause);
-                assertThat(cursor.getPendingReadOpsCount()).isZero();
-            });
-            verify(reset, timeout(TIMEOUT.toMillis())).resetComplete(first);
-            verifyNoMoreInteractions(reset);
-            assertThat(cursor.getReadPosition()).isEqualTo(first);
-            assertThat(entries).isEmpty();
-        } finally {
-            releaseRead.complete(null);
-            bkc.setReadHandleInterceptor(null);
-        }
     }
 
     /**

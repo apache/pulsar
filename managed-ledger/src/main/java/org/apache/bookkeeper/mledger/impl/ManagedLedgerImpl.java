@@ -114,7 +114,6 @@ import org.apache.bookkeeper.mledger.ManagedLedgerAttributes;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.BadVersionException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistException;
@@ -1396,13 +1395,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
         ManagedCursor cachedCursor = cursors.get(cursorName);
         if (cachedCursor != null) {
-            // A delete keeps the cursor listed so concurrent deletes can join it or retry a failed removal.
-            // A reset failure callback can reenter open during that interval.
-            if (cachedCursor instanceof ManagedCursorImpl cursor && cursor.hasDeletionStarted()) {
-                callback.openCursorFailed(new CursorAlreadyClosedException(
-                        "Cannot open cursor after deletion has started: " + cursorName), ctx);
-                return;
-            }
             log.debug().attr("cursor", cachedCursor).log("Cursor was already created");
             callback.openCursorComplete(cachedCursor, ctx);
             return;
@@ -1515,10 +1507,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         store.asyncRemoveCursor(ManagedLedgerImpl.this.name, consumerName, new MetaStoreCallback<Void>() {
             @Override
             public void operationComplete(Void result, Stat stat) {
-                // Complete queued writes outside the ledger lock while a reentrant delete can still join ours.
-                cursor.failPendingMarkDeletesOnDelete();
                 cursor.asyncDeleteCursorLedger();
                 cursors.removeCursor(consumerName);
+                cursor.failPendingMarkDeletesOnDelete();
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
@@ -1532,14 +1523,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationFailed(MetaStoreException e) {
-                // DeletingFailed is also a closed state. A pending reset cannot resume on this cursor.
-                cursor.failPendingMarkDeletesOnDelete();
                 cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
                 // Unload skips normal cursor cleanup in the DeletingFailed state.
                 cursor.closeReadOnlyCursorLedger();
+                cursor.failPendingMarkDeletesOnDelete();
                 callback.deleteCursorFailed(e, ctx);
                 deleteFuture.completeExceptionally(e);
             }
@@ -4002,50 +3992,44 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     }
                     return;
                 }
-                ManagedLedgerException filterFailure = collectEntriesLocked(entries0);
-                pendingRanges--;
-                if (filterFailure != null) {
-                    // The read timeout has already been cancelled. Do not retry a throwing skip condition
-                    // to find a deliverable prefix, or leave the cursor's pending read blocking a reset.
-                    completed = true;
-                    action = FinalizeAction.FAIL_FILTER;
-                    failure = filterFailure;
-                } else {
-                    boolean allRangesReported = submissionFinished && pendingRanges == 0;
-                    // An empty batch from a bookie must complete the call (PR 24515). A batch emptied
-                    // by the filters can still wait for entries from the other ranges.
-                    if (!entries0.isEmpty() && entries.size() < expectedCount && !allRangesReported) {
-                        return;
+                List<Entry> deliverableEntries = entries0;
+                if ((shouldSkipEntry != null || !mergedHoles.isEmpty()) && !entries0.isEmpty()) {
+                    // The entries of the holes that the scan merged into this range are read with it:
+                    // release them without delivering, by the scan's result. This also releases the
+                    // entries that the skip condition skips now, which the scan did not skip, e.g.
+                    // entries individually deleted while the range read was in flight.
+                    boolean anySkipped = false;
+                    for (Entry entry : entries0) {
+                        if (isSkippedOnArrival(entry.getEntryId())) {
+                            anySkipped = true;
+                            break;
+                        }
                     }
-                    action = completeLocked(null);
-                    failure = firstFailure;
+                    if (anySkipped) {
+                        deliverableEntries = new ArrayList<>(entries0.size() - 1);
+                        for (Entry entry : entries0) {
+                            if (isSkippedOnArrival(entry.getEntryId())) {
+                                entry.release();
+                            } else {
+                                deliverableEntries.add(entry);
+                            }
+                        }
+                    }
                 }
+                entries.addAll(deliverableEntries);
+                pendingRanges--;
+                boolean allRangesReported = submissionFinished && pendingRanges == 0;
+                // If read empty batch from Bookie, we have to complete the call.
+                // Otherwise, it maybe blocks forever, see: PR 24515.
+                // An arrival that the filters emptied is different: the ranges still in flight can
+                // deliver their entries, so keep waiting for them.
+                if (!entries0.isEmpty() && entries.size() < expectedCount && !allRangesReported) {
+                    return;
+                }
+                action = completeLocked(null);
+                failure = firstFailure;
             }
             runFinalizeAction(action, failure);
-        }
-
-        private @Nullable ManagedLedgerException collectEntriesLocked(List<Entry> incoming) {
-            if (shouldSkipEntry == null && mergedHoles.isEmpty()) {
-                entries.addAll(incoming);
-                return null;
-            }
-            for (int i = 0; i < incoming.size(); i++) {
-                Entry entry = incoming.get(i);
-                boolean skipped;
-                try {
-                    skipped = isSkippedOnArrival(entry.getEntryId());
-                } catch (Throwable error) {
-                    // Earlier entries were either released or collected. Only the unprocessed tail remains.
-                    EntryImpl.releaseDiscarded(incoming.subList(i, incoming.size()));
-                    return ManagedLedgerException.getManagedLedgerException(error);
-                }
-                if (skipped) {
-                    entry.release();
-                } else {
-                    entries.add(entry);
-                }
-            }
-            return null;
         }
 
         @Override
@@ -4140,29 +4124,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     // is correct.
                     callback.readEntriesCompleteGuarded(entries, lastReadPosition, readCtx);
                     return;
-                case FAIL_FILTER:
-                    EntryImpl.releaseDiscarded(entries);
-                    callback.readEntriesFailed(failure, readCtx);
-                    return;
                 case COMPLETE_PREFIX:
+                    callback.readEntriesCompleteGuarded(filterEntries(), null, readCtx);
+                    return;
                 case FAIL_WITH_PREFIX:
-                    int prefixLength;
-                    try {
-                        prefixLength = contiguousPrefixLength();
-                    } catch (Throwable error) {
-                        EntryImpl.releaseDiscarded(entries);
-                        callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), readCtx);
-                        return;
-                    }
-                    for (int i = prefixLength; i < entries.size(); i++) {
-                        entries.get(i).release();
-                    }
-                    List<Entry> prefix = entries.subList(0, prefixLength);
-                    if (action == FinalizeAction.COMPLETE_PREFIX) {
-                        callback.readEntriesCompleteGuarded(prefix, null, readCtx);
-                    } else {
-                        callback.readEntriesFailedGuarded(prefix, failure, readCtx);
-                    }
+                    // If there are entries been read success, try to let the read operation success as
+                    // possible: the guarded call advances the read position past the contiguous prefix.
+                    callback.readEntriesFailedGuarded(filterEntries(), failure, readCtx);
                     return;
                 default:
                     throw new IllegalStateException("Unexpected action: " + action);
@@ -4173,7 +4141,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             NONE,
             COMPLETE_ALL,
             COMPLETE_PREFIX,
-            FAIL_FILTER,
             FAIL_WITH_PREFIX
         }
 
@@ -4206,13 +4173,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         /**
-         * Count the contiguous prefix before releasing any entries. The skip condition can fail while
-         * checking a gap, in which case the caller still owns the entire sorted batch.
+         * Filter the entries that have been read success. The entries must be sorted by position first.
+         * <p>
+         * If we want to read [1, 2, 3, 4, 5], but only read [1, 2, 4, 5] successfully, [3] is read failed,
+         * only return [1,2] to the caller, to make sure the read operation success as possible
+         * and keep the ordering guarantee.
+         *
+         * @return filtered entries
          */
-        private int contiguousPrefixLength() {
+        private List<Entry> filterEntries() {
             if (entries.isEmpty()) {
-                return 0;
+                return Collections.emptyList();
             }
+            List<Entry> entries0 = new ArrayList<>();
             int rangeIdx = 0;
             long expectedEntryId = ranges.get(rangeIdx).leftLong();
             long rangeEnd = ranges.get(rangeIdx).rightLong();
@@ -4227,6 +4200,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (entry.getEntryId() != expectedEntryId) {
                     break;
                 }
+                entries0.add(entry);
                 entryIdx++;
                 if (expectedEntryId == rangeEnd) {
                     rangeIdx++;
@@ -4239,7 +4213,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     expectedEntryId++;
                 }
             }
-            return entryIdx;
+            // Release the entries that are not in the result.
+            for (int i = entryIdx; i < entries.size(); i++) {
+                entries.get(i).release();
+            }
+            return entries0;
         }
     }
 
@@ -6960,7 +6938,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        Runnable checkTimeout = () -> {
+        ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(() -> {
             if (!ledgerFutureHook.isDone()
                     && ledgerFutureHook.completeExceptionally(new TimeoutException(name + " Create ledger timeout"))) {
                 log.debug("Timeout creating ledger");
@@ -6968,17 +6946,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 log.debug("Ledger already created when timeout task is triggered");
             }
-        };
-        try {
-            ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(checkTimeout,
-                    config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
-            ledgerFutureHook.whenComplete((ignore, ex) -> timeoutChecker.cancel(false));
-        } catch (RejectedExecutionException rejected) {
-            // BookKeeper already accepted the create. Expire it through the same hook so a late success
-            // is cleaned up, and a create that already completed cannot be reported a second time.
-            log.debug().exception(rejected).log("Could not schedule ledger creation timeout");
-            checkTimeout.run();
-        }
+        }, config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
+
+        ledgerFutureHook.whenComplete((ignore, ex) -> {
+            timeoutChecker.cancel(false);
+        });
     }
 
     public Clock getClock() {

@@ -232,6 +232,17 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 });
     }
 
+    private void notifyCursorFailure(String ledgerName, MetaStoreCallback<?> callback, Throwable error) {
+        Runnable failure = () -> callback.operationFailed(getException(error));
+        try {
+            executor.executeOrdered(ledgerName, failure);
+        } catch (RejectedExecutionException rejected) {
+            // A store response can outlive the factory's close timeout. The cursor still has to
+            // finish its ledger switch and notify any reset waiting for it.
+            CompletableFuture.runAsync(failure);
+        }
+    }
+
     @Override
     public void asyncGetCursorInfo(String ledgerName, String cursorName,
             MetaStoreCallback<ManagedCursorInfo> callback) {
@@ -252,8 +263,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                     }
                 }, executor.chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    notifyCursorFailure(ledgerName, callback, ex);
                     return null;
                 });
     }
@@ -297,8 +307,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                 .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
                         .chooseThread(ledgerName))
                 .exceptionally(ex -> {
-                    executor.executeOrdered(ledgerName,
-                            () -> callback.operationFailed(getException(ex)));
+                    notifyCursorFailure(ledgerName, callback, ex);
                     return null;
                 });
     }
