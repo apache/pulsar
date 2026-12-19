@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -43,6 +44,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -778,6 +780,86 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testResetCursorHandlesTimestampLookupStartupFailure() {
+        RuntimeException failure = new RejectedExecutionException("lookup rejected");
+        doThrow(failure).when(ledgerMock).getLedgersInfo();
+
+        assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorHandlesTimestampLookupCallbackFailure() {
+        RuntimeException failure = new IllegalStateException("first position unavailable");
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        doThrow(failure).when(cursorMock).getFirstPosition();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            lookup.thenRun(() -> callback.findEntryComplete(null, context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        lookup.complete(null);
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorHandlesDispatcherNotificationFailure() {
+        Dispatcher dispatcher = mock(Dispatcher.class);
+        persistentSubscription.dispatcher = dispatcher;
+        Position target = PositionFactory.create(1, 20);
+        RuntimeException failure = new RejectedExecutionException("resume rejected");
+        doThrow(failure).when(dispatcher).afterAckMessages(null, target);
+        CompletableFuture<Void> persisted = delayResetCompletion();
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        assertThat(reset).isNotDone();
+        persisted.complete(null);
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorCompletionPreservesConcurrentCloseFence() {
+        CompletableFuture<Void> persisted = delayResetCompletion();
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        assertThat(reset).isNotDone();
+        assertThat(persistentSubscription.close(false, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        persisted.complete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+    }
+
+    private CompletableFuture<Void> delayResetCompletion() {
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        return persisted;
+    }
+
+    private void assertResetCanRetry() {
+        doAnswer(invocation -> {
+            invocation.getArgument(2, AsyncCallbacks.ResetCursorCallback.class).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testResetCursorFailsBusyWhenDisconnectFails() throws Exception {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         List<Consumer> consumers = new ArrayList<>();
@@ -825,6 +907,13 @@ public class PersistentSubscriptionTest {
         // being downgraded to a delayed-state cleanup warning that lets the reset proceed.
         assertThat(resetFuture).failsWithin(5, TimeUnit.SECONDS)
                 .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+
+        doThrow(new RejectedExecutionException("disconnect rejected")).when(testDispatcher)
+                .disconnectActiveConsumers(true);
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 20)))
+                .failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
                 .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
         verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
 

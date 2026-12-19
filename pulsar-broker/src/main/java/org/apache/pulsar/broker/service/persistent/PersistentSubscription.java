@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Getter;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -1068,98 +1069,90 @@ public class PersistentSubscription extends AbstractSubscription {
 
     @Override
     public CompletableFuture<Void> resetCursor(long timestamp) {
-        final CompletableFuture<Void> future = new CompletableFuture<>();
-        synchronized (this) {
-            if (nonDurableCursorCleanupStarted
-                    || !IS_FENCED_UPDATER.compareAndSet(PersistentSubscription.this, FALSE, TRUE)) {
-                return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
-            }
-            inProgressResetCursorFuture = future;
-            lastCursorResetFuture = future;
-        }
-        PersistentMessageFinder persistentMessageFinder = new PersistentMessageFinder(topicName, cursor,
-                config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
-                topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
+        return resetCursor(() -> {
+            CompletableFuture<Position> found = new CompletableFuture<>();
+            PersistentMessageFinder finder = new PersistentMessageFinder(topicName, cursor,
+                    config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
+                    topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
 
-        log.debug()
-                .attr("timestamp", timestamp)
-                .log("Resetting subscription to timestamp");
-        persistentMessageFinder.findMessages(timestamp, new AsyncCallbacks.FindEntryCallback() {
-            @Override
-            public void findEntryComplete(Position position, Object ctx) {
-                final Position finalPosition;
-                if (position == null) {
-                    // this should not happen ideally unless a reset is requested for a time
-                    // that spans beyond the retention limits (time/size)
-                    finalPosition = cursor.getFirstPosition();
-                    if (finalPosition == null) {
-                        log.warn()
-                                .attr("timestamp", timestamp)
-                                .log("Unable to find position for timestamp."
-                                        + "Unable to reset cursor to first position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        future.completeExceptionally(
-                                new SubscriptionInvalidCursorPosition(
-                                        "Unable to find position for specified timestamp"));
-                        return;
-                    }
-                    log.info()
-                            .attr("timestamp", timestamp)
-                            .attr("finalPosition", finalPosition)
-                            .log("Unable to find position for timestamp."
-                                    + "Resetting cursor to first position in ledger");
-                } else {
-                    finalPosition = position.getNext();
+            log.debug().attr("timestamp", timestamp).log("Resetting subscription to timestamp");
+            finder.findMessages(timestamp, new AsyncCallbacks.FindEntryCallback() {
+                @Override
+                public void findEntryComplete(Position position, Object ctx) {
+                    found.complete(position);
                 }
-                CompletableFuture<Void> resetCursorFuture = resetCursorInternal(finalPosition, future, true);
-                FutureUtil.completeAfter(future, resetCursorFuture);
-            }
 
-            @Override
-            public void findEntryFailed(ManagedLedgerException exception,
-                                        Optional<Position> failedReadPosition, Object ctx) {
-                // todo - what can go wrong here that needs to be retried?
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
-                if (exception instanceof ConcurrentFindCursorPositionException) {
-                    future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
-                } else {
-                    future.completeExceptionally(new BrokerServiceException(exception));
+                @Override
+                public void findEntryFailed(ManagedLedgerException exception,
+                                            Optional<Position> failedReadPosition, Object ctx) {
+                    found.completeExceptionally(exception instanceof ConcurrentFindCursorPositionException
+                            ? new SubscriptionBusyException(exception.getMessage())
+                            : new BrokerServiceException(exception));
                 }
-            }
+            });
+            return found.thenApply(position -> {
+                if (position != null) {
+                    return position.getNext();
+                }
+                // The requested timestamp can predate the retained messages.
+                Position first = cursor.getFirstPosition();
+                if (first == null) {
+                    throw new CompletionException(
+                            new SubscriptionInvalidCursorPosition("Unable to find position for specified timestamp"));
+                }
+                log.info().attr("timestamp", timestamp).attr("finalPosition", first)
+                        .log("Unable to find position for timestamp. Resetting cursor to first position in ledger");
+                return first;
+            });
         });
-
-        return future;
     }
 
     @Override
     public CompletableFuture<Void> resetCursor(Position finalPosition) {
-        final CompletableFuture<Void> future = new CompletableFuture<>();
-        return resetCursorInternal(finalPosition, future, false);
+        return resetCursor(() -> CompletableFuture.completedFuture(finalPosition));
     }
 
-    private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
-                                                        boolean alreadyFenced) {
-        final CompletableFuture<Void> disconnectFuture;
-
-        // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
+    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<Position>> findPosition) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
-            if (!alreadyFenced && (nonDurableCursorCleanupStarted
-                    || !IS_FENCED_UPDATER.compareAndSet(PersistentSubscription.this, FALSE, TRUE))) {
+            if (nonDurableCursorCleanupStarted || inProgressResetCursorFuture != null
+                    || !IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE)) {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
-            if (dispatcher != null && dispatcher.isConsumerConnected()) {
-                disconnectFuture = dispatcher.disconnectActiveConsumers(true);
-            } else {
-                disconnectFuture = CompletableFuture.completedFuture(null);
-            }
         }
 
-        disconnectFuture
+        // Keep both asynchronous callbacks and their continuations on the same completion path.
+        FutureUtil.supplySafely(findPosition).thenCompose(this::resetCursorInternal).whenComplete((ignore, error) -> {
+            synchronized (this) {
+                inProgressResetCursorFuture = null;
+                // A concurrent close owns its own fence.
+                if (fenceFuture == null) {
+                    IS_FENCED_UPDATER.set(this, FALSE);
+                }
+            }
+            if (error == null) {
+                future.complete(null);
+            } else {
+                log.error().exception(error).log("Error while resetting cursor");
+                Throwable cause = FutureUtil.unwrapCompletionException(error);
+                future.completeExceptionally(cause instanceof BrokerServiceException exception
+                        ? exception : new BrokerServiceException(cause));
+            }
+        });
+        return future;
+    }
+
+    private CompletableFuture<Void> resetCursorInternal(Position finalPosition) {
+        // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
+        return FutureUtil.supplySafely(() -> {
+            synchronized (this) {
+                return dispatcher != null && dispatcher.isConsumerConnected()
+                        ? dispatcher.disconnectActiveConsumers(true) : CompletableFuture.completedFuture(null);
+            }
+        })
                 .handle((ignore, throwable) -> {
                     if (dispatcher != null) {
                         dispatcher.resetCloseFuture();
@@ -1205,54 +1198,35 @@ public class PersistentSubscription extends AbstractSubscription {
                     }
                     return forceReset;
                 })
-                .thenAccept(forceResetValue -> {
+                .thenCompose(forceResetValue -> {
+                    CompletableFuture<Void> persisted = new CompletableFuture<>();
                     cursor.asyncResetCursor(finalPosition, forceResetValue, new AsyncCallbacks.ResetCursorCallback() {
                         @Override
                         public void resetComplete(Object ctx) {
-                            log.debug()
-                                    .attr("finalPosition", finalPosition)
-                                    .log("Successfully reset subscription to position");
-                            if (dispatcher != null) {
-                                dispatcher.cursorIsReset();
-                                dispatcher.afterAckMessages(null, finalPosition);
-                            }
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            future.complete(null);
+                            persisted.complete(null);
                         }
 
                         @Override
                         public void resetFailed(ManagedLedgerException exception, Object ctx) {
-                            log.error()
-                                    .attr("finalPosition", finalPosition)
-                                    .exception(exception)
-                                    .log("Failed to reset subscription to position");
-                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                            inProgressResetCursorFuture = null;
-                            // todo - retry on InvalidCursorPositionException
-                            // or should we just ask user to retry one more time?
                             if (exception instanceof InvalidCursorPositionException) {
-                                future.completeExceptionally(
+                                persisted.completeExceptionally(
                                         new SubscriptionInvalidCursorPosition(exception.getMessage()));
                             } else if (exception instanceof ConcurrentFindCursorPositionException) {
-                                future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
+                                persisted.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
                             } else {
-                                future.completeExceptionally(new BrokerServiceException(exception));
+                                persisted.completeExceptionally(new BrokerServiceException(exception));
                             }
                         }
                     });
-                }).exceptionally((e) -> {
-                    log.error()
-                            .exception(e)
-                            .log("Error while resetting cursor");
-                    IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                    inProgressResetCursorFuture = null;
-                    Throwable cause = FutureUtil.unwrapCompletionException(e);
-                    future.completeExceptionally(cause instanceof BrokerServiceException exception
-                            ? exception : new BrokerServiceException(cause));
-                    return null;
+                    return persisted;
+                })
+                .thenRun(() -> {
+                    log.debug().attr("finalPosition", finalPosition).log("Successfully reset subscription to position");
+                    if (dispatcher != null) {
+                        dispatcher.cursorIsReset();
+                        dispatcher.afterAckMessages(null, finalPosition);
+                    }
                 });
-        return future;
     }
 
     /**
