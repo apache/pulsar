@@ -218,7 +218,15 @@ public class GrowablePriorityLongPairQueue {
             SIZE_UPDATER.decrementAndGet(this);
             int lastIndex = this.size << 1;
             swap(index, lastIndex);
-            minHeapify(index, lastIndex - 2);
+            if (index < lastIndex) {
+                // the former tail element now sits at index: it may belong above its new parent when it was taken
+                // from another subtree, otherwise it may have to move down
+                if (index > 0 && compare(index, parent(index)) < 0) {
+                    siftUp(index);
+                } else {
+                    minHeapify(index, lastIndex - 2);
+                }
+            }
             return item;
         } else {
             return null;
@@ -310,6 +318,17 @@ public class GrowablePriorityLongPairQueue {
 
     private static int parent(int i) {
         return ((i - 2) >> 1) & ~1;
+    }
+
+    private void siftUp(int index) {
+        while (index > 0) {
+            int parent = parent(index);
+            if (compare(index, parent) >= 0) {
+                break;
+            }
+            swap(index, parent);
+            index = parent;
+        }
     }
 
     private void minHeapify(int index, int lastIndex) {
