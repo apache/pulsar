@@ -460,6 +460,10 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
                     () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", " "));
             assertThrows(PulsarAdminException.PreconditionFailedException.class,
                     () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared,,Failover"));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", ","));
+            assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                    () -> admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", ",,"));
 
             admin.brokers().updateDynamicConfiguration("subscriptionTypesEnabled", "Shared, Key_Shared");
             Awaitility.await().untilAsserted(() -> assertEquals(

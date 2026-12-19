@@ -4279,7 +4279,7 @@ public class BrokerService implements Closeable {
             if (StringUtils.isBlank(value)) {
                 return false;
             }
-            for (String subType : value.split(",")) {
+            for (String subType : value.split(",", -1)) {
                 try {
                     SubType.valueOf(subType.trim());
                 } catch (IllegalArgumentException e) {
