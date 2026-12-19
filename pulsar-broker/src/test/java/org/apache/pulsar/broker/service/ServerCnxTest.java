@@ -4701,6 +4701,50 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    @DataProvider(name = "unsupportedTopicDomainPatterns")
+    public Object[][] unsupportedTopicDomainPatterns() {
+        return new Object[][]{{"foo://public/default/.*"}, {"://public/default/.*"}, {"persistent://"}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testGetTopicsOfNamespaceWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The pattern is invalid. It must be rejected with the non-retriable InvalidTopicName error, like a pattern
+        // with a regex syntax error, and not with the retriable MetadataError of the generic failure branch: a
+        // client that retries retriable errors would retry this request that can never succeed.
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testWatchTopicListWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The error must be InvalidTopicName, like for a pattern with a regex syntax error, and not the
+        // AuthorizationError of the generic failure branch.
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(1, 2, "use/ns-abc", pattern, null)));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        channel.finish();
+    }
+
     @Test
     public void testWatchTopicList() throws Exception {
         svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
