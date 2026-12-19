@@ -28,7 +28,8 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 
 public class EntryFilterSupport {
 
-    // The filters are re-resolved by refreshEntryFilters() while the dispatcher is in use.
+    // entryFilterNames is dynamic, so the filters are re-resolved by refreshEntryFilters() while the dispatcher
+    // is in use.
     protected volatile List<EntryFilter> entryFilters;
     protected volatile boolean hasFilter;
     protected final FilterContext filterContext;

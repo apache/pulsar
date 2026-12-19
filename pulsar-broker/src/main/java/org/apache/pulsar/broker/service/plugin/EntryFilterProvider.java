@@ -57,7 +57,7 @@ public class EntryFilterProvider implements AutoCloseable {
     @VisibleForTesting
     protected Map<String, NarClassLoader> cachedClassLoaders;
     @VisibleForTesting
-    protected List<EntryFilter> brokerEntryFilters;
+    protected volatile List<EntryFilter> brokerEntryFilters;
 
     public EntryFilterProvider(ServiceConfiguration conf) throws IOException {
         this.serviceConfiguration = conf;
@@ -71,6 +71,22 @@ public class EntryFilterProvider implements AutoCloseable {
         } else {
             brokerEntryFilters = Collections.emptyList();
         }
+    }
+
+    /**
+     * Reload the broker entry filters from the current {@code entryFilterNames} of the configuration, which is
+     * dynamic. The previous broker entry filters stay in place when the new ones cannot be loaded.
+     *
+     * <p>Reloads are serialized and each one reads the configuration when it runs, so the last reload to run always
+     * leaves the filters of the latest configuration, whatever the order in which the updates arrived.
+     *
+     * @return the replaced broker entry filters. They are not closed here because dispatchers that are filtering
+     *         entries can still be using them; the caller closes them with {@link #closeEntryFilters(List)} later.
+     */
+    public synchronized List<EntryFilter> reloadBrokerEntryFilters() throws IOException {
+        final List<EntryFilter> replaced = brokerEntryFilters;
+        initializeBrokerEntryFilters();
+        return replaced;
     }
 
     /**
