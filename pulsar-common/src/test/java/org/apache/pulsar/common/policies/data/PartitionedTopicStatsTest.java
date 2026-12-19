@@ -19,13 +19,31 @@
 package org.apache.pulsar.common.policies.data;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.testng.annotations.Test;
 
 public class PartitionedTopicStatsTest {
+
+    @Test
+    public void testMsgChunkPublishedAcrossPartitions() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(new TopicStatsImpl());
+        assertFalse(aggregate.isMsgChunkPublished());
+
+        TopicStatsImpl partition = new TopicStatsImpl();
+        partition.msgChunkPublished = true;
+        aggregate.add(partition);
+        assertTrue(aggregate.isMsgChunkPublished());
+
+        aggregate.add(new TopicStatsImpl());
+        assertTrue(aggregate.isMsgChunkPublished());
+    }
 
     @Test
     public void testPartitionedTopicStats() {
@@ -35,6 +53,7 @@ public class PartitionedTopicStatsTest {
         partitionedTopicStats.msgRateOut = 1;
         partitionedTopicStats.msgThroughputOut = 1;
         partitionedTopicStats.averageMsgSize = 1;
+        partitionedTopicStats.msgChunkPublished = true;
         partitionedTopicStats.storageSize = 1;
         partitionedTopicStats.addPublisher((new PublisherStatsImpl()));
         partitionedTopicStats.subscriptions.put("test_ns", new SubscriptionStatsImpl());
@@ -47,6 +66,7 @@ public class PartitionedTopicStatsTest {
         assertEquals(partitionedTopicStats.msgRateOut, 0.0);
         assertEquals(partitionedTopicStats.msgThroughputOut, 0.0);
         assertEquals(partitionedTopicStats.averageMsgSize, 0.0);
+        assertFalse(partitionedTopicStats.isMsgChunkPublished());
         assertEquals(partitionedTopicStats.storageSize, 0);
         assertEquals(partitionedTopicStats.getPublishers().size(), 0);
         assertEquals(partitionedTopicStats.subscriptions.size(), 0);
