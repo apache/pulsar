@@ -43,6 +43,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -319,5 +320,33 @@ public class PulsarAuthorizationProviderTest {
         ExecutionException e = expectThrows(ExecutionException.class, () -> provider.copyPermissionsAsync(
                 TopicName.get("persistent://tenant/ns/orders"), TopicName.get("topic://tenant/ns/orders")).get());
         assertTrue(e.getCause() instanceof IllegalStateException, "Unexpected failure: " + e.getCause());
+    }
+
+    /**
+     * A tenant admin manages the namespaces of its tenant and reads the tenant's configuration, while the operations
+     * that manage tenants require a super user, as does any operation not explicitly allowed to tenant admins.
+     */
+    @Test
+    public void testTenantOperationsAllowedToTenantAdmin() throws Exception {
+        String tenant = "tenant";
+        TenantResources tenantResources = mock(TenantResources.class);
+        when(tenantResources.getTenantAsync(tenant)).thenReturn(CompletableFuture.completedFuture(
+                Optional.of(TenantInfo.builder().adminRoles(Set.of("tenant-admin")).build())));
+        PulsarResources pulsarResources = mock(PulsarResources.class);
+        when(pulsarResources.getTenantResources()).thenReturn(tenantResources);
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setSuperUserRoles(Set.of("super-user"));
+        PulsarAuthorizationProvider provider = new PulsarAuthorizationProvider(conf, pulsarResources);
+        Set<TenantOperation> tenantAdminOperations = Set.of(TenantOperation.CREATE_NAMESPACE,
+                TenantOperation.DELETE_NAMESPACE, TenantOperation.LIST_NAMESPACES, TenantOperation.GET_TENANT);
+
+        for (TenantOperation operation : TenantOperation.values()) {
+            assertTrue(provider.allowTenantOperationAsync(tenant, "super-user", operation, null).get(),
+                    operation + " for a super user");
+            assertEquals(provider.allowTenantOperationAsync(tenant, "tenant-admin", operation, null).get(),
+                    tenantAdminOperations.contains(operation), operation + " for a tenant admin");
+            assertFalse(provider.allowTenantOperationAsync(tenant, ROLE, operation, null).get(),
+                    operation + " for another role");
+        }
     }
 }

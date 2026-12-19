@@ -67,6 +67,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.RestException;
 import org.testng.annotations.DataProvider;
@@ -867,6 +868,34 @@ public class MultiRolesTokenAuthorizationProviderTest {
                     Response.Status.NOT_FOUND.getStatusCode());
             assertEquals(logs.messagesAt(Level.ERROR), List.of(),
                     "A tenant that does not exist must not be logged at ERROR");
+        }
+    }
+
+    @Test
+    public void testTenantManagementRequiresSuperUserRole() throws Exception {
+        SecretKey key = Jwts.SIG.HS256.key().build();
+        ServiceConfiguration conf = tokenConfiguration(key);
+        conf.setSuperUserRoles(Set.of("admin"));
+        TenantResources tenants = mock(TenantResources.class);
+        when(tenants.getTenantAsync("tenant")).thenReturn(CompletableFuture.completedFuture(
+                Optional.of(new TenantInfoImpl(Set.of("tenant-admin"), Set.of()))));
+        PulsarResources resources = mock(PulsarResources.class);
+        when(resources.getTenantResources()).thenReturn(tenants);
+        @Cleanup
+        MultiRolesTokenAuthorizationProvider provider = new MultiRolesTokenAuthorizationProvider();
+        initializeProvider(provider, conf, resources);
+        AuthenticationDataSource tenantAdmin = new AuthenticationDataCommand(
+                Jwts.builder().claim("roles", List.of("user", "tenant-admin")).signWith(key).compact());
+        AuthenticationDataSource superUser = new AuthenticationDataCommand(
+                Jwts.builder().claim("roles", List.of("user", "admin")).signWith(key).compact());
+
+        assertThat(provider.allowTenantOperationAsync("tenant", "user", TenantOperation.CREATE_NAMESPACE, tenantAdmin)
+                .get()).isTrue();
+        for (TenantOperation operation : List.of(TenantOperation.UPDATE_TENANT, TenantOperation.DELETE_TENANT)) {
+            assertThat(provider.allowTenantOperationAsync("tenant", "user", operation, tenantAdmin).get())
+                    .as("%s for a tenant admin", operation).isFalse();
+            assertThat(provider.allowTenantOperationAsync("tenant", "user", operation, superUser).get())
+                    .as("%s for a super user", operation).isTrue();
         }
     }
 }

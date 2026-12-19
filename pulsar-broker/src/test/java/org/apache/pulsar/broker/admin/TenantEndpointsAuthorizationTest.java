@@ -18,13 +18,16 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import io.jsonwebtoken.Jwts;
 import java.util.Set;
 import java.util.UUID;
+import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -164,5 +167,48 @@ public class TenantEndpointsAuthorizationTest extends MockedPulsarStandalone {
         // ---- test nobody
         Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> nobodyAdmin
                 .tenants().deleteTenant(tenantName));
+    }
+
+    @Test
+    public void testTenantManagementRequiresSuperUser() throws Exception {
+        String tenantName = UUID.randomUUID().toString();
+        String namespace = tenantName + "/ns";
+        String clusterName = getPulsarService().getConfiguration().getClusterName();
+        String tenantAdminRole = "tenant-admin";
+        TenantInfo tenantInfo = TenantInfo.builder()
+                .allowedClusters(Set.of(clusterName))
+                .adminRoles(Set.of(tenantAdminRole, "example")).build();
+        TenantInfo updatedTenantInfo = TenantInfo.builder()
+                .allowedClusters(Set.of(clusterName))
+                .adminRoles(Set.of(tenantAdminRole)).build();
+        String tenantAdminToken = Jwts.builder().claim("sub", tenantAdminRole).signWith(SECRET_KEY).compact();
+        @Cleanup
+        PulsarAdmin tenantAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(tenantAdminToken))
+                .build();
+        superUserAdmin.tenants().createTenant(tenantName, tenantInfo);
+
+        // A tenant admin manages the namespaces of the tenant and reads its configuration
+        tenantAdmin.namespaces().createNamespace(namespace);
+        assertThat(tenantAdmin.namespaces().getNamespaces(tenantName)).containsExactly(namespace);
+        tenantAdmin.namespaces().deleteNamespace(namespace);
+        assertThat(tenantAdmin.tenants().getTenantInfo(tenantName)).isEqualTo(tenantInfo);
+
+        // The tenant itself is managed by a super user
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> tenantAdmin
+                .tenants().updateTenant(tenantName, updatedTenantInfo));
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> tenantAdmin
+                .tenants().createTenant(tenantName, updatedTenantInfo));
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> tenantAdmin
+                .tenants().deleteTenant(tenantName));
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> tenantAdmin
+                .tenants().getTenants());
+        assertThat(superUserAdmin.tenants().getTenantInfo(tenantName)).isEqualTo(tenantInfo);
+
+        superUserAdmin.tenants().updateTenant(tenantName, updatedTenantInfo);
+        assertThat(superUserAdmin.tenants().getTenantInfo(tenantName)).isEqualTo(updatedTenantInfo);
+        superUserAdmin.tenants().deleteTenant(tenantName);
+        assertThat(superUserAdmin.tenants().getTenants()).doesNotContain(tenantName);
     }
 }
