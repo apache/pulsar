@@ -27,6 +27,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -76,12 +77,19 @@ public class PendingAckHandleImplInitExecutorShutdownTest {
     }
 
     @Test
-    public void testHandleFutureCompletesWhenReplayIsRejected() {
+    public void testHandleFutureCompletesWhenReplayIsRejected() throws Exception {
         ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
         TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
         PersistentSubscription subscription = newSubscription(executor, provider);
         PendingAckStore store = mock(PendingAckStore.class);
-        when(provider.newPendingAckStore(subscription)).thenReturn(CompletableFuture.completedFuture(store));
+        // Like a real store, it is created asynchronously: the stages of init() are handed to a healthy executor
+        // first, so only the fallback of initPendingAckStore() can fail the handle future.
+        CompletableFuture<PendingAckStore> storeFuture = new CompletableFuture<>();
+        CountDownLatch storeRequested = new CountDownLatch(1);
+        when(provider.newPendingAckStore(subscription)).thenAnswer(invocation -> {
+            storeRequested.countDown();
+            return storeFuture;
+        });
         doAnswer(invocation -> {
             // The broker closes: the executor is shut down and the replay hand-off is rejected, like
             // MLPendingAckStore.replayAsync does.
@@ -90,6 +98,10 @@ public class PendingAckHandleImplInitExecutorShutdownTest {
         }).when(store).replayAsync(any(), any());
 
         PendingAckHandleImpl handle = new PendingAckHandleImpl(subscription);
+        assertTrue(storeRequested.await(5, TimeUnit.SECONDS));
+        // The pinned executor is single threaded: once this task ran, the init() stages have been handed over.
+        executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        new Thread(() -> storeFuture.complete(store), "pending-ack-store-created").start();
 
         assertFailsWithInitError(handle.pendingAckHandleFuture());
     }
