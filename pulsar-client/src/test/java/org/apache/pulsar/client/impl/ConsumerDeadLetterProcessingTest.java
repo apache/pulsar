@@ -261,6 +261,36 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testConcurrentBatchIndexTimeoutsForwardEachMessageOnce() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            fixture.deliver(MAX_REDELIVERIES);
+            Message<byte[]> first = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            Message<byte[]> second = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            assertThat(second).isNotNull();
+            MessageId firstMessageId = first.getMessageId();
+            MessageId secondMessageId = second.getMessageId();
+            try {
+                fixture.consumer.redeliverUnacknowledgedMessages(Set.of(firstMessageId, secondMessageId));
+            } finally {
+                first.release();
+                second.release();
+            }
+
+            assertThat(fixture.sends)
+                    .as("one DLQ send per cached batch message despite one timeout per batch index")
+                    .hasSize(2);
+            fixture.assertSentMetadata(0, 1);
+            fixture.completeSend(0, SendCompletion.SUCCESS);
+            fixture.completeSend(1, SendCompletion.SUCCESS);
+            assertThat(fixture.acknowledgments).hasSize(1);
+            assertThat(fixture.redeliveries).isZero();
+            fixture.assertLastAcknowledgmentCoversEntry();
+            assertThat(fixture.consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
+        }
+    }
+
     @Test(dataProvider = "partialBatchSendFailures", timeOut = 30000)
     public void testPartialBatchConstructionFailureDoesNotAcknowledgeSource(Throwable failure) throws Exception {
         try (Fixture fixture = new Fixture(true)) {
