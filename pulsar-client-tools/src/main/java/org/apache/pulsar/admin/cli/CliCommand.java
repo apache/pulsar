@@ -172,8 +172,8 @@ public abstract class CliCommand implements Callable<Integer> {
         long minutes = TimeUnit.SECONDS.toMinutes(retentionTimeInSec);
         if (minutes != (int) minutes) {
             throw new ParameterException(String.format(
-                    "The retention time is too large: %d minutes exceeds the maximum of %d minutes",
-                    minutes, Integer.MAX_VALUE));
+                    "The retention time of %d minutes is out of range, it must fit in %d..%d minutes",
+                    minutes, Integer.MIN_VALUE, Integer.MAX_VALUE));
         }
         return (int) minutes;
     }
