@@ -50,4 +50,11 @@ public interface TransactionRecoverTracker {
      * Handle the transaction in committing and aborting status.
      */
     void handleCommittingAndAbortingTransaction();
+
+    /**
+     * Whether the replay should stop because the coordinator is being unloaded.
+     */
+    default boolean isCancelled() {
+        return false;
+    }
 }

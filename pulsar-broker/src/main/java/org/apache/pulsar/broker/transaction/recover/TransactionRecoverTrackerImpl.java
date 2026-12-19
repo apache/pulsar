@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -40,6 +41,7 @@ public class TransactionRecoverTrackerImpl implements TransactionRecoverTracker 
     private final long tcId;
     private final TransactionMetadataStoreService transactionMetadataStoreService;
     private final TransactionTimeoutTracker timeoutTracker;
+    private final BooleanSupplier cancelled;
 
     /**
      * This is for recover open status transaction. The key is this transaction's sequenceId, the value is this
@@ -77,12 +79,24 @@ public class TransactionRecoverTrackerImpl implements TransactionRecoverTracker 
 
     public TransactionRecoverTrackerImpl(TransactionMetadataStoreService transactionMetadataStoreService,
                                   TransactionTimeoutTracker timeoutTracker, long tcId) {
+        this(transactionMetadataStoreService, timeoutTracker, tcId, () -> false);
+    }
+
+    public TransactionRecoverTrackerImpl(TransactionMetadataStoreService transactionMetadataStoreService,
+                                  TransactionTimeoutTracker timeoutTracker, long tcId,
+                                  BooleanSupplier cancelled) {
         this.tcId = tcId;
         this.transactionMetadataStoreService = transactionMetadataStoreService;
         this.openTransactions = new HashMap<>();
         this.committingTransactions = new HashSet<>();
         this.abortingTransactions = new HashSet<>();
         this.timeoutTracker = timeoutTracker;
+        this.cancelled = cancelled;
+    }
+
+    @Override
+    public boolean isCancelled() {
+        return cancelled.getAsBoolean();
     }
 
     @Override
