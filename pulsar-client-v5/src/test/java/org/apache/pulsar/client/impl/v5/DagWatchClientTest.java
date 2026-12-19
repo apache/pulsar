@@ -22,8 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.util.Timer;
@@ -39,6 +41,7 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.naming.TopicName;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class DagWatchClientTest {
@@ -143,6 +146,61 @@ public class DagWatchClientTest {
         watch.onUpdate(new ScalableTopicDAG().setEpoch(3L), TOPIC);
 
         assertThat(changes).containsExactly("1->2", "2->3");
+    }
+
+    @Test
+    public void testLookupRejectedAfterLayoutSchedulesReconnect() throws Exception {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        // The retried lookup never gets a connection: the test feeds the broker's answers in.
+        when(v4Client.getConnection(TOPIC)).thenReturn(new CompletableFuture<>());
+        DagWatchClient watch = watchWithLayout(v4Client);
+
+        // The broker rejects the lookup on a reconnect and keeps the connection open. ClientCnx
+        // removes the session before calling onError, so no connectionClosed() follows.
+        watch.onError(ServerError.TopicNotFound, "rejected");
+
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        ArgumentCaptor<Long> delay = ArgumentCaptor.forClass(Long.class);
+        verify(timer).newTimeout(task.capture(), delay.capture(), eq(TimeUnit.MILLISECONDS));
+        task.getValue().run(null);
+        verify(v4Client).getConnection(TOPIC);
+
+        // Rejected again: the retry backs off further instead of starting over.
+        watch.onError(ServerError.TopicNotFound, "rejected");
+        verify(timer, times(2)).newTimeout(task.capture(), delay.capture(), eq(TimeUnit.MILLISECONDS));
+        List<Long> delays = delay.getAllValues();
+        assertThat(delays.get(delays.size() - 1)).isGreaterThan(delays.get(0));
+    }
+
+    @Test
+    public void testLookupRejectedBeforeLayoutDoesNotScheduleReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        when(v4Client.getConnection(TOPIC)).thenReturn(new CompletableFuture<>());
+        DagWatchClient watch = new DagWatchClient(v4Client, TopicName.get(TOPIC));
+        CompletableFuture<ClientSegmentLayout> start = watch.start();
+
+        watch.onError(ServerError.TopicNotFound, "rejected");
+
+        // start() reports the failure to its caller; nothing keeps retrying behind it.
+        assertThat(catchThrowable(start::join)).hasCauseInstanceOf(PulsarClientException.NotFoundException.class);
+        verify(timer, never()).newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class));
+    }
+
+    @Test
+    public void testLookupRejectedAfterCloseDoesNotScheduleReconnect() {
+        PulsarClientImpl v4Client = mock(PulsarClientImpl.class);
+        Timer timer = mock(Timer.class);
+        when(v4Client.timer()).thenReturn(timer);
+        DagWatchClient watch = watchWithLayout(v4Client);
+        watch.close();
+
+        watch.onError(ServerError.TopicNotFound, "rejected");
+
+        verify(timer, never()).newTimeout(any(TimerTask.class), anyLong(), any(TimeUnit.class));
     }
 
     @Test
