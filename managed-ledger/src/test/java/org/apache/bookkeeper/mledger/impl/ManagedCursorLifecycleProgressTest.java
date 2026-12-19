@@ -159,6 +159,33 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
         ledger.close();
     }
 
+    @Test(dataProvider = "cacheEvictionModes", timeOut = 30000)
+    public void testResetKeepsActiveCursorTrackingAfterConfigChange(boolean expectedReadCount) throws Exception {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setCacheEvictionByExpectedReadCount(expectedReadCount);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("reset-after-config-change", config);
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            cursor.setActive();
+            Position first = ledger.addEntry("first".getBytes());
+            Position second = ledger.addEntry("second".getBytes());
+            cursor.markDelete(first);
+
+            ManagedLedgerConfig changed = defaultConfig();
+            changed.setCacheEvictionByExpectedReadCount(!expectedReadCount);
+            ledger.setConfig(changed);
+            for (Position target : List.of(first, second)) {
+                cursor.resetCursor(target);
+                assertThat(cursor.getReadPosition()).isEqualTo(target);
+                assertThat(ledger.getActiveCursors().getSlowestCursorPosition()).isEqualTo(target);
+                assertThat(cursor.getNumberOfCursorsAtSamePositionOrBefore())
+                        .isEqualTo(expectedReadCount ? 1 : EntryImpl.NO_EXPECTED_READ_COUNT);
+            }
+        } finally {
+            ledger.close();
+        }
+    }
+
     private static Callable<Void> startTogether(CountDownLatch ready, CountDownLatch start, Runnable operation) {
         return () -> {
             ready.countDown();
