@@ -1126,6 +1126,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastMessageIdInBroker = MessageId.earliest;
             startMessageId = initialStartMessageId;
         }
+        // The end of the topic on the previous cluster: the new cluster notifies again once the subscription has
+        // consumed its copy of a terminated topic, which calls the listener again
+        hasReachedEndOfTopic = false;
         subscribedGeneration = generation;
         // A parent consumer drops the messages of the previous cluster that it already received
         Runnable listener = clusterSwitchListener;

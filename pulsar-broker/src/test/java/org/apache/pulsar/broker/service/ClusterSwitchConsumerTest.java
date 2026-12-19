@@ -316,6 +316,39 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
         assertThat(onB).hasSize(MESSAGES);
     }
 
+    /**
+     * The end of a topic terminated on A does not carry over to B, where the topic goes on. B reports its own end once
+     * its copy is terminated too.
+     */
+    @Test
+    public void testEndOfTopicOfPreviousClusterIsNotReportedOnNewCluster() throws Exception {
+        String topic = newTopic();
+        Map<String, MessageId> onA = produce(pulsar1, topic, "a-");
+        Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     .subscribe()) {
+            for (Message<String> message : receive(consumer, onA).values()) {
+                consumer.acknowledge(message);
+            }
+            admin1.topics().terminateTopic(topic);
+            await().atMost(TIMEOUT).until(consumer::hasReachedEndOfTopic);
+
+            client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+
+            Map<String, Message<String>> fromB = receive(consumer, onB);
+            assertThat(fromB.keySet()).as("messages of B delivered after the switch").isEqualTo(onB.keySet());
+            assertThat(consumer.hasReachedEndOfTopic()).as("end of topic on B, which is not terminated").isFalse();
+
+            for (Message<String> message : fromB.values()) {
+                consumer.acknowledge(message);
+            }
+            admin2.topics().terminateTopic(topic);
+            await().atMost(TIMEOUT).until(consumer::hasReachedEndOfTopic);
+        }
+    }
+
     @DataProvider
     public Object[][] readerStarts() {
         return new Object[][] {{MessageId.earliest}, {MessageId.latest}};
