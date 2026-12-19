@@ -30,8 +30,15 @@ import org.apache.pulsar.functions.proto.FunctionDetails;
  * Validates package URLs for functions and connectors.
  * Validates that the package URL is either a file in the connectors or functions directory
  * when referencing connector or function files is enabled, or matches one of the additional url patterns.
+ *
+ * <p>The URL is matched in its normalized form, while the package is opened with the URL as it was given.
+ * Therefore the decoded path must not contain {@code ..} segments. A file URL must consist of only a path, without an
+ * authority, a query or a fragment, and the path must not contain percent-encoded path separators.
  */
 public class PackageUrlValidator {
+    private static final Pattern PATH_SEPARATOR = Pattern.compile("[/\\\\]");
+    private static final Pattern ENCODED_PATH_SEPARATOR = Pattern.compile("%2f|%5c", Pattern.CASE_INSENSITIVE);
+
     private final Path connectionsDirectory;
     private final Path functionsDirectory;
     private final List<Pattern> additionalConnectionsPatterns;
@@ -67,6 +74,9 @@ public class PackageUrlValidator {
     }
 
     private boolean doesMatch(URI functionPkgUrl, Path directory, List<Pattern> patterns) {
+        if (!isSupportedUrl(functionPkgUrl)) {
+            return false;
+        }
         if (directory != null && "file".equals(functionPkgUrl.getScheme())) {
             Path filePath = Path.of(functionPkgUrl.getPath()).normalize().toAbsolutePath();
             if (filePath.startsWith(directory)) {
@@ -80,6 +90,24 @@ public class PackageUrlValidator {
             }
         }
         return false;
+    }
+
+    /**
+     * Checks the URL before it is normalized for matching.
+     */
+    private static boolean isSupportedUrl(URI functionPkgUrl) {
+        // the path is null when the URL isn't hierarchical, for example "file:package.jar"
+        String path = functionPkgUrl.getPath();
+        if (path == null || PATH_SEPARATOR.splitAsStream(path).anyMatch(".."::equals)) {
+            return false;
+        }
+        if (!"file".equals(functionPkgUrl.getScheme())) {
+            return true;
+        }
+        return functionPkgUrl.getRawAuthority() == null
+                && functionPkgUrl.getRawQuery() == null
+                && functionPkgUrl.getRawFragment() == null
+                && !ENCODED_PATH_SEPARATOR.matcher(functionPkgUrl.getRawPath()).find();
     }
 
     public boolean isValidPackageUrl(FunctionDetails.ComponentType componentType, String functionPkgUrl) {
