@@ -41,6 +41,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -177,9 +178,10 @@ public class MetadataPendingAckStore implements PendingAckStore {
             // complete the handle future — PersistentSubscription.addConsumer blocks on that
             // future, so skipping it hangs every subscribe on a segment topic — then drain any
             // ack requests queued during recovery. Run on the pinned executor so the
-            // state-machine transition and the cache drain stay single-threaded.
+            // state-machine transition and the cache drain stay single-threaded. A CleanupTask, so that
+            // ExecutorProvider.shutdownNow() runs it instead of discarding it when it is still queued.
             try {
-                executorService.execute(() -> {
+                executorService.execute((CleanupTask) () -> {
                     if (pendingAckHandle.changeToReadyState()) {
                         pendingAckHandle.completeHandleFuture();
                     } else {
@@ -192,6 +194,9 @@ public class MetadataPendingAckStore implements PendingAckStore {
             } catch (RejectedExecutionException e) {
                 // The executor was shut down (the broker is closing) after the recovery scan finished. Fail the
                 // handle on this thread, otherwise its future and the requests queued during recovery stay pending.
+                // A RejectedExecutionException is not retryable in PendingAckHandleImpl#isRetryableException, so
+                // this fails the handle for good; a retry would go to the same shut down executor.
+                closeSubscriptionQuietly();
                 pendingAckHandle.exceptionHandleFuture(e);
             }
             // Drain any events that fired during recovery.

@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -50,6 +51,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -193,6 +195,34 @@ public class MetadataPendingAckStoreTest {
         Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
                 verify(handle).exceptionHandleFuture(any(RejectedExecutionException.class)));
         verify(handle, never()).completeHandleFuture();
+    }
+
+    @Test
+    public void replayAsync_completesTheHandleWhenShutdownNowDiscardsTheQueuedHandOff() throws Exception {
+        when(handle.changeToReadyState()).thenReturn(true);
+        ExecutorProvider provider = new ExecutorProvider(1, "pending-ack-test");
+        ExecutorService executor = provider.getExecutor();
+        CountDownLatch blockerStarted = new CountDownLatch(1);
+        executor.execute(() -> {
+            blockerStarted.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(blockerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // The executor is busy, so the hand-off of the replay completion stays queued.
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        verify(handle, never()).completeHandleFuture();
+
+        // shutdownNow() must not discard the queued hand-off, otherwise the handle future stays pending.
+        provider.shutdownNow();
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).completeHandleFuture());
     }
 
     @Test
