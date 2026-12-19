@@ -70,7 +70,8 @@ public class RestException extends WebApplicationException {
     }
 
     public RestException(PulsarAdminException cae) {
-        this(cae.getStatusCode(), cae.getHttpError());
+        // httpError is null when the call failed before an HTTP response arrived, e.g. a timeout
+        this(cae.getStatusCode(), cae.getHttpError() != null ? cae.getHttpError() : cae.getMessage());
     }
 
     private static Response getResponse(Throwable t) {

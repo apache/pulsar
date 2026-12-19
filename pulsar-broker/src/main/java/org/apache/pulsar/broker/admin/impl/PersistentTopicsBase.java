@@ -1247,7 +1247,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                    .attr("topic", topicName)
                                                    .exception(exception)
                                                    .log("Failed to unload topic");
-                                           asyncResponse.resume(new RestException(exception));
+                                           resumeAsyncResponseExceptionally(asyncResponse, exception);
                                        }
                                    } else {
                                        asyncResponse.resume(Response.noContent().build());
@@ -1595,12 +1595,13 @@ public class PersistentTopicsBase extends AdminResource {
                                      List<CompletableFuture<Object>> subscriptionFutures) {
         FutureUtil.waitForAll(subscriptionFutures).whenComplete((r, ex) -> {
             if (ex != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(ex);
                 log.warn()
                         .attr("topic", topicName)
-                        .exceptionMessage(ex)
+                        .exceptionMessage(cause)
                         .log("Failed to get list of subscriptions");
-                if (ex instanceof PulsarAdminException) {
-                    PulsarAdminException pae = (PulsarAdminException) ex;
+                if (cause instanceof PulsarAdminException) {
+                    PulsarAdminException pae = (PulsarAdminException) cause;
                     if (pae.getStatusCode() == Status.NOT_FOUND.getStatusCode()) {
                         asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                 "Internal topics have not been generated yet"));
@@ -1610,7 +1611,7 @@ public class PersistentTopicsBase extends AdminResource {
                         return;
                     }
                 } else {
-                    asyncResponse.resume(new RestException(ex));
+                    resumeAsyncResponseExceptionally(asyncResponse, cause);
                     return;
                 }
             } else {
@@ -1706,7 +1707,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("topic", topicName)
                                             .exception(t)
                                             .log("Failed to get managed info");
-                                    asyncResponse.resume(new RestException(t));
+                                    resumeAsyncResponseExceptionally(asyncResponse, t);
                                 }
                             } else {
                                 PartitionedManagedLedgerInfo partitionedManagedLedgerInfo =
@@ -1992,7 +1993,7 @@ public class PersistentTopicsBase extends AdminResource {
                                     throw new RestException(Status.PRECONDITION_FAILED,
                                             SUBSCRIPTION_BUSY_MESSAGE);
                                 } else {
-                                    throw new RestException(t);
+                                    throw FutureUtil.wrapToCompletionException(t);
                                 }
                             }
                             return null;
@@ -2196,7 +2197,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("subscription", subName)
                                             .exception(t)
                                             .log("Failed to skip all messages");
-                                    asyncResponse.resume(new RestException(t));
+                                    resumeAsyncResponseExceptionally(asyncResponse, t);
                                 }
                                 return null;
                             }
@@ -2909,7 +2910,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("subscription", subName)
                                             .exception(t)
                                             .log("Failed to update properties for subscription");
-                                    asyncResponse.resume(new RestException(t));
+                                    resumeAsyncResponseExceptionally(asyncResponse, t);
                                     return null;
                                 }
                             }
@@ -3027,7 +3028,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("subscription", subName)
                                             .exception(t)
                                             .log("Failed to get properties for subscription");
-                                    asyncResponse.resume(new RestException(t));
+                                    resumeAsyncResponseExceptionally(asyncResponse, t);
                                     return null;
                                 }
                             }
@@ -4831,7 +4832,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             .attr("topic", topicName)
                                             .exception(exception)
                                             .log("Failed to trigger compaction on topic");
-                                    asyncResponse.resume(new RestException(exception));
+                                    resumeAsyncResponseExceptionally(asyncResponse, exception);
                                     return null;
                                 }
                             }
@@ -5714,7 +5715,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("subscription", subName)
                                                 .exception(t)
                                                 .log("Failed to change replicated subscription status to -");
-                                        asyncResponse.resume(new RestException(t));
+                                        resumeAsyncResponseExceptionally(asyncResponse, t);
                                         return null;
                                     }
                                 }
@@ -5883,7 +5884,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("subscription", subName)
                                                 .exception(t)
                                                 .log("Failed to get replicated subscription status on");
-                                        asyncResponse.resume(new RestException(t));
+                                        resumeAsyncResponseExceptionally(asyncResponse, t);
                                     }
                                     return null;
                                 }
