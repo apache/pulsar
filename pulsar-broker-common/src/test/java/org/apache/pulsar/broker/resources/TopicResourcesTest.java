@@ -73,6 +73,25 @@ public class TopicResourcesTest {
         verify(metadataStore).registerCancellableListener(any());
     }
 
+    /** The existence comes from the metadata store after a sync, not from the local cache. */
+    @Test
+    public void testPersistentTopicExistsInStoreDoesNotReadTheCache() throws Exception {
+        TopicName topic = TopicName.get("persistent://tenant/ns/topic");
+        String path = "/managed-ledgers/" + topic.getPersistenceNamingEncoding();
+        when(metadataStore.sync(path)).thenReturn(CompletableFuture.completedFuture(null));
+        when(metadataStore.get(path))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(
+                        new GetResult(new byte[0], new Stat(path, 0, 0, 0, false, false)))))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+
+        assertThat(topicResources.persistentTopicExistsInStoreAsync(topic).get()).isTrue();
+        InOrder order = inOrder(metadataStore);
+        order.verify(metadataStore).sync(path);
+        order.verify(metadataStore).get(path);
+        assertThat(topicResources.persistentTopicExistsInStoreAsync(topic).get()).isFalse();
+        verify(metadataStore, never()).exists(path);
+    }
+
     /**
      * The cursors of a managed ledger come from the metadata store after a sync, not from the local cache, which
      * may not have a cursor that another broker just created yet.

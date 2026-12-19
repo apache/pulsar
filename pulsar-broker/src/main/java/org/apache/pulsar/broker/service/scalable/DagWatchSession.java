@@ -131,8 +131,8 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
      *
      * <p>If no scalable metadata exists at the canonical path:
      * <ul>
-     *   <li>{@code topic://...} input → fail with {@code TopicNotFound} (the scalable
-     *       topic doesn't exist).</li>
+     *   <li>{@code topic://...} input → auto-create the scalable topic if that is allowed and
+     *       no regular topic has the same name, else fail with {@code TopicNotFound}.</li>
      *   <li>{@code persistent://...} input → build a synthetic layout that wraps the
      *       existing regular (partitioned or non-partitioned) topic as one or more
      *       legacy segments, so V5 clients can operate against the regular topic
@@ -185,7 +185,8 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
      * auto-topic-creation policy and the client's authorization
      * ({@link ServerCnx#isAllowAutoTopicCreationAsync}) — then return its layout. If either
      * disallows it, fail with the same not-found error as before so the client sees no
-     * behavioural change when auto-creation is off.
+     * behavioural change when auto-creation is off. A regular topic with the same name also
+     * fails the lookup as not found.
      */
     private CompletableFuture<ScalableTopicLayoutResponse> maybeAutoCreateAndBuildResponse() {
         return cnx.isAllowAutoTopicCreationAsync(scalableTopicName)
@@ -193,6 +194,14 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                     if (!allowed) {
                         return CompletableFuture.failedFuture(
                                 new IllegalStateException("Scalable topic not found: " + topicName));
+                    }
+                    return regularTopicExistsAsync();
+                })
+                .thenCompose(regularTopicExists -> {
+                    if (regularTopicExists) {
+                        return CompletableFuture.failedFuture(
+                                new IllegalStateException("Scalable topic not found: " + topicName
+                                        + ". A regular topic with the same name exists"));
                     }
                     return brokerService.getScalableTopicService()
                             .createScalableTopic(scalableTopicName, AUTO_CREATE_INITIAL_SEGMENTS)
@@ -214,6 +223,25 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
                                                                         + "auto-create: " + topicName)));
                             });
                 });
+    }
+
+    /**
+     * Whether a regular {@code persistent://...} topic, partitioned or not, has the name of this scalable
+     * topic. Reads the metadata store rather than the caches, which may miss a topic just created on
+     * another broker.
+     */
+    private CompletableFuture<Boolean> regularTopicExistsAsync() {
+        if (scalableTopicName.getLocalName().contains("/")) {
+            // Only valid in the name of a scalable topic.
+            return CompletableFuture.completedFuture(false);
+        }
+        TopicName regularTopicName = TopicName.get(TopicDomain.persistent.value(),
+                scalableTopicName.getNamespaceObject(), scalableTopicName.getLocalName());
+        return brokerService.fetchPartitionedTopicMetadataAsync(regularTopicName, true)
+                .thenCompose(partitionedMd -> partitionedMd.partitions > 0
+                        ? CompletableFuture.completedFuture(true)
+                        : brokerService.getPulsar().getPulsarResources().getTopicResources()
+                                .persistentTopicExistsInStoreAsync(regularTopicName));
     }
 
     /**

@@ -21,11 +21,15 @@ package org.apache.pulsar.client.api.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
+import java.time.Duration;
 import java.util.UUID;
 import lombok.Cleanup;
+import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -108,5 +112,66 @@ public class V5ScalableTopicAutoCreateTest extends V5ClientBaseTest {
         } finally {
             admin.namespaces().removeAutoTopicCreation(getNamespace());
         }
+    }
+
+    @DataProvider
+    public Object[][] regularTopicPartitions() {
+        return new Object[][] {{0}, {3}};
+    }
+
+    @Test(dataProvider = "regularTopicPartitions")
+    public void testNoAutoCreateWhenRegularTopicExists(int partitions) throws Exception {
+        String topic = freshTopic();
+        String regularTopic = topic.replace("topic://", "persistent://");
+        if (partitions > 0) {
+            admin.topics().createPartitionedTopic(regularTopic, partitions);
+        } else {
+            admin.topics().createNonPartitionedTopic(regularTopic);
+        }
+
+        // Auto-creation is enabled, but the name belongs to a regular topic.
+        assertThrows(PulsarClientException.NotFoundException.class, () ->
+                v5Client.newProducer(Schema.string()).topic(topic).create());
+        assertThrows(PulsarClientException.NotFoundException.class, () ->
+                v5Client.newQueueConsumer(Schema.string()).topic(topic).subscriptionName("sub").subscribe());
+        assertThrows(PulsarAdminException.NotFoundException.class, () ->
+                admin.scalableTopics().getMetadata(topic));
+
+        // V5 clients keep using the regular topic under its own name.
+        @Cleanup
+        QueueConsumer<String> consumer = v5Client.newQueueConsumer(Schema.string())
+                .topic(regularTopic)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(regularTopic)
+                .create();
+        producer.newMessage().value("hello").send();
+        Message<String> message = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(message);
+        assertEquals(message.value(), "hello");
+        consumer.acknowledge(message.id());
+        assertEquals(partitions > 0
+                ? admin.topics().getPartitionedStats(regularTopic, false).getMsgInCounter()
+                : admin.topics().getStats(regularTopic).getMsgInCounter(), 1);
+
+        // The migration is what makes the regular topic a scalable one.
+        admin.scalableTopics().migrateToScalable(regularTopic.substring("persistent://".length()), false);
+        assertNotNull(admin.scalableTopics().getMetadata(topic));
+    }
+
+    @Test
+    public void testAutoCreateTopicNameWithSlash() throws Exception {
+        // Only a scalable topic can have a '/' in its local name, so there is no regular topic to look for.
+        String topic = freshTopic() + "/part";
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .create();
+
+        assertNotNull(admin.scalableTopics().getMetadata(topic));
     }
 }

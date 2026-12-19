@@ -115,6 +115,17 @@ public class TopicResources {
     }
 
     /**
+     * Like {@link #persistentTopicExists(TopicName)}, but reads the metadata store after syncing with it, not the
+     * local cache, so it finds every topic created before the call.
+     */
+    public CompletableFuture<Boolean> persistentTopicExistsInStoreAsync(TopicName topic) {
+        String path = MANAGED_LEDGER_PATH + "/" + topic.getPersistenceNamingEncoding();
+        return store.sync(path)
+                .thenCompose(__ -> store.get(path))
+                .thenApply(Optional::isPresent);
+    }
+
+    /**
      * The names of the cursors in the managed-ledger metadata of a persistent topic, or empty if the topic's
      * managed ledger doesn't exist. They are read from the metadata store after syncing with it, not from the local
      * cache, so they include every cursor created before the call.

@@ -98,8 +98,8 @@ CommandScalableTopicClose  { session_id }
   downstream.
 - The **same** `CommandScalableTopicUpdate` is used for the initial response and for every pushed change.
   The broker streams a new one on every layout change (split/merge, broker reassignment).
-- **Establishment can fail**: if resolution fails (topic not found and auto-create disallowed,
-  authorization denied), the first update sets `error`/`message` with no `dag`; the client MUST surface
+- **Establishment can fail**: if resolution fails (topic not found and auto-create disallowed or a
+  classic topic has the same name, authorization denied), the first update sets `error`/`message` with no `dag`; the client MUST surface
   this as a create/subscribe failure.
 - On connection loss the client re-sends `CommandScalableTopicLookup` (with backoff) to re-establish the
   watch and refresh the layout before resuming.
@@ -377,7 +377,7 @@ during an open transaction simply means later writes add the successor segment a
 
 Auto-creation is not a separate command — it happens inside topic resolution (§4) / subscribe (§6).
 When the topic does not exist, the broker creates it (single initial segment) **iff** policy allows and
-then returns the layout/assignment; otherwise it returns `error = not-found`. The client surfaces the
+no classic topic has the same name, then returns the layout/assignment; otherwise it returns `error = not-found`. The client surfaces the
 outcome as the result of `create()`/`subscribe()`.
 
 ```mermaid
