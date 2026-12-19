@@ -23,7 +23,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.common.nar.NarClassLoader;
+import org.apache.pulsar.common.policies.data.EntryFilters;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -64,5 +69,31 @@ public class EntryFilterProviderTest {
                 Assert.assertTrue(e instanceof NoSuchFileException);
             }
         }
+    }
+
+    @Test
+    public void testDuplicateEntryFilterNamesAreIgnoredOnLoad() throws Exception {
+        ServiceConfiguration conf = new ServiceConfiguration();
+        conf.setEntryFiltersDirectory("/nonexistent-entry-filters-dir");
+        AtomicInteger loadCount = new AtomicInteger();
+        EntryFilterProvider provider = new EntryFilterProvider(conf) {
+            @Override
+            protected EntryFilter load(EntryFilterMetaData metadata) {
+                loadCount.incrementAndGet();
+                return mock(EntryFilter.class);
+            }
+        };
+        provider.definitions = Map.of("test1", new EntryFilterMetaData(), "test2", new EntryFilterMetaData());
+
+        // The same name twice passes validation, so loading it must not fail.
+        provider.validateEntryFilters("test1,test1");
+        List<EntryFilter> loaded = provider.loadEntryFiltersForPolicy(new EntryFilters("test1,test1"));
+        Assert.assertEquals(loaded.size(), 1);
+        Assert.assertEquals(loadCount.get(), 1);
+
+        loadCount.set(0);
+        loaded = provider.loadEntryFiltersForPolicy(new EntryFilters("test1,test2,test1"));
+        Assert.assertEquals(loaded.size(), 2);
+        Assert.assertEquals(loadCount.get(), 2);
     }
 }
