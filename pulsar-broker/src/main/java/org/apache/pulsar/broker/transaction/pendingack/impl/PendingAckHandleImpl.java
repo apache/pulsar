@@ -970,6 +970,40 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     }
 
     @Override
+    public synchronized void rebuildIndividualAckPositionsAfterReset() {
+        if (individualAckPositions == null) {
+            return;
+        }
+        // The reset drops every ack the cursor knew about. Only the indexes reserved by open transactions
+        // stay hidden, so the merged masks are rebuilt from those transactions' acks.
+        ConcurrentSkipListMap<Position, MutablePair<Position, Integer>> rebuilt = new ConcurrentSkipListMap<>();
+        if (individualAckOfTransaction != null) {
+            for (HashMap<Position, Position> txnAcks : individualAckOfTransaction.values()) {
+                for (Position txnPosition : txnAcks.values()) {
+                    MutablePair<Position, Integer> old = individualAckPositions.get(txnPosition);
+                    if (old == null) {
+                        continue;
+                    }
+                    long[] ackSet = getAckSetArrayOrNull(txnPosition);
+                    if (ackSet == null) {
+                        rebuilt.putIfAbsent(txnPosition, old);
+                        continue;
+                    }
+                    MutablePair<Position, Integer> merged = rebuilt.get(txnPosition);
+                    if (merged == null) {
+                        rebuilt.put(txnPosition, new MutablePair<>(createPositionWithAckSet(
+                                txnPosition.getLedgerId(), txnPosition.getEntryId(),
+                                Arrays.copyOf(ackSet, ackSet.length)), old.right));
+                    } else {
+                        andAckSet(merged.left, txnPosition);
+                    }
+                }
+            }
+        }
+        individualAckPositions = rebuilt;
+    }
+
+    @Override
     public CompletableFuture<PendingAckHandle> pendingAckHandleFuture() {
         return pendingAckHandleCompletableFuture;
     }
