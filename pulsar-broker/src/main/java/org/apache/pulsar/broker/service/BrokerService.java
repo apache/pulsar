@@ -2380,6 +2380,9 @@ public class BrokerService implements Closeable {
         if (StringUtils.isNotBlank(pulsar.getConfiguration().getBrokerClientJcaProvider())) {
             replicationConf.setJcaProvider(pulsar.getConfiguration().getBrokerClientJcaProvider());
         }
+        if (!pulsar.getConfiguration().getBrokerClientTlsNamedGroups().isEmpty()) {
+            replicationConf.setTlsNamedGroups(pulsar.getConfiguration().getBrokerClientTlsNamedGroups());
+        }
         if (brokerClientTlsEnabledWithKeyStore) {
             clientBuilder.useKeyStoreTls(true)
                     .tlsTrustStoreType(brokerClientTlsTrustStoreType)
@@ -2440,6 +2443,9 @@ public class BrokerService implements Closeable {
         }
         if (StringUtils.isNotBlank(pulsar.getConfiguration().getBrokerClientJcaProvider())) {
             adminConf.setJcaProvider(pulsar.getConfiguration().getBrokerClientJcaProvider());
+        }
+        if (!pulsar.getConfiguration().getBrokerClientTlsNamedGroups().isEmpty()) {
+            adminConf.setTlsNamedGroups(pulsar.getConfiguration().getBrokerClientTlsNamedGroups());
         }
     }
 

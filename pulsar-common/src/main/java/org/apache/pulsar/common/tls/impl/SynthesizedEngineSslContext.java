@@ -25,6 +25,7 @@ import java.util.List;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSessionContext;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 
 /**
  * A Netty {@link SslContext} that applies an engine-level {@link SSLParameters} <em>overlay</em> to every
@@ -119,6 +120,10 @@ final class SynthesizedEngineSslContext extends SslContext {
         }
         if (overlay.getEndpointIdentificationAlgorithm() != null) {
             engineParams.setEndpointIdentificationAlgorithm(overlay.getEndpointIdentificationAlgorithm());
+        }
+        String[] namedGroups = TlsNamedGroups.getNamedGroups(overlay);
+        if (namedGroups != null) {
+            TlsNamedGroups.setNamedGroups(engineParams, namedGroups);
         }
         if (applyClientAuth) {
             // Merge rule 4: a factory-supplied SSLParameters is authoritative for the server client-auth mode.

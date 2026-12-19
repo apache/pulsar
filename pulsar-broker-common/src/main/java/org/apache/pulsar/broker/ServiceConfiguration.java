@@ -239,6 +239,22 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private Set<String> webServiceTlsCiphers = new TreeSet<>();
 
     @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the broker's web service offers and accepts"
+                    + " (falls back to tlsNamedGroups when empty)"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it: these groups exist only in TLS 1.3, so only"
+                    + " TLS 1.3 is then enabled, and it is a configuration error to also enable an older version"
+                    + " with the matching TLS protocols setting. Groups the TLS engine does not support are skipped"
+                    + " with a warning.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> webServiceTlsNamedGroups = new ArrayList<>();
+
+    @FieldContext(
         category = CATEGORY_SERVER,
         doc = "Local network interface IP for the internal listener's port bindings."
             + " Use a specific local IP to bind to a single interface, or `0.0.0.0` to bind on all"
@@ -2239,6 +2255,20 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + "Example:- [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]"
     )
     private Set<String> tlsCiphers = new TreeSet<>();
+    @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the broker offers and accepts"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it: these groups exist only in TLS 1.3, so only"
+                    + " TLS 1.3 is then enabled, and it is a configuration error to also enable an older version"
+                    + " with the matching TLS protocols setting. Groups the TLS engine does not support are skipped"
+                    + " with a warning.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> tlsNamedGroups = new ArrayList<>();
     @FieldContext(
         category = CATEGORY_TLS,
         deprecated = true,
@@ -4766,6 +4796,20 @@ public class ServiceConfiguration implements PulsarConfiguration {
                   + " used by the internal client to authenticate with Pulsar brokers"
     )
     private Set<String> brokerClientTlsProtocols = new TreeSet<>();
+    @FieldContext(
+            category = CATEGORY_TLS,
+            doc = "TLS key exchange groups (a comma-separated list, in preference order) that"
+                    + " the broker's internal client offers on its connections to brokers"
+                    + " during the TLS handshake. Empty (the default) keeps the TLS engine defaults, which prefer"
+                    + " the post-quantum hybrid X25519MLKEM768 on the OpenSSL engine, Conscrypt and recent JDKs."
+                    + " Listing only post-quantum groups (for example X25519MLKEM768) requires post-quantum key"
+                    + " exchange and rejects peers that do not support it: these groups exist only in TLS 1.3, so only"
+                    + " TLS 1.3 is then enabled, and it is a configuration error to also enable an older version"
+                    + " with the matching TLS protocols setting. Groups the TLS engine does not support are skipped"
+                    + " with a warning.\n\n"
+                    + "Example:- [X25519MLKEM768, x25519, secp256r1]"
+    )
+    private List<String> brokerClientTlsNamedGroups = new ArrayList<>();
     @FieldContext(
             category = CATEGORY_TLS,
             doc = "PIP-478 TLS factory (PulsarTlsFactory) class name for the broker's own outbound "

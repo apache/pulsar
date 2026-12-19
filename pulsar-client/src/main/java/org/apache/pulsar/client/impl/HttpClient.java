@@ -173,7 +173,8 @@ public class HttpClient implements Closeable {
     private void setupHttpsWithTlsFactory(PulsarTlsFactory factory,
             DefaultAsyncHttpClientConfig.Builder confBuilder) throws Exception {
         this.tlsSubscription = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.CLIENT_DEFAULT,
-                        TlsSynthesisSpec.client(clientConf.isTlsHostnameVerificationEnable()),
+                        TlsSynthesisSpec.client(clientConf.isTlsHostnameVerificationEnable(),
+                                clientConf.getTlsNamedGroups()),
                         ctx -> this.clientSslContext = ctx)
                 .get()
                 .orElseThrow(() -> new IllegalStateException(

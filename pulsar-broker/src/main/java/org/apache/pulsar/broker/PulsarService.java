@@ -135,6 +135,7 @@ import org.apache.pulsar.broker.stats.prometheus.PulsarPrometheusMetricsServlet;
 import org.apache.pulsar.broker.storage.BookkeeperManagedLedgerStorageClass;
 import org.apache.pulsar.broker.storage.ManagedLedgerStorage;
 import org.apache.pulsar.broker.storage.ManagedLedgerStorageClass;
+import org.apache.pulsar.broker.tls.DefaultBrokerTlsFactory;
 import org.apache.pulsar.broker.tls.TlsFactorySupport;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.buffer.impl.TransactionBufferClientImpl;
@@ -2116,6 +2117,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         if (tlsEnabled) {
             conf.setTlsCiphers(this.getConfiguration().getBrokerClientTlsCiphers());
             conf.setTlsProtocols(this.getConfiguration().getBrokerClientTlsProtocols());
+            conf.setTlsNamedGroups(this.getConfiguration().getBrokerClientTlsNamedGroups());
             // PIP-478: propagate the broker-client TLS engine (sslProvider), JSSE (SSLContext) provider
             // (jsseProvider) and JCA (crypto) provider (jcaProvider) onto the internal client config so the
             // broker's own outbound client honors them — all three are documented as "used by the internal
@@ -2222,7 +2224,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
         if (conf.isBrokerClientTlsEnabled()) {
             builder.tlsCiphers(conf.getBrokerClientTlsCiphers())
-                    .tlsProtocols(conf.getBrokerClientTlsProtocols());
+                    .tlsProtocols(conf.getBrokerClientTlsProtocols())
+                    .tlsNamedGroups(conf.getBrokerClientTlsNamedGroups());
             if (conf.isBrokerClientTlsEnabledWithKeyStore()) {
                 builder.useKeyStoreTls(true).tlsTrustStoreType(conf.getBrokerClientTlsTrustStoreType())
                         .tlsTrustStorePath(conf.getBrokerClientTlsTrustStore())
@@ -2475,6 +2478,15 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         }
         if (isBlank(workerConfig.getBrokerClientJsseProvider())) {
             workerConfig.setBrokerClientJsseProvider(brokerConfig.getBrokerClientJsseProvider());
+        }
+        // An empty key in functions_worker.yml deserializes to null.
+        if (workerConfig.getBrokerClientTlsNamedGroups() == null
+                || workerConfig.getBrokerClientTlsNamedGroups().isEmpty()) {
+            workerConfig.setBrokerClientTlsNamedGroups(brokerConfig.getBrokerClientTlsNamedGroups());
+        }
+        if (workerConfig.getWebServiceTlsNamedGroups() == null
+                || workerConfig.getWebServiceTlsNamedGroups().isEmpty()) {
+            workerConfig.setWebServiceTlsNamedGroups(DefaultBrokerTlsFactory.webNamedGroups(brokerConfig));
         }
         if (isBlank(workerConfig.getTlsProvider())) {
             workerConfig.setTlsProvider(brokerConfig.getWebServiceTlsProvider());

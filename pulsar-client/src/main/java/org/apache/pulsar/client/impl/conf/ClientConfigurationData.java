@@ -452,6 +452,16 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     private Set<String> tlsProtocols = new TreeSet<>();
 
     @Schema(
+            name = "tlsNamedGroups",
+            description = "TLS key exchange groups, in preference order (for example X25519MLKEM768). Empty uses"
+                    + " the TLS engine defaults, which prefer the post-quantum hybrid X25519MLKEM768 on the OpenSSL"
+                    + " engine, Conscrypt and recent JDKs. Listing only post-quantum groups requires post-quantum"
+                    + " key exchange: these groups exist only in TLS 1.3, so only TLS 1.3 is then enabled, and"
+                    + " tlsProtocols must not enable an older version."
+    )
+    private List<String> tlsNamedGroups = new ArrayList<>();
+
+    @Schema(
             name = "memoryLimitBytes",
             description = "Limit of client memory usage (in byte). The 64M default can guarantee a high producer "
                     + "throughput."

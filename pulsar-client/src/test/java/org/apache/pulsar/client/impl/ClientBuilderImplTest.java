@@ -25,9 +25,11 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
@@ -50,6 +52,24 @@ public class ClientBuilderImplTest {
     private static final String AUTH_PARAMS_PROP = "authParams";
 
     private static final String AUTH_PARAM_MAP_PROP = "authParamMap";
+
+    @Test
+    public void testTlsNamedGroups() {
+        ClientBuilderImpl builder = (ClientBuilderImpl) PulsarClient.builder();
+        assertThat(builder.getClientConfigurationData().getTlsNamedGroups()).isEmpty();
+
+        List<String> groups = new ArrayList<>(List.of("X25519MLKEM768", "x25519"));
+        builder.tlsNamedGroups(groups);
+        groups.clear();
+        assertThat(builder.getClientConfigurationData().getTlsNamedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+        // The order is the preference order, and it survives cloning the builder.
+        assertThat(((ClientBuilderImpl) builder.clone()).getClientConfigurationData().getTlsNamedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+
+        builder.tlsNamedGroups(null);
+        assertThat(builder.getClientConfigurationData().getTlsNamedGroups()).isEmpty();
+    }
 
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testClientBuilderWithServiceUrlAndServiceUrlProviderNotSet() throws PulsarClientException {

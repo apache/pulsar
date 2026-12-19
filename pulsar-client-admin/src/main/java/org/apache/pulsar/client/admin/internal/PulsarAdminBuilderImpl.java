@@ -19,8 +19,10 @@
 package org.apache.pulsar.client.admin.internal;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -362,6 +364,12 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
     @Override
     public PulsarAdminBuilder tlsProtocols(Set<String> tlsProtocols) {
         conf.setTlsProtocols(tlsProtocols);
+        return this;
+    }
+
+    @Override
+    public PulsarAdminBuilder tlsNamedGroups(List<String> tlsNamedGroups) {
+        conf.setTlsNamedGroups(tlsNamedGroups == null ? new ArrayList<>() : new ArrayList<>(tlsNamedGroups));
         return this;
     }
 

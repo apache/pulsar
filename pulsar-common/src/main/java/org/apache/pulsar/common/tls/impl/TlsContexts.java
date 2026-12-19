@@ -20,8 +20,10 @@ package org.apache.pulsar.common.tls.impl;
 
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.DelegatingSslContext;
 import io.netty.handler.ssl.IdentityCipherSuiteFilter;
 import io.netty.handler.ssl.JdkSslContext;
+import io.netty.handler.ssl.OpenSslContextOption;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
@@ -37,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -44,6 +47,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.common.util.tls.JdkSslContexts;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 import org.apache.pulsar.tls.TlsPolicy;
 
 /**
@@ -78,6 +82,10 @@ public final class TlsContexts {
      * the {@code {TLSv1.3, TLSv1.2}} floor v4's {@code DefaultPulsarSslFactory} forced at engine build:
      * without it the PIP-478 path would silently defer to the JVM/provider default protocol set, a
      * security-relevant drift on upgrade.
+     *
+     * <p>The one exception is a context whose TLS named groups in force exist only in TLS 1.3 (post-quantum
+     * groups without a classical one): it is limited to TLS 1.3, see
+     * {@link TlsNamedGroups#enabledProtocols}.
      */
     public static final List<String> DEFAULT_ENABLED_PROTOCOLS = List.of("TLSv1.3", "TLSv1.2");
 
@@ -151,13 +159,13 @@ public final class TlsContexts {
         applyEngineProvider(builder, policy, provider);
         applyTrust(builder, material, policy);
         applyKeyManager(builder, material, policy);
-        applyCiphersAndProtocols(builder, policy);
+        applyCiphersProtocolsAndOpenSslNamedGroups(builder, policy, provider);
         // Netty 4.2 defaults client contexts to "HTTPS" endpoint identification, so the algorithm must be
         // set explicitly both ways: hostname verification is the policy's decision alone, and an engine
         // default must not verify hostnames when the policy disabled it.
         builder.endpointIdentificationAlgorithm(policy.enableHostnameVerification() ? "HTTPS" : null);
         warnHostnameVerificationOffOnce(policy);
-        return builder.build();
+        return applyJdkNamedGroups(builder.build(), policy, provider);
     }
 
     /**
@@ -178,11 +186,93 @@ public final class TlsContexts {
         SslContextBuilder builder = serverBuilder(material, policy);
         applyEngineProvider(builder, policy, provider);
         applyTrust(builder, material, policy);
-        applyCiphersAndProtocols(builder, policy);
+        applyCiphersProtocolsAndOpenSslNamedGroups(builder, policy, provider);
         // Insecure trust does not imply ClientAuth.NONE: a captured client cert powers TLS auth, so NONE is
         // used only when explicitly configured.
         builder.clientAuth(toNettyClientAuth(clientAuthMode));
-        return builder.build();
+        return applyJdkNamedGroups(builder.build(), policy, provider);
+    }
+
+    /**
+     * Whether contexts for this policy run on Netty's OpenSSL engine: a pinned {@code jsseProvider} always
+     * selects the JDK engine (see {@link #applyEngineProvider}).
+     */
+    private static boolean usesOpenSslEngine(TlsPolicy policy, SslProvider engineProvider) {
+        return resolveJsseProvider(policy) == null
+                && (engineProvider == SslProvider.OPENSSL || engineProvider == SslProvider.OPENSSL_REFCNT);
+    }
+
+    /**
+     * Apply the policy's cipher suites and protocols and, for an OpenSSL-engine context, its key exchange
+     * groups. OpenSSL fixes the groups per context, so they are set on the builder; groups the native library
+     * rejects are skipped with a warning. The groups are settled first because they decide the protocols: a
+     * context whose groups exist only in TLS 1.3 does not enable TLS 1.2 (see
+     * {@link TlsNamedGroups#enabledProtocols}).
+     *
+     * <p>A JDK-engine context is built with the policy's protocols here; its groups need the built context
+     * and are applied, with their effect on the protocols, by {@link #applyJdkNamedGroups}.
+     */
+    private static void applyCiphersProtocolsAndOpenSslNamedGroups(SslContextBuilder builder, TlsPolicy policy,
+                                                                   SslProvider engineProvider) {
+        Set<String> ciphers = toSet(policy.ciphers());
+        if (ciphers != null) {
+            builder.ciphers(ciphers);
+        }
+        List<String> openSslGroups = List.of();
+        if (!policy.namedGroups().isEmpty() && usesOpenSslEngine(policy, engineProvider)) {
+            openSslGroups = TlsNamedGroups.filterSupportedByOpenSsl(policy.namedGroups());
+            builder.option(OpenSslContextOption.GROUPS, openSslGroups.toArray(new String[0]));
+        }
+        // Pin the enabled protocols even when the policy configured none, preserving the {TLSv1.3, TLSv1.2}
+        // floor v4's DefaultPulsarSslFactory forced rather than deferring to the provider default.
+        builder.protocols(TlsNamedGroups.enabledProtocols(policy.protocols(), DEFAULT_ENABLED_PROTOCOLS,
+                openSslGroups));
+    }
+
+    /**
+     * Restrict the key exchange groups of a JDK-engine context (the platform JSSE provider or a pinned one
+     * such as Conscrypt or BCJSSE). A JDK {@code SSLContext} has no per-context setting for them, so they
+     * are applied to every engine the context creates; groups the provider does not support are skipped with
+     * a warning. When the groups in force exist only in TLS 1.3, the engines are limited to TLS 1.3 as well,
+     * and a policy that configures an older protocol with such groups is rejected.
+     */
+    private static SslContext applyJdkNamedGroups(SslContext context, TlsPolicy policy,
+                                                  SslProvider engineProvider) {
+        if (policy.namedGroups().isEmpty() || usesOpenSslEngine(policy, engineProvider)
+                || !(context instanceof JdkSslContext jdkContext)) {
+            return context;
+        }
+        List<String> groups = TlsNamedGroups.filterSupported(jdkContext.context(), policy.namedGroups());
+        List<String> protocols =
+                TlsNamedGroups.enabledProtocols(policy.protocols(), DEFAULT_ENABLED_PROTOCOLS, groups);
+        // The context was built with the policy's protocols, or the default floor; only a floor that the
+        // groups narrowed is left to apply.
+        boolean narrowed = policy.protocols().isEmpty() && !protocols.equals(DEFAULT_ENABLED_PROTOCOLS);
+        return new NamedGroupsSslContext(context, groups.toArray(new String[0]),
+                narrowed ? protocols.toArray(new String[0]) : null);
+    }
+
+    /** Applies fixed key exchange groups, and the protocols they narrow, to each engine of a JDK-backed context. */
+    private static final class NamedGroupsSslContext extends DelegatingSslContext {
+        private final String[] namedGroups;
+        // null: the protocols of the delegate context.
+        private final String[] protocols;
+
+        NamedGroupsSslContext(SslContext delegate, String[] namedGroups, String[] protocols) {
+            super(delegate);
+            this.namedGroups = namedGroups;
+            this.protocols = protocols;
+        }
+
+        @Override
+        protected void initEngine(SSLEngine engine) {
+            SSLParameters parameters = engine.getSSLParameters();
+            TlsNamedGroups.setNamedGroups(parameters, namedGroups);
+            if (protocols != null) {
+                parameters.setProtocols(protocols);
+            }
+            engine.setSSLParameters(parameters);
+        }
     }
 
     /**
@@ -304,7 +394,7 @@ public final class TlsContexts {
      * {@code enableHostnameVerification} applies {@code "HTTPS"}; SNI {@code serverNames} are never taken from
      * the factory (the per-connection SNI wins). When the factory companion sets no enabled protocols, the
      * {@link #DEFAULT_ENABLED_PROTOCOLS} floor is applied so a synthesized client engine matches the native
-     * path's default.
+     * path's default, including its limit to TLS 1.3 when the named groups in force exist only there.
      *
      * @param sslContext                 the JDK context to wrap
      * @param enableHostnameVerification whether the client policy enables hostname verification
@@ -314,6 +404,37 @@ public final class TlsContexts {
     public static SslContext synthesizeNettyClientFromJdk(SSLContext sslContext,
                                                           boolean enableHostnameVerification,
                                                           SSLParameters factoryBaseline) {
+        return synthesizeNettyClientFromJdk(sslContext, enableHostnameVerification, factoryBaseline, List.of());
+    }
+
+    /**
+     * Synthesize a <em>client</em> Netty {@link SslContext} from a JDK {@link SSLContext}, as
+     * {@link #synthesizeNettyClientFromJdk(SSLContext, boolean, SSLParameters)} does, restricting the TLS key
+     * exchange groups of the produced engines to the consumer's configured named groups.
+     *
+     * <p>The factory companion's named groups win when it sets any; otherwise the consumer's apply. Either
+     * way they are checked against the JSSE provider of {@code sslContext}: groups it does not support are
+     * skipped with a warning, and the synthesis fails when none is supported.
+     *
+     * <p>When the groups in force exist only in TLS 1.3 (post-quantum groups without a classical one), the
+     * engines are limited to TLS 1.3 unless the companion sets the protocols itself, and the synthesis fails
+     * when the companion's protocols include an older version; see {@link TlsNamedGroups#enabledProtocols}.
+     *
+     * @param sslContext                 the JDK context to wrap
+     * @param enableHostnameVerification whether the client policy enables hostname verification
+     * @param factoryBaseline            the factory's engine-policy companion, or {@code null} if none supplied
+     * @param namedGroups                the consumer's TLS named groups in preference order, empty for the TLS
+     *                                   engine's defaults
+     * @return a Netty client context backed by the JDK context, carrying the composed engine policy
+     * @throws IllegalArgumentException when none of the effective named groups is supported, the companion's
+     *                                  named groups are an empty array, or the companion enables a protocol
+     *                                  older than TLS 1.3 with groups that exist only in TLS 1.3
+     * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
+     */
+    public static SslContext synthesizeNettyClientFromJdk(SSLContext sslContext,
+                                                          boolean enableHostnameVerification,
+                                                          SSLParameters factoryBaseline,
+                                                          List<String> namedGroups) {
         // The synthesis path carries the flag rather than a policy, so it cannot dedupe per policy value the
         // way buildNettyClientContext does; one warning per process is enough to satisfy "warned on first use"
         // without turning a per-connection synthesis into a log flood.
@@ -324,6 +445,7 @@ public final class TlsContexts {
         }
         SslContext clientContext = synthesizeNettyFromJdk(sslContext, true, TlsClientAuthMode.NONE);
         SSLParameters overlay = composeClientOverlay(factoryBaseline, enableHostnameVerification);
+        applyNamedGroupsAndProtocols(overlay, sslContext, namedGroups);
         return new SynthesizedEngineSslContext(clientContext, overlay, false);
     }
 
@@ -349,12 +471,66 @@ public final class TlsContexts {
     public static SslContext synthesizeNettyServerFromJdk(SSLContext sslContext,
                                                           TlsClientAuthMode clientAuthMode,
                                                           SSLParameters factoryBaseline) {
+        return synthesizeNettyServerFromJdk(sslContext, clientAuthMode, factoryBaseline, List.of());
+    }
+
+    /**
+     * Synthesize a <em>server</em> Netty {@link SslContext} from a JDK {@link SSLContext}, as
+     * {@link #synthesizeNettyServerFromJdk(SSLContext, TlsClientAuthMode, SSLParameters)} does, restricting the
+     * TLS key exchange groups of the produced engines to the consumer's configured named groups; see
+     * {@link #synthesizeNettyClientFromJdk(SSLContext, boolean, SSLParameters, List)} for how they combine
+     * with the factory companion.
+     *
+     * @param sslContext      the JDK context to wrap
+     * @param clientAuthMode  the consumer's client-auth mode (used when no companion supplied)
+     * @param factoryBaseline the factory's engine-policy companion, or {@code null} if none supplied
+     * @param namedGroups     the consumer's TLS named groups in preference order, empty for the TLS engine's
+     *                        defaults
+     * @return a Netty server context backed by the JDK context, carrying the composed engine policy
+     * @throws IllegalArgumentException when none of the effective named groups is supported, the companion's
+     *                                  named groups are an empty array, or the companion enables a protocol
+     *                                  older than TLS 1.3 with groups that exist only in TLS 1.3
+     * @throws IllegalStateException    when named groups apply and this JVM has no named-group API (Java 17-19)
+     */
+    public static SslContext synthesizeNettyServerFromJdk(SSLContext sslContext,
+                                                          TlsClientAuthMode clientAuthMode,
+                                                          SSLParameters factoryBaseline,
+                                                          List<String> namedGroups) {
         SslContext serverContext = synthesizeNettyFromJdk(sslContext, false, clientAuthMode);
         // Apply the companion's client-auth mode (merge rule 4) only when a companion was supplied; with none,
         // the base context already carries the consumer's client-auth mode and the overlay pins only protocols.
         SSLParameters overlay = factoryBaseline == null ? new SSLParameters() : copyBaselineMembers(factoryBaseline);
-        applyDefaultProtocolsIfUnset(overlay);
+        applyNamedGroupsAndProtocols(overlay, sslContext, namedGroups);
         return new SynthesizedEngineSslContext(serverContext, overlay, factoryBaseline != null);
+    }
+
+    /**
+     * Settle the named groups of a synthesized context's overlay: the factory companion's when it sets any
+     * (already copied onto the overlay), else the consumer's. A synthesized context is rebuilt on every
+     * delivery, so this runs again for each rotation, against the provider of the context just delivered.
+     *
+     * <p>The groups then settle the enabled protocols: when the companion set none, the
+     * {@link #DEFAULT_ENABLED_PROTOCOLS} floor, or TLS 1.3 alone for groups that exist only there; the
+     * companion's own protocols are kept, and rejected when they enable an older version with such groups.
+     */
+    private static void applyNamedGroupsAndProtocols(SSLParameters overlay, SSLContext sslContext,
+                                                     List<String> consumerNamedGroups) {
+        // The same resolution as for a synthesized Jetty factory, including the rejection of a companion
+        // whose named groups are an empty array.
+        String[] namedGroups = TlsNamedGroups.resolveForSynthesis(sslContext, overlay, consumerNamedGroups);
+        if (namedGroups != null) {
+            TlsNamedGroups.setNamedGroups(overlay, namedGroups);
+        }
+        List<String> groupsInForce = namedGroups == null ? List.of() : List.of(namedGroups);
+        String[] companionProtocols = overlay.getProtocols();
+        if (companionProtocols == null) {
+            overlay.setProtocols(TlsNamedGroups.enabledProtocols(null, DEFAULT_ENABLED_PROTOCOLS, groupsInForce)
+                    .toArray(new String[0]));
+        } else {
+            // Validation only: the companion's protocols are applied as they are.
+            TlsNamedGroups.enabledProtocols(List.of(companionProtocols), DEFAULT_ENABLED_PROTOCOLS,
+                    groupsInForce);
+        }
     }
 
     private static ClientAuth toNettyClientAuth(TlsClientAuthMode clientAuthMode) {
@@ -366,28 +542,20 @@ public final class TlsContexts {
     }
 
     /**
-     * Compose the per-engine overlay for a client purpose. Always non-null: at minimum it pins the
-     * {@link #DEFAULT_ENABLED_PROTOCOLS} floor, plus the factory's baseline members and — merge rule 2 —
-     * the endpoint-identification algorithm (factory wins when set, else the consumer's hostname-verification
-     * flag applies {@code "HTTPS"}).
+     * Compose the per-engine overlay for a client purpose. Always non-null: the factory's baseline members
+     * and — merge rule 2 — the endpoint-identification algorithm (factory wins when set, else the consumer's
+     * hostname-verification flag applies {@code "HTTPS"}). The enabled protocols are settled afterwards,
+     * together with the named groups (see {@link #applyNamedGroupsAndProtocols}).
      */
     private static SSLParameters composeClientOverlay(SSLParameters factoryBaseline,
                                                       boolean enableHostnameVerification) {
         SSLParameters overlay = factoryBaseline == null ? new SSLParameters() : copyBaselineMembers(factoryBaseline);
-        applyDefaultProtocolsIfUnset(overlay);
         // Merge rule 2: the factory's endpointIdentificationAlgorithm wins when set; otherwise the consumer's
         // hostname-verification flag applies "HTTPS".
         if (overlay.getEndpointIdentificationAlgorithm() == null && enableHostnameVerification) {
             overlay.setEndpointIdentificationAlgorithm("HTTPS");
         }
         return overlay;
-    }
-
-    /** Pin {@link #DEFAULT_ENABLED_PROTOCOLS} on an overlay whose enabled protocols were left unset (B3). */
-    private static void applyDefaultProtocolsIfUnset(SSLParameters overlay) {
-        if (overlay.getProtocols() == null) {
-            overlay.setProtocols(DEFAULT_ENABLED_PROTOCOLS.toArray(new String[0]));
-        }
     }
 
     /**
@@ -413,6 +581,10 @@ public final class TlsContexts {
         }
         if (source.getEndpointIdentificationAlgorithm() != null) {
             overlay.setEndpointIdentificationAlgorithm(source.getEndpointIdentificationAlgorithm());
+        }
+        String[] namedGroups = TlsNamedGroups.getNamedGroups(source);
+        if (namedGroups != null) {
+            TlsNamedGroups.setNamedGroups(overlay, namedGroups.clone());
         }
         // Client-auth mode is carried on the overlay for server purposes (applied by
         // SynthesizedEngineSslContext when applyClientAuth is set); needClientAuth wins over wantClientAuth.
@@ -525,20 +697,6 @@ public final class TlsContexts {
         }
         return JdkSslContexts.createKeyManagerFactory(material.privateKey(), material.keyCertChainArray(),
                 jsseProvider, jcaProvider);
-    }
-
-    private static void applyCiphersAndProtocols(SslContextBuilder builder, TlsPolicy policy) {
-        Set<String> ciphers = toSet(policy.ciphers());
-        Set<String> protocols = toSet(policy.protocols());
-        if (ciphers != null) {
-            builder.ciphers(ciphers);
-        }
-        // Pin the enabled protocols even when the policy configured none, preserving the {TLSv1.3, TLSv1.2}
-        // floor v4's DefaultPulsarSslFactory forced rather than deferring to the provider default.
-        String[] enabledProtocols = protocols != null
-                ? protocols.toArray(new String[0])
-                : DEFAULT_ENABLED_PROTOCOLS.toArray(new String[0]);
-        builder.protocols(enabledProtocols);
     }
 
     private static Set<String> toSet(List<String> values) {

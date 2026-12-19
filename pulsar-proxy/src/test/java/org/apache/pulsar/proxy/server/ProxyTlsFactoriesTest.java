@@ -19,6 +19,7 @@
 package org.apache.pulsar.proxy.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import java.util.List;
 import java.util.Set;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderTls;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
@@ -40,6 +41,27 @@ public class ProxyTlsFactoriesTest {
 
         config.setBrokerClientSslProvider("SunJSSE");
         assertThat(ProxyTlsFactories.brokerClientPolicy(config).jsseProvider()).isEqualTo("SunJSSE");
+    }
+
+    @Test
+    public void namedGroupsMapOntoEveryPolicyInOrder() {
+        ProxyConfiguration config = new ProxyConfiguration();
+        assertThat(ProxyTlsFactories.serverPolicy(config, Set.of(), Set.of()).namedGroups()).isEmpty();
+
+        config.setTlsNamedGroups(List.of("X25519MLKEM768", "x25519"));
+        config.setBrokerClientTlsNamedGroups(List.of("secp384r1", "X25519MLKEM768"));
+        assertThat(ProxyTlsFactories.serverPolicy(config, Set.of(), Set.of()).namedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+        assertThat(ProxyTlsFactories.brokerClientPolicy(config).namedGroups())
+                .containsExactly("secp384r1", "X25519MLKEM768");
+        // The web server falls back to tlsNamedGroups, and prefers its own key when set.
+        assertThat(ProxyTlsFactories.serverPolicy(config, TlsPurpose.WEB, Set.of(), Set.of()).namedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+        config.setWebServiceTlsNamedGroups(List.of("X25519MLKEM768"));
+        assertThat(ProxyTlsFactories.serverPolicy(config, TlsPurpose.WEB, Set.of(), Set.of()).namedGroups())
+                .containsExactly("X25519MLKEM768");
+        assertThat(ProxyTlsFactories.serverPolicy(config, TlsPurpose.PROXY, Set.of(), Set.of()).namedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
     }
 
     @Test

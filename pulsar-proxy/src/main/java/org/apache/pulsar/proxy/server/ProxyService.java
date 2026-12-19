@@ -343,7 +343,8 @@ public class ProxyService implements Closeable {
             TlsFactorySupport.initializeBlocking(this.brokerClientTlsFactory, initContext);
             this.brokerClientTlsSubscription = TlsContextAcquisition.acquireNettyContext(
                             this.brokerClientTlsFactory, TlsPurpose.BROKER_CLIENT,
-                            TlsSynthesisSpec.client(proxyConfig.isTlsHostnameVerificationEnabled()),
+                            TlsSynthesisSpec.client(proxyConfig.isTlsHostnameVerificationEnabled(),
+                                    proxyConfig.getBrokerClientTlsNamedGroups()),
                             ctx -> this.brokerClientSslContext = ctx)
                     .get()
                     .orElseThrow(() -> new IllegalStateException(
