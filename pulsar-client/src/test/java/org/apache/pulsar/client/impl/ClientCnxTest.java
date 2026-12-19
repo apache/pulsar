@@ -385,6 +385,19 @@ public class ClientCnxTest {
     }
 
     @Test
+    public void testRemoveTransactionMetaStoreHandlerOnlyRemovesTheGivenHandler() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        // A different handler registered under the same id keeps the registration.
+        cnx.removeTransactionMetaStoreHandler(1, mock(TransactionMetaStoreHandler.class));
+        assertFalse(cnx.idleCheck());
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+        assertTrue(cnx.idleCheck());
+    }
+
+    @Test
     public void testIdleCheckWithTcAssignmentsWatcher() {
         ClientCnx cnx =
                 new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
