@@ -233,6 +233,7 @@ public class TopicStatsImpl implements TopicStats {
         this.msgRateOut = 0;
         this.msgThroughputOut = 0;
         this.averageMsgSize = 0;
+        this.msgChunkPublished = false;
         this.storageSize = 0;
         this.backlogSize = 0;
         this.bytesInCounter = 0;
@@ -283,6 +284,7 @@ public class TopicStatsImpl implements TopicStats {
         this.waitingPublishers += stats.waitingPublishers;
         double newAverageMsgSize = (this.averageMsgSize * (this.count - 1) + stats.averageMsgSize) / this.count;
         this.averageMsgSize = newAverageMsgSize;
+        this.msgChunkPublished |= stats.msgChunkPublished;
         this.storageSize += stats.storageSize;
         this.backlogSize += stats.backlogSize;
         this.publishRateLimitedTimes += stats.publishRateLimitedTimes;
