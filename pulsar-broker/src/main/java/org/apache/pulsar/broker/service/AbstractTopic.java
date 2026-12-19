@@ -1460,8 +1460,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             return;
         }
         subscriptions.values().forEach(subscription -> {
-            if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
-                entryFilterSupport.refreshEntryFilters();
+            try {
+                if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                    entryFilterSupport.refreshEntryFilters();
+                }
+            } catch (Throwable e) {
+                // A failure of one subscription must not abort the policy update of the topic.
+                log.warn().attr("subscription", subscription.getName()).exception(e)
+                        .log("Failed to refresh the entry filters of the dispatcher");
             }
         });
     }
