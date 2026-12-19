@@ -149,8 +149,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     // if message received due to an old flow - discard it and wait for the message from the
                     // latest flow command
                     if (msgCnx == cnx()) {
-                        // Only the delivered message moves the position: a discarded one may be of the previous
-                        // cluster
+                        // Not a discarded message: it may be of the previous cluster
                         lastDequeuedMessageId = message.getMessageId();
                         waitingOnReceiveForZeroQueueSize = false;
                         break;

@@ -134,8 +134,8 @@ public class PulsarClientImpl implements PulsarClient {
     private final boolean createdScheduledProviders;
     private final boolean createdLookupProviders;
     private volatile LookupService lookup;
-    // Counts the service URL changes. The IDs and positions of one cluster mean nothing on another, so a consumer
-    // compares the generation of its connection with the one it subscribed with, see ConsumerImpl#connectionOpened.
+    // Tells clusters apart: message IDs and positions are valid only on the cluster that assigned them. Changes with
+    // the service URL.
     private volatile long clusterGeneration = 1;
     private Map<String, LookupService> urlLookupMap = new ConcurrentHashMap<>();
     private final ConnectionPool cnxPool;
@@ -1765,23 +1765,18 @@ public class PulsarClientImpl implements PulsarClient {
     public synchronized void updateServiceUrl(String serviceUrl) throws PulsarClientException {
         log.info().attr("serviceUrl", serviceUrl).log("Updating service URL");
 
-        // A failover provider also calls this with the same URL, to apply new authentication or TLS settings: the
-        // consumers then reconnect to the same cluster and keep their state. Different URLs are assumed to be
-        // different clusters, since the client cannot tell that two URLs lead to the same one.
+        // The same URL only applies new authentication or TLS settings. Different URLs are assumed to be different
+        // clusters.
         final boolean clusterChanged = !serviceUrl.equals(conf.getServiceUrl());
         conf.setServiceUrl(serviceUrl);
         lookup.updateServiceUrl(serviceUrl);
         if (clusterChanged) {
-            // Before closing the connections, so the reconnections see the new generation
+            // Before the reconnections
             clusterGeneration++;
         }
         cnxPool.closeAllConnections();
     }
 
-    /**
-     * The number of the cluster the client connects to: it starts at 1 and each {@link #updateServiceUrl} to another
-     * URL increments it.
-     */
     long getClusterGeneration() {
         return clusterGeneration;
     }

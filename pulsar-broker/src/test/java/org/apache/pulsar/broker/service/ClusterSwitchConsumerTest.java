@@ -64,6 +64,7 @@ import org.testng.annotations.Test;
 @Test(groups = "broker-replication")
 public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
     private static final int MESSAGES = 20;
+    // Only part of the messages, so the acked ones can be told apart from the rest
     private static final int ACKED = 10;
     private static final String SUBSCRIPTION = "sub";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -260,7 +261,7 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
 
     /**
      * The messages of A that a partitioned consumer already moved from its partition's consumer to its own queue are
-     * not delivered once the consumer subscribed on B: the application would acknowledge them on B.
+     * dropped after the switch: the application would acknowledge them on B.
      */
     @Test
     public void testBufferedMessagesOfPreviousClusterAreNotDeliveredByPartitionedConsumer() throws Exception {
@@ -281,8 +282,9 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
             await().atMost(TIMEOUT).until(() -> consumer.getStats().getMsgNumInReceiverQueue() == MESSAGES - 1);
 
             client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
-            // Until it subscribes on B, the consumer may still deliver the messages of A, as before the switch. It
-            // forgets the state of A before it subscribes.
+            // Until the partition's consumer connects to B, the consumer may still deliver the messages of A, as
+            // before the switch. Its reset queues the drop on the partitioned consumer's executor before subscribing
+            // on B: the wait for B's stats gives the drop time to run.
             await().atMost(TIMEOUT).until(() -> !admin2.topics().getStats(partition).getSubscriptions()
                     .get(SUBSCRIPTION).getConsumers().isEmpty());
 

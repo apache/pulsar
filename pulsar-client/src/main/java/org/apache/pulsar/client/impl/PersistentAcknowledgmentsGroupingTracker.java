@@ -601,17 +601,15 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     }
 
     /**
-     * Send the pending acknowledgments if the consumer is subscribed, then drop the ones that remain. With ack
-     * receipts, the receipts of the dropped acknowledgments fail: the messages will be delivered again. They complete
-     * on the calling thread, which must hold no lock that their callbacks may need.
+     * Send the pending acknowledgments if the consumer is subscribed, and drop the rest. Fails the receipts of the
+     * dropped ones on the calling thread, which must hold no lock their callbacks may need.
      */
     @Override
     public void flushAndClean() {
         flush();
         final CompletableFuture<Void> individualAckReceipt;
         final CompletableFuture<Void> cumulativeAckReceipt;
-        // The write lock keeps the receipts from being handed out while they are replaced. Taken whether or not the
-        // consumer is connected: the acknowledgments that wait for a connection are dropped too.
+        // Keeps the receipts from being handed out while they are replaced
         lock.writeLock().lock();
         try {
             synchronized (pendingAcksLock) {
@@ -627,8 +625,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             if (!ackReceiptEnabled) {
                 return;
             }
-            // A flush hands the receipts of the acknowledgments it sends to their requests: the current ones wait
-            // only for the dropped acknowledgments.
+            // The flush handed the receipts of the sent acknowledgments to their requests
             individualAckReceipt = currentIndividualAckFuture;
             cumulativeAckReceipt = currentCumulativeAckFuture;
             currentIndividualAckFuture = new TimedCompletableFuture<>();

@@ -62,8 +62,8 @@ public class ConnectionHandler {
     // discovery). Remembered so the error-retry path (reconnectLater) re-dials the same leader
     // instead of falling back to the service URL. Null means "use the normal lookup path".
     private volatile URI explicitHostURI;
-    // The cluster generation (PulsarClientImpl#getClusterGeneration) when the attempt that opened the current
-    // connection started
+    // The cluster the current connection belongs to, as far as the client can tell. The client's current generation
+    // can't tell it: an attempt that started before a cluster switch can connect after it.
     @Getter
     private volatile long connectionGeneration;
 

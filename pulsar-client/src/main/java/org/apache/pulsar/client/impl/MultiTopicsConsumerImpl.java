@@ -1484,23 +1484,22 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             try {
                 internalPinnedExecutor.execute(() -> removeMessagesOfPreviousCluster(consumer));
             } catch (RejectedExecutionException e) {
-                // The client is closing: the application gets no more messages
+                // The client is closing
             }
         });
         return consumer;
     }
 
     /**
-     * Drop the messages that {@code consumer} received from the cluster that the client switched from. They would be
-     * acknowledged on the new cluster, which allocates its own message IDs. The consumer counted the switch as a seek
-     * before this task was queued, and the receive loop checks the count on this same executor: a message that is not
-     * in the queue yet is dropped when it is handed over.
+     * Drop the messages of the previous cluster that {@code consumer} handed to this consumer, after its cluster
+     * switch. Messages not yet queued are dropped at hand-over by their seek count. Until this runs, a receive can
+     * still return one of the queued ones.
      */
     // Must be called from the internalPinnedExecutor thread
     private void removeMessagesOfPreviousCluster(ConsumerImpl<T> consumer) {
         long seekCount = consumer.getSeekCount();
         String topic = consumer.getTopic();
-        // The consumer receives no message of the new cluster before this task: they are handed over in later tasks
+        // The new cluster's messages are handed over only in later tasks
         removeTopicMessagesFromUnackedTracker(messageId -> topic.equals(messageId.getOwnerTopic()));
         List<Message<T>> discarded = new ArrayList<>();
         incomingMessages.removeIf(message -> {
