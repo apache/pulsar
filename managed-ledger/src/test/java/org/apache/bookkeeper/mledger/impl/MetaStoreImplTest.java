@@ -371,6 +371,8 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
 
         // The store operations complete on the metadata store thread, but the callback can't be dispatched to the
         // shut down scheduler. The callback must still be invoked, either with a result or with a failure.
+        MetaStoreImplTest.<ManagedLedgerInfo>assertCallbackInvoked("getManagedLedgerInfo",
+                callback -> store.getManagedLedgerInfo(ledgerName, false, null, callback));
         MetaStoreImplTest.<Void>assertCallbackInvoked("asyncUpdateLedgerIds",
                 callback -> store.asyncUpdateLedgerIds(ledgerName, mlInfo, stat, callback));
         MetaStoreImplTest.<List<String>>assertCallbackInvoked("getCursors",
