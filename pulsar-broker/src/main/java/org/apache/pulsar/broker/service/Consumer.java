@@ -444,6 +444,8 @@ public class Consumer {
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         log.debug()
@@ -522,6 +524,11 @@ public class Consumer {
     @VisibleForTesting
     void incrementUnackedMessagesForTesting(int unackedMessages) {
         incrementUnackedMessages(unackedMessages);
+    }
+
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
     }
 
     void notifyChannelWritable() {
