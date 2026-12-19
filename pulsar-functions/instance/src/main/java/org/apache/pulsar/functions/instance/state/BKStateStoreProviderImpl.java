@@ -21,10 +21,16 @@ package org.apache.pulsar.functions.instance.state;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.bookkeeper.common.concurrent.FutureUtils.result;
 import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.DEFAULT_STREAM_CONF;
+import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.ROOT_STORAGE_CONTAINER_ID;
 import static org.apache.bookkeeper.stream.protocol.util.ProtoUtils.validateNamespaceName;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import io.netty.buffer.ByteBuf;
 import java.io.IOException;
 import java.util.HashMap;
@@ -43,6 +49,7 @@ import org.apache.bookkeeper.clients.exceptions.ClientException;
 import org.apache.bookkeeper.clients.exceptions.InternalServerException;
 import org.apache.bookkeeper.clients.exceptions.NamespaceNotFoundException;
 import org.apache.bookkeeper.clients.exceptions.StreamNotFoundException;
+import org.apache.bookkeeper.clients.impl.container.StorageContainerClientInterceptor;
 import org.apache.bookkeeper.clients.utils.ClientResources;
 import org.apache.bookkeeper.clients.utils.GrpcChannels;
 import org.apache.bookkeeper.common.util.Backoff.Jitter;
@@ -50,6 +57,7 @@ import org.apache.bookkeeper.common.util.Backoff.Jitter.Type;
 import org.apache.bookkeeper.stream.proto.NamespaceConfiguration;
 import org.apache.bookkeeper.stream.proto.StorageType;
 import org.apache.bookkeeper.stream.proto.StreamConfiguration;
+import org.apache.bookkeeper.stream.proto.storage.RootRangeServiceGrpc;
 import org.apache.pulsar.functions.api.StateStore;
 import org.apache.pulsar.functions.utils.FunctionCommon;
 
@@ -71,13 +79,40 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
      *
      * <p>This is shorter than the 5 minutes between pings that the bookies' gRPC server allows by
      * default. A bookie that answers the pings, but sends nothing else for several minutes while a
-     * request is open, closes the connection, and the client then waits twice as long between pings.
+     * request is open, closes the connection with a {@code too_many_pings} error. On that error, gRPC
+     * doubles the keepalive time of the channel.
      */
     static final long DEFAULT_KEEPALIVE_TIME_MS = TimeUnit.MINUTES.toMillis(2);
     /**
      * How long to wait for the answer to a keepalive ping before closing the connection.
+     *
+     * <p>On Linux, gRPC also sets it as the {@code TCP_USER_TIMEOUT} of the connection, which closes a
+     * connection whose sent data has not been acknowledged for this long, without waiting for a ping.
      */
     static final long DEFAULT_KEEPALIVE_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(20);
+
+    /**
+     * Adds the root storage container id to the root range requests. The bookie routes a request by its
+     * headers, and answers a root range request without this one with {@code NOT_FOUND}.
+     *
+     * <p>{@link SimpleStorageClientImpl} adds it only when it builds the channel itself. The table
+     * requests must not have it, because they would be routed to the root container instead of the one
+     * that has their key. They carry their own routing headers.
+     */
+    private static final ClientInterceptor ROOT_RANGE_REQUEST_INTERCEPTOR = new ClientInterceptor() {
+        private final ClientInterceptor rootContainerInterceptor =
+            new StorageContainerClientInterceptor(ROOT_STORAGE_CONTAINER_ID);
+
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(MethodDescriptor<ReqT, RespT> method,
+                                                                   CallOptions callOptions,
+                                                                   Channel next) {
+            if (method.getFullMethodName().startsWith(RootRangeServiceGrpc.SERVICE_NAME + "/")) {
+                return rootContainerInterceptor.interceptCall(method, callOptions, next);
+            }
+            return next.newCall(method, callOptions);
+        }
+    };
 
     private String stateStorageServiceUrl;
     private Map<String, StorageClient> clients;
@@ -123,8 +158,8 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
         ManagedChannel channel = GrpcChannels.createChannelBuilder(stateStorageServiceUrl, settings)
             .keepAliveTime(keepAliveTimeMs, TimeUnit.MILLISECONDS)
             .keepAliveTimeout(keepAliveTimeoutMs, TimeUnit.MILLISECONDS)
+            .intercept(ROOT_RANGE_REQUEST_INTERCEPTOR)
             .build();
-        // what StorageClientBuilder builds when server side routing is enabled, but with our channel
         StorageClient storageClient = new SimpleStorageClientImpl(
             tableNs, settings, ClientResources.create().scheduler(), channel);
 
