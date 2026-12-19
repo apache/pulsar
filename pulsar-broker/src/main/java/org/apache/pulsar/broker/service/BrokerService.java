@@ -150,6 +150,7 @@ import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactory;
 import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactoryClassic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.SegmentLoadReporter;
@@ -408,6 +409,8 @@ public class BrokerService implements Closeable {
 
     private BrokerInterceptor interceptor;
     private final EntryFilterProvider entryFilterProvider;
+    private static final long REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS = 60;
+    private final Object entryFilterUpdateLock = new Object();
     private TopicFactory topicFactory;
 
     private Set<BrokerEntryMetadataInterceptor> brokerEntryMetadataInterceptors;
@@ -4401,6 +4404,9 @@ public class BrokerService implements Closeable {
         // add listener to notify topic subscriptionTypesEnabled changed.
         registerConfigurationListener("subscriptionTypesEnabled", this::updateBrokerSubscriptionTypesEnabled);
 
+        // add listener to apply the broker entry filters to the loaded topics and their subscriptions
+        registerConfigurationListener("entryFilterNames", this::updateBrokerEntryFilters);
+
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
@@ -4567,6 +4573,54 @@ public class BrokerService implements Closeable {
                 }
             });
         });
+    }
+
+    private void updateBrokerEntryFilters(Object entryFilterNames) {
+        this.pulsar().getExecutor().execute(() -> {
+            final List<EntryFilter> replaced;
+            synchronized (entryFilterUpdateLock) {
+                try {
+                    replaced = entryFilterProvider.reloadBrokerEntryFilters();
+                } catch (Throwable t) {
+                    log.error().exception(t).log("Failed to reload the broker entry filters, keep the previous ones");
+                    return;
+                }
+            }
+            // A topic that is still loading has seeded its broker-level entry filters from the configuration before
+            // this update, so it is updated once it is loaded.
+            topics.values().forEach(topicFuture -> topicFuture.thenAcceptAsync(
+                    topic -> topic.ifPresent(this::applyBrokerEntryFilters), pulsar().getExecutor()));
+            // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
+            if (!replaced.isEmpty()) {
+                try {
+                    pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
+                            REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException e) {
+                    // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
+                    EntryFilterProvider.closeEntryFilters(replaced);
+                }
+            }
+        });
+    }
+
+    private void applyBrokerEntryFilters(Topic topic) {
+        // Both the topic and the dispatchers read the latest configuration here. The lock keeps two updates from
+        // interleaving on the same topic, so the last one to run leaves the state of the latest configuration.
+        synchronized (entryFilterUpdateLock) {
+            try {
+                if (topic instanceof AbstractTopic abstractTopic) {
+                    abstractTopic.updateBrokerEntryFilters();
+                }
+                topic.getSubscriptions().values().forEach(subscription -> {
+                    if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                        entryFilterSupport.refreshEntryFilters();
+                    }
+                });
+            } catch (Throwable t) {
+                log.error().attr("topic", topic.getName()).exception(t)
+                        .log("Failed to apply the broker entry filters to the topic");
+            }
+        }
     }
 
     private void updateBrokerInactiveTopicPolicies() {
