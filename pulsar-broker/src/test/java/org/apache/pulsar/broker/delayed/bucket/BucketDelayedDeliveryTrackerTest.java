@@ -1615,6 +1615,51 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
+    public void testClearDoesNotRetryFailedDeleteWithinSameClear() throws Exception {
+        FailingCountingDeleteStorage storage = new FailingCountingDeleteStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, 2);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                assertTrue(ts.tracker.addMessage(i, i, 10L * i));
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1);
+                assertTrue(ts.tracker.getImmutableBuckets().asMapOfRanges().values().stream()
+                        .allMatch(x -> x.getSnapshotCreateFuture().get().isDone()));
+            });
+
+            // The delete fails immediately, so the failed bucket reaches uncleanedBuckets while clear() is
+            // still starting the deletes. The first attempt plus MaxRetryTimes retries are all it may get.
+            storage.failDeletes = true;
+            assertThat(ts.tracker.clear()).failsWithin(Duration.ofSeconds(3));
+            assertEquals(storage.deleteCalls.get(), 1 + ImmutableBucket.MaxRetryTimes,
+                    "clear() must not delete the bucket again after its delete failed in the same clear()");
+
+            // The failed delete is kept, and the next clear() retries it.
+            storage.failDeletes = false;
+            assertThat(ts.tracker.clear()).succeedsWithin(Duration.ofSeconds(3));
+            assertTrue(ts.tracker.getCtx().cursor().getCursorProperties().keySet().stream()
+                    .noneMatch(key -> key.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)));
+        } finally {
+            ts.close();
+        }
+    }
+
+    private static class FailingCountingDeleteStorage extends MockBucketSnapshotStorage {
+        final AtomicLong deleteCalls = new AtomicLong();
+        volatile boolean failDeletes;
+
+        @Override
+        public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+            if (failDeletes) {
+                deleteCalls.incrementAndGet();
+                return FutureUtil.failedFuture(new BucketSnapshotPersistenceException("delete failed"));
+            }
+            return super.deleteBucketSnapshot(bucketId);
+        }
+    }
+
+    @Test
     public void testRecoveryLoadsBucketWhenTerminalDeleteFailed() throws Exception {
         MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
         storage.start();

@@ -431,7 +431,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
         doReturn(CompletableFuture.completedFuture(PositionFactory.create(1, 2)))
-                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any());
+                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any(), any());
         TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
         doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
         doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
@@ -2221,6 +2221,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
         // Disabling still works, so a replicated status that was set before can be removed
         assertTrue(sub.setReplicated(false));
+    }
+
+    @Test
+    public void testNonDurableSubscriptionCannotBeReplicated() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, successSubName, cursorMock, false);
+        doReturn(false).when(cursorMock).isDurable();
+        doReturn(true).when(cursorMock).putProperty(anyString(), anyLong());
+        doReturn(true).when(cursorMock).removeProperty(anyString());
+
+        assertThat(sub.setReplicated(true)).as("result of enabling the replicated status").isFalse();
+        assertThat(sub.isReplicated()).as("replicated status").isFalse();
+        assertThat(sub.getReplicatedControlled()).as("requested replicated status").isFalse();
+        verify(cursorMock, Mockito.never()).putProperty(anyString(), anyLong());
+
+        assertThat(sub.setReplicated(false)).as("result of disabling the replicated status").isTrue();
     }
 
     @Test

@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -73,6 +74,9 @@ public class ServiceConfiguration implements PulsarConfiguration {
     public static final String DEFAULT_INTERNAL_LISTENER_NAME = "internal";
     public static final int DEFAULT_NUMBER_OF_NAMESPACE_BUNDLES = 32;
     public static final int DEFAULT_NUMBER_OF_SYSTEM_NAMESPACE_BUNDLES = 64;
+
+    public static final int DEFAULT_DRAIN_POLL_INITIAL_SECONDS = 2;
+    public static final int DEFAULT_DRAIN_POLL_MAX_SECONDS = 900;
 
     @Category
     private static final String CATEGORY_SERVER = "Server";
@@ -967,7 +971,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             doc = "Enable subscription message redelivery tracker to send redelivery "
                     + "count to consumer (default is enabled)"
         )
-    private boolean subscriptionRedeliveryTrackerEnabled = true;
+    private volatile boolean subscriptionRedeliveryTrackerEnabled = true;
     @FieldContext(
         category = CATEGORY_POLICIES,
         doc = "How frequently to proactively check and purge expired subscription"
@@ -1470,6 +1474,17 @@ public class ServiceConfiguration implements PulsarConfiguration {
     )
     private int scalableTopicConsumerSessionGracePeriodSeconds = 60;
 
+    @FieldContext(
+            category = CATEGORY_POLICIES,
+            doc = "Initial and maximum intervals in seconds for polling sealed segments for a stream subscription. "
+                    + "Specify two comma-separated positive 32-bit integers, initial <= maximum, for example 1,30. "
+                    + "Shorter intervals can assign children sooner after their ancestors drain, "
+                    + "but increase backlog queries from the controller to the segment owners. "
+                    + "Jitter applies to both intervals. Requires a broker restart."
+    )
+    private Optional<String> scalableTopicDrainPollIntervalSeconds =
+            Optional.of(DEFAULT_DRAIN_POLL_INITIAL_SECONDS + "," + DEFAULT_DRAIN_POLL_MAX_SECONDS);
+
     /**** --- Scalable topic auto split/merge (PIP-483). --- ****/
 
     @FieldContext(
@@ -1723,21 +1738,21 @@ public class ServiceConfiguration implements PulsarConfiguration {
         category = CATEGORY_SERVER,
         doc = "The read failure backoff initial time in milliseconds. By default it is 15s."
     )
-    private int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
+    private volatile int dispatcherReadFailureBackoffInitialTimeInMs = 15000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff max time in milliseconds. By default it is 60s."
     )
-    private int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
+    private volatile int dispatcherReadFailureBackoffMaxTimeInMs = 60000;
 
     @FieldContext(
         dynamic = true,
         category = CATEGORY_SERVER,
         doc = "The read failure backoff mandatory stop time in milliseconds. By default it is 0s."
     )
-    private int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
+    private volatile int dispatcherReadFailureBackoffMandatoryStopTimeInMs = 0;
 
     @FieldContext(
             category = CATEGORY_POLICIES,
@@ -4991,6 +5006,26 @@ public class ServiceConfiguration implements PulsarConfiguration {
             }
         });
         return map;
+    }
+
+    /** Resolve the initial poll interval and the exponential backoff cap, before jitter. */
+    public Range<Integer> resolveScalableTopicDrainPollIntervalSeconds() {
+        String[] parts = scalableTopicDrainPollIntervalSeconds.orElse("").split(",", -1);
+        String error = "scalableTopicDrainPollIntervalSeconds requires two positive integers in seconds,"
+                + " initial <= maximum (for example 2,900)";
+        if (parts.length != 2) {
+            throw new IllegalArgumentException(error);
+        }
+        try {
+            int initial = Integer.parseInt(parts[0].trim());
+            int max = Integer.parseInt(parts[1].trim());
+            if (initial <= 0 || initial > max) {
+                throw new IllegalArgumentException(error);
+            }
+            return Range.closed(initial, max);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(error, e);
+        }
     }
 
     public boolean isLoadBalancerServiceUnitTableViewSyncerEnabled() {
