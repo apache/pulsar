@@ -22,6 +22,7 @@ import com.google.common.collect.Lists;
 import io.netty.util.Timeout;
 import io.netty.util.TimerTask;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -117,20 +118,42 @@ public class TransactionImpl implements Transaction , TimerTask {
 
     // register the topics that will be modified by this transaction
     public CompletableFuture<Void> registerProducedTopic(String topic) {
+        return registerProducedTopic(topic, true);
+    }
+
+    /**
+     * Registers a topic that this transaction will modify.
+     *
+     * @param waitForPermit whether the calling thread may wait until the coordinator client can take the request
+     *                      that registers the topic. A thread that the client needs itself must not wait: with
+     *                      {@code false} the registration fails instead.
+     */
+    public CompletableFuture<Void> registerProducedTopic(String topic, boolean waitForPermit) {
         CompletableFuture<Void> completableFuture = new CompletableFuture<>();
         if (checkIfOpen(completableFuture)) {
-            // we need to issue the request to TC to register the produced topic
-            return registerPartitionMap.compute(topic, (key, future) -> {
-                if (future != null) {
-                    return future.thenCompose(ignored -> CompletableFuture.completedFuture(null));
-                } else {
-                    return tcClient.addPublishPartitionToTxnAsync(
-                                    txnId, Lists.newArrayList(topic))
-                            .thenCompose(ignored -> CompletableFuture.completedFuture(null));
-                }
-            });
+            // we need to issue the request to TC to register the produced topic. The request is made after the map
+            // is left: this thread may wait for the coordinator client to take it, and a thread that registers a
+            // topic of this transaction meanwhile, which may be one that must not wait, would wait for the map.
+            final CompletableFuture<Void> request = new CompletableFuture<>();
+            final CompletableFuture<Void> first =
+                    request.thenCompose(ignored -> CompletableFuture.completedFuture(null));
+            final CompletableFuture<Void> registered = registerPartitionMap.compute(topic, (key, future) ->
+                    future != null ? future.thenCompose(ignored -> CompletableFuture.completedFuture(null)) : first);
+            if (registered == first) {
+                FutureUtil.completeAfter(request,
+                        FutureUtil.supplySafely(() -> addPublishPartitionToTxn(topic, waitForPermit)));
+            }
+            return registered;
         }
         return completableFuture;
+    }
+
+    private CompletableFuture<Void> addPublishPartitionToTxn(String topic, boolean waitForPermit) {
+        List<String> partitions = Lists.newArrayList(topic);
+        if (!waitForPermit && tcClient instanceof TransactionCoordinatorClientImpl coordinatorClient) {
+            return coordinatorClient.addPublishPartitionToTxnAsync(txnId, partitions, false);
+        }
+        return tcClient.addPublishPartitionToTxnAsync(txnId, partitions);
     }
 
     public void registerSendOp(CompletableFuture<MessageId> newSendFuture) {
