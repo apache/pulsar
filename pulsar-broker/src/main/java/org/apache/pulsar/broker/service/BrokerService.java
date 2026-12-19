@@ -4584,8 +4584,13 @@ public class BrokerService implements Closeable {
                     topic -> topic.ifPresent(this::applyBrokerEntryFilters), pulsar().getExecutor()));
             // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
             if (!replaced.isEmpty()) {
-                pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
-                        REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+                try {
+                    pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
+                            REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException e) {
+                    // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
+                    EntryFilterProvider.closeEntryFilters(replaced);
+                }
             }
         });
     }
