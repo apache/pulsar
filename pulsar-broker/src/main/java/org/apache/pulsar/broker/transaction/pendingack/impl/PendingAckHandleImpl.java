@@ -191,7 +191,21 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     // it will be helpful to make the exception handling clearer.
                     exceptionHandleFuture(t);
                     return null;
-                }, internalPinnedExecutor);
+                }, internalPinnedExecutor)
+                .exceptionally(this::failHandleFutureIfRejected);
+    }
+
+    /**
+     * The init stages above are handed to {@link #internalPinnedExecutor}, which is shut down when the broker closes.
+     * A rejected stage fails its future without running the handler, so no stage on that executor completes the
+     * handle future. This plain (non-async) fallback ends the chain on the calling thread so that the handle future
+     * is never left pending.
+     */
+    private Void failHandleFutureIfRejected(Throwable e) {
+        if (!pendingAckHandleCompletableFuture.isDone()) {
+            exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
+        }
+        return null;
     }
 
     private void initPendingAckStore() {
@@ -213,7 +227,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
             return null;
-        }, internalPinnedExecutor);
+        }, internalPinnedExecutor).exceptionally(this::failHandleFutureIfRejected);
         try {
             FutureUtil.completeAfter(storeFuture, pendingAckStoreProvider.newPendingAckStore(persistentSubscription));
         } catch (Exception e) {
