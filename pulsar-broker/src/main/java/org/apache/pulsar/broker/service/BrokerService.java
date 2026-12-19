@@ -153,6 +153,7 @@ import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactoryCla
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.broker.service.plugin.InvalidEntryFilterException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.SegmentLoadReporter;
 import org.apache.pulsar.broker.service.scalable.SegmentOwnerMetrics;
@@ -4259,6 +4260,24 @@ public class BrokerService implements Closeable {
             } catch (NumberFormatException e) {
                 return false;
             }
+        });
+        // reject an entry filter name that is not an installed entry filter, otherwise every topic load fails
+        addDynamicConfigValidator("entryFilterNames", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
+            try {
+                // validate the names the way the broker configuration parses them: trimmed around the commas
+                entryFilterProvider.validateEntryFilters(
+                        String.join(",", FieldParser.stringToList(value, String.class)));
+            } catch (InvalidEntryFilterException e) {
+                log.warn()
+                        .attr("entryFilterNames", value)
+                        .exceptionMessage(e)
+                        .log("Configured entry filter not found");
+                return false;
+            }
+            return true;
         });
         addDynamicConfigValidator("subscriptionPatternMaxLength", (value) -> {
             if (StringUtils.isBlank(value)) {
