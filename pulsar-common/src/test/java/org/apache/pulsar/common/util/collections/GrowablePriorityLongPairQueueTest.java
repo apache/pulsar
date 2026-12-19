@@ -91,6 +91,37 @@ public class GrowablePriorityLongPairQueueTest {
     }
 
     @Test
+    public void testRemoveAllOccurrencesPreservesHeapOrder() {
+        GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+        // The two 7s occupy the same slot in turn. The next replacement, 3, is smaller than its new parent, 4.
+        for (long value : new long[] {1, 4, 2, 7, 5, 6, 3, 7}) {
+            queue.add(1, value);
+        }
+
+        assertTrue(queue.remove(1, 7));
+        assertEquals(queue.size(), 6);
+        assertFalse(queue.remove(1, 7));
+        for (long value = 1; value <= 6; value++) {
+            assertEquals(queue.remove(), new LongPair(1, value));
+        }
+        assertTrue(queue.isEmpty());
+    }
+
+    @Test
+    public void testRemoveAllOccurrencesEmptiesQueue() {
+        GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+        queue.add(1, 1);
+        queue.add(1, 1);
+
+        assertTrue(queue.remove(1, 1));
+        assertTrue(queue.isEmpty());
+        assertFalse(queue.remove(1, 1));
+
+        queue.add(2, 2);
+        assertEquals(queue.remove(), new LongPair(2, 2));
+    }
+
+    @Test
     public void testExpandQueue() {
         int n = 16;
         GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue(n / 2);
