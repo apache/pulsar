@@ -5457,9 +5457,19 @@ public class PersistentTopicsBase extends AdminResource {
         });
     }
 
-    protected CompletableFuture<Optional<Integer>> internalGetMaxConsumersPerSubscription(boolean isGlobal) {
+    protected CompletableFuture<Optional<Integer>> internalGetMaxConsumersPerSubscription(
+            boolean applied, boolean isGlobal) {
         return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
-                .thenApply(op -> op.map(TopicPolicies::getMaxConsumersPerSubscription));
+                .thenCompose(op -> {
+                    Optional<Integer> limit = op.map(TopicPolicies::getMaxConsumersPerSubscription);
+                    if (!applied || limit.isPresent()) {
+                        return CompletableFuture.completedFuture(limit);
+                    }
+                    return getNamespacePoliciesAsync(namespaceName).thenApply(policies ->
+                            Optional.of(policies.max_consumers_per_subscription != null
+                                    ? policies.max_consumers_per_subscription
+                                    : config().getMaxConsumersPerSubscription()));
+                });
     }
 
     protected CompletableFuture<Void> internalSetMaxConsumersPerSubscription(
