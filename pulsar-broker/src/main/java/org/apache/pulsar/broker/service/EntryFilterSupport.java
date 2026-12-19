@@ -47,9 +47,10 @@ public class EntryFilterSupport {
     /**
      * Re-resolves the entry filters of the subscription from the current broker configuration and the current
      * entry filters of the topic. It is called when the entry filters of the topic or the dynamic
-     * {@code allowOverrideEntryFilters} configuration change.
+     * {@code allowOverrideEntryFilters} configuration change. It is synchronized so that concurrent refreshes
+     * cannot publish an older resolution after a newer one.
      */
-    public void refreshEntryFilters() {
+    public synchronized void refreshEntryFilters() {
         final List<EntryFilter> resolved = resolveEntryFilters();
         this.entryFilters = resolved;
         this.hasFilter = CollectionUtils.isNotEmpty(resolved);
