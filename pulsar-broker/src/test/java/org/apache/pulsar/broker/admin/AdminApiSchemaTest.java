@@ -23,6 +23,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import jakarta.ws.rs.client.Client;
 import jakarta.ws.rs.client.ClientBuilder;
@@ -48,6 +49,7 @@ import org.apache.pulsar.common.schema.SchemaInfoWithVersion;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -273,6 +275,26 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testUnknownOrMissingSchemaTypeReturns400() {
+        String topicName = "persistent://" + getNamespace() + "/test-unknown-schema-type";
+        assertSchemaTypeRejected(topicName, "FOO", "Invalid schema type: FOO");
+        assertSchemaTypeRejected(topicName, null, "Schema type is required");
+    }
+
+    private void assertSchemaTypeRejected(String topicName, String type, String expectedMessage) {
+        PostSchemaPayload payload = new PostSchemaPayload(type, "some-schema", new HashMap<>());
+        assertBadRequest(() -> admin.schemas().createSchema(topicName, payload), expectedMessage);
+        assertBadRequest(() -> admin.schemas().testCompatibility(topicName, payload), expectedMessage);
+        assertBadRequest(() -> admin.schemas().getVersionBySchema(topicName, payload), expectedMessage);
+    }
+
+    private static void assertBadRequest(ThrowingRunnable call, String expectedMessage) {
+        PulsarAdminException e = expectThrows(PulsarAdminException.class, call);
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+    }
+
+    @Test
     public void testCompatibilityReturns422ForInvalidSchemaData() {
         String namespace = getNamespace();
         String topicName = "persistent://" + namespace + "/test-compatibility-invalid-schema-data";
@@ -400,5 +422,57 @@ public class AdminApiSchemaTest extends SharedPulsarBaseTest {
             admin.namespaces().setSchemaCompatibilityStrategy(getNamespace(),
                     SchemaCompatibilityStrategy.FULL);
         }
+    }
+
+    @Test
+    public void testMalformedKeyValueSchemaDataReturns400() {
+        String topicName = "persistent://" + getNamespace() + "/test-malformed-key-value-schema";
+        // malformed JSON, a JSON value that is not an object, and an object without "key" and "value"
+        for (String schema : List.of("{not valid json", "\"just a string\"", "{\"foo\":\"bar\"}")) {
+            PostSchemaPayload payload = new PostSchemaPayload("KEY_VALUE", schema, new HashMap<>());
+            try {
+                admin.schemas().createSchema(topicName, payload);
+                fail("createSchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().testCompatibility(topicName, payload);
+                fail("testCompatibility should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+            try {
+                admin.schemas().getVersionBySchema(topicName, payload);
+                fail("getVersionBySchema should fail for " + schema);
+            } catch (PulsarAdminException e) {
+                assertInvalidKeyValueSchemaData(e);
+            }
+        }
+    }
+
+    private static void assertInvalidKeyValueSchemaData(PulsarAdminException e) {
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Invalid KEY_VALUE schema data"), e.getMessage());
+    }
+
+    @Test
+    public void testMissingSchemaReturns400() throws Exception {
+        String topicName = "persistent://" + getNamespace() + "/test-missing-schema";
+        // an empty schema stays valid, types without a definition such as STRING send it
+        admin.schemas().createSchema(topicName, new PostSchemaPayload("STRING", "", new HashMap<>()));
+
+        for (String type : List.of("STRING", "KEY_VALUE")) {
+            PostSchemaPayload payload = new PostSchemaPayload(type, null, new HashMap<>());
+            assertMissingSchemaRejected(() -> admin.schemas().createSchema(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().testCompatibility(topicName, payload));
+            assertMissingSchemaRejected(() -> admin.schemas().getVersionBySchema(topicName, payload));
+        }
+    }
+
+    private static void assertMissingSchemaRejected(Assert.ThrowingRunnable call) {
+        PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, call);
+        assertEquals(e.getStatusCode(), 400, e.getMessage());
+        assertTrue(e.getMessage().contains("Schema is required"), e.getMessage());
     }
 }

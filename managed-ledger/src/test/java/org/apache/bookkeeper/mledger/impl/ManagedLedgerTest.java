@@ -154,6 +154,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactoryMXBean;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.VoidCallback;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.impl.cache.EntryCache;
@@ -175,6 +176,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
@@ -5225,6 +5227,66 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertFalse(readCallback.triggerReadTimeout(new ManagedLedgerException("timeout")));
     }
 
+    @Test(timeOut = 30000, dataProvider = "addEntryHandoverMaxBatchItems")
+    public void traceHeadTimeoutAndSupersededSibling(int batchItems) throws Exception {
+        var config = initManagedLedgerConfig(defaultConfig()).setAddEntryTimeoutSeconds(3600)
+                .setAddEntryHandoverMaxBatchItems(batchItems);
+        var ledger = (ManagedLedgerImpl) factory.open("trace_timeout_" + batchItems, config);
+        record Pending(AddCallback callback, Object id) { }
+        var pending = new CopyOnWriteArrayList<Pending>();
+        var oldLedger = spy(ledger.currentLedger);
+        doAnswer(call -> {
+            ((ByteBuf) call.getArgument(0)).release();
+            pending.add(new Pending(call.getArgument(1), call.getArgument(2)));
+            return null;
+        }).when(oldLedger).asyncAddEntry(any(ByteBuf.class), any(AddCallback.class), any());
+        ledger.currentLedger = oldLedger;
+        var callback = new CollectCtxAddEntryCallback();
+        record Sample(PublishTrace getPublishTrace) implements PublishTrace.Context { }
+        var first = new Sample(new PublishTrace(0));
+        var second = new Sample(new PublishTrace(0));
+        var release = new CompletableFuture<Void>();
+        ledger.getExecutor().execute(release::join);
+        try {
+            for (var sample : List.of(first, second)) {
+                ledger.asyncAddEntry(new byte[]{1}, callback, sample);
+            }
+        } finally {
+            release.complete(null);
+        }
+        Awaitility.await().until(() -> pending.size() == 2);
+        ledger.pendingAddEntries.peek().lastInitTime = System.nanoTime() - TimeUnit.HOURS.toNanos(2);
+        ledger.scheduleAddTimeoutCheck();
+        Awaitility.await().untilAsserted(() -> assertThat(callback.addCompleteCtxList).containsExactly(first, second));
+        for (var old : pending) {
+            old.callback().addComplete(BKException.Code.OK, oldLedger, 0, old.id());
+        }
+        long[] sharedBatch = new long[2];
+        for (var sample : List.of(first, second)) {
+            long now = System.nanoTime();
+            var spans = ObjectMapperFactory.getMapper().reader().readTree(
+                    sample.getPublishTrace().receipt(ledger.getName(), now, now)).get("spans");
+            assertThat(spans.findValuesAsText("result")).containsExactly(sample == first ? "timeout" : "superseded",
+                    "ok");
+            assertThat(spans.findValuesAsText("stage")).contains(batchItems == 0 ? "ml_queue" : "ml_batch_drain_queue");
+            if (batchItems > 1) {
+                var batch = spans.findParents("shared").get(0);
+                if (sample == first) {
+                    sharedBatch[0] = batch.get("enqueue_ns").longValue();
+                    sharedBatch[1] = batch.get("task_start_ns").longValue();
+                } else {
+                    assertThat(batch.get("enqueue_ns").longValue()).isEqualTo(sharedBatch[0]);
+                    assertThat(batch.get("task_start_ns").longValue()).isEqualTo(sharedBatch[1]);
+                }
+            }
+            if (sample == second) {
+                var superseded = spans.findParents("result").get(0);
+                assertThat(superseded.has("end_ns")).isFalse();
+            }
+        }
+        ledger.close();
+    }
+
     @Test
     public void testAddEntryResponseTimeout() throws Exception {
         // Create ML with feature Add Entry Timeout Check.
@@ -6223,6 +6285,53 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                     .isSameAs(rejection);
         } finally {
             ledger.metadataMutex.unlock();
+        }
+    }
+
+    @Test
+    public void testCacheInvalidationRejectionDoesNotAbortTrim() throws Exception {
+        // The BookKeeper worker rejects the cache invalidation task that doDeleteLedgers submits. The ledger is
+        // already removed from memory, so the trim must still update the metadata and delete the ledger.
+        OrderedExecutor workerPool = OrderedExecutor.newBuilder().numThreads(1).name("rejecting-bk").build();
+        BookKeeper bookKeeper = spy(bkc);
+        doReturn(workerPool).when(bookKeeper).getMainWorkerPool();
+        ManagedLedgerFactoryImpl rejectingFactory = new ManagedLedgerFactoryImpl(metadataStore, bookKeeper);
+        try {
+            LedgerHandle trimmedLedger = bkc.createLedger(DigestType.MAC, new byte[0]);
+            long trimmedLedgerId = trimmedLedger.getId();
+            trimmedLedger.close();
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) rejectingFactory.open("cache-invalidation-rejection",
+                    initManagedLedgerConfig(defaultConfig()));
+            // The older ledger is eligible for trimming, the current ledger is kept.
+            ledger.ledgers.put(trimmedLedgerId, new LedgerInfo().setLedgerId(trimmedLedgerId));
+            ledger.entryCache.insert(EntryImpl.create(trimmedLedgerId, 0, "entry".getBytes(Encoding)));
+            assertThat(ledger.entryCache.getSize()).isGreaterThan(0);
+            workerPool.shutdown();
+
+            // Run the trim inline so the rejection lands on the cache invalidation submission of doDeleteLedgers
+            // instead of on the submission of the trim task itself.
+            CompletableFuture<Void> trimPromise = new CompletableFuture<>();
+            ledger.internalTrimLedgers(true, trimPromise);
+            trimPromise.get(5, TimeUnit.SECONDS);
+
+            // The cache is invalidated inline.
+            assertThat(ledger.entryCache.getSize()).isEqualTo(0);
+            // The ledger is deleted from BookKeeper after the metadata update and the mutexes are released.
+            assertThat(ledger.ledgers).doesNotContainKey(trimmedLedgerId);
+            Awaitility.await().untilAsserted(() -> assertThatThrownBy(
+                    () -> bkc.openLedger(trimmedLedgerId, DigestType.MAC, new byte[0]))
+                    .isInstanceOf(BKException.BKNoSuchLedgerExistsException.class));
+            assertThat(ledger.trimmerMutex.tryLock()).isTrue();
+            ledger.trimmerMutex.unlock();
+            assertThat(ledger.metadataMutex.tryLock()).isTrue();
+            ledger.metadataMutex.unlock();
+        } finally {
+            workerPool.shutdownNow();
+            try {
+                rejectingFactory.shutdownAsync().get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // The ledger cannot close on its shut down executor.
+            }
         }
     }
 
@@ -7340,7 +7449,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // And the second is the complete the offload. This case is testing when completing the offload,
         // the metadata store meets an exception.
         AtomicInteger metadataPutCallCount = new AtomicInteger(0);
-        metadataStore.failConditional(new MetadataStoreException("mock completion error"),
+        metadataStore.failConditional(new MetadataStoreException.BadVersionException("mock completion error"),
             (key, value) -> key.equals(FaultInjectionMetadataStore.OperationType.PUT)
                 && metadataPutCallCount.incrementAndGet() == 2);
 
@@ -7363,14 +7472,16 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         // do the offload
         ml.offloadLoop(future, ledgersToOffload, firstUnoffloaded, firstError);
 
-        // waiting for the offload complete
+        // A BadVersionException is not retried: the managed ledger is fenced and the offload fails
         try {
             future.join();
             fail("The offload should fail");
         } catch (Exception e) {
-            // the offload should fail
-            assertTrue(e.getCause().getMessage().contains("mock completion error"));
+            assertTrue(e.getCause() instanceof ManagedLedgerException);
         }
+        assertTrue(ml.getState().isFenced());
+        // the update that completes the offload was not applied
+        assertFalse(ml.ledgers.get(ledgerInfo.getLedgerId()).getOffloadContext().isComplete());
 
         // the ledger deletion shouldn't happen
         verify(ledgerOffloader, times(0))

@@ -67,6 +67,7 @@ import jakarta.ws.rs.core.Response;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -2518,6 +2519,146 @@ public class ServerCnxTest {
         channel.finish();
     }
 
+    // The pending publish bytes of each send stay counted until the managed ledger addEntry callback completes,
+    // like messages that wait for bookies in a real broker. The held completions are released in a finally block
+    // so the shared per-thread tracker returns to zero even when the test fails.
+    private final List<Object[]> heldPublishCompletions = new ArrayList<>();
+
+    private void holdPublishCompletions() {
+        heldPublishCompletions.clear();
+        doAnswer(invocation -> {
+            heldPublishCompletions.add(new Object[] { invocation.getArgument(2), invocation.getArgument(3) });
+            return null;
+        }).when(ledgerMock).asyncAddEntry(any(ByteBuf.class), anyInt(), any(AddEntryCallback.class), any());
+    }
+
+    private void completeHeldPublishes() {
+        completeHeldPublishes(Integer.MAX_VALUE);
+    }
+
+    private void completeHeldPublishes(int maxCompletions) {
+        List<Object[]> held = new ArrayList<>(heldPublishCompletions);
+        held = held.subList(0, Math.min(maxCompletions, held.size()));
+        heldPublishCompletions.removeAll(held);
+        for (Object[] completion : held) {
+            ((AddEntryCallback) completion[0]).addComplete(PositionFactory.create(-1, -1), null, completion[1]);
+        }
+        channel.runPendingTasks();
+    }
+
+    private void sendPublishBytes(long sequenceId, int payloadSize) {
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setPublishTime(System.currentTimeMillis())
+                .setProducerName("prod-name")
+                .setSequenceId(sequenceId);
+        ByteBuf data = Unpooled.buffer(payloadSize);
+        data.writeZero(payloadSize);
+        ByteBuf clientCommand = ByteBufPair.coalesce(Commands.newSend(1 /* producer id */, sequenceId,
+                1 /* num messages */, ChecksumType.None, messageMetadata, data));
+        channel.writeInbound(Unpooled.copiedBuffer(clientCommand));
+        clientCommand.release();
+    }
+
+    private void updateMaxMessagePublishBufferSizeInMB(String value) throws Exception {
+        // The runtime effect of `pulsar-admin brokers update-dynamic-config`: BrokerService#configValueChanged
+        // sets the field on the live ServiceConfiguration and notifies the registered listener.
+        Method method = BrokerService.class.getDeclaredMethod("configValueChanged", String.class, String.class);
+        method.setAccessible(true);
+        method.invoke(brokerService, "maxMessagePublishBufferSizeInMB", value);
+    }
+
+    @Test(timeOut = 30000)
+    public void testPublishBytesOverPerThreadLimitThrottlesConnection() throws Exception {
+        // 4 MB across the 4 IO threads: 1 MB of pending publish bytes per IO thread.
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "600 KB of pending publish bytes must stay under the 1 MB per-IO-thread limit");
+
+            sendPublishBytes(1, 600 * 1024);
+            assertTrue(serverCnx.getThrottleTracker().hasThrottled(),
+                    "About 1.2 MB of pending publish bytes must exceed the 1 MB per-IO-thread limit");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDynamicMaxMessagePublishBufferSizeUpdateAppliesToExistingConnection() throws Exception {
+        // 4 MB across the 4 IO threads: 1 MB of pending publish bytes per IO thread.
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "600 KB of pending publish bytes must stay under the 1 MB per-IO-thread limit");
+
+            // Simulate `pulsar-admin brokers update-dynamic-config --config
+            // maxMessagePublishBufferSizeInMB --value 16` while the connection is already open.
+            updateMaxMessagePublishBufferSizeInMB("16");
+
+            // 600 KB more brings the pending publish bytes to about 1.2 MB: over the old 1 MB per-IO-thread
+            // limit, but well under the new 4 MB per-IO-thread limit. The setting is dynamic, so the new limit
+            // must apply to connections that are already open.
+            sendPublishBytes(1, 600 * 1024);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "maxMessagePublishBufferSizeInMB was updated from 4 to 16 while the connection was open, "
+                            + "but the connection is throttled by the stale 1 MB per-IO-thread limit");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDisablingMaxMessagePublishBufferSizeResumesThrottledConnection() throws Exception {
+        svcConfig.setNumIOThreads(4);
+        svcConfig.setMaxMessagePublishBufferSizeInMB(4);
+        resetChannel();
+        setChannelConnected();
+        holdPublishCompletions();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false));
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        try {
+            sendPublishBytes(0, 600 * 1024);
+            sendPublishBytes(1, 600 * 1024);
+            assertTrue(serverCnx.getThrottleTracker().hasThrottled(),
+                    "About 1.2 MB of pending publish bytes must exceed the 1 MB per-IO-thread limit");
+
+            // Disabling the limit while the connection is throttled must let it resume once a publish completes.
+            updateMaxMessagePublishBufferSizeInMB("-1");
+
+            // Complete only one of the two publishes: about 600 KB stay pending, which is still above the 512 KB
+            // resume threshold of the original 1 MB limit, so only a connection that sees the disabled limit resumes.
+            completeHeldPublishes(1);
+            assertFalse(serverCnx.getThrottleTracker().hasThrottled(),
+                    "maxMessagePublishBufferSizeInMB was disabled while the connection was throttled, "
+                            + "but the connection did not resume after a publish completed");
+        } finally {
+            completeHeldPublishes();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testSendCommandBeforeCreatingProducer() throws Exception {
         resetChannel();
@@ -4664,6 +4805,22 @@ public class ServerCnxTest {
     }
 
     @Test
+    public void testGetTopicsOfNamespaceInvalidPattern() throws Exception {
+        resetChannel();
+        setChannelConnected();
+        for (var implementation : TopicsPattern.RegexImplementation.values()) {
+            svcConfig.setTopicsPatternRegexImplementation(implementation);
+            channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                    "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, "use/ns-abc/[", null, null));
+            CommandError error = (CommandError) getResponse();
+            assertThat(error.getError()).as("Invalid pattern with %s", implementation)
+                    .isEqualTo(ServerError.InvalidTopicName);
+            assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        }
+        channel.finish();
+    }
+
+    @Test
     public void testGetTopicsOfNamespaceFiltering() throws Exception {
         svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
         resetChannel();
@@ -4836,7 +4993,11 @@ public class ServerCnxTest {
 
         channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
                 "use/ns-abc", 14, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null, null));
-        assertThat(getResponse()).isInstanceOf(CommandError.class);
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertThat(err.getRequestId()).isEqualTo(14);
+            assertThat(err.getError()).isEqualTo(ServerError.InvalidTopicName);
+            assertThat(err.getMessage()).startsWith("Invalid topics pattern: ");
+        });
 
         svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.JDK);
         channel.writeInbound(Commands.serializeWithSize(
