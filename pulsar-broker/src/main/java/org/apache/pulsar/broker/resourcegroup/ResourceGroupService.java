@@ -24,11 +24,13 @@ import io.prometheus.metrics.core.datapoints.Timer;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
 import io.prometheus.metrics.model.snapshots.SummarySnapshot;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.val;
@@ -177,6 +179,27 @@ public class ResourceGroupService implements AutoCloseable{
 
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
+        rg.removeRemoteUsageMetrics();
+        removeMetricSeries(name);
+    }
+
+    /**
+     * Removes the series of the deleted resource group from the static counters. A child created by
+     * {@code labelValues(...)} stays registered (and exported) until it is removed explicitly, so otherwise the
+     * series of a deleted group would be exported with their last value for the lifetime of the JVM.
+     */
+    private static void removeMetricSeries(String rgName) {
+        final Function<List<String>, Boolean> belongsToGroup = labelValues -> rgName.equals(labelValues.get(0));
+        rgCalculatedQuotaBytes.removeIf(belongsToGroup);
+        rgCalculatedQuotaMessages.removeIf(belongsToGroup);
+        rgLocalUsageBytes.removeIf(belongsToGroup);
+        rgLocalUsageMessages.removeIf(belongsToGroup);
+        rgUpdates.removeIf(belongsToGroup);
+        rgTenantRegisters.removeIf(belongsToGroup);
+        rgTenantUnRegisters.removeIf(belongsToGroup);
+        rgNamespaceRegisters.removeIf(belongsToGroup);
+        rgNamespaceUnRegisters.removeIf(belongsToGroup);
+        ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
 
     /**
@@ -571,7 +594,7 @@ public class ResourceGroupService implements AutoCloseable{
         }
         final Timer aggrUsageTimer = rgUsageAggregationLatency.startTimer();
         BrokerService bs = this.pulsar.getBrokerService();
-        Map<String, TopicStatsImpl> topicStatsMap = bs.getTopicStats();
+        Map<String, TopicStatsImpl> topicStatsMap = bs.getTopicStats(BrokerService.SCALAR_STATS_OPTIONS);
 
         for (Map.Entry<String, TopicStatsImpl> entry : topicStatsMap.entrySet()) {
             final String topicName = entry.getKey();
@@ -631,6 +654,13 @@ public class ResourceGroupService implements AutoCloseable{
         }
     }
 
+    // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
+    // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
+    private long getRemoteBrokerUsageExpiryMillis() {
+        return TimeUnit.SECONDS.toMillis(pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs())
+                * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
+    }
+
     // Periodically calculate the updated quota for all RGs in the background,
     // from the reports received from other brokers.
     // [Visibility for unit testing.]
@@ -641,12 +671,14 @@ public class ResourceGroupService implements AutoCloseable{
         // Calculate the quota for the next window for this RG, based on the observed usage.
         final Timer quotaCalcTimer = rgQuotaCalculationLatency.startTimer();
         BytesAndMessagesCount updatedQuota = new BytesAndMessagesCount();
+        final long remoteBrokerUsageExpiryMillis = getRemoteBrokerUsageExpiryMillis();
         this.resourceGroupsMap.forEach((rgName, resourceGroup) -> {
             BytesAndMessagesCount globalUsageStats;
             BytesAndMessagesCount localUsageStats;
             BytesAndMessagesCount confCounts;
             for (ResourceGroupMonitoringClass monClass : ResourceGroupMonitoringClass.values()) {
                 try {
+                    resourceGroup.removeStaleRemoteBrokerUsage(monClass, remoteBrokerUsageExpiryMillis);
                     globalUsageStats = resourceGroup.getGlobalUsageStats(monClass);
                     localUsageStats = resourceGroup.getLocalUsageStatsFromBrokerReports(monClass);
                     confCounts = resourceGroup.getConfLimits(monClass);
@@ -865,6 +897,11 @@ public class ResourceGroupService implements AutoCloseable{
 
     // Convenient shorthand, for MaxUsageReportSuppressRounds converted to a time interval in milliseconds.
     protected static long maxIntervalForSuppressingReportsMSecs;
+
+    // The number of publish rounds, on top of the longest silence of a running broker (MaxUsageReportSuppressRounds + 1
+    // rounds), after which the usage reported by a remote broker is considered stale: it allows for the delay between
+    // a broker publishing its usage and another broker receiving it.
+    protected static final int RemoteBrokerUsageExpiryExtraRounds = 2;
 
     // The percentage difference that is considered "within limits" to suppress usage reporting.
     // Setting this to 0 will also make us report in every round.

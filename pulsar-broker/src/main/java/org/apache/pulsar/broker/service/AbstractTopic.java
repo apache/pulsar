@@ -33,6 +33,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -45,6 +46,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -529,8 +531,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .updateBrokerValue(formatSchemaCompatibilityStrategy(schemaCompatibilityStrategy));
         topicPolicies.getDispatchRate().updateBrokerValue(dispatchRateInBroker(config));
         topicPolicies.getSchemaValidationEnforced().updateBrokerValue(config.isSchemaValidationEnforced());
-        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
-                config.getEntryFilterNames())));
+        updateBrokerEntryFilterNames();
         topicPolicies.getDispatcherPauseOnAckStatePersistentEnabled()
                 .updateBrokerValue(config.isDispatcherPauseOnAckStatePersistentEnabled());
         updateEntryFilters();
@@ -541,6 +542,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerTopicInMsg())
                 .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerTopicInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -556,6 +558,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerSubscriptionInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerSubscriptionInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
@@ -564,6 +567,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             .dispatchThrottlingRateInMsg(config.getDispatchThrottlingRatePerReplicatorInMsg())
             .dispatchThrottlingRateInByte(config.getDispatchThrottlingRatePerReplicatorInByte())
             .ratePeriodInSecond(1)
+            .relativeToPublishRate(config.isDispatchThrottlingRateRelativeToPublishRate())
             .build();
     }
 
@@ -1212,6 +1216,40 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
     }
 
+    /**
+     * Removes the producer from the {@code WaitForExclusive} queue and fails its pending admission, but only if it is
+     * still queued. Holds the same lock as promotion, so a producer that was already promoted (its epoch write in
+     * flight) is left alone: the admission completion path cleans it up.
+     *
+     * @return true if the producer was still queued and has been removed
+     */
+    public boolean removeWaitingExclusiveProducer(Producer producer, Throwable cause) {
+        // Fast path: most disconnects (e.g. mass disconnects on unload) involve no waiting producers
+        if (waitingExclusiveProducers.isEmpty()) {
+            return false;
+        }
+        CompletableFuture<Optional<Long>> waitingFuture = null;
+        lock.writeLock().lock();
+        try {
+            Iterator<Pair<Producer, CompletableFuture<Optional<Long>>>> it = waitingExclusiveProducers.iterator();
+            while (it.hasNext()) {
+                Pair<Producer, CompletableFuture<Optional<Long>>> pair = it.next();
+                if (pair.getKey() == producer) {
+                    it.remove();
+                    waitingFuture = pair.getValue();
+                    break;
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+        if (waitingFuture == null) {
+            return false;
+        }
+        waitingFuture.completeExceptionally(cause);
+        return true;
+    }
+
     protected void handleProducerRemoved(Producer producer) {
         // decrement usage only if this was a valid producer close
         USAGE_COUNT_UPDATER.decrementAndGet(this);
@@ -1363,6 +1401,17 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
         }
         updateActiveRateLimiters();
+    }
+
+    private void updateBrokerEntryFilterNames() {
+        topicPolicies.getEntryFilters().updateBrokerValue(new EntryFilters(String.join(",",
+                brokerService.pulsar().getConfiguration().getEntryFilterNames())));
+    }
+
+    // entryFilterNames is dynamic and can be updated online.
+    public void updateBrokerEntryFilters() {
+        updateBrokerEntryFilterNames();
+        updateEntryFilters();
     }
 
     public void updateEntryFilters() {
@@ -1579,12 +1628,22 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                     // processing in the same metadata store can cause deadlock while creating topic as
                     // create topic path may have blocking call on metadata-store. so, complete future on a
                     // separate thread to avoid deadlock.
-                    pulsar.getExecutor().execute(() -> result.complete(res));
+                    completeOnPulsarExecutor(pulsar, () -> result.complete(res));
                 }).exceptionally(ex -> {
-                    pulsar.getExecutor().execute(() -> result.completeExceptionally(ex.getCause()));
+                    completeOnPulsarExecutor(pulsar, () -> result.completeExceptionally(ex.getCause()));
                     return null;
                 });
         return result;
+    }
+
+    private static void completeOnPulsarExecutor(PulsarService pulsar, Runnable completion) {
+        try {
+            pulsar.getExecutor().execute(completion);
+        } catch (RejectedExecutionException e) {
+            // The executor has been shut down (the broker is closing). Complete inline so that the caller's
+            // future is not left pending forever.
+            completion.run();
+        }
     }
 
     private static CompletableFuture<Boolean> isNamespaceMigrationEnabledAsync(PulsarService pulsar, String topic) {

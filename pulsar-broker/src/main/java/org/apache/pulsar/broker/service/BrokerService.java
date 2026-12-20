@@ -48,8 +48,9 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.ObservableLongUpDownCounter;
-import io.prometheus.client.Gauge;
-import io.prometheus.client.Histogram;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.core.metrics.GaugeWithCallback;
+import io.prometheus.metrics.core.metrics.Histogram;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.io.Closeable;
 import java.io.IOException;
@@ -87,6 +88,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import lombok.AccessLevel;
@@ -115,6 +117,7 @@ import org.apache.pulsar.bookie.rackawareness.IsolatedBookieEnsemblePlacementPol
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -149,7 +152,9 @@ import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactory;
 import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactoryClassic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.broker.service.plugin.InvalidEntryFilterException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.SegmentLoadReporter;
 import org.apache.pulsar.broker.service.scalable.SegmentOwnerMetrics;
@@ -158,7 +163,6 @@ import org.apache.pulsar.broker.service.scalable.SegmentOwnerState;
 import org.apache.pulsar.broker.service.scalable.SegmentTopicPolicies;
 import org.apache.pulsar.broker.stats.BrokerOperabilityMetrics.TopicLoadFailureReason;
 import org.apache.pulsar.broker.stats.ClusterReplicationMetrics;
-import org.apache.pulsar.broker.stats.prometheus.metrics.ObserverGauge;
 import org.apache.pulsar.broker.stats.prometheus.metrics.Summary;
 import org.apache.pulsar.broker.storage.ManagedLedgerStorage;
 import org.apache.pulsar.broker.storage.ManagedLedgerStorageClass;
@@ -178,6 +182,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.internal.PropertiesUtils;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.configuration.BindAddress;
 import org.apache.pulsar.common.configuration.FieldContext;
 import org.apache.pulsar.common.configuration.FieldContextValidator;
@@ -201,10 +206,13 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.impl.AutoSubscriptionCreationOverrideImpl;
+import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.scalable.SegmentLoadStats;
@@ -240,15 +248,27 @@ public class BrokerService implements Closeable {
     private static final TimeoutException FAILED_TO_LOAD_TOPIC_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Failed to load topic within timeout", BrokerService.class,
                     "futureWithDeadline(...)");
+    /**
+     * Stats options for periodic internal callers that only read scalar counters and rates of a topic: they skip
+     * the publisher and consumer details, including the Key_Shared key hash ranges and draining hash snapshots.
+     */
+    public static final GetStatsOptions SCALAR_STATS_OPTIONS = GetStatsOptions.builder()
+            .excludePublishers(true)
+            .excludeConsumers(true)
+            .skipDrainingHashStats(true)
+            .build();
     private static final double GRACEFUL_SHUTDOWN_QUIET_PERIOD_RATIO_OF_TOTAL_TIMEOUT = 0.25d;
     private static final double GRACEFUL_SHUTDOWN_TIMEOUT_RATIO_OF_TOTAL_TIMEOUT = 0.5d;
     private static final Supplier<CompletableFuture<Boolean>> ALLOW_NEW_TOPIC =
             () -> CompletableFuture.completedFuture(true);
 
-    private static final Histogram backlogQuotaCheckDuration = Histogram.build()
+    // Nothing exports exemplars, so the histogram skips the sampling that 1.x histograms do by default.
+    private static final Histogram backlogQuotaCheckDuration = Histogram.builder()
             .name("pulsar_storage_backlog_quota_check_duration_seconds")
             .help("The duration of the backlog quota check process.")
-            .buckets(5, 10, 30, 60, 300)
+            .classicOnly()
+            .classicUpperBounds(5, 10, 30, 60, 300)
+            .withoutExemplars()
             .register();
 
     private final PulsarService pulsar;
@@ -306,24 +326,32 @@ public class BrokerService implements Closeable {
     public static final String TOPIC_LOOKUP_USAGE_METRIC_NAME = "pulsar.broker.request.topic.lookup.concurrent.usage";
     public static final String TOPIC_LOOKUP_LIMIT_METRIC_NAME = "pulsar.broker.request.topic.lookup.concurrent.limit";
     @PulsarDeprecatedMetric(newMetricName = TOPIC_LOOKUP_USAGE_METRIC_NAME)
-    private final ObserverGauge pendingLookupRequests;
+    private final GaugeWithCallback pendingLookupRequests;
     private final ObservableLongUpDownCounter pendingLookupOperationsCounter;
     private final ObservableLongUpDownCounter pendingLookupOperationsLimitCounter;
 
     public static final String TOPIC_LOAD_USAGE_METRIC_NAME = "pulsar.broker.topic.load.concurrent.usage";
     public static final String TOPIC_LOAD_LIMIT_METRIC_NAME = "pulsar.broker.topic.load.concurrent.limit";
     @PulsarDeprecatedMetric(newMetricName = TOPIC_LOAD_USAGE_METRIC_NAME)
-    private final ObserverGauge pendingTopicLoadRequests;
+    private final GaugeWithCallback pendingTopicLoadRequests;
     private final ObservableLongUpDownCounter pendingTopicLoadOperationsCounter;
     private final ObservableLongUpDownCounter pendingTopicLoadOperationsLimitCounter;
 
+    // The pending request gauges are per broker, but PrometheusRegistry.defaultRegistry is per JVM, so only one
+    // broker of a JVM can have them registered. This has the gauges that the brokers have registered, by name. A
+    // broker looks its names up here instead of letting the registry reject them: register() adds a collector before
+    // it checks the name, so a scrape that runs meanwhile gets two gauges of the same name and fails.
+    private static final Map<String, GaugeWithCallback> REGISTERED_PENDING_REQUEST_GAUGES = new HashMap<>();
+
     public static final String CONNECTION_RATE_LIMIT_COUNT_METRIC_NAME = "pulsar.broker.connection.rate_limit.count";
     private final LongCounter rateLimitedConnectionsCounter;
+    // Nothing exports exemplars, so the gauge skips the sampling that 1.x gauges do by default.
     @PulsarDeprecatedMetric(newMetricName = CONNECTION_RATE_LIMIT_COUNT_METRIC_NAME)
     @Deprecated
-    private static final Gauge throttledConnectionsGauge = Gauge.build()
+    private static final Gauge throttledConnectionsGauge = Gauge.builder()
             .name("pulsar_broker_throttled_connections")
             .help("Counter of connections throttled because of per-connection limit")
+            .withoutExemplars()
             .register();
 
     private final SingleThreadNonConcurrentFixedRateScheduler inactivityMonitor;
@@ -390,8 +418,13 @@ public class BrokerService implements Closeable {
     private Channel listenChannel;
     private Channel listenChannelTls;
 
+    @Getter(AccessLevel.PACKAGE)
+    private volatile RequestFrameMemoryController requestFrameMemoryController;
+
     private BrokerInterceptor interceptor;
     private final EntryFilterProvider entryFilterProvider;
+    private static final long REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS = 60;
+    private final Object entryFilterUpdateLock = new Object();
     private TopicFactory topicFactory;
 
     private Set<BrokerEntryMetadataInterceptor> brokerEntryMetadataInterceptors;
@@ -512,9 +545,8 @@ public class BrokerService implements Closeable {
 
         this.defaultServerBootstrap = defaultServerBootstrap();
 
-        this.pendingLookupRequests = ObserverGauge.build("pulsar_broker_lookup_pending_requests", "-")
-                .supplier(this::getPendingLookupRequest)
-                .register();
+        this.pendingLookupRequests = registerGaugeUnlessNameIsTaken(
+                "pulsar_broker_lookup_pending_requests", this::getPendingLookupRequest);
         this.pendingLookupOperationsCounter = pulsar.getOpenTelemetry().getMeter()
                 .upDownCounterBuilder(TOPIC_LOOKUP_USAGE_METRIC_NAME)
                 .setDescription("The number of pending lookup operations in the broker. "
@@ -530,10 +562,8 @@ public class BrokerService implements Closeable {
                 .buildWithCallback(
                         measurement -> measurement.record(pulsar.getConfig().getMaxConcurrentLookupRequest()));
 
-        this.pendingTopicLoadRequests = ObserverGauge.build(
-                        "pulsar_broker_topic_load_pending_requests", "-")
-                .supplier(this::getPendingTopicLoadRequests)
-                .register();
+        this.pendingTopicLoadRequests = registerGaugeUnlessNameIsTaken(
+                "pulsar_broker_topic_load_pending_requests", this::getPendingTopicLoadRequests);
         this.pendingTopicLoadOperationsCounter = pulsar.getOpenTelemetry().getMeter()
                 .upDownCounterBuilder(TOPIC_LOAD_USAGE_METRIC_NAME)
                 .setDescription("The number of pending topic load operations in the broker. "
@@ -603,6 +633,36 @@ public class BrokerService implements Closeable {
     private int getPendingTopicLoadRequests() {
         return pulsar.getConfig().getMaxConcurrentTopicLoadRequest()
                 - topicLoadRequestSemaphore.get().availablePermits();
+    }
+
+    private static GaugeWithCallback registerGaugeUnlessNameIsTaken(String name, IntSupplier currentValue) {
+        GaugeWithCallback gauge = GaugeWithCallback.builder()
+                .name(name)
+                .help("-")
+                .callback(callback -> callback.call(currentValue.getAsInt()))
+                .build();
+        synchronized (REGISTERED_PENDING_REQUEST_GAUGES) {
+            if (REGISTERED_PENDING_REQUEST_GAUGES.containsKey(name)) {
+                log.debug().attr("gauge", name).log("Prometheus gauge is already registered by another broker");
+                return gauge;
+            }
+            try {
+                PrometheusRegistry.defaultRegistry.register(gauge);
+                REGISTERED_PENDING_REQUEST_GAUGES.put(name, gauge);
+            } catch (IllegalArgumentException nameIsTaken) {
+                log.debug().attr("gauge", name).exceptionMessage(nameIsTaken)
+                        .log("Prometheus gauge is already registered");
+            }
+        }
+        return gauge;
+    }
+
+    private static void unregisterGaugeIfRegistered(GaugeWithCallback gauge) {
+        synchronized (REGISTERED_PENDING_REQUEST_GAUGES) {
+            if (REGISTERED_PENDING_REQUEST_GAUGES.values().remove(gauge)) {
+                PrometheusRegistry.defaultRegistry.unregister(gauge);
+            }
+        }
     }
 
     public void addTopicEventListener(TopicEventsListener... listeners) {
@@ -716,6 +776,20 @@ public class BrokerService implements Closeable {
         if (bindAddresses.size() == 0) {
             throw new IllegalArgumentException("At least one broker bind address must be configured");
         }
+        if (serviceConfig.getInProgressRequestFrameMemoryLimitEnabled() != RequestFrameMemoryMode.DISABLED) {
+            var managers = managedLedgerStorage.getStorageClasses().stream()
+                    .map(storage -> storage.getManagedLedgerFactory().getEntryCacheManager())
+                    .filter(RangeEntryCacheManagerImpl.class::isInstance)
+                    .map(RangeEntryCacheManagerImpl.class::cast).distinct().toList();
+            var telemetry = pulsar.getOpenTelemetry();
+            requestFrameMemoryController = RequestFrameMemoryController.create(
+                    serviceConfig.getInProgressRequestFrameMemoryLimitEnabled(),
+                    serviceConfig::getMaxMessagePublishBufferSizeInMB, telemetry.getMeter(),
+                    this::notifyRequestMemoryChanged,
+                    () -> managers.forEach(RangeEntryCacheManagerImpl::clearSharedPublishEntries));
+            managers.forEach(manager -> manager.setMarkSharedPublishEntries(true));
+            requestFrameMemoryController.start(telemetry.getPrometheusMetrics());
+        }
         for (BindAddress a : bindAddresses) {
             InetSocketAddress addr = new InetSocketAddress(a.getAddress().getHost(), a.getAddress().getPort());
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
@@ -817,7 +891,7 @@ public class BrokerService implements Closeable {
         try {
             TopicName parent = SegmentTopicName.getParentTopicName(topicName);
             long segmentId = SegmentTopicName.getSegmentId(topicName);
-            var stats = topic.getStats(false, false, false);
+            var stats = topic.getStats(SCALAR_STATS_OPTIONS);
             SegmentLoadStats load = new SegmentLoadStats(
                     stats.msgRateIn, stats.msgThroughputIn, stats.msgRateOut, stats.msgThroughputOut);
             reporter.reportIfChanged(parent, segmentId, load).exceptionally(ex -> {
@@ -1044,6 +1118,9 @@ public class BrokerService implements Closeable {
     public CompletableFuture<Void> closeAsync() {
         try {
             log.info("Shutting down Pulsar Broker service");
+            var requestMemoryStopped = requestFrameMemoryController == null
+                    ? CompletableFuture.<Void>completedFuture(null)
+                    : requestFrameMemoryController.closeAsync();
             consumedLedgersCheckScheduler.close();
 
             // shutdown executor for ledger deletion
@@ -1053,8 +1130,8 @@ public class BrokerService implements Closeable {
             }
 
             // unregister non-static metrics collectors
-            pendingTopicLoadRequests.unregister();
-            pendingLookupRequests.unregister();
+            unregisterGaugeIfRegistered(pendingTopicLoadRequests);
+            unregisterGaugeIfRegistered(pendingLookupRequests);
             if (segmentOwnerMetrics != null) {
                 segmentOwnerMetrics.close();
             }
@@ -1093,7 +1170,7 @@ public class BrokerService implements Closeable {
 
             CompletableFuture<CompletableFuture<Void>> cancellableDownstreamFutureReference = new CompletableFuture<>();
             CompletableFuture<Void> shutdownFuture =
-                    closeListenersAndConnections()
+                    requestMemoryStopped.thenCompose(__ -> closeListenersAndConnections())
                             .thenCompose(__ -> {
                                 // The worker event loops belong to PulsarService, which shuts them down once all the
                                 // components using them have closed their channels
@@ -1294,6 +1371,18 @@ public class BrokerService implements Closeable {
                 }
             }
         };
+    }
+
+    private void notifyRequestMemoryChanged() {
+        for (var loop : workerGroup) {
+            try {
+                loop.execute(() -> ServerCnx.requestMemoryChanged(requestFrameMemoryController));
+            } catch (RejectedExecutionException e) {
+                if (!loop.isShuttingDown()) {
+                    log.warn().exception(e).log("Failed to notify connections of request memory pressure");
+                }
+            }
+        }
     }
 
     private CompletableFuture<Void> closeChannel(Channel channel) {
@@ -1605,8 +1694,18 @@ public class BrokerService implements Closeable {
                     }
                 });
                 context.trace(TopicLoadingTracePoints.TOPIC_EXISTS, checkNonPartitionedTopicExists(topicName))
-                        .thenAccept(exists -> {
-                    if (!exists && !createIfMissing) {
+                        .thenCompose(exists -> {
+                            if (!exists && !createIfMissing) {
+                                return CompletableFuture.completedFuture(false);
+                            }
+                            // On a non-owner, the topic policy wait would start the policy cache initialization of
+                            // the namespace, which can take as long as topicPoliciesCacheInitTimeoutSeconds. The
+                            // ownership checker of the load checks again, because the bundle can move during the wait.
+                            return context.trace(TopicLoadingTracePoints.OWNERSHIP_BEFORE_TOPIC_POLICIES,
+                                    checkTopicNsOwnership(topicName.toString())).thenApply(__ -> true);
+                        })
+                        .thenAccept(load -> {
+                    if (!load) {
                         topicFuture.complete(Optional.empty());
                         return;
                     }
@@ -1721,7 +1820,7 @@ public class BrokerService implements Closeable {
 
     public CompletableFuture<Void> deleteTopic(String topic, boolean forceDelete) {
         topicEventsDispatcher.notify(topic, TopicEvent.DELETE, EventStage.BEFORE);
-        CompletableFuture<Void> result =  deleteTopicInternal(topic, forceDelete);
+        CompletableFuture<Void> result =  deleteTopicInternal(topic, forceDelete, null);
         topicEventsDispatcher.notifyOnCompletion(result, topic, TopicEvent.DELETE);
         return result;
     }
@@ -1730,7 +1829,15 @@ public class BrokerService implements Closeable {
         private final CompletableFuture<Void> deletion = new CompletableFuture<>();
     }
 
-    private CompletableFuture<Void> deleteTopicInternal(String topic, boolean forceDelete) {
+    /**
+     * @param errorUnlessOwner the error of a delete that retries after the topic's close, see
+     *                         {@link #deleteAfterClose}, and null for any other delete. A delete of an unloaded
+     *                         topic that {@link #deleteUnloadedTopicMetadataIfOwner} does not allow fails with this
+     *                         error, or with a {@link ServiceUnitNotReadyException} if it is null. Any other failure
+     *                         of that method fails the delete with its own error.
+     */
+    private CompletableFuture<Void> deleteTopicInternal(String topic, boolean forceDelete,
+                                                        Throwable errorUnlessOwner) {
         CompletableFuture<Optional<Topic>> cachedFuture = topics.get(topic);
         if (cachedFuture instanceof TopicDeletionFuture deletionFuture) {
             return deletionFuture.deletion;
@@ -1739,11 +1846,11 @@ public class BrokerService implements Closeable {
             // The managed ledger can be initialized before its broker Topic. Deleting metadata in that gap
             // would fence the ledger while initialization can still publish the deleted Topic into the cache.
             return cachedFuture.handle((ignored, error) -> null)
-                    .thenCompose(ignored -> deleteTopicInternal(topic, forceDelete));
+                    .thenCompose(ignored -> deleteTopicInternal(topic, forceDelete, errorUnlessOwner));
         }
         if (cachedFuture != null && cachedFuture.isCompletedExceptionally()) {
             if (topics.get(topic) != cachedFuture) {
-                return deleteTopicInternal(topic, forceDelete);
+                return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
             }
             // A timeout completes the public future before initialization and its managed-ledger cleanup finish.
             // Only the loader may remove this entry, otherwise a replacement can reuse the ledger it will close.
@@ -1753,11 +1860,11 @@ public class BrokerService implements Closeable {
         Optional<Topic> optTopic = cachedFuture == null ? Optional.empty() : extractTopic(cachedFuture);
         if (cachedFuture != null && optTopic.isEmpty()) {
             topics.remove(topic, cachedFuture);
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
         if (topics.get(topic) != cachedFuture) {
             // Loading or ownership may have installed a newer generation while the previous future completed.
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
 
         if (optTopic.isPresent()) {
@@ -1797,9 +1904,10 @@ public class BrokerService implements Closeable {
         // never publishes a Topic; the existing load and delete events continue to drive segment-owner observers.
         TopicDeletionFuture deletionFuture = new TopicDeletionFuture();
         if (topics.putIfAbsent(topic, deletionFuture) != null) {
-            return deleteTopicInternal(topic, forceDelete);
+            return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
-        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadata(topic)).whenComplete((ignored, error) -> {
+        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadataIfOwner(topic, errorUnlessOwner))
+                .whenComplete((ignored, error) -> {
             topics.remove(topic, deletionFuture);
             // A concurrent create must retry rather than treat an empty Optional as successful creation.
             deletionFuture.completeExceptionally(new ServiceUnitNotReadyException(
@@ -1816,6 +1924,7 @@ public class BrokerService implements Closeable {
     /**
      * A topic stays fenced in the cache while it is being closed (by an unload, say) or deleted, and fails a deletion
      * meanwhile. Wait for that close or deletion then, and delete whatever it left, as if this deletion came after it.
+     * A close that gave up the topic's bundle fails the deletion instead, as the fenced topic did.
      */
     private CompletableFuture<Void> deleteAfterClose(String topic, boolean forceDelete,
                                                      CompletableFuture<Optional<Topic>> cachedFuture, Topic loaded,
@@ -1831,9 +1940,57 @@ public class BrokerService implements Closeable {
             }
             return persistentTopic.getCloseFuture().handle((ignored, closeError) -> null)
                     .thenCompose(ignored -> topics.get(topic) != cachedFuture
-                            ? deleteTopicInternal(topic, forceDelete)
+                            ? deleteTopicInternal(topic, forceDelete, error)
                             // A failed close, or one handing the topic over to another broker, keeps it cached.
                             : CompletableFuture.failedFuture(error));
+        });
+    }
+
+    /**
+     * Deletes an unloaded topic's metadata if this broker owns the topic's bundle. The broker may have given the
+     * bundle up since the delete was accepted, and another broker may serve the topic by then. The caller holds the
+     * topic's reservation in the cache, which a bundle unload that starts from now on waits for, up to
+     * {@code namespaceBundleUnloadingTimeoutMs}. A bundle unload that started earlier made the ownership check fail
+     * before it looked at the cache.
+     *
+     * <p>The broker's own heartbeat namespace counts as owned. Lookups assign a heartbeat namespace to the broker that
+     * it is named after, so no other broker serves it, and the broker deletes its heartbeat topic at shutdown, after
+     * it released its bundles.
+     *
+     * @param errorUnlessOwner the error of a delete that retries after the topic's close, see
+     *                         {@link #deleteAfterClose}, and null for any other delete
+     */
+    private CompletableFuture<Void> deleteUnloadedTopicMetadataIfOwner(String topic, Throwable errorUnlessOwner) {
+        TopicName topicName = TopicName.get(topic);
+        // The same test as the lookups use, not the namespace's name: only a namespace that they assign to this
+        // broker alone is safe to delete from without owning the bundle.
+        String heartbeatBroker = NamespaceService.checkHeartbeatNamespace(topicName);
+        NamespaceService namespaceService = pulsar.getNamespaceService();
+        CompletableFuture<Boolean> ownsBundle;
+        if (heartbeatBroker != null && heartbeatBroker.equals(pulsar.getBrokerId())) {
+            ownsBundle = CompletableFuture.completedFuture(true);
+        } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
+            // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
+            // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
+            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
+            ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
+        } else {
+            // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
+            // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
+            // over. Checking once more is then the plain bundle check. The reservation keeps the topic from being
+            // loaded, and so from being fenced again, in between.
+            ownsBundle = namespaceService.checkTopicOwnership(topicName)
+                    .thenCompose(owned -> owned ? CompletableFuture.completedFuture(true)
+                            : namespaceService.checkTopicOwnership(topicName));
+        }
+        return ownsBundle.thenCompose(owned -> {
+            if (owned) {
+                return deleteUnloadedTopicMetadata(topic);
+            }
+            return CompletableFuture.failedFuture(errorUnlessOwner != null ? errorUnlessOwner
+                    : new ServiceUnitNotReadyException(
+                            "This broker does not own the topic " + topic + ". Please redo the lookup."));
         });
     }
 
@@ -2452,6 +2609,32 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /** Checks the shadow source in topic metadata without loading the topic. */
+    public CompletableFuture<Boolean> isShadowTopicAsync(TopicName topicName) {
+        if (!topicName.isPartitioned()) {
+            return hasShadowLedgerProperty(topicName);
+        }
+        var parent = TopicName.get(topicName.getPartitionedTopicName());
+        return fetchPartitionedTopicMetadataAsync(parent).thenCompose(metadata -> {
+            if (metadata.partitions == PartitionedTopicMetadata.NON_PARTITIONED) {
+                return hasShadowLedgerProperty(topicName);
+            }
+            return CompletableFuture.completedFuture(topicName.getPartitionIndex() < metadata.partitions
+                    && MapUtils.getString(metadata.properties, PROPERTY_SOURCE_TOPIC_KEY) != null);
+        });
+    }
+
+    private CompletableFuture<Boolean> hasShadowLedgerProperty(TopicName topicName) {
+        // Resolving the effective storage policy can start a system-topic reader and load the entire bundle.
+        // Query the configured factories directly for the immutable shadow source instead.
+        String name = topicName.getPersistenceNamingEncoding();
+        var checks = managedLedgerStorage.getStorageClasses().stream()
+                .map(storage -> storage.getManagedLedgerFactory().getManagedLedgerPropertiesAsync(name)
+                        .thenApply(properties -> MapUtils.getString(properties, PROPERTY_SOURCE_TOPIC_KEY) != null))
+                .toList();
+        return FutureUtil.waitForAll(checks).thenApply(__ -> checks.stream().anyMatch(CompletableFuture::join));
+    }
+
     @VisibleForTesting
     protected CompletableFuture<Map<String, String>> fetchTopicPropertiesAsync(TopicName topicName) {
         if (!topicName.isPartitioned()) {
@@ -2645,6 +2828,10 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {
                                                 final var latency = context.getSnapshot();
+                                                PublishTraceRule atLoad = brokerTraceRule;
+                                                if (atLoad != null) {
+                                                    persistentTopic.applyBrokerTraceOnce(atLoad);
+                                                }
                                                 if (!topicFuture.complete(Optional.of(persistentTopic))) {
                                                     // Check create persistent topic timeout.
                                                     if (topicFuture.isCompletedExceptionally()) {
@@ -2675,7 +2862,15 @@ public class BrokerService implements Closeable {
                                                         });
                                                     });
                                                 } else {
+                                                    PublishTraceRule latest = brokerTraceRule;
+                                                    if (latest != atLoad && latest != null) {
+                                                        persistentTopic.applyBrokerTraceOnce(latest);
+                                                    }
                                                     addTopicToStatsMaps(topicName, persistentTopic);
+                                                    if (topicName.isSegment() && scalableTopicService != null) {
+                                                        scalableTopicService.scheduleControllerOwnerCheck(
+                                                                topicName, persistentTopic);
+                                                    }
                                                 }
                                             })
                                             .exceptionally((ex) -> {
@@ -3238,6 +3433,64 @@ public class BrokerService implements Closeable {
             Optional<Topic> topic = extractTopic(t);
             topic.ifPresent(consumer::accept);
         });
+    }
+
+    /**
+     * Iterates over all loaded topics in the broker, and also over the topics that are still loading once their load
+     * completes. This is meant for dynamic configuration listeners: a topic that is still loading has already read
+     * the broker-level configuration when it was created, so it would otherwise keep the value from before the
+     * update. The consumer runs on the broker executor for a topic that completes its load later, and it reads the
+     * current configuration at that time.
+     */
+    private void forEachTopicIncludingLoading(Consumer<Topic> consumer) {
+        topics.forEach((n, t) -> {
+            if (t.isDone()) {
+                extractTopic(t).ifPresent(consumer);
+            } else {
+                t.thenAcceptAsync(topic -> topic.ifPresent(consumer), pulsar.getExecutor());
+            }
+        });
+    }
+
+    private final Map<TopicName, CompletableFuture<Void>> publishTraceStarts = new HashMap<>();
+    private final Object brokerTraceLock = new Object();
+    private volatile PublishTraceRule brokerTraceRule;
+
+    public CompletableFuture<PublishTraceResponse> serializePublishTraceStart(
+            TopicName name, Supplier<CompletableFuture<PublishTraceResponse>> action) {
+        var done = new CompletableFuture<Void>();
+        CompletableFuture<Void> previous;
+        synchronized (publishTraceStarts) {
+            previous = publishTraceStarts.put(name, done);
+        }
+        var ready = previous == null ? CompletableFuture.<Void>completedFuture(null) : previous;
+        return ready.thenComposeAsync(__ -> action.get(), executor()).whenComplete((result, error) -> {
+            synchronized (publishTraceStarts) {
+                publishTraceStarts.remove(name, done);
+            }
+            done.complete(null);
+        });
+    }
+
+    public Result startBrokerPublishTrace(String target, PublishTraceRule request) {
+        synchronized (brokerTraceLock) {
+            PublishTraceRule current = brokerTraceRule;
+            if (current != null && current.active(System.currentTimeMillis()) != null) {
+                return current.matches(request) ? current.result(target, "retained")
+                        : Result.failed(target, "A broker rule with different parameters is active", true);
+            }
+            brokerTraceRule = request;
+            forEachPersistentTopic(topic -> topic.applyBrokerTraceOnce(request));
+            pulsar.getExecutor().schedule(() -> {
+                synchronized (brokerTraceLock) {
+                    if (brokerTraceRule == request) {
+                        brokerTraceRule = null;
+                    }
+                }
+                forEachPersistentTopic(PersistentTopic::activePublishTraceRule);
+            }, Math.max(0, request.expiresAt() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            return request.result(target, "started");
+        }
     }
 
     public void forEachPersistentTopic(Consumer<PersistentTopic> consumer) {
@@ -3964,9 +4217,17 @@ public class BrokerService implements Closeable {
     }
 
     public Map<String, TopicStatsImpl> getTopicStats() {
+        return getTopicStats(new GetStatsOptions(false, false, false, false, false));
+    }
+
+    /**
+     * Collects the stats of every topic with the given options. Periodic callers that only read scalar counters
+     * or rates can pass {@link #SCALAR_STATS_OPTIONS} to avoid building the publisher and consumer details.
+     */
+    public Map<String, TopicStatsImpl> getTopicStats(GetStatsOptions getStatsOptions) {
         HashMap<String, TopicStatsImpl> stats = new HashMap<>();
 
-        forEachTopic(topic -> stats.put(topic.getName(), topic.getStats(false, false, false)));
+        forEachTopic(topic -> stats.put(topic.getName(), topic.getStats(getStatsOptions)));
 
         return stats;
     }
@@ -4022,6 +4283,24 @@ public class BrokerService implements Closeable {
                 return false;
             }
         });
+        // reject an entry filter name that is not an installed entry filter, otherwise every topic load fails
+        addDynamicConfigValidator("entryFilterNames", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
+            try {
+                // validate the names the way the broker configuration parses them: trimmed around the commas
+                entryFilterProvider.validateEntryFilters(
+                        String.join(",", FieldParser.stringToList(value, String.class)));
+            } catch (InvalidEntryFilterException e) {
+                log.warn()
+                        .attr("entryFilterNames", value)
+                        .exceptionMessage(e)
+                        .log("Configured entry filter not found");
+                return false;
+            }
+            return true;
+        });
         addDynamicConfigValidator("subscriptionPatternMaxLength", (value) -> {
             if (StringUtils.isBlank(value)) {
                 return true;
@@ -4032,6 +4311,22 @@ public class BrokerService implements Closeable {
             } catch (NumberFormatException e) {
                 return false;
             }
+        });
+
+        // an invalid name is ignored when the broker level value is applied, so a list without a valid name would
+        // reject every subscription
+        addDynamicConfigValidator("subscriptionTypesEnabled", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return false;
+            }
+            for (String subType : value.split(",", -1)) {
+                try {
+                    SubType.valueOf(subType.trim());
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
+            }
+            return true;
         });
 
         // (2) Listener Registration
@@ -4080,6 +4375,13 @@ public class BrokerService implements Closeable {
                     .updateCacheSizeAndThreshold(((int) managedLedgerCacheSizeMB) * 1024L * 1024L);
         });
 
+        registerConfigurationListener("maxMessagePublishBufferSizeInMB", ignored -> {
+            var controller = requestFrameMemoryController;
+            if (controller != null) {
+                controller.limitChanged();
+            }
+        });
+
         registerConfigurationListener("managedLedgerCacheCopyEntries", copyEntries -> {
             if (defaultManagedLedgerFactory.getEntryCacheManager() instanceof RangeEntryCacheManagerImpl manager) {
                 manager.updateCopyEntriesInCache((boolean) copyEntries);
@@ -4121,6 +4423,10 @@ public class BrokerService implements Closeable {
         // add listener to update message-dispatch-rate in byte for topic
         registerConfigurationListener("dispatchThrottlingRatePerTopicInByte", (dispatchRatePerTopicInByte) -> {
             updateTopicMessageDispatchRate();
+        });
+        // add listener to update the dispatch rate limiters of topics, subscriptions and replicators
+        registerConfigurationListener("dispatchThrottlingRateRelativeToPublishRate", (relativeToPublishRate) -> {
+            updateRelativeToPublishRateDispatchRates();
         });
         // add listener to update managed-ledger config to skipNonRecoverableLedgers
         registerConfigurationListener("autoSkipNonRecoverableData", (skipNonRecoverableLedger) -> {
@@ -4190,9 +4496,16 @@ public class BrokerService implements Closeable {
         // add listener to notify topic subscriptionTypesEnabled changed.
         registerConfigurationListener("subscriptionTypesEnabled", this::updateBrokerSubscriptionTypesEnabled);
 
+        // add listener to apply the broker entry filters to the loaded topics and their subscriptions
+        registerConfigurationListener("entryFilterNames", this::updateBrokerEntryFilters);
+
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMode",
+                (brokerDeleteInactiveTopicsMode) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds",
+                (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds) -> updateBrokerInactiveTopicPolicies());
 
         // add listener to notify partitioned topic defaultNumPartitions changed
         registerConfigurationListener("defaultNumPartitions", defaultNumPartitions -> {
@@ -4253,7 +4566,7 @@ public class BrokerService implements Closeable {
 
     private void updateMaxPublishRatePerTopicInMessages() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerPublishRate();
                     ((AbstractTopic) topic).updatePublishRateLimiter();
@@ -4263,7 +4576,7 @@ public class BrokerService implements Closeable {
 
     private void updateSubscribeRate() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     ((PersistentTopic) topic).updateBrokerSubscribeRate();
                     ((PersistentTopic) topic).updateSubscribeRateLimiter();
@@ -4284,7 +4597,7 @@ public class BrokerService implements Closeable {
     private void updateTopicMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerDispatchRate();
                     ((AbstractTopic) topic).updateDispatchRateLimiter();
@@ -4293,9 +4606,47 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /**
+     * Applies a changed {@code dispatchThrottlingRateRelativeToPublishRate} to the dispatch rate limiters of all
+     * loaded topics, subscriptions and replicators. A limiter is only rebuilt when its effective dispatch rate
+     * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
+     */
+    private void updateRelativeToPublishRateDispatchRates() {
+        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+            if (!(topic instanceof AbstractTopic abstractTopic)) {
+                return;
+            }
+            // topic
+            DispatchRateImpl topicRate = abstractTopic.getDispatchRate();
+            abstractTopic.updateBrokerDispatchRate();
+            if (!Objects.equals(topicRate, abstractTopic.getDispatchRate())) {
+                abstractTopic.updateDispatchRateLimiter();
+            }
+            // subscriptions
+            Map<String, DispatchRateImpl> subscriptionRates = new HashMap<>();
+            topic.getSubscriptions().forEach((subName, subscription) ->
+                    subscriptionRates.put(subName, abstractTopic.getSubscriptionDispatchRate(subName)));
+            abstractTopic.updateBrokerSubscriptionDispatchRate();
+            topic.getSubscriptions().forEach((subName, subscription) -> {
+                Dispatcher dispatcher = subscription.getDispatcher();
+                if (dispatcher != null && !Objects.equals(subscriptionRates.get(subName),
+                        abstractTopic.getSubscriptionDispatchRate(subName))) {
+                    dispatcher.updateRateLimiter();
+                }
+            });
+            // replicators
+            DispatchRateImpl replicatorRate = abstractTopic.getReplicatorDispatchRate();
+            abstractTopic.updateBrokerReplicatorDispatchRate();
+            if (!Objects.equals(replicatorRate, abstractTopic.getReplicatorDispatchRate())) {
+                topic.getReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+                topic.getShadowReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+            }
+        }));
+    }
+
     private void updateDispatchPauseOnAckStatePersistentEnabled() {
         this.pulsar().getExecutor().execute(() -> {
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     // Update policies.
                     PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -4308,7 +4659,7 @@ public class BrokerService implements Closeable {
     private void updateBrokerSubscriptionTypesEnabled(Object subscriptionTypesEnabled) {
         this.pulsar().getExecutor().execute(() -> {
             // update subscriptionTypesEnabled
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionTypesEnabled();
                 }
@@ -4316,8 +4667,56 @@ public class BrokerService implements Closeable {
         });
     }
 
+    private void updateBrokerEntryFilters(Object entryFilterNames) {
+        this.pulsar().getExecutor().execute(() -> {
+            final List<EntryFilter> replaced;
+            synchronized (entryFilterUpdateLock) {
+                try {
+                    replaced = entryFilterProvider.reloadBrokerEntryFilters();
+                } catch (Throwable t) {
+                    log.error().exception(t).log("Failed to reload the broker entry filters, keep the previous ones");
+                    return;
+                }
+            }
+            // A topic that is still loading has seeded its broker-level entry filters from the configuration before
+            // this update, so it is updated once it is loaded.
+            topics.values().forEach(topicFuture -> topicFuture.thenAcceptAsync(
+                    topic -> topic.ifPresent(this::applyBrokerEntryFilters), pulsar().getExecutor()));
+            // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
+            if (!replaced.isEmpty()) {
+                try {
+                    pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
+                            REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException e) {
+                    // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
+                    EntryFilterProvider.closeEntryFilters(replaced);
+                }
+            }
+        });
+    }
+
+    private void applyBrokerEntryFilters(Topic topic) {
+        // Both the topic and the dispatchers read the latest configuration here. The lock keeps two updates from
+        // interleaving on the same topic, so the last one to run leaves the state of the latest configuration.
+        synchronized (entryFilterUpdateLock) {
+            try {
+                if (topic instanceof AbstractTopic abstractTopic) {
+                    abstractTopic.updateBrokerEntryFilters();
+                }
+                topic.getSubscriptions().values().forEach(subscription -> {
+                    if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                        entryFilterSupport.refreshEntryFilters();
+                    }
+                });
+            } catch (Throwable t) {
+                log.error().attr("topic", topic.getName()).exception(t)
+                        .log("Failed to apply the broker entry filters to the topic");
+            }
+        }
+    }
+
     private void updateBrokerInactiveTopicPolicies() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (topic instanceof AbstractTopic abstractTopic) {
                 abstractTopic.updateBrokerInactiveTopicPolicies();
             }
@@ -4327,7 +4726,7 @@ public class BrokerService implements Closeable {
     private void updateSubscriptionMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic subscription
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionDispatchRate();
                 }
@@ -4344,7 +4743,7 @@ public class BrokerService implements Closeable {
     private void updateReplicatorMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic Replicator in Geo-replication
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                     if (topic instanceof AbstractTopic) {
                         ((AbstractTopic) topic).updateBrokerReplicatorDispatchRate();
                     }
@@ -4361,7 +4760,7 @@ public class BrokerService implements Closeable {
         this.pulsar().getExecutor().execute(() -> {
             // update managed-ledger config of each topic
 
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 try {
                     if (topic instanceof PersistentTopic) {
                         PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -4889,6 +5288,11 @@ public class BrokerService implements Closeable {
             baseTopicName = topicName;
         }
         return topicOrderedExecutor.chooseThread(baseTopicName);
+    }
+
+    @VisibleForTesting
+    Map<String, CompletableFuture<Optional<Topic>>> getTopicsMap() {
+        return topics;
     }
 
     @VisibleForTesting

@@ -123,6 +123,40 @@ public class BatchIndexAckPendingAcksTest extends SharedPulsarBaseTest {
         }
     }
 
+    @Test(dataProvider = "subscriptionTypes", timeOut = 60000)
+    public void testReplayAfterAbortedPartialAckDoesNotInflateUnackedCount(SubscriptionType type) throws Exception {
+        String topic = newTopicName();
+        int batchSize = 6;
+        try (ConsumerImpl<String> consumer = newConsumer(topic, type, "owner");
+             Producer<String> producer = newProducer(topic, batchSize)) {
+            PersistentSubscription subscription = getSubscription(topic);
+            Consumer owner = subscription.getConsumers().get(0);
+            MessageIdAdv batch = publishAndReceiveBatch(producer, consumer, batchSize);
+            assertUnacked(subscription, owner, batchSize);
+
+            // What Consumer#messageAcked does for a transactional partial ack of 2 batch indexes.
+            assertThat(owner.updateRemainingUnacked(batch.getLedgerId(), batch.getEntryId(), 2)).isTrue();
+            owner.incrementUnackedMessagesForTesting(-2);
+            assertUnacked(subscription, owner, 4);
+
+            // What PendingAckHandleImpl does when the transaction aborts: replay without touching pending acks.
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    (PersistentDispatcherMultipleConsumers) subscription.getDispatcher();
+            dispatcher.redeliverUnacknowledgedMessages(owner, List.of(position(batch)));
+
+            // The whole batch is delivered again to the same consumer.
+            for (int i = 0; i < batchSize; i++) {
+                assertThat(consumer.receive(10, SECONDS)).as("redelivered message %s", i).isNotNull();
+            }
+            // The map holds one entry of 6, so the counters must be 6, not 4 + 6.
+            Awaitility.await().atMost(10, SECONDS).untilAsserted(() -> {
+                assertThat(owner.getPendingAcks().getRemainingUnacked(batch.getLedgerId(), batch.getEntryId()))
+                        .isEqualTo(batchSize);
+                assertUnacked(subscription, owner, batchSize);
+            });
+        }
+    }
+
     @Test(dataProvider = "mergedAckScenarios", timeOut = 60000)
     public void testMergedBatchIndexAcksReleasePendingAck(SubscriptionType type, boolean ackHole) throws Exception {
         String topic = newTopicName();
