@@ -19,11 +19,13 @@
 package org.apache.pulsar.broker.service;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import java.io.IOException;
@@ -33,6 +35,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.EntryFilterDefinition;
 import org.apache.pulsar.broker.service.plugin.EntryFilterMetaData;
@@ -200,6 +204,54 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
             abstractTopic.updateEntryFilters();
             assertEquals(provider.loaded.getOrDefault("filterB", List.of()).size(), 0);
             verify(filterA, times(1)).close();
+        } finally {
+            FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", oldProvider, true);
+        }
+    }
+
+    @Test(timeOut = 300_000)
+    public void testReplacedFiltersAreClosedWhenRefreshingADispatcherFails() throws Exception {
+        final RecordingProvider provider = new RecordingProvider(conf);
+        provider.setMockEntryFilters(
+                new EntryFilterDefinition("filterA", null, EntryFilterTest.class.getName()),
+                new EntryFilterDefinition("filterB", null, EntryFilterTest.class.getName()));
+        final EntryFilterProvider oldProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", provider, true);
+        try {
+            final String topic = newTopicName();
+            admin.topics().createNonPartitionedTopic(topic);
+            final PersistentTopic persistentTopic =
+                    (PersistentTopic) pulsar.getBrokerService().getTopic(topic, false).get().orElseThrow();
+            admin.topicPolicies().setEntryFiltersPerTopic(topic, new EntryFilters("filterA"));
+            Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterA", List.of())
+                    .size(), 1));
+            final EntryFilter filterA = provider.loaded.get("filterA").get(0);
+
+            // A subscription whose dispatcher cannot be resolved must neither abort the policy update nor keep the
+            // replaced filters from being closed.
+            final PersistentSubscription failing = mock(PersistentSubscription.class);
+            when(failing.getName()).thenReturn("failing");
+            when(failing.getDispatcher()).thenThrow(new IllegalStateException("expected"));
+            persistentTopic.getSubscriptions().put("failing", failing);
+            try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                    .subscriptionName("sub").subscribe();
+                 Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create()) {
+                admin.topicPolicies().setEntryFiltersPerTopic(topic, new EntryFilters("filterB"));
+                Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterB",
+                        List.of()).size(), 1));
+                final EntryFilter filterB = provider.loaded.get("filterB").get(0);
+                verify(failing, atLeastOnce()).getDispatcher();
+
+                Awaitility.await().atMost(120, TimeUnit.SECONDS).untilAsserted(() -> verify(filterA, times(1))
+                        .close());
+                clearInvocations(filterA, filterB);
+                producer.send("after");
+                assertNotNull(consumer.receive(10, TimeUnit.SECONDS));
+                verify(filterA, never()).filterEntry(any(), any());
+                verify(filterB, times(1)).filterEntry(any(), any());
+            } finally {
+                persistentTopic.getSubscriptions().remove("failing");
+            }
         } finally {
             FieldUtils.writeField(pulsar.getBrokerService(), "entryFilterProvider", oldProvider, true);
         }
