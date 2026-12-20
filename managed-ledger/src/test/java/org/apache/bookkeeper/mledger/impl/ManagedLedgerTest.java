@@ -6385,8 +6385,10 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         String name = "trim-cursor-empty-current-" + durable;
         AtomicBoolean failNextTrimPut = new AtomicBoolean();
         AtomicBoolean delayNextTrimPut = new AtomicBoolean();
+        AtomicBoolean delayNextRolloverPut = new AtomicBoolean();
         CompletableFuture<Stat> trimPut = new CompletableFuture<>();
         CompletableFuture<Void> releaseRetryPut = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRolloverPut = new CompletableFuture<>();
         FaultInjectionMetadataStore store = spy(metadataStore);
         doAnswer(inv -> {
             if (failNextTrimPut.compareAndSet(true, false)) {
@@ -6395,6 +6397,10 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             if (delayNextTrimPut.compareAndSet(true, false)) {
                 CompletableFuture<Stat> actual = (CompletableFuture<Stat>) inv.callRealMethod();
                 return releaseRetryPut.thenCompose(ignored -> actual);
+            }
+            if (delayNextRolloverPut.compareAndSet(true, false)) {
+                CompletableFuture<Stat> actual = (CompletableFuture<Stat>) inv.callRealMethod();
+                return releaseRolloverPut.thenCompose(ignored -> actual);
             }
             return inv.callRealMethod();
         }).when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
@@ -6457,6 +6463,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 // Even if the empty current ledger is discarded by a write failure while an in-flight trim succeeds,
                 // a deferred durable Earliest cursor still keeps entryId == -1 for compacted topic readers.
                 reloaded.deleteCursor("reader");
+                drainExecutor(reloaded);
                 CompletableFuture<Void> retryTrim = new CompletableFuture<>();
                 delayNextTrimPut.set(true);
                 reloaded.internalTrimLedgers(true, retryTrim);
@@ -6465,6 +6472,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                         openCursorAsync(reloaded, "after-trim", InitialPosition.Earliest);
                 assertFalse(afterTrimFuture.isDone());
 
+                // Gate the replacement ledger's metadata write so the 100ms rollover retry cannot publish it
+                // or resend the failed entry before afterTrimFuture runs getFirstPosition() and assertions finish.
+                delayNextRolloverPut.set(true);
                 bkc.addEntryFailAfter(0, BKException.Code.WriteException);
                 reloaded.asyncAddEntry("trigger-empty-rollover".getBytes(UTF_8), new AddEntryCallback() {
                     @Override
@@ -6480,6 +6490,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 releaseRetryPut.complete(null);
                 retryTrim.get(5, TimeUnit.SECONDS);
                 ManagedCursor afterTrimCursor = afterTrimFuture.get(5, TimeUnit.SECONDS);
+                assertTrue(reloaded.getLedgersInfo().isEmpty());
                 assertEquals(afterTrimCursor.getMarkDeletedPosition(), expectedMarkDelete);
                 assertEquals(afterTrimCursor.getNumberOfEntries(), 0L);
             } else {
@@ -6516,7 +6527,39 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         } finally {
             trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
             releaseRetryPut.complete(null);
+            releaseRolloverPut.complete(null);
         }
+    }
+
+    @Test(timeOut = 20000)
+    public void testCreateCursorFailureCleansUpUninitializedReservation() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        @Cleanup ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("create-cursor-failure", config));
+        Position first = ledger.addEntry("zero".getBytes(UTF_8));
+        ledger.addEntry("one".getBytes(UTF_8));
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> ledger.getState() == ManagedLedgerImpl.State.LedgerOpened
+                        && ledger.getLedgersInfo().size() == 2);
+        drainExecutor(ledger);
+
+        IllegalArgumentException boom = new IllegalArgumentException("rate must be positive");
+        doThrow(boom).doCallRealMethod().when(ledger).createCursor(any(), eq("reader"));
+
+        CompletableFuture<ManagedCursor> failedOpen = openCursorAsync(ledger, "reader", InitialPosition.Earliest);
+        assertThatThrownBy(() -> failedOpen.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCause(boom);
+        assertTrue(ledger.uninitializedCursors.isEmpty());
+
+        // Subsequent trim is not blocked by a leaked uninitializedCursors entry, and same-name open succeeds.
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        ledger.internalTrimLedgers(true, trim);
+        trim.get(5, TimeUnit.SECONDS);
+        assertFalse(ledger.getLedgersInfo().containsKey(first.getLedgerId()));
+
+        ManagedCursor cursor = openCursorAsync(ledger, "reader", InitialPosition.Earliest).get(5, TimeUnit.SECONDS);
+        assertNotNull(cursor);
     }
 
     @Test(timeOut = 20000)
