@@ -1733,6 +1733,7 @@ public class PersistentSubscription extends AbstractSubscription {
             // Only the consumers' stats show the key hash ranges, which take a pass over the selector's hash ring
             Map<Consumer, List<Range>> consumerKeyHashRanges =
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
+                            && !getStatsOptions.isSkipKeySharedConsumerDetails()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
                 ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
@@ -1846,7 +1847,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
                                                          GetStatsOptions options, SubscriptionStatsImpl subStats) {
-        if (options.isSkipDrainingHashStats()) {
+        if (options.isSkipKeySharedConsumerDetails()) {
             return consumer.getStatsWithoutDrainingHashes();
         }
         if (options.isExcludeConsumers()) {
