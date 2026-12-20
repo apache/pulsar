@@ -18,10 +18,16 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.close;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.holdNextCursorPut;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.markDelete;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.openLedgerWithCursorSpy;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.openWithOwnershipCheck;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.readCursorInfo;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.resetCursor;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
@@ -33,8 +39,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
@@ -48,19 +52,15 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
-import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
-import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.api.Option;
-import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore.OperationType;
 import org.awaitility.Awaitility;
@@ -124,21 +124,9 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
     public void concurrentDeletesWaitForSubmittedCloseWrite(boolean failWrite) throws Exception {
         String name = "tenant/review/persistent/delete-during-close";
         String path = "/managed-ledgers/" + name + "/cursor";
-        AtomicBoolean interceptClose = new AtomicBoolean();
         CountDownLatch putStarted = new CountDownLatch(1);
         CompletableFuture<Void> releasePut = new CompletableFuture<>();
         FaultInjectionMetadataStore store = spy(metadataStore);
-        doAnswer(invocation -> {
-            if (!interceptClose.compareAndSet(true, false)) {
-                return invocation.callRealMethod();
-            }
-            byte[] value = invocation.getArgument(1);
-            Optional<Long> version = invocation.getArgument(2);
-            Set<Option> options = invocation.getArgument(3);
-            putStarted.countDown();
-            return releasePut.thenCompose(__ -> metadataStore.put(path, value, version, options));
-        }).when(store).put(eq(path), any(byte[].class), any(), anySet());
-
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl gatedFactory = new ManagedLedgerFactoryImpl(store, bkc);
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) gatedFactory.open(name, defaultConfig());
@@ -146,7 +134,7 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
         Position last = ledger.addEntry("unread".getBytes());
         DeleteCursorCallback delete = mock(DeleteCursorCallback.class);
         try {
-            interceptClose.set(true);
+            holdNextCursorPut(store, metadataStore, path, putStarted, releasePut);
             CompletableFuture<Void> closing = close(cursor);
             assertThat(putStarted.await(5, TimeUnit.SECONDS)).isTrue();
             ledger.asyncDeleteCursor(cursor.getName(), delete, 1);
@@ -328,9 +316,8 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
 
     @Test(dataProvider = "booleans", timeOut = 30000)
     public void delayedLowerAckCannotSupersedeQueuedHigherAck(boolean individual) throws Exception {
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("delayed-lower-ack",
-                defaultConfig().setThrottleMarkDelete(0)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(factory, "delayed-lower-ack",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -365,9 +352,8 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 30000)
     public void twoResetsMustNotHideTheCurrentAck() throws Exception {
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("tenant/review/persistent/two-resets",
-                defaultConfig().setThrottleMarkDelete(0)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(factory, "tenant/review/persistent/two-resets",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -497,25 +483,14 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
         CountDownLatch checking = new CountDownLatch(1);
         AtomicBoolean reject = new AtomicBoolean();
         String name = "tenant/review/persistent/ownership";
-        CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
-        factory.asyncOpen(name, defaultConfig().setThrottleMarkDelete(0), new AsyncCallbacks.OpenLedgerCallback() {
-            @Override
-            public void openLedgerComplete(ManagedLedger ledger, Object ctx) {
-                opened.complete(ledger);
-            }
-
-            @Override
-            public void openLedgerFailed(ManagedLedgerException failure, Object ctx) {
-                opened.completeExceptionally(failure);
-            }
-        }, () -> {
-            if (reject.compareAndSet(true, false)) {
-                checking.countDown();
-                throw new RejectedExecutionException("ownership checker stopped");
-            }
-            return CompletableFuture.completedFuture(true);
-        }, null);
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS);
+        ManagedLedgerImpl ledger = openWithOwnershipCheck(factory, name,
+                defaultConfig().setThrottleMarkDelete(0), () -> {
+                    if (reject.compareAndSet(true, false)) {
+                        checking.countDown();
+                        throw new RejectedExecutionException("ownership checker stopped");
+                    }
+                    return CompletableFuture.completedFuture(true);
+                });
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         ledger.addEntry("second".getBytes());
@@ -535,70 +510,5 @@ public class ManagedCursorCheckpointTest extends MockedBookKeeperTestCase {
             throw new AssertionError("reset done=" + reset.isDone() + ", close done=" + closing.isDone(), timeout);
         }
         assertThat(reset).isCompletedExceptionally();
-    }
-
-    private CompletableFuture<Void> markDelete(ManagedCursorImpl cursor, Position position) {
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        cursor.asyncMarkDelete(position, new MarkDeleteCallback() {
-            @Override
-            public void markDeleteComplete(Object ctx) {
-                future.complete(null);
-            }
-
-            @Override
-            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
-            }
-        }, null);
-        return future;
-    }
-
-    private CompletableFuture<Void> close(ManagedCursorImpl cursor) {
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
-            @Override
-            public void closeComplete(Object ctx) {
-                future.complete(null);
-            }
-
-            @Override
-            public void closeFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
-            }
-        }, null);
-        return future;
-    }
-
-    private CompletableFuture<Void> resetCursor(ManagedCursorImpl cursor, Position position) {
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        cursor.asyncResetCursor(position, false, new AsyncCallbacks.ResetCursorCallback() {
-            @Override
-            public void resetComplete(Object ctx) {
-                future.complete(null);
-            }
-
-            @Override
-            public void resetFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
-            }
-        });
-        return future;
-    }
-
-    private ManagedCursorInfo readCursorInfo(ManagedLedgerImpl ledger, ManagedCursorImpl cursor) throws Exception {
-        CompletableFuture<ManagedCursorInfo> future = new CompletableFuture<>();
-        ledger.getStore().asyncGetCursorInfo(ledger.getName(), cursor.getName(),
-                new MetaStoreCallback<ManagedCursorInfo>() {
-                    @Override
-                    public void operationComplete(ManagedCursorInfo result, Stat stat) {
-                        future.complete(result);
-                    }
-
-                    @Override
-                    public void operationFailed(MetaStoreException exception) {
-                        future.completeExceptionally(exception);
-                    }
-                });
-        return future.get(10, TimeUnit.SECONDS);
     }
 }

@@ -259,7 +259,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         try {
             // Brokers open managed ledgers with an ownership checker; without one the
             // reconciliation would fail fast on BadVersion instead of reaching the guard.
-            ManagedLedgerImpl ledger = openLedgerWithOwnershipChecker(gatedFactory, ledgerName, config,
+            ManagedLedgerImpl ledger = openWithOwnershipCheck(gatedFactory, ledgerName, config,
                     () -> CompletableFuture.completedFuture(true));
             ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
             ledger.addEntry("first".getBytes());
@@ -1226,9 +1226,8 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
     @Test(timeOut = 30000)
     public void testFlushAdmittedAfterRewindCannotRestoreOldPosition() throws Exception {
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("flush-after-rewind",
-                defaultConfig().setThrottleMarkDelete(0.001)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(factory, "flush-after-rewind",
+                defaultConfig().setThrottleMarkDelete(0.001));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -1662,9 +1661,8 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
     @Test(timeOut = 30000)
     public void testCloseBetweenAckValidationAndAdmission() throws Exception {
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("close-before-admission",
-                defaultConfig().setThrottleMarkDelete(0)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(factory, "close-before-admission",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -1693,9 +1691,8 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
 
     @Test(timeOut = 30000)
     public void testQueuedAcksShareTheOutcomeOfAHigherWrite() throws Exception {
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open("join-higher-write",
-                defaultConfig().setThrottleMarkDelete(0)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(factory, "join-higher-write",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -1744,9 +1741,8 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         OrderedExecutor worker = OrderedExecutor.newBuilder().numThreads(1).name("ack-worker").build();
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl ml = factoryWithWorker(worker);
-        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) ml.open("skip-covered-ack",
-                defaultConfig().setThrottleMarkDelete(0)));
-        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        ManagedLedgerImpl ledger = openLedgerWithCursorSpy(ml, "skip-covered-ack",
+                defaultConfig().setThrottleMarkDelete(0));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
         Position first = ledger.addEntry("first".getBytes());
         Position second = ledger.addEntry("second".getBytes());
@@ -1932,7 +1928,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgersBeforeSwitch);
     }
 
-    private ManagedLedgerImpl openLedgerWithOwnershipChecker(ManagedLedgerFactoryImpl factory, String ledgerName,
+    static ManagedLedgerImpl openWithOwnershipCheck(ManagedLedgerFactoryImpl factory, String ledgerName,
             ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) throws Exception {
         CompletableFuture<ManagedLedger> opened = new CompletableFuture<>();
         factory.asyncOpen(ledgerName, config, new AsyncCallbacks.OpenLedgerCallback() {
@@ -1965,7 +1961,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         return future;
     }
 
-    private CompletableFuture<Void> markDelete(ManagedCursorImpl cursor, Position position) {
+    static CompletableFuture<Void> markDelete(ManagedCursor cursor, Position position) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.asyncMarkDelete(position, new MarkDeleteCallback() {
             @Override
@@ -1981,7 +1977,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         return future;
     }
 
-    private CompletableFuture<Void> close(ManagedCursorImpl cursor) {
+    static CompletableFuture<Void> close(ManagedCursor cursor) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.asyncClose(new AsyncCallbacks.CloseCallback() {
             @Override
@@ -1997,7 +1993,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         return future;
     }
 
-    private CompletableFuture<Void> resetCursor(ManagedCursorImpl cursor, Position position) {
+    static CompletableFuture<Void> resetCursor(ManagedCursor cursor, Position position) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.asyncResetCursor(position, false, new AsyncCallbacks.ResetCursorCallback() {
             @Override
@@ -2013,7 +2009,7 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         return future;
     }
 
-    private ManagedCursorInfo readCursorInfo(ManagedLedgerImpl ledger, ManagedCursorImpl cursor) throws Exception {
+    static ManagedCursorInfo readCursorInfo(ManagedLedgerImpl ledger, ManagedCursor cursor) throws Exception {
         CompletableFuture<ManagedCursorInfo> future = new CompletableFuture<>();
         ledger.getStore().asyncGetCursorInfo(ledger.getName(), cursor.getName(),
                 new MetaStoreCallback<ManagedCursorInfo>() {
@@ -2028,6 +2024,23 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
                     }
                 });
         return future.get(10, TimeUnit.SECONDS);
+    }
+
+    // Intercept just the next write. A cursor recreated under the same path must be free to write immediately.
+    static void holdNextCursorPut(FaultInjectionMetadataStore store, FaultInjectionMetadataStore metadataStore,
+                                  String path, CountDownLatch started, CompletableFuture<Void> release) {
+        doAnswer(inv -> {
+            Set<Option> options = inv.getArgument(3);
+            started.countDown();
+            return release.thenCompose(__ -> metadataStore.put(path, inv.getArgument(1), inv.getArgument(2), options));
+        }).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any(), anySet());
+    }
+
+    static ManagedLedgerImpl openLedgerWithCursorSpy(ManagedLedgerFactoryImpl factory, String name,
+                                                     ManagedLedgerConfig config) throws Exception {
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, config));
+        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq("cursor"));
+        return ledger;
     }
 
     private void assertCursorInfoPosition(ManagedCursorInfo info, Position position) {
