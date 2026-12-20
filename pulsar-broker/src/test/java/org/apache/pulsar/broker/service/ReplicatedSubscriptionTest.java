@@ -215,10 +215,10 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
 
     /**
      * A subscription update from the remote cluster moves the local mark-delete position without any ack from the
-     * local consumer, so the update must also release the local consumer's pending acks up to that position.
+     * local consumer. Only Shared can release pending acks based on that position alone.
      */
     @Test(dataProvider = "individualAckSubscriptionTypes", timeOut = 60_000)
-    public void testSubscriptionUpdateReleasesLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
+    public void testSubscriptionUpdateLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
         String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscriptionpendingacks");
         String topicName = "persistent://" + namespace + "/mytopic";
         String subscriptionName = "cluster-subscription";
@@ -244,7 +244,7 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .replicateSubscriptionState(true)
                 .messageListener((consumer, message) -> consumer.acknowledgeAsync(message))
                 .subscribe();
-        // r2 has the messages dispatched to its receiver queue and never acknowledges them
+        // r2 has the messages dispatched to its receiver queue before any local acknowledgement
         @Cleanup
         Consumer<byte[]> nonAckingConsumer = client2.newConsumer()
                 .topic(topicName)
@@ -277,10 +277,18 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             producer.send("message".getBytes(StandardCharsets.UTF_8));
             Position markDeletePosition = subscription2.getCursor().getMarkDeletedPosition();
             assertThat(markDeletePosition).isGreaterThanOrEqualTo(firstPendingPosition);
-            assertThat(pendingPositions(serviceConsumer2))
-                    .as("pending acks of r2's consumer at or before mark-delete position %s", markDeletePosition)
-                    .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            if (subscriptionType == SubscriptionType.Key_Shared) {
+                assertThat(pendingPositions(serviceConsumer2)).contains(firstPendingPosition);
+            } else {
+                assertThat(pendingPositions(serviceConsumer2))
+                        .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            }
         });
+        if (subscriptionType == SubscriptionType.Key_Shared) {
+            nonAckingConsumer.acknowledge(nonAckingConsumer.receive(5, TimeUnit.SECONDS));
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pendingPositions(serviceConsumer2)).doesNotContain(firstPendingPosition));
+        }
         // the stored messages are non-batched, so each pending ack holds exactly one unacked message
         Awaitility.await().untilAsserted(() -> assertThat(serviceConsumer2.getUnackedMessages())
                 .isEqualTo(serviceConsumer2.getPendingAcks().size()));
