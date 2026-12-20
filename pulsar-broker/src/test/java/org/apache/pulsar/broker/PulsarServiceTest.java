@@ -29,6 +29,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertSame;
@@ -41,6 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,6 +57,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -73,6 +77,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -417,6 +422,19 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
                 "http://localhost:" + pulsar.getWebService().getListenPortHTTP().get());
         assertEquals(pulsar.getWebServiceAddressTls(),
                 "https://localhost:" + pulsar.getWebService().getListenPortHTTPS().get());
+    }
+
+    @Test
+    public void testOffloaderReadSchedulerWithoutConfiguredReadThreads() throws Exception {
+        cleanup();
+        setup();
+        // Offload policies built from a broker.conf that sets a driver but no managedLedgerOffloadReadThreads
+        // leave the read threads null, and the scheduler must fall back to the default instead of failing
+        OffloadPoliciesImpl policies = OffloadPoliciesImpl.create(new Properties());
+        assertNull(policies.getManagedLedgerOffloadReadThreads());
+        OrderedScheduler scheduler = pulsar.getOffloaderReadScheduler(policies);
+        assertNotNull(scheduler);
+        assertFalse(scheduler.isShutdown());
     }
 
     @Test
