@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.Position;
@@ -184,6 +186,57 @@ public class ManagedCursorLifecycleProgressTest extends MockedBookKeeperTestCase
         } finally {
             ledger.close();
         }
+    }
+
+    @Test(dataProvider = "cacheEvictionModes", timeOut = 30000)
+    public void testAddAndReadAheadKeepCacheEvictionModeAfterConfigChange(boolean expectedReadCount) throws Exception {
+        // Keep TTL eviction from masking eviction by cursor position.
+        factory.updateCacheEvictionTimeThreshold(TimeUnit.MINUTES.toNanos(1));
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("cache-after-config-change",
+                readAheadConfig(expectedReadCount));
+        try {
+            ManagedCursorImpl reader = (ManagedCursorImpl) ledger.openCursor("reader");
+            ManagedCursor other = ledger.openCursor("other");
+            ledger.setConfig(readAheadConfig(!expectedReadCount));
+
+            Position first = ledger.addEntry(new byte[]{1});
+            Position second = ledger.addEntry(new byte[]{2});
+            Position third = ledger.addEntry(new byte[]{3});
+            assertThat(ledger.entryCache.hasEntry(first)).isTrue();
+            List<Entry> entries = reader.readEntries(1);
+            try {
+                assertThat(entries).singleElement().extracting(Entry::hasExpectedReads).isEqualTo(expectedReadCount);
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            other.seek(second);
+            ledger.waitForPendingCacheEvictions();
+            assertThat(ledger.entryCache.hasEntry(first)).as("retained after both cursors pass the first entry")
+                    .isEqualTo(expectedReadCount);
+
+            // Both cursors have backlog. Only position-based eviction needs to enable caching for backlog reads.
+            ledger.checkCursorsToCacheEntries();
+            assertThat(reader.isCacheReadEntry()).isEqualTo(!expectedReadCount);
+            ledger.entryCache.clear();
+            assertThat(ledger.entryCache.hasEntry(third)).isFalse();
+            reader.readEntries(1).forEach(Entry::release);
+            assertThat(reader.getReadPosition()).isEqualTo(third);
+            await().untilAsserted(() -> {
+                assertThat(ledger.entryCache.hasEntry(third)).as("read ahead").isTrue();
+                assertThat(reader.isReadAheadInProgress()).isFalse();
+            });
+        } finally {
+            ledger.close();
+        }
+    }
+
+    private static ManagedLedgerConfig readAheadConfig(boolean expectedReadCount) {
+        ManagedLedgerConfig config = defaultConfig();
+        config.setCacheEvictionByExpectedReadCount(expectedReadCount);
+        config.setReadAheadEnabled(true);
+        config.setMinimumBacklogCursorsForCaching(1);
+        config.setMinimumBacklogEntriesForCaching(1);
+        return config;
     }
 
     private static Callable<Void> startTogether(CountDownLatch ready, CountDownLatch start, Runnable operation) {
