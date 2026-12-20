@@ -29,7 +29,6 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectSortedMap;
 import it.unimi.dsi.fastutil.longs.LongBidirectionalIterator;
 import java.io.Closeable;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
@@ -74,7 +73,7 @@ class NegativeAcksTracker implements Closeable {
     }
 
     private void triggerRedelivery(Timeout t) {
-        Set<MessageId> messagesToRedeliver = new HashSet<>();
+        Set<MessageId> messagesToRedeliver = new UnAckedMessageTracker.RedeliverySet();
         synchronized (this) {
             if (t != this.timeout) {
                 // The timeout was replaced by an earlier one or the tracker was closed
@@ -168,7 +167,7 @@ class NegativeAcksTracker implements Closeable {
             if (span != null || ((MessageIdAdv) messageId).getFirstChunkMessageId() != null) {
                 MessageIdAdv msgId = (MessageIdAdv) messageId;
                 nackedMessageIds.computeIfAbsent(msgId.getLedgerId(), k -> new Long2ObjectOpenHashMap<>())
-                        .put(msgId.getEntryId(), messageId);
+                        .put(msgId.getEntryId(), bindChunkDelivery(msgId));
             }
         }
 
@@ -200,6 +199,20 @@ class NegativeAcksTracker implements Closeable {
             this.timeout.cancel();
             scheduleRedelivery(backoffMs);
         }
+    }
+
+    private MessageIdAdv bindChunkDelivery(MessageIdAdv id) {
+        if (id instanceof ChunkMessageIdImpl chunk && consumer instanceof ConsumerImpl<?> single
+                && single.chunkRedeliveryTracker() != null) {
+            // A deserialized ID lacks the first chunk reference that identifies this delivery at timeout.
+            MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);
+            if (chunks != null && chunks[0] != chunk.getFirstChunkMessageId()) {
+                var bound = new ChunkMessageIdImpl(chunks[0], chunk);
+                bound.setTracingSpan(chunk.getTracingSpan());
+                return bound;
+            }
+        }
+        return id;
     }
 
     private void scheduleRedelivery(long delayMs) {

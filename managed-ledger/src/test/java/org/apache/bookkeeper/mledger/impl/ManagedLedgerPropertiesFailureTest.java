@@ -86,7 +86,7 @@ public class ManagedLedgerPropertiesFailureTest extends MockedBookKeeperTestCase
             assertThat(coalescedMigration).isNotDone();
             assertThat(propertyUpdate).isNotDone();
 
-            // A rollover version conflict fences the ledger and intentionally leaves the metadata mutex locked.
+            // A rollover version conflict fences the ledger: the updates deferred on the metadata mutex fail as fenced
             rolloverUpdate.completeExceptionally(new MetadataStoreException.BadVersionException("injected failure"));
             assertFailedWith(migration, ManagedLedgerFencedException.class);
             assertFailedWith(coalescedMigration, ManagedLedgerFencedException.class);
