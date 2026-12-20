@@ -22,8 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,6 +35,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -72,6 +75,7 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandSendReceipt;
@@ -379,6 +383,21 @@ public class ClientCnxTest {
         cnx.registerTopicListWatcher(0, mock(TopicListWatcher.class));
         // idle check should now return false since there's a registered watcher
         assertFalse(cnx.idleCheck());
+    }
+
+    @Test
+    public void testTxnResponseWithoutHandlerDoesNotCloseTheSharedChannel() {
+        ClientCnx cnx = spy(
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class)));
+        Channel channel = mock(Channel.class);
+        doReturn(channel).when(cnx).channel();
+
+        // A response for a transaction coordinator that has no handler on this connection.
+        CommandEndTxnResponse response = new CommandEndTxnResponse()
+                .setRequestId(1).setTxnidMostBits(1).setTxnidLeastBits(1);
+        cnx.handleEndTxnResponse(response);
+
+        verify(channel, never()).close();
     }
 
     @Test
