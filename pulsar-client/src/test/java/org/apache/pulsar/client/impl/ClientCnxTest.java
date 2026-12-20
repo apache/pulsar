@@ -20,7 +20,10 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -28,6 +31,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
@@ -51,6 +55,7 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandSendReceipt;
@@ -372,6 +377,25 @@ public class ClientCnxTest {
         assertFalse(cnx.idleCheck());
         cnx.removeTransactionMetaStoreHandler(1, handler);
         assertTrue(cnx.idleCheck());
+    }
+
+    @Test
+    public void testTxnResponseForDeregisteredHandlerDoesNotCloseTheSharedChannel() {
+        ClientCnx cnx = spy(
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class)));
+        Channel channel = mock(Channel.class);
+        doReturn(channel).when(cnx).channel();
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+
+        // A response of the old coordinator leader arrives after the handler moved to another leader.
+        CommandEndTxnResponse response = new CommandEndTxnResponse()
+                .setRequestId(1).setTxnidMostBits(1).setTxnidLeastBits(1);
+        cnx.handleEndTxnResponse(response);
+
+        verify(channel, never()).close();
+        verify(handler, never()).handleEndTxnResponse(any());
     }
 
     @Test

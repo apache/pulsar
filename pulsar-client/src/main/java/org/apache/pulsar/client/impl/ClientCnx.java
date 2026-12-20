@@ -1672,8 +1672,10 @@ public class ClientCnx extends PulsarHandler {
     private TransactionMetaStoreHandler checkAndGetTransactionMetaStoreHandler(long tcId) {
         TransactionMetaStoreHandler handler = transactionMetaStoreHandlers.get(tcId);
         if (handler == null) {
-            channel().close();
-            log.warn("Close the channel since can't get the transaction meta store handler, will reconnect later.");
+            // The connection is shared with producers and consumers, and a handler that moved to another leader has
+            // already deregistered from it, so a late response is dropped; the request is retried by its handler.
+            log.warn().attr("tcId", tcId)
+                    .log("Dropping a transaction coordinator response, no handler is registered");
         }
         return handler;
     }
