@@ -89,6 +89,7 @@ import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.ProducerStats;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicDoesNotExistException;
 import org.apache.pulsar.client.api.Schema;
@@ -233,19 +234,25 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // When null, this consumer owns its own producers (the historical behavior) and is responsible
     // for closing them in closeAsync().
     private volatile RetryOrDlqProducerProvider retryOrDlqProducerProvider;
-    // Ensures stats.setRetryLetterProducerStats / setDeadLetterProducerStats is invoked at most
-    // once when running under a shared provider. Without this guard each reconsumeLater call
-    // from any partition sub-consumer would re-publish the same shared ProducerStats back into
-    // this consumer's ConsumerStats, generating N contended volatile writes per retry (where N
-    // is the number of concurrent reconsumeLater callers) with no additional information.
-    private final AtomicBoolean sharedRetryLetterStatsBound = new AtomicBoolean(false);
-    private final AtomicBoolean sharedDeadLetterStatsBound = new AtomicBoolean(false);
+    // When running under a shared provider, the provider may replace a producer that reached a
+    // terminal state (see SharedRetryOrDlqProducerProvider#isTerminal). These fields remember the
+    // ProducerStats instance currently published into this consumer's ConsumerStats, so the stats
+    // are only rewritten when the provider actually hands out a *different* producer. Comparing the
+    // reference (rather than a one-shot CAS) keeps the stats pointing at the live producer after a
+    // replacement, while still avoiding a contended volatile write on every reconsumeLater call.
     // While a shared provider is installed, retryLetterProducer / deadLetterProducer stay null on
     // this consumer (the provider owns them). These mirror the most recently handed-out shared
     // producer so that the @VisibleForTesting getters -- and the broker tests built on them --
     // keep returning the effective producer instead of null.
     private volatile Producer<byte[]> sharedRetryLetterProducer;
     private volatile Producer<byte[]> sharedDeadLetterProducer;
+    // ProducerStats instance currently published into this consumer's ConsumerStats by the
+    // shared-provider path. Used to detect a producer replacement without racing on a one-shot
+    // boolean (see bindSharedDeadLetterProducerStats).
+    @SuppressWarnings("deprecation")
+    private volatile ProducerStats boundRetryLetterProducerStats;
+    @SuppressWarnings("deprecation")
+    private volatile ProducerStats boundDeadLetterProducerStats;
 
     protected volatile boolean paused;
 
@@ -2761,14 +2768,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         RetryOrDlqProducerProvider provider = retryOrDlqProducerProvider;
         if (provider != null) {
             return provider.getOrCreateDeadLetterProducer(schema).whenComplete((producer, ex) -> {
-                // Only bind the shared ProducerStats into this consumer's ConsumerStats once.
-                // Subsequent reconsumeLater invocations would otherwise republish the exact same
-                // reference, generating pointless volatile writes under contention.
+                // Republish the shared ProducerStats only when the provider handed out a producer
+                // whose stats are not the ones already bound. The provider replaces terminal
+                // producers, so a reference equality check keeps the consumer's stats pointing at
+                // the live producer instead of a stale one, without a write on every call.
                 if (ex == null && producer != null) {
                     sharedDeadLetterProducer = producer;
-                    if (sharedDeadLetterStatsBound.compareAndSet(false, true)) {
-                        stats.setDeadLetterProducerStats(producer.getStats());
-                    }
+                    bindSharedDeadLetterProducerStats(producer.getStats());
                 }
             });
         }
@@ -2846,16 +2852,42 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    /**
+     * Bind the shared dead-letter producer's stats into this consumer's {@link ConsumerStats}.
+     *
+     * <p>Only rewrites the stats when the provider handed out a producer whose stats instance
+     * differs from the one already bound. A shared provider can replace a producer that reached a
+     * terminal state, so a one-shot bind would leave the consumer reporting the stats of a producer
+     * that is no longer used. Reference comparison keeps the write count at one per producer
+     * replacement while always tracking the live instance.
+     */
+    @SuppressWarnings("deprecation")
+    private void bindSharedDeadLetterProducerStats(ProducerStats producerStats) {
+        if (producerStats != boundDeadLetterProducerStats) {
+            boundDeadLetterProducerStats = producerStats;
+            stats.setDeadLetterProducerStats(producerStats);
+        }
+    }
+
+    /**
+     * Retry-letter counterpart of {@link #bindSharedDeadLetterProducerStats(ProducerStats)}.
+     */
+    @SuppressWarnings("deprecation")
+    private void bindSharedRetryLetterProducerStats(ProducerStats producerStats) {
+        if (producerStats != boundRetryLetterProducerStats) {
+            boundRetryLetterProducerStats = producerStats;
+            stats.setRetryLetterProducerStats(producerStats);
+        }
+    }
+
     private CompletableFuture<Producer<byte[]>> initRetryLetterProducerIfNeeded() {
         RetryOrDlqProducerProvider provider = retryOrDlqProducerProvider;
         if (provider != null) {
             return provider.getOrCreateRetryLetterProducer(schema).whenComplete((producer, ex) -> {
-                // See initDeadLetterProducerIfNeeded for the one-shot-binding rationale.
+                // See initDeadLetterProducerIfNeeded for the rebinding rationale.
                 if (ex == null && producer != null) {
                     sharedRetryLetterProducer = producer;
-                    if (sharedRetryLetterStatsBound.compareAndSet(false, true)) {
-                        stats.setRetryLetterProducerStats(producer.getStats());
-                    }
+                    bindSharedRetryLetterProducerStats(producer.getStats());
                 }
             });
         }
@@ -3755,9 +3787,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @VisibleForTesting
     public Producer<byte[]> getRetryLetterProducer() {
-        if (retryLetterProducer != null && retryLetterProducer.isDone() && !retryLetterProducer.isCompletedExceptionally()
-                && !retryLetterProducer.isCancelled()) {
-            return retryLetterProducer.join();
+        CompletableFuture<Producer<byte[]>> owned = retryLetterProducer;
+        if (owned != null && owned.isDone() && !owned.isCompletedExceptionally()
+                && !owned.isCancelled()) {
+            return owned.join();
         }
         // Under a shared provider the consumer does not own the producer; return the one it was
         // most recently handed so callers (and tests) can still inspect it.

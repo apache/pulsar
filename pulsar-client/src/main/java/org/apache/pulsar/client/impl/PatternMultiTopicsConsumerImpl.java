@@ -368,6 +368,13 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                                     groupedTopicRemoved, partitions));
                             partitionedTopics.remove(groupedTopicRemoved, partitions);
                             removeTopicMessagesFromUnackedTracker(groupedTopicRemoved);
+                            // The base topic is gone from this consumer, so nobody will ask for its
+                            // retry/DLQ producers again. Partition sub-consumers used to release
+                            // their own producers in closeAsync(); with a shared provider installed
+                            // they no longer own them, so release the provider here. Without this a
+                            // long-running Pattern consumer accumulates providers (and their open
+                            // producers) with topic churn until the whole consumer is closed.
+                            removeSharedRetryOrDlqProducerProvider(groupedTopicRemoved);
                         }
                     }
                 }

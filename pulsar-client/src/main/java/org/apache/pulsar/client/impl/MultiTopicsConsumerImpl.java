@@ -1378,11 +1378,12 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     /**
      * Remove and close the shared retry/DLQ producer provider associated with the given
      * subscription-level topic name. Invoked when a topic is being fully unsubscribed from this
-     * consumer (either via an explicit {@link #unsubscribeAsync(String)} or when a Pattern
-     * subscription detects that the topic has been deleted on the broker side). Safe to call
-     * when no provider exists for the given key -- this is simply a no-op.
+     * consumer (either via an explicit {@link #unsubscribeAsync(String)}, when a Pattern
+     * subscription detects that the topic has been deleted on the broker side, or when the last
+     * partition of a partitioned topic is removed). Safe to call when no provider exists for the
+     * given key -- this is simply a no-op.
      */
-    private void removeSharedRetryOrDlqProducerProvider(String subscriptionTopicName) {
+    protected void removeSharedRetryOrDlqProducerProvider(String subscriptionTopicName) {
         SharedRetryOrDlqProducerProvider removed = sharedRetryOrDlqProducerProviders.remove(subscriptionTopicName);
         if (removed != null) {
             removed.close().exceptionally(ex -> {

@@ -22,6 +22,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -478,6 +479,16 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
                     "after rebuild, all partitions must still point at a single shared producer");
         });
 
+        // The parent consumer's stats must follow the *live* producer. With a one-shot binding the
+        // stats stayed on the dead instance, so this is a regression check for the rebinding path.
+        Producer<byte[]> after = mtConsumer.getSharedDeadLetterProducerForTesting(topic);
+        Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            ProducerStats bound = consumer.getStats().getDeadLetterProducerStats();
+            assertNotNull(bound, "the parent consumer must expose dead-letter producer stats");
+            assertSame(after.getStats(), bound,
+                    "the parent consumer must report the live shared producer's stats after a rebuild");
+        });
+
         // Messages from both rounds must be readable from the DLQ topic, proving the rebuilt
         // producer really works.
         Set<String> dlqPayloads = new HashSet<>();
@@ -711,19 +722,79 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         });
     }
 
+    /**
+     * A Pattern subscription must release the shared provider once every partition of a base topic
+     * has been removed from this consumer. Partition sub-consumers no longer own their retry/DLQ
+     * producers under a shared provider, so without an explicit release in the
+     * "all partitions removed" branch a long-running regex consumer would accumulate providers
+     * (and their open producers) with topic churn until the whole consumer is closed.
+     */
+    @Test(timeOut = 120_000)
+    public void testPatternRemovalReleasesSharedProvider() throws Exception {
+        final String namespace = "public/default";
+        final String topic = BrokerTestUtil.newUniqueName("persistent://" + namespace + "/pattern-dlq");
+        final String subscription = "pattern-dlq-sub";
+        // Namespace-wide pattern that only this test's topic can match.
+        final String pattern = "persistent://" + namespace + "/" + topic.substring(topic.lastIndexOf('/') + 1) + ".*";
+        admin.topics().createPartitionedTopic(topic, PARTITIONS);
+
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                .topicsPattern(pattern)
+                .subscriptionName(subscription)
+                .subscriptionType(SubscriptionType.Shared)
+                .ackTimeout(1, TimeUnit.SECONDS)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .subscribe();
+
+        MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
+
+        // Wait until the pattern discovery has attached every partition.
+        Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(
+                () -> assertEquals(mtConsumer.getConsumers().size(), PARTITIONS));
+
+        // Drive a message through the redelivery loop so the shared provider is actually built.
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        final int numMessages = PARTITIONS * 2;
+        for (int i = 0; i < numMessages; i++) {
+            producer.newMessage().key(Integer.toString(i)).value(("p-" + i).getBytes()).send();
+        }
+        for (int i = 0; i < numMessages * 3; i++) {
+            Message<byte[]> msg = consumer.receive(2, TimeUnit.SECONDS);
+            if (msg == null) {
+                break;
+            }
+            consumer.negativeAcknowledge(msg);
+        }
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            assertNotNull(mtConsumer.getSharedDeadLetterProducerForTesting(topic),
+                    "the shared DLQ producer must be created before the removal");
+            assertEquals(mtConsumer.getSharedRetryOrDlqProducerProviderCountForTesting(), 1);
+        });
+
+        // Delete the topic so the pattern listener removes every partition, which hits the
+        // "all partitions have been removed" branch.
+        admin.topics().deletePartitionedTopic(topic, true);
+
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            assertEquals(mtConsumer.getSharedRetryOrDlqProducerProviderCountForTesting(), 0,
+                    "the shared provider must be released once every partition is removed");
+            assertFalse(mtConsumer.hasSharedRetryOrDlqProducerProviderForTesting(topic),
+                    "no provider may stay registered for a fully removed base topic");
+        });
+    }
+
     // ---------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------
 
-    @SuppressWarnings("unchecked")
     private List<ConsumerImpl<byte[]>> getPartitionConsumers(MultiTopicsConsumerImpl<byte[]> parent) {
-        List<ConsumerImpl<byte[]>> result = new ArrayList<>();
-        for (Consumer<byte[]> c : parent.getConsumers()) {
-            if (c instanceof ConsumerImpl) {
-                result.add((ConsumerImpl<byte[]>) c);
-            }
-        }
-        return result;
+        return new ArrayList<>(parent.getConsumers());
     }
 
     private Set<Producer<byte[]>> collectDlqProducers(MultiTopicsConsumerImpl<byte[]> parent) throws Exception {
