@@ -383,7 +383,7 @@ public class ActiveManagedCursorContainerImpl implements ActiveManagedCursorCont
         long stamp = rwLock.writeLock();
         try {
             Node node = cursors.get(cursor.getName());
-            if (node == null) {
+            if (node == null || node.cursor != cursor) {
                 return;
             }
             if (newPosition == null) {

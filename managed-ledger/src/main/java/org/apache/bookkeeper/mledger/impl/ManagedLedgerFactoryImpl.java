@@ -512,10 +512,18 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             if (existingFuture.isDone()) {
                 try {
                     ManagedLedgerImpl l = existingFuture.get();
-                    if (l.getState().isFenced() || l.getState() == State.Closed) {
+                    State state = l.getState();
+                    if (state.isFenced() || state == State.Closed) {
+                        // A close sets Closed before writing its final cursor positions. Keep the mapping
+                        // until those writes finish, even if the close reports a failure.
+                        if (state == State.Closed && !l.getCloseResult().isDone()) {
+                            l.getCloseResult().whenComplete((__, error) ->
+                                    asyncOpen(name, config, callback, mlOwnershipChecker, ctx));
+                            return;
+                        }
                         // Managed ledger is in unusable state. Recreate it.
                         log.warn().attr("managedLedger", name)
-                                .attr("state", l.getState())
+                                .attr("state", state)
                                 .log("Attempted to open ledger in unusable"
                                         + " state. Removing from the map to"
                                         + " recreate it");
@@ -1165,6 +1173,10 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             deleteManagedLedger(name, mlConfigFuture, callback, ctx);
         } else {
             future.thenAccept(ml -> {
+                if (ml.getState() == State.Closed) {
+                    ml.getCloseResult().whenComplete((__, error) -> asyncDelete(name, mlConfigFuture, callback, ctx));
+                    return;
+                }
                 // If it's open, delete in the normal way
                 ml.asyncDelete(callback, ctx);
             }).exceptionally(ex -> {

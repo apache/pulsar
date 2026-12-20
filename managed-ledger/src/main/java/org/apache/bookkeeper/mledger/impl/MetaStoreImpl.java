@@ -359,7 +359,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         log.info().attr("ledgerName", ledgerName).attr("cursorName", cursorName).log("Remove cursor");
 
         // A rejected callback dispatch must not turn a successful deletion into a failed one.
-        store.delete(path, Optional.empty()).whenComplete((ignored, error) ->
+        FutureUtil.supplySafely(() -> store.delete(path, Optional.empty())).whenComplete((ignored, error) ->
                 dispatchCursorRemoval(ledgerName, () -> {
                     if (error == null) {
                         log.debug().attr("ledgerName", ledgerName).attr("cursorName", cursorName)
