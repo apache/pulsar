@@ -246,7 +246,7 @@ public class NamespaceStatsAggregator {
         TopicStatsImpl tStatus = topic.getStats(GetStatsOptions.builder()
                 .getPreciseBacklog(getPreciseBacklog)
                 .subscriptionBacklogSize(subscriptionBacklogSize)
-                .skipDrainingHashStats(true)
+                .skipKeySharedConsumerDetails(true)
                 .build());
         stats.msgInCounter = tStatus.msgInCounter;
         stats.bytesInCounter = tStatus.bytesInCounter;
