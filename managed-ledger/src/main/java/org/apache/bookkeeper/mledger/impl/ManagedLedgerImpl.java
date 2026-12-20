@@ -1403,73 +1403,106 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        // Wait for an in-flight trim to settle before initializing a new Earliest cursor when the first
-        // remaining ledger is an empty newer ledger, so getFirstPosition() keeps entryId == -1
-        // (required by compacted topic readers) without diverging if the trim rolls back.
-        CompletableFuture<Void> pendingTrim = inFlightTrim;
-        if (pendingTrim != null && InitialPosition.Earliest == initialPosition
-                && isEmptyCurrentLedgerAheadOfLastConfirmed()) {
-            pendingTrim.whenComplete((ignored, error) ->
-                    asyncOpenCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx));
-            return;
-        }
-
         // Create a new one and persist it
         log.debug().attr("cursorName", cursorName).log("Creating new cursor");
-        final ManagedCursorImpl cursor = createCursor(bookKeeper, cursorName);
         CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
         uninitializedCursors.put(cursorName, cursorFuture);
-        long startTimeInit = System.currentTimeMillis();
-        AtomicBoolean initializationCallbackEntered = new AtomicBoolean();
-        AtomicReference<Position> persistedInitialPosition = new AtomicReference<>();
-        VoidCallback initializationCallback = new VoidCallback() {
-            @Override
-            public void operationComplete() {
-                synchronized (ManagedLedgerImpl.this) {
-                    if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
-                        return;
-                    }
-                    initializationCallbackEntered.set(true);
-                    log.info().attr("cursor", cursor)
-                            .attr("cost ms", System.currentTimeMillis() - startTimeInit).log("Opened new cursor");
-                    cursor.setActive();
-                    // For Earliest, initialize from the persisted mark-delete position so a trim rollback while the
-                    // cursor metadata write was in flight cannot make in-memory and persisted positions diverge.
-                    // For Latest, update the ack position to ignore entries written while the cursor was being created.
-                    cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
-                            ? getPositionAndCounter(persistedInitialPosition.get()) : getLastPositionAndCounter());
-                    addCursor(cursor);
-                    if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
-                        return;
-                    }
-                }
-                cursorFuture.complete(cursor);
-                callback.openCursorComplete(cursor, ctx);
-            }
+        initializeNewCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx, cursorFuture);
+    }
 
-            @Override
-            public void operationFailed(ManagedLedgerException exception) {
-                synchronized (ManagedLedgerImpl.this) {
-                    if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
-                        return;
-                    }
-                    initializationCallbackEntered.set(true);
+    private void initializeNewCursor(final String cursorName, final InitialPosition initialPosition,
+            Map<String, Long> properties, Map<String, String> cursorProperties,
+            final OpenCursorCallback callback, final Object ctx,
+            final CompletableFuture<ManagedCursor> cursorFuture) {
+        ManagedLedgerException failure = null;
+        synchronized (this) {
+            if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
+                return;
+            }
+            try {
+                checkManagedLedgerIsOpen();
+                checkFenced();
+            } catch (ManagedLedgerException e) {
+                if (uninitializedCursors.remove(cursorName, cursorFuture)) {
+                    failure = e;
                 }
-                log.warn().attr("cursor", cursor).log("Failed to open cursor");
-                cursorFuture.completeExceptionally(exception);
-                callback.openCursorFailed(exception, ctx);
             }
-        };
-        try {
-            Position position = InitialPosition.Earliest == initialPosition ? getFirstPosition() : getLastPosition();
-            persistedInitialPosition.set(position);
-            cursor.initialize(position, properties, cursorProperties, initializationCallback);
-        } catch (Throwable error) {
-            if (initializationCallbackEntered.get()) {
-                // Do not reinterpret a callback or post-persistence initialization error as a new failed open.
-                throw error;
+            if (failure == null) {
+                // Wait for an in-flight trim to settle before initializing a new Earliest cursor when there are
+                // no retained entries in memory, so getFirstPosition() keeps entryId == -1 (required by compacted
+                // topic readers) without diverging if the trim rolls back.
+                CompletableFuture<Void> pendingTrim = inFlightTrim;
+                if (pendingTrim != null && InitialPosition.Earliest == initialPosition
+                        && hasNoRetainedEntriesForEarliestCursor()) {
+                    pendingTrim.whenComplete((ignored, error) ->
+                            initializeNewCursor(cursorName, initialPosition, properties, cursorProperties,
+                                    callback, ctx, cursorFuture));
+                    return;
+                }
+
+                final ManagedCursorImpl cursor = createCursor(bookKeeper, cursorName);
+                long startTimeInit = System.currentTimeMillis();
+                AtomicBoolean initializationCallbackEntered = new AtomicBoolean();
+                AtomicReference<Position> persistedInitialPosition = new AtomicReference<>();
+                VoidCallback initializationCallback = new VoidCallback() {
+                    @Override
+                    public void operationComplete() {
+                        synchronized (ManagedLedgerImpl.this) {
+                            if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
+                                return;
+                            }
+                            initializationCallbackEntered.set(true);
+                            log.info().attr("cursor", cursor)
+                                    .attr("cost ms", System.currentTimeMillis() - startTimeInit)
+                                    .log("Opened new cursor");
+                            cursor.setActive();
+                            // For Earliest, initialize from the persisted mark-delete position so a trim rollback
+                            // while the cursor metadata write was in flight cannot make in-memory and persisted
+                            // positions diverge. For Latest, update the ack position to ignore entries written while
+                            // the cursor was being created.
+                            cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                    ? getPositionAndCounter(persistedInitialPosition.get())
+                                    : getLastPositionAndCounter());
+                            addCursor(cursor);
+                            if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                                return;
+                            }
+                        }
+                        cursorFuture.complete(cursor);
+                        callback.openCursorComplete(cursor, ctx);
+                    }
+
+                    @Override
+                    public void operationFailed(ManagedLedgerException exception) {
+                        synchronized (ManagedLedgerImpl.this) {
+                            if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                                return;
+                            }
+                            initializationCallbackEntered.set(true);
+                        }
+                        log.warn().attr("cursor", cursor).log("Failed to open cursor");
+                        cursorFuture.completeExceptionally(exception);
+                        callback.openCursorFailed(exception, ctx);
+                    }
+                };
+                try {
+                    Position position = InitialPosition.Earliest == initialPosition
+                            ? getFirstPosition() : getLastPosition();
+                    persistedInitialPosition.set(position);
+                    cursor.initialize(position, properties, cursorProperties, initializationCallback);
+                } catch (Throwable error) {
+                    if (initializationCallbackEntered.get()) {
+                        // Do not reinterpret a callback or post-persistence initialization error as a new failed open.
+                        throw error;
+                    }
+                    initializationCallback.operationFailed(ManagedLedgerException.getManagedLedgerException(error));
+                }
+                return;
             }
-            initializationCallback.operationFailed(ManagedLedgerException.getManagedLedgerException(error));
+        }
+        if (failure != null) {
+            cursorFuture.completeExceptionally(failure);
+            callback.openCursorFailed(failure, ctx);
         }
     }
 
@@ -5320,11 +5353,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // Restore before releasing either mutex. A shadow's source may already have deleted these ledgers.
             trimResult = update.whenComplete((stat, error) -> {
                 synchronized (this) {
-                    if (error != null) {
-                        restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
-                    }
-                    if (currentInFlightTrim != null && inFlightTrim == currentInFlightTrim) {
-                        inFlightTrim = null;
+                    try {
+                        if (error != null) {
+                            restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                        }
+                    } finally {
+                        if (currentInFlightTrim != null && inFlightTrim == currentInFlightTrim) {
+                            inFlightTrim = null;
+                        }
                     }
                 }
             });
@@ -6573,9 +6609,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
         Position lastPosition = lastConfirmedEntry;
         if (firstLedger == null) {
-            // A recovered terminated ledger can have no retained data ledgers. Its final position
-            // is still the boundary for a new cursor, including when the ledger was always empty.
-            return lastPosition;
+            if (state == State.Terminated) {
+                // A recovered terminated ledger can have no retained data ledgers. Its final position
+                // is still the boundary for a new cursor, including when the ledger was always empty.
+                return lastPosition;
+            }
+            return PositionFactory.create(lastPosition.getLedgerId(), -1);
         }
         long ledgerId = firstLedger.getKey();
         if (ledgerId > lastPosition.getLedgerId()) {
@@ -6585,14 +6624,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return PositionFactory.create(ledgerId, -1);
     }
 
-    private boolean isEmptyCurrentLedgerAheadOfLastConfirmed() {
+    private boolean hasNoRetainedEntriesForEarliestCursor() {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
-        return firstLedger != null && firstLedger.getKey() > lastConfirmedEntry.getLedgerId();
+        return firstLedger == null || firstLedger.getKey() > lastConfirmedEntry.getLedgerId();
     }
 
     /**
      * Returns the initial mark-delete position for a new non-durable {@link InitialPosition#Earliest} cursor.
-     * While an in-flight trim has temporarily removed older ledgers ahead of an empty current ledger,
+     * While an in-flight trim has temporarily removed older ledgers leaving no retained entries in memory,
      * return {@code lastConfirmedEntry} so the mark-delete position matches the empty backlog even if the trim
      * rolls back. Outside an in-flight trim this behaves identically to {@link #getFirstPosition()}.
      */
@@ -6600,7 +6639,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
         Position lastPosition = lastConfirmedEntry;
         if (firstLedger == null) {
-            return lastPosition;
+            if (state == State.Terminated || inFlightTrim != null) {
+                return lastPosition;
+            }
+            return PositionFactory.create(lastPosition.getLedgerId(), -1);
         }
         long ledgerId = firstLedger.getKey();
         if (ledgerId > lastPosition.getLedgerId()) {

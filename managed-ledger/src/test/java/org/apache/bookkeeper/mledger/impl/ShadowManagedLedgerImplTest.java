@@ -253,6 +253,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         ShadowManagedLedgerImpl shadow = spy(openShadowManagedLedger("shadow_trim_missing", source.getName()));
         long missingRegularId = shadow.ledgers.firstKey();
         long missingOffloadedId = shadow.ledgers.higherKey(missingRegularId);
+        shadow.ledgers.get(missingRegularId).setTimestamp(0L);
         shadow.ledgers.get(missingOffloadedId)
                 .setTimestamp(shadow.getClock().millis()).setOffloadContext().setComplete(true);
 

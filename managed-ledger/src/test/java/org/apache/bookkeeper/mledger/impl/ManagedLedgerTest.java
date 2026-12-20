@@ -6343,18 +6343,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             assertFalse(pauseTrimPut.get());
             assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
 
-            CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
-            ml.asyncOpenCursor("reader", InitialPosition.Earliest, new OpenCursorCallback() {
-                @Override
-                public void openCursorComplete(ManagedCursor cursor, Object ctx) {
-                    cursorFuture.complete(cursor);
-                }
-
-                @Override
-                public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
-                    cursorFuture.completeExceptionally(exception);
-                }
-            }, null);
+            CompletableFuture<ManagedCursor> cursorFuture = openCursorAsync(ml, "reader", InitialPosition.Earliest);
             cursorSaved.get(5, TimeUnit.SECONDS);
             assertFalse(cursorFuture.isDone());
 
@@ -6391,13 +6380,24 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test(dataProvider = "cursorDurabilityModes", timeOut = 20000)
+    @SuppressWarnings("unchecked")
     public void testEarliestCursorConsistentAcrossFailedTrimWithEmptyCurrentLedger(boolean durable) throws Exception {
         String name = "trim-cursor-empty-current-" + durable;
-        AtomicBoolean pauseTrimPut = new AtomicBoolean();
+        AtomicBoolean failNextTrimPut = new AtomicBoolean();
+        AtomicBoolean delayNextTrimPut = new AtomicBoolean();
         CompletableFuture<Stat> trimPut = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRetryPut = new CompletableFuture<>();
         FaultInjectionMetadataStore store = spy(metadataStore);
-        doAnswer(inv -> pauseTrimPut.compareAndSet(true, false) ? trimPut : inv.callRealMethod())
-                .when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
+        doAnswer(inv -> {
+            if (failNextTrimPut.compareAndSet(true, false)) {
+                return trimPut;
+            }
+            if (delayNextTrimPut.compareAndSet(true, false)) {
+                CompletableFuture<Stat> actual = (CompletableFuture<Stat>) inv.callRealMethod();
+                return releaseRetryPut.thenCompose(ignored -> actual);
+            }
+            return inv.callRealMethod();
+        }).when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
 
         @Cleanup("shutdown") ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(store, bkc);
         try {
@@ -6415,31 +6415,24 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             drainExecutor(ml);
 
             CompletableFuture<Void> trim = new CompletableFuture<>();
-            pauseTrimPut.set(true);
+            failNextTrimPut.set(true);
             ml.internalTrimLedgers(true, trim);
-            assertFalse(pauseTrimPut.get());
+            assertFalse(failNextTrimPut.get());
             assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
 
             if (durable) {
-                CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
-                ml.asyncOpenCursor("reader", InitialPosition.Earliest, new OpenCursorCallback() {
-                    @Override
-                    public void openCursorComplete(ManagedCursor cursor, Object ctx) {
-                        cursorFuture.complete(cursor);
-                    }
-
-                    @Override
-                    public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
-                        cursorFuture.completeExceptionally(exception);
-                    }
-                }, null);
+                CompletableFuture<ManagedCursor> cursorFuture = openCursorAsync(ml, "reader", InitialPosition.Earliest);
+                // A concurrent same-name Latest open must join the reserved Earliest initialization, not overtake it.
+                CompletableFuture<ManagedCursor> joiningLatest = openCursorAsync(ml, "reader", InitialPosition.Latest);
                 assertFalse(cursorFuture.isDone());
+                assertFalse(joiningLatest.isDone());
 
                 trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
                 assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
                 assertTrue(ml.getLedgersInfo().containsKey(first.getLedgerId()));
 
                 ManagedCursor cursor = cursorFuture.get(5, TimeUnit.SECONDS);
+                assertSame(joiningLatest.get(5, TimeUnit.SECONDS), cursor);
                 Position expectedMarkDelete = PositionFactory.create(first.getLedgerId(), -1);
                 assertEquals(cursor.getMarkDeletedPosition(), expectedMarkDelete);
                 assertEquals(cursor.getReadPosition(), first);
@@ -6461,14 +6454,32 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 assertEquals(recovered.getMarkDeletedPosition(), expectedMarkDelete);
                 assertEquals(recovered.getNumberOfEntries(), 2L);
 
-                // After a successful trim with an empty current ledger, a new durable Earliest cursor keeps
-                // entryId == -1 so compacted topic dispatchers still read from the compacted snapshot.
+                // Even if the empty current ledger is discarded by a write failure while an in-flight trim succeeds,
+                // a deferred durable Earliest cursor still keeps entryId == -1 for compacted topic readers.
                 reloaded.deleteCursor("reader");
                 CompletableFuture<Void> retryTrim = new CompletableFuture<>();
+                delayNextTrimPut.set(true);
                 reloaded.internalTrimLedgers(true, retryTrim);
+                assertFalse(delayNextTrimPut.get());
+                CompletableFuture<ManagedCursor> afterTrimFuture =
+                        openCursorAsync(reloaded, "after-trim", InitialPosition.Earliest);
+                assertFalse(afterTrimFuture.isDone());
+
+                bkc.addEntryFailAfter(0, BKException.Code.WriteException);
+                reloaded.asyncAddEntry("trigger-empty-rollover".getBytes(UTF_8), new AddEntryCallback() {
+                    @Override
+                    public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    }
+
+                    @Override
+                    public void addFailed(ManagedLedgerException exception, Object ctx) {
+                    }
+                }, null);
+                Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> reloaded.getLedgersInfo().isEmpty());
+
+                releaseRetryPut.complete(null);
                 retryTrim.get(5, TimeUnit.SECONDS);
-                assertFalse(reloaded.getLedgersInfo().containsKey(first.getLedgerId()));
-                ManagedCursor afterTrimCursor = reloaded.openCursor("after-trim", InitialPosition.Earliest);
+                ManagedCursor afterTrimCursor = afterTrimFuture.get(5, TimeUnit.SECONDS);
                 assertEquals(afterTrimCursor.getMarkDeletedPosition(), expectedMarkDelete);
                 assertEquals(afterTrimCursor.getNumberOfEntries(), 0L);
             } else {
@@ -6504,6 +6515,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             }
         } finally {
             trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
+            releaseRetryPut.complete(null);
         }
     }
 
@@ -6563,6 +6575,23 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         } finally {
             trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
         }
+    }
+
+    private static CompletableFuture<ManagedCursor> openCursorAsync(ManagedLedgerImpl ml, String cursorName,
+                                                                    InitialPosition initialPosition) {
+        CompletableFuture<ManagedCursor> future = new CompletableFuture<>();
+        ml.asyncOpenCursor(cursorName, initialPosition, new OpenCursorCallback() {
+            @Override
+            public void openCursorComplete(ManagedCursor cursor, Object ctx) {
+                future.complete(cursor);
+            }
+
+            @Override
+            public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        }, null);
+        return future;
     }
 
     private static void drainExecutor(ManagedLedgerImpl ml) throws Exception {
