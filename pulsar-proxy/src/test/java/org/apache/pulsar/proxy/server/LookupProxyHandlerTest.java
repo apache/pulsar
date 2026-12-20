@@ -522,8 +522,18 @@ public class LookupProxyHandlerTest {
         assertThat(lookupRequestSemaphore.availablePermits()).as("Permits after connection failure").isOne();
     }
 
-    @Test
-    public void testGetTopicsOfNamespaceReleasesPermitOnBrokerFailure() {
+    @DataProvider
+    public Object[][] topicListBrokerErrors() {
+        return new Object[][] {
+                {new PulsarClientException.NotAllowedException("Listing rejected"), ServerError.NotAllowedError},
+                {new PulsarClientException.BrokerMetadataException("Listing failed"), ServerError.ServiceNotReady},
+                {new CompletionException(new PulsarClientException.InvalidTopicNameException("Invalid topics pattern")),
+                        ServerError.InvalidTopicName}
+        };
+    }
+
+    @Test(dataProvider = "topicListBrokerErrors")
+    public void testGetTopicsOfNamespaceReleasesPermitOnBrokerFailure(Throwable error, ServerError expectedError) {
         TopicListSizeResultCache.ResultHolder size = configureTopicListLimits(1024, 1024);
         CompletableFuture<GetTopicsResult> topicsFuture = stubGetTopicsOfNamespace();
         handler.handleGetTopicsOfNamespace(newGetTopicsOfNamespaceRequest());
@@ -532,9 +542,9 @@ public class LookupProxyHandlerTest {
         assertThat(waitingEstimate).as("Size estimate while the first listing is pending").isNotDone();
         assertThat(lookupRequestSemaphore.availablePermits()).as("Permits while awaiting the topic list").isZero();
 
-        topicsFuture.completeExceptionally(new PulsarClientException.NotAllowedException("Listing rejected"));
+        topicsFuture.completeExceptionally(error);
 
-        assertCommandError(ServerError.NotAllowedError);
+        assertCommandError(expectedError);
         assertThat(waitingEstimate).as("Size estimate after the first listing failed").isCompletedWithValue(1024L);
         verify(connectionPool).releaseConnection(clientCnx);
         assertThat(lookupRequestSemaphore.availablePermits()).as("Permits after broker failure").isOne();

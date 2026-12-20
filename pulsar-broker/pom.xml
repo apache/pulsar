@@ -205,6 +205,11 @@
        <artifactId>metrics-core</artifactId>
     </dependency>
 
+    <dependency>
+      <groupId>com.google.re2j</groupId>
+      <artifactId>re2j</artifactId>
+    </dependency>
+
     <!-- zookeeper server -->
     <dependency>
        <groupId>org.xerial.snappy</groupId>

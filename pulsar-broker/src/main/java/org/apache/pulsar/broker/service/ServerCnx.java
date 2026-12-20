@@ -63,6 +63,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
@@ -2848,10 +2849,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                     }).whenComplete((__, ___) -> {
                                         lookupSemaphore.release();
                                     }).exceptionally(ex -> {
+                                        listSizeHolder.resetIfInitializing();
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PatternSyntaxException
+                                                || cause instanceof com.google.re2j.PatternSyntaxException) {
+                                            commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                                                    "Invalid topics pattern: " + cause.getMessage());
+                                            return null;
+                                        }
                                         log.warn("[{}] Error GetTopicsOfNamespace for namespace [//{}] by {}",
                                                 remoteAddress,
                                                 namespace, requestId);
-                                        listSizeHolder.resetIfInitializing();
                                         commandSender.sendErrorResponse(requestId,
                                                 BrokerServiceException.getClientErrorCode(
                                                         new ServerMetadataException(ex)),
