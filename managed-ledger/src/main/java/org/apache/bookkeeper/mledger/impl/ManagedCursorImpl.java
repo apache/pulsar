@@ -279,7 +279,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     // Rollover can move a flush from the last entry of a ledger to entry -1 of the next ledger.
-    private record FlushContext(Position originalPosition) {
+    private record FlushContext(Position originalPosition, Position propertiesPosition) {
     }
 
     // A flush may advance old:last to next:-1. Preserve this equivalence across failed resets
@@ -3100,9 +3100,9 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private MarkDeleteEntry newMarkDeleteEntry(Position position, Map<String, Long> properties,
-                                                MarkDeleteEntry pending, MarkDeleteCallback callback, Object ctx,
+                                                Position propertiesPosition, MarkDeleteEntry pending,
+                                                MarkDeleteCallback callback, Object ctx,
                                                 Runnable alignAcknowledgeStatusAfterPersisted) {
-        Position propertiesPosition = position;
         if (properties == null) {
             MarkDeleteEntry source = inheritedPropertySource(position, pending);
             properties = source == null ? Collections.emptyMap() : source.properties;
@@ -3121,6 +3121,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         // We cannot write to the ledger during the switch, need to wait until the new metadata ledger is available
         synchronized (pendingMarkDeleteOps) {
             MarkDeleteEntry last = pendingMarkDeleteOps.peekLast();
+            Position propertiesPosition = newPosition;
             if (ctx instanceof FlushContext flush) {
                 // A retry may already use next:-1 while the queued ACK still names the old ledger's last entry.
                 Position pendingPosition = last == null ? null : last.positionForPersistence();
@@ -3128,18 +3129,20 @@ public class ManagedCursorImpl implements ManagedCursor {
                     ledger.getExecutor().execute(() -> callback.markDeleteComplete(ctx));
                     return;
                 }
-                // Compare the original position, even if rollover advanced the flush to the next ledger.
-                if (pendingPosition != null && pendingPosition.compareTo(flush.originalPosition()) >= 0) {
-                    properties = null; // Inherit from the queue just like an individual ACK.
-                } else {
-                    MarkDeleteEntry latest = lastMarkDeleteEntry;
-                    if (latest.newPosition.equals(newPosition) || latest.newPosition.equals(flush.originalPosition())) {
-                        properties = latest.properties;
-                    }
+                // A flush persists inherited properties without making them newer than a delayed explicit ACK.
+                propertiesPosition = flush.propertiesPosition();
+                MarkDeleteEntry latest = lastMarkDeleteEntry;
+                if (latest.newPosition.equals(newPosition) || latest.newPosition.equals(flush.originalPosition())) {
+                    properties = latest.properties;
+                    propertiesPosition = latest.propertiesPosition;
+                }
+                if (last != null && positionAfterRollover(last.propertiesPosition)
+                        .compareTo(positionAfterRollover(propertiesPosition)) >= 0) {
+                    properties = null;
                 }
             }
-            MarkDeleteEntry mdEntry = newMarkDeleteEntry(newPosition, properties, last, callback, ctx,
-                    alignAcknowledgeStatusAfterPersisted).forPersistence();
+            MarkDeleteEntry mdEntry = newMarkDeleteEntry(newPosition, properties, propertiesPosition, last,
+                    callback, ctx, alignAcknowledgeStatusAfterPersisted).forPersistence();
             if (!mdEntry.resetsCursor) {
                 // An ACK can pass validation before a higher, throttled ACK and enter the queue after it.
                 // Keep its own properties at the lower position, but let a subsequent implicit ACK inherit
@@ -3577,13 +3580,18 @@ public class ManagedCursorImpl implements ManagedCursor {
                     // keep current value, don't update
                     return last;
                 } else {
-                    return newMarkDeleteEntry(newPosition, properties, lastPending, null, null, null);
+                    return newMarkDeleteEntry(newPosition, properties, newPosition, lastPending, null, null, null);
                 }
             });
             // The queue lock orders explicit property updates, including those at the same position.
             if (lastPending != null && !lastPending.resetsCursor && properties != null
                     && latest.newPosition.equals(newPosition) && lastPending.newPosition.compareTo(newPosition) <= 0) {
                 lastPending.inheritsCursorProperties = true;
+                if (lastPending.positionForPersistence().equals(newPosition)) {
+                    // Keep the same-position update even if the cursor advances again before the queue drains.
+                    pendingMarkDeleteOps.removeLast();
+                    pendingMarkDeleteOps.addLast(lastPending.forPersistence(latest));
+                }
             }
         }
     }
@@ -5420,7 +5428,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     log.warn().exception(exception).log("Failed to flush mark-delete position");
                 }
             }
-        }, new FlushContext(entry.newPosition));
+        }, new FlushContext(entry.newPosition, entry.propertiesPosition));
     }
 
     @Override

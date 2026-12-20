@@ -2455,11 +2455,72 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     private static void awaitQueuedMarkDelete(ManagedCursorImpl cursor) {
+        awaitQueuedMarkDeletes(cursor, 1);
+    }
+
+    private static void awaitQueuedMarkDeletes(ManagedCursorImpl cursor, int count) {
         Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> {
             synchronized (cursor.pendingMarkDeleteOps) {
-                return !cursor.pendingMarkDeleteOps.isEmpty();
+                return cursor.pendingMarkDeleteOps.size() >= count;
             }
         });
+    }
+
+    @DataProvider
+    public static Object[][] flushBeforeLateAck() {
+        return new Object[][] {{false, false}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "flushBeforeLateAck", timeOut = 20000)
+    public void testFlushKeepsSourceOfInheritedProperties(boolean flushEarly, boolean queueFlush) throws Exception {
+        ManagedLedger ledger = factory.open("flush-inherited-properties", defaultConfig().setThrottleMarkDelete(0));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        Position second = ledger.addEntry(new byte[] {2});
+        Position third = ledger.addEntry(new byte[] {3});
+        cursor.markDelete(first, Map.of("version", 1L));
+        cursor.setThrottleMarkDelete(0.001);
+        AsyncCallbacks.ClearBacklogCallback clear = mock(AsyncCallbacks.ClearBacklogCallback.class);
+        FutureTask<Void> ack;
+        boolean readStarted = false;
+        try {
+            synchronized (cursor.pendingMarkDeleteOps) {
+                ack = pauseAckBeforePublication(cursor, second);
+                // Advancing to third implicitly must not promote the properties from first to third.
+                cursor.clearBacklog();
+                assertThat(cursor.getMarkDeletedPosition()).isEqualTo(third);
+                assertThat(cursor.getProperties()).isEqualTo(Map.of("version", 1L));
+                cursor.setThrottleMarkDelete(0);
+                if (flushEarly && !queueFlush) {
+                    cursor.flush();
+                }
+                cursor.readOperationStarted();
+                readStarted = true;
+                if (queueFlush) {
+                    // Keep the flush in front of the delayed ACK and throttle the next implicit update.
+                    cursor.setThrottleMarkDelete(0.001);
+                    cursor.flush();
+                    cursor.clearBacklog();
+                    cursor.setThrottleMarkDelete(0);
+                }
+            }
+            awaitQueuedMarkDeletes(cursor, queueFlush ? 2 : 1);
+            if (flushEarly) {
+                cursor.asyncClearBacklog(clear, null);
+            }
+            cursor.flush();
+            assertThat(cursor.isDirty()).isFalse();
+        } finally {
+            if (readStarted) {
+                cursor.readOperationCompleted();
+            }
+        }
+        ack.get(5, TimeUnit.SECONDS);
+        if (flushEarly) {
+            verify(clear, Mockito.timeout(5000)).clearBacklogComplete(null);
+        }
+        ledger.addEntry(new byte[] {4});
+        assertRecoveredCheckpoint(ledger, third, Map.of("version", 3L));
     }
 
     @DataProvider
@@ -2548,6 +2609,64 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             seedResponse.complete(null);
         }
         pending.get(5, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public static Object[][] queueLatestProperties() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "queueLatestProperties", timeOut = 20000)
+    public void testOvertakenFlushKeepsInheritedPropertiesFromSameSource(boolean latestQueued) throws Exception {
+        ManagedLedger ledger = factory.open("overtaken-inherited-flush", defaultConfig().setThrottleMarkDelete(0.001));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        Position second = ledger.addEntry(new byte[] {2});
+        cursor.markDelete(first, Map.of("version", 1L));
+        Map<String, Long> previous = Map.of("version", 2L);
+        Map<String, Long> inherited = Map.of("version", 3L);
+        Map<String, Long> latest = Map.of("version", 4L);
+        Future<Void> pending;
+        if (latestQueued) {
+            cursor.markDelete(first, previous);
+        }
+        cursor.setThrottleMarkDelete(0);
+        cursor.setThrottleMarkDelete(0.001);
+        cursor.readOperationStarted();
+        try {
+            // Both sets of properties originate at first. The newer one can be queued or throttled.
+            if (latestQueued) {
+                synchronized (cursor.pendingMarkDeleteOps) {
+                    pending = pauseAckBeforePublication(cursor, first);
+                    cursor.clearBacklog();
+                }
+                awaitQueuedMarkDelete(cursor);
+            } else {
+                pending = ManagedLedgerUtils.markDelete(cursor, first, previous);
+                cursor.markDelete(first, inherited);
+                cursor.clearBacklog();
+            }
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(second);
+            assertThat(cursor.getProperties()).isEqualTo(latestQueued ? previous : inherited);
+
+            Position third = ledger.addEntry(new byte[] {3});
+            cursor.setThrottleMarkDelete(0);
+            cursor.setThrottleMarkDelete(0.001);
+            FutureTask<Void> flush;
+            synchronized (cursor.pendingMarkDeleteOps) {
+                flush = pauseFlushBeforeAdmission(cursor);
+                assertThat(ManagedLedgerUtils.markDelete(cursor, third, latest)).isCompleted();
+            }
+            flush.get(5, TimeUnit.SECONDS);
+            assertThat(pending.isDone()).isFalse();
+        } finally {
+            cursor.readOperationCompleted();
+        }
+        pending.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.isDirty()).isTrue();
+        assertThat(cursor.getProperties()).isEqualTo(latest);
+        // Recover before the next flush can replace the checkpoint at second with third/v4.
+        assertRecoveredCheckpoint(ledger, second, inherited);
     }
 
     @Test(timeOut = 20000)
