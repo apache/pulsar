@@ -172,6 +172,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected volatile int userCreatedProducerCount = 0;
 
     protected volatile Optional<Long> topicEpoch = Optional.empty();
+    // Set while its increment of the topic epoch has no result yet; a producer that replaces it meanwhile
+    // overwrites it. Guarded by the write lock.
+    private Producer producerTakingOver;
     // the exclusive producer, or null if there is none; only written with the write lock held
     private volatile Producer exclusiveProducer;
 
@@ -944,6 +947,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
             case ExclusiveWithFencing:
+                if (hasStaleTopicEpoch(producer)) {
+                    // A fenced producer that reconnects must not fence out the producer that replaced it
+                    return FutureUtil.failedFuture(staleTopicEpochException(producer));
+                }
                 if (hasExclusiveProducer() || !producers.isEmpty()) {
                     // clear all waiting producers
                     // otherwise closing any producer will trigger the promotion
@@ -959,7 +966,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                     });
                     producers.forEach((k, currentProducer) -> {
                         log.info("[{}] Fencing out producer {}", topic, currentProducer);
-                        currentProducer.close(true);
+                        currentProducer.fence();
                     });
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
@@ -987,14 +994,47 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
     }
 
+    // must be called with the write lock held
+    private boolean hasStaleTopicEpoch(Producer producer) {
+        if (producer.getTopicEpoch().isEmpty()) {
+            return false;
+        }
+        long producerEpoch = producer.getTopicEpoch().get();
+        long currentEpoch = topicEpoch.orElse(-1L);
+        // While a new producer takes the topic over, the topic epoch is about to move past the current epoch
+        return producerEpoch < currentEpoch || (producerTakingOver != null && producerEpoch == currentEpoch);
+    }
+
+    private ProducerFencedException staleTopicEpochException(Producer producer) {
+        return new ProducerFencedException(
+                String.format("Topic epoch has already moved. Current epoch: %d, Producer epoch: %d%s",
+                        topicEpoch.get(), producer.getTopicEpoch().get(),
+                        producerTakingOver != null ? ", and a new producer is taking the topic over" : ""));
+    }
+
+    // must be called with the write lock held
+    private CompletableFuture<Long> incrementTopicEpochFor(Producer producer) {
+        producerTakingOver = producer;
+        return FutureUtil.supplySafely(() -> incrementTopicEpoch(topicEpoch)).whenComplete((epoch, ex) -> {
+            lock.writeLock().lock();
+            try {
+                if (ex == null) {
+                    topicEpoch = Optional.of(epoch);
+                }
+                if (producerTakingOver == producer) {
+                    producerTakingOver = null;
+                }
+            } finally {
+                lock.writeLock().unlock();
+            }
+        });
+    }
+
     private CompletableFuture<Optional<Long>> handleTopicEpochForExclusiveProducer(Producer producer) {
-        if (producer.getTopicEpoch().isPresent()
-                && producer.getTopicEpoch().get() < topicEpoch.orElse(-1L)) {
+        if (hasStaleTopicEpoch(producer)) {
             // If a producer reconnects, but all the topic epoch has already moved forward, this producer needs
             // to be fenced, because a new producer had been present in between.
-            return FutureUtil.failedFuture(new ProducerFencedException(
-                    String.format("Topic epoch has already moved. Current epoch: %d, Producer epoch: %d",
-                            topicEpoch.get(), producer.getTopicEpoch().get())));
+            return FutureUtil.failedFuture(staleTopicEpochException(producer));
         }
         // There are currently no existing producers
         exclusiveProducer = producer;
@@ -1003,7 +1043,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         if (producer.getTopicEpoch().isPresent()) {
             future = setTopicEpoch(producer.getTopicEpoch().get());
         } else {
-            future = incrementTopicEpoch(topicEpoch);
+            future = incrementTopicEpochFor(producer);
         }
         future.exceptionally(ex -> {
             releaseExclusiveProducer(producer);
@@ -1248,7 +1288,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             if (nextProducer.getTopicEpoch().isPresent()) {
                 future = setTopicEpoch(nextProducer.getTopicEpoch().get());
             } else {
-                future = incrementTopicEpoch(topicEpoch);
+                future = incrementTopicEpochFor(nextProducer);
             }
 
             future.thenAccept(epoch -> {
