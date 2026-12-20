@@ -1417,6 +1417,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // and added to the managed ledger after `internalTrimLedgers`.
         // For more details, see https://github.com/apache/pulsar/pull/23951.
         synchronized (this) {
+            checkManagedLedgerIsOpen();
+            checkFenced();
             cachedNonDurableCursor = getCachedNonDurableCursor(cursorName);
             if (cachedNonDurableCursor != null) {
                 return cachedNonDurableCursor;
@@ -2174,46 +2176,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         return;
                     }
                     log.warn("[{}] Error updating meta data with the new list of ledgers: {}", name, e.getMessage());
-                    handleBadVersion(e);
-                    mbean.startDataLedgerDeleteOp();
-                    asyncDeleteLedgerWithConcurrencyLimit(lh.getId(), (rc1, ctx1) -> {
-                        mbean.endDataLedgerDeleteOp();
-                        if (rc1 != BKException.Code.OK) {
-                            log.warn("[{}] Failed to delete ledger {}: {}", name, lh.getId(),
-                                    BKException.getMessage(rc1));
-                        }
-                    }, null);
-                    if (e instanceof BadVersionException) {
-                        synchronized (ManagedLedgerImpl.this) {
-                            log.error(
-                                "[{}] Failed to update ledger list. z-node version mismatch. Closing managed ledger",
-                                name);
-                            lastLedgerCreationFailureTimestamp = clock.millis();
-                            // Return ManagedLedgerFencedException to addFailed callback
-                            // to indicate that the ledger is now fenced and topic needs to be closed
-                            clearPendingAddEntries(new ManagedLedgerFencedException(e));
-                            // Do not need to unlock metadataMutex here because we are going to close to topic
-                            // anyways
-                            return;
-                        }
+                    try {
+                        handleBadVersion(e);
+                    } catch (Throwable t) {
+                        log.error("[{}] Failed to fence the managed ledger", name, t);
+                    } finally {
+                        // Fence before allowing other metadata writers. Deletion also needs the mutex.
+                        metadataMutex.unlock();
                     }
-
-                    metadataMutex.unlock();
-
-                    synchronized (ManagedLedgerImpl.this) {
-                        lastLedgerCreationFailureTimestamp = clock.millis();
-                        if (generation != ledgerCreationGeneration) {
-                            // Failed by force already: the state and the pending adds belong to a newer creation
-                            return;
-                        }
-                        if (STATE_UPDATER.get(ManagedLedgerImpl.this) == State.Terminated) {
-                            // Terminated while the ledgers list was being updated. The new ledger is deleted above
-                            abortRolloverAfterTerminate(null);
-                        } else {
-                            STATE_UPDATER.set(ManagedLedgerImpl.this, State.ClosedLedger);
-                            clearPendingAddEntries(e);
-                        }
-                    }
+                    deleteLedgerAfterRolloverFailure(lh);
+                    failRollover(generation, e);
                 }
             };
 
@@ -2257,9 +2229,48 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    private synchronized void failRollover(long generation, ManagedLedgerException error) {
+        lastLedgerCreationFailureTimestamp = clock.millis();
+        // Close and fencing handle pending adds on their own paths. Never fail adds belonging to a newer creation.
+        if (generation != ledgerCreationGeneration || state == State.Closed || state.isFenced()) {
+            return;
+        }
+        if (state == State.Terminated) {
+            abortRolloverAfterTerminate(null);
+        } else {
+            STATE_UPDATER.set(this, State.ClosedLedger);
+            clearPendingAddEntries(error);
+        }
+    }
+
+    private void deleteLedgerAfterRolloverFailure(LedgerHandle lh) {
+        mbean.startDataLedgerDeleteOp();
+        // Preserve the single deletion attempt, including when submission fails synchronously.
+        FutureUtil.supplySafely(() -> asyncDeleteLedger(lh.getId(), 1)).whenComplete((ignored, error) -> {
+            mbean.endDataLedgerDeleteOp();
+            if (error != null) {
+                log.warn("[{}] Failed to delete rollover ledger {}", name, lh.getId(), error);
+            }
+        });
+    }
+
+    private void discardUnpublishedLedger(LedgerHandle lh) {
+        FutureUtil.supplySafely(lh::closeAsync).whenComplete((ignored, error) -> {
+            if (error != null) {
+                log.warn("[{}] Failed to close rollover ledger {}", name, lh.getId(), error);
+            }
+            deleteLedgerAfterRolloverFailure(lh);
+        });
+    }
+
     private synchronized void updateLedgersListAfterRollover(MetaStoreCallback<Void> callback, LedgerHandle lh,
                                                              LedgerInfo newLedger, long generation) {
-        if (STATE_UPDATER.get(this) == State.Terminated) {
+        State currentState = STATE_UPDATER.get(this);
+        if (currentState == State.Closed || currentState.isFenced()) {
+            discardUnpublishedLedger(lh);
+            return;
+        }
+        if (currentState == State.Terminated) {
             // Terminated while this update was deferred: the new ledger must not make it to the ledgers list
             abortRolloverAfterTerminate(lh);
             return;
@@ -2272,8 +2283,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         if (!metadataMutex.tryLock()) {
             // Defer update for later
-            scheduledExecutor.schedule(() -> updateLedgersListAfterRollover(callback, lh, newLedger, generation),
-                    100, TimeUnit.MILLISECONDS);
+            try {
+                scheduledExecutor.schedule(() -> updateLedgersListAfterRollover(callback, lh, newLedger, generation),
+                        100, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                // No mutex was acquired, so the metadata callback must not run.
+                log.warn("[{}] Failed to defer rollover for ledger {}", name, lh.getId(), e);
+                discardUnpublishedLedger(lh);
+                failRollover(generation, ManagedLedgerException.getManagedLedgerException(e));
+            }
             return;
         }
 
@@ -3678,6 +3696,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         List<LedgerInfo> ledgersToDelete = new ArrayList<>();
         List<LedgerInfo> offloadedLedgersToDelete = new ArrayList<>();
         Optional<OffloadPolicies> optionalOffloadPolicies = getOffloadPoliciesIfAppendable();
+        Throwable submitFailure = null;
         synchronized (this) {
             if (log.isDebugEnabled()) {
                 log.debug("[{}] Start TrimConsumedLedgers. ledgers={} totalSize={}", name, ledgers.keySet(),
@@ -3832,6 +3851,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
 
             try {
+                // Refresh candidates in case a property update or shadow source callback modified ledgers before
+                // metadataMutex was acquired.
+                ledgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                offloadedLedgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                ledgersToDelete.removeIf(Objects::isNull);
+                offloadedLedgersToDelete.removeIf(Objects::isNull);
                 advanceCursorsIfNecessary(ledgersToDelete);
             } catch (Exception e) {
                 log.info("[{}] Failed to advance cursors while trimming ledgers: {}", name, e.getMessage());
@@ -3840,65 +3865,127 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 throw e;
             }
 
-            doDeleteLedgers(ledgersToDelete);
-
-            for (LedgerInfo ls : offloadedLedgersToDelete) {
-                LedgerInfo newInfo = new LedgerInfo();
-                newInfo.copyFrom(ls);
-                newInfo.setOffloadContext().setBookkeeperDeleted(true);
-                String driverName = OffloadUtils.getOffloadDriverName(ls,
-                        config.getLedgerOffloader().getOffloadDriverName());
-                Map<String, String> driverMetadata = OffloadUtils.getOffloadDriverMetadata(ls,
-                        config.getLedgerOffloader().getOffloadDriverMetadata());
-                OffloadUtils.setOffloadDriverMetadata(newInfo, driverName, driverMetadata);
-                ledgers.put(ls.getLedgerId(), newInfo);
-            }
-
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Updating of ledgers list after trimming", name);
-            }
-
-            store.asyncUpdateLedgerIds(name, getManagedLedgerInfo(), ledgersStat, new MetaStoreCallback<Void>() {
+            // After an asynchronous failure, only deletion excludes concurrent cursor creation.
+            final boolean restoreOnAsyncFailure = currentState == State.FencedForDeletion;
+            final AtomicBoolean callbackCompleted = new AtomicBoolean();
+            final MetaStoreCallback<Void> callback = new MetaStoreCallback<Void>() {
                 @Override
                 public void operationComplete(Void result, Stat stat) {
-                    log.info("[{}] End TrimConsumedLedgers. ledgers={} totalSize={}", name, ledgers.size(),
-                            TOTAL_SIZE_UPDATER.get(ManagedLedgerImpl.this));
-                    ledgersStat = stat;
-                    metadataMutex.unlock();
-                    trimmerMutex.unlock();
+                    if (!callbackCompleted.compareAndSet(false, true)) {
+                        return;
+                    }
+                    try {
+                        log.info("[{}] End TrimConsumedLedgers. ledgers={} totalSize={}", name, ledgers.size(),
+                                TOTAL_SIZE_UPDATER.get(ManagedLedgerImpl.this));
+                        ledgersStat = stat;
+                    } finally {
+                        metadataMutex.unlock();
+                        trimmerMutex.unlock();
+                    }
 
-                    for (LedgerInfo ls : ledgersToDelete) {
-                        log.info("[{}] Removing ledger {} - size: {}", name, ls.getLedgerId(), ls.getSize());
-                        asyncDeleteLedger(ls.getLedgerId(), ls);
+                    try {
+                        for (LedgerInfo ls : ledgersToDelete) {
+                            log.info("[{}] Removing ledger {} - size: {}", name, ls.getLedgerId(), ls.getSize());
+                            asyncDeleteLedger(ls.getLedgerId(), ls);
+                        }
+                        for (LedgerInfo ls : offloadedLedgersToDelete) {
+                            log.info("[{}] Deleting offloaded ledger {} from bookkeeper - size: {}", name,
+                                    ls.getLedgerId(), ls.getSize());
+                            invalidateReadHandle(ls.getLedgerId());
+                            asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()).thenAccept(__ -> {
+                                log.info("[{}] Deleted and invalidated offloaded ledger {} from bookkeeper - size: {}",
+                                        name, ls.getLedgerId(), ls.getSize());
+                            }).exceptionally(ex -> {
+                                log.error("[{}] Failed to delete offloaded ledger {} from bookkeeper - size: {}",
+                                        name, ls.getLedgerId(), ls.getSize(), ex);
+                                return null;
+                            });
+                        }
+                        promise.complete(null);
+                    } catch (Throwable t) {
+                        // Do not let the metadata store report this as a failure of the update: the update succeeded,
+                        // and a second completion of the callback would release the mutexes twice
+                        promise.completeExceptionally(t);
                     }
-                    for (LedgerInfo ls : offloadedLedgersToDelete) {
-                        log.info("[{}] Deleting offloaded ledger {} from bookkeeper - size: {}", name, ls.getLedgerId(),
-                                ls.getSize());
-                        invalidateReadHandle(ls.getLedgerId());
-                        asyncDeleteLedgerFromBookKeeper(ls.getLedgerId()).thenAccept(__ -> {
-                            log.info("[{}] Deleted and invalidated offloaded ledger {} from bookkeeper - size: {}",
-                                    name, ls.getLedgerId(), ls.getSize());
-                        }).exceptionally(ex -> {
-                            log.error("[{}] Failed to delete offloaded ledger {} from bookkeeper - size: {}",
-                                    name, ls.getLedgerId(), ls.getSize(), ex);
-                            return null;
-                        });
-                    }
-                    promise.complete(null);
                 }
 
                 @Override
                 public void operationFailed(MetaStoreException e) {
+                    if (!callbackCompleted.compareAndSet(false, true)) {
+                        return;
+                    }
                     log.warn("[{}] Failed to update the list of ledgers after trimming", name, e);
-                    metadataMutex.unlock();
-                    trimmerMutex.unlock();
-                    handleBadVersion(e);
+                    try {
+                        handleBadVersion(e);
+                    } catch (Throwable t) {
+                        log.error("[{}] Failed to fence the managed ledger", name, t);
+                    } finally {
+                        if (restoreOnAsyncFailure) {
+                            synchronized (ManagedLedgerImpl.this) {
+                                restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                            }
+                        }
+                        metadataMutex.unlock();
+                        trimmerMutex.unlock();
+                    }
 
                     promise.completeExceptionally(e);
                 }
-            });
+            };
+
+            try {
+                doDeleteLedgers(ledgersToDelete);
+
+                for (LedgerInfo ls : offloadedLedgersToDelete) {
+                    LedgerInfo newInfo = new LedgerInfo();
+                    newInfo.copyFrom(ls);
+                    newInfo.setOffloadContext().setBookkeeperDeleted(true);
+                    String driverName = OffloadUtils.getOffloadDriverName(ls,
+                            config.getLedgerOffloader().getOffloadDriverName());
+                    Map<String, String> driverMetadata = OffloadUtils.getOffloadDriverMetadata(ls,
+                            config.getLedgerOffloader().getOffloadDriverMetadata());
+                    OffloadUtils.setOffloadDriverMetadata(newInfo, driverName, driverMetadata);
+                    ledgers.put(ls.getLedgerId(), newInfo);
+                }
+
+                if (log.isDebugEnabled()) {
+                    log.debug("[{}] Updating of ledgers list after trimming", name);
+                }
+                store.asyncUpdateLedgerIds(name, getManagedLedgerInfo(), ledgersStat, callback);
+            } catch (Throwable t) {
+                if (callbackCompleted.compareAndSet(false, true)) {
+                    // Submission failed while we still hold the monitor. No new cursor has seen the trimmed list.
+                    restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                    metadataMutex.unlock();
+                    trimmerMutex.unlock();
+                    submitFailure = t;
+                }
+            }
+        }
+        if (submitFailure != null) {
+            promise.completeExceptionally(submitFailure);
         }
         return true;
+    }
+
+    /**
+     * Restore entries before releasing the metadata and trimmer mutexes. The caller must hold the managed
+     * ledger monitor and ensure no new cursor has observed the shortened ledger list.
+     */
+    private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
+                                               List<LedgerInfo> offloadedLedgersToDelete) {
+        if (!ownsLedgerData()) {
+            return;
+        }
+        for (LedgerInfo ls : ledgersToDelete) {
+            if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
+                NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
+                TOTAL_SIZE_UPDATER.addAndGet(this, ls.getSize());
+            }
+        }
+        for (LedgerInfo ls : offloadedLedgersToDelete) {
+            ledgers.put(ls.getLedgerId(), ls);
+        }
     }
 
     @Override
