@@ -152,8 +152,8 @@ public class GenericSchemaTest {
     }
 
     @Test
-    public void testKeyValueSchema() {
-        verifyFooKeyValueRoundTrips(new LongSchemaVersion(1L));
+    public void testKeyValueSchemaWithoutVersion() {
+        verifyFooKeyValueRoundTrips(null);
     }
 
     @Test

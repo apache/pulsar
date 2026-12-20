@@ -204,10 +204,14 @@ public class SchemaTestUtils {
         for (Schema<Foo> keySchema : schemas) {
             for (Schema<Foo> valueSchema : schemas) {
                 Schema<KeyValue<Foo, Foo>> encoder = KeyValueSchemaImpl.of(keySchema, valueSchema);
-                Schema<KeyValue<GenericRecord, GenericRecord>> decoder = newKeyValueDecoder(encoder.getSchemaInfo());
+                Schema<KeyValue<GenericRecord, GenericRecord>> decoder = version == null
+                        ? Schema.KeyValue(Schema.generic(keySchema.getSchemaInfo()),
+                                Schema.generic(valueSchema.getSchemaInfo()))
+                        : newKeyValueDecoder(encoder.getSchemaInfo());
                 for (FooIndices indices : pairs) {
                     byte[] data = encoder.encode(new KeyValue<>(newFoo(indices.key()), newFoo(indices.value())));
-                    KeyValue<GenericRecord, GenericRecord> kv = decoder.decode(data, version.bytes());
+                    KeyValue<GenericRecord, GenericRecord> kv = version == null
+                            ? decoder.decode(data) : decoder.decode(data, version.bytes());
                     assertThat(kv.getKey().getSchemaType()).isEqualTo(keySchema.getSchemaInfo().getType());
                     assertThat(kv.getValue().getSchemaType()).isEqualTo(valueSchema.getSchemaInfo().getType());
                     verifyFooRecord(kv.getKey(), indices.key());
