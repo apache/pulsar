@@ -152,7 +152,9 @@ import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactory;
 import org.apache.pulsar.broker.service.persistent.DispatchRateLimiterFactoryClassic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.broker.service.plugin.InvalidEntryFilterException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.SegmentLoadReporter;
 import org.apache.pulsar.broker.service.scalable.SegmentOwnerMetrics;
@@ -180,6 +182,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.internal.PropertiesUtils;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.configuration.BindAddress;
 import org.apache.pulsar.common.configuration.FieldContext;
 import org.apache.pulsar.common.configuration.FieldContextValidator;
@@ -209,6 +212,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.impl.AutoSubscriptionCreationOverrideImpl;
+import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.scalable.SegmentLoadStats;
@@ -419,6 +423,8 @@ public class BrokerService implements Closeable {
 
     private BrokerInterceptor interceptor;
     private final EntryFilterProvider entryFilterProvider;
+    private static final long REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS = 60;
+    private final Object entryFilterUpdateLock = new Object();
     private TopicFactory topicFactory;
 
     private Set<BrokerEntryMetadataInterceptor> brokerEntryMetadataInterceptors;
@@ -3429,6 +3435,23 @@ public class BrokerService implements Closeable {
         });
     }
 
+    /**
+     * Iterates over all loaded topics in the broker, and also over the topics that are still loading once their load
+     * completes. This is meant for dynamic configuration listeners: a topic that is still loading has already read
+     * the broker-level configuration when it was created, so it would otherwise keep the value from before the
+     * update. The consumer runs on the broker executor for a topic that completes its load later, and it reads the
+     * current configuration at that time.
+     */
+    private void forEachTopicIncludingLoading(Consumer<Topic> consumer) {
+        topics.forEach((n, t) -> {
+            if (t.isDone()) {
+                extractTopic(t).ifPresent(consumer);
+            } else {
+                t.thenAcceptAsync(topic -> topic.ifPresent(consumer), pulsar.getExecutor());
+            }
+        });
+    }
+
     private final Map<TopicName, CompletableFuture<Void>> publishTraceStarts = new HashMap<>();
     private final Object brokerTraceLock = new Object();
     private volatile PublishTraceRule brokerTraceRule;
@@ -4260,6 +4283,24 @@ public class BrokerService implements Closeable {
                 return false;
             }
         });
+        // reject an entry filter name that is not an installed entry filter, otherwise every topic load fails
+        addDynamicConfigValidator("entryFilterNames", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return true;
+            }
+            try {
+                // validate the names the way the broker configuration parses them: trimmed around the commas
+                entryFilterProvider.validateEntryFilters(
+                        String.join(",", FieldParser.stringToList(value, String.class)));
+            } catch (InvalidEntryFilterException e) {
+                log.warn()
+                        .attr("entryFilterNames", value)
+                        .exceptionMessage(e)
+                        .log("Configured entry filter not found");
+                return false;
+            }
+            return true;
+        });
         addDynamicConfigValidator("subscriptionPatternMaxLength", (value) -> {
             if (StringUtils.isBlank(value)) {
                 return true;
@@ -4270,6 +4311,22 @@ public class BrokerService implements Closeable {
             } catch (NumberFormatException e) {
                 return false;
             }
+        });
+
+        // an invalid name is ignored when the broker level value is applied, so a list without a valid name would
+        // reject every subscription
+        addDynamicConfigValidator("subscriptionTypesEnabled", (value) -> {
+            if (StringUtils.isBlank(value)) {
+                return false;
+            }
+            for (String subType : value.split(",", -1)) {
+                try {
+                    SubType.valueOf(subType.trim());
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
+            }
+            return true;
         });
 
         // (2) Listener Registration
@@ -4367,6 +4424,10 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("dispatchThrottlingRatePerTopicInByte", (dispatchRatePerTopicInByte) -> {
             updateTopicMessageDispatchRate();
         });
+        // add listener to update the dispatch rate limiters of topics, subscriptions and replicators
+        registerConfigurationListener("dispatchThrottlingRateRelativeToPublishRate", (relativeToPublishRate) -> {
+            updateRelativeToPublishRateDispatchRates();
+        });
         // add listener to update managed-ledger config to skipNonRecoverableLedgers
         registerConfigurationListener("autoSkipNonRecoverableData", (skipNonRecoverableLedger) -> {
             updateManagedLedgerConfig();
@@ -4386,6 +4447,10 @@ public class BrokerService implements Closeable {
         // add listener to update message-dispatch-rate in byte for subscription
         registerConfigurationListener("dispatchThrottlingRatePerSubscriptionInByte", (dispatchRatePerTopicInByte) -> {
             updateSubscriptionMessageDispatchRate();
+        });
+        // add listener to apply "allowOverrideEntryFilters" to the existing subscriptions
+        registerConfigurationListener("allowOverrideEntryFilters", allowOverrideEntryFilters -> {
+            updateSubscriptionEntryFilters();
         });
         // add listener to update "dispatcherPauseOnAckStatePersistentEnabled" in byte for subscription
         registerConfigurationListener("dispatcherPauseOnAckStatePersistentEnabled", (dispatchRatePerTopicInByte) -> {
@@ -4435,9 +4500,16 @@ public class BrokerService implements Closeable {
         // add listener to notify topic subscriptionTypesEnabled changed.
         registerConfigurationListener("subscriptionTypesEnabled", this::updateBrokerSubscriptionTypesEnabled);
 
+        // add listener to apply the broker entry filters to the loaded topics and their subscriptions
+        registerConfigurationListener("entryFilterNames", this::updateBrokerEntryFilters);
+
         // add listener to update the broker-level inactive topic policies of the loaded topics
         registerConfigurationListener("brokerDeleteInactiveTopicsEnabled",
                 (brokerDeleteInactiveTopicsEnabled) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMode",
+                (brokerDeleteInactiveTopicsMode) -> updateBrokerInactiveTopicPolicies());
+        registerConfigurationListener("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds",
+                (brokerDeleteInactiveTopicsMaxInactiveDurationSeconds) -> updateBrokerInactiveTopicPolicies());
 
         // add listener to notify partitioned topic defaultNumPartitions changed
         registerConfigurationListener("defaultNumPartitions", defaultNumPartitions -> {
@@ -4498,7 +4570,7 @@ public class BrokerService implements Closeable {
 
     private void updateMaxPublishRatePerTopicInMessages() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerPublishRate();
                     ((AbstractTopic) topic).updatePublishRateLimiter();
@@ -4508,7 +4580,7 @@ public class BrokerService implements Closeable {
 
     private void updateSubscribeRate() {
         this.pulsar().getExecutor().execute(() ->
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     ((PersistentTopic) topic).updateBrokerSubscribeRate();
                     ((PersistentTopic) topic).updateSubscribeRateLimiter();
@@ -4529,7 +4601,7 @@ public class BrokerService implements Closeable {
     private void updateTopicMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerDispatchRate();
                     ((AbstractTopic) topic).updateDispatchRateLimiter();
@@ -4538,9 +4610,57 @@ public class BrokerService implements Closeable {
         });
     }
 
-    private void updateDispatchPauseOnAckStatePersistentEnabled() {
+    private void updateSubscriptionEntryFilters() {
         this.pulsar().getExecutor().execute(() -> {
             forEachTopic(topic -> {
+                if (topic instanceof AbstractTopic) {
+                    ((AbstractTopic) topic).refreshSubscriptionEntryFilters();
+                }
+            });
+        });
+    }
+
+    /**
+     * Applies a changed {@code dispatchThrottlingRateRelativeToPublishRate} to the dispatch rate limiters of all
+     * loaded topics, subscriptions and replicators. A limiter is only rebuilt when its effective dispatch rate
+     * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
+     */
+    private void updateRelativeToPublishRateDispatchRates() {
+        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+            if (!(topic instanceof AbstractTopic abstractTopic)) {
+                return;
+            }
+            // topic
+            DispatchRateImpl topicRate = abstractTopic.getDispatchRate();
+            abstractTopic.updateBrokerDispatchRate();
+            if (!Objects.equals(topicRate, abstractTopic.getDispatchRate())) {
+                abstractTopic.updateDispatchRateLimiter();
+            }
+            // subscriptions
+            Map<String, DispatchRateImpl> subscriptionRates = new HashMap<>();
+            topic.getSubscriptions().forEach((subName, subscription) ->
+                    subscriptionRates.put(subName, abstractTopic.getSubscriptionDispatchRate(subName)));
+            abstractTopic.updateBrokerSubscriptionDispatchRate();
+            topic.getSubscriptions().forEach((subName, subscription) -> {
+                Dispatcher dispatcher = subscription.getDispatcher();
+                if (dispatcher != null && !Objects.equals(subscriptionRates.get(subName),
+                        abstractTopic.getSubscriptionDispatchRate(subName))) {
+                    dispatcher.updateRateLimiter();
+                }
+            });
+            // replicators
+            DispatchRateImpl replicatorRate = abstractTopic.getReplicatorDispatchRate();
+            abstractTopic.updateBrokerReplicatorDispatchRate();
+            if (!Objects.equals(replicatorRate, abstractTopic.getReplicatorDispatchRate())) {
+                topic.getReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+                topic.getShadowReplicators().forEach((name, replicator) -> replicator.updateRateLimiter());
+            }
+        }));
+    }
+
+    private void updateDispatchPauseOnAckStatePersistentEnabled() {
+        this.pulsar().getExecutor().execute(() -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof PersistentTopic) {
                     // Update policies.
                     PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -4553,7 +4673,7 @@ public class BrokerService implements Closeable {
     private void updateBrokerSubscriptionTypesEnabled(Object subscriptionTypesEnabled) {
         this.pulsar().getExecutor().execute(() -> {
             // update subscriptionTypesEnabled
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionTypesEnabled();
                 }
@@ -4561,8 +4681,56 @@ public class BrokerService implements Closeable {
         });
     }
 
+    private void updateBrokerEntryFilters(Object entryFilterNames) {
+        this.pulsar().getExecutor().execute(() -> {
+            final List<EntryFilter> replaced;
+            synchronized (entryFilterUpdateLock) {
+                try {
+                    replaced = entryFilterProvider.reloadBrokerEntryFilters();
+                } catch (Throwable t) {
+                    log.error().exception(t).log("Failed to reload the broker entry filters, keep the previous ones");
+                    return;
+                }
+            }
+            // A topic that is still loading has seeded its broker-level entry filters from the configuration before
+            // this update, so it is updated once it is loaded.
+            topics.values().forEach(topicFuture -> topicFuture.thenAcceptAsync(
+                    topic -> topic.ifPresent(this::applyBrokerEntryFilters), pulsar().getExecutor()));
+            // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
+            if (!replaced.isEmpty()) {
+                try {
+                    pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
+                            REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException e) {
+                    // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
+                    EntryFilterProvider.closeEntryFilters(replaced);
+                }
+            }
+        });
+    }
+
+    private void applyBrokerEntryFilters(Topic topic) {
+        // Both the topic and the dispatchers read the latest configuration here. The lock keeps two updates from
+        // interleaving on the same topic, so the last one to run leaves the state of the latest configuration.
+        synchronized (entryFilterUpdateLock) {
+            try {
+                if (topic instanceof AbstractTopic abstractTopic) {
+                    abstractTopic.updateBrokerEntryFilters();
+                }
+                topic.getSubscriptions().values().forEach(subscription -> {
+                    if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                        entryFilterSupport.refreshEntryFilters();
+                    }
+                });
+            } catch (Throwable t) {
+                log.error().attr("topic", topic.getName()).exception(t)
+                        .log("Failed to apply the broker entry filters to the topic");
+            }
+        }
+    }
+
     private void updateBrokerInactiveTopicPolicies() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (topic instanceof AbstractTopic abstractTopic) {
                 abstractTopic.updateBrokerInactiveTopicPolicies();
             }
@@ -4572,7 +4740,7 @@ public class BrokerService implements Closeable {
     private void updateSubscriptionMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic subscription
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerSubscriptionDispatchRate();
                 }
@@ -4589,7 +4757,7 @@ public class BrokerService implements Closeable {
     private void updateReplicatorMessageDispatchRate() {
         this.pulsar().getExecutor().execute(() -> {
             // update message-rate for each topic Replicator in Geo-replication
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                     if (topic instanceof AbstractTopic) {
                         ((AbstractTopic) topic).updateBrokerReplicatorDispatchRate();
                     }
@@ -4606,7 +4774,7 @@ public class BrokerService implements Closeable {
         this.pulsar().getExecutor().execute(() -> {
             // update managed-ledger config of each topic
 
-            forEachTopic(topic -> {
+            forEachTopicIncludingLoading(topic -> {
                 try {
                     if (topic instanceof PersistentTopic) {
                         PersistentTopic persistentTopic = (PersistentTopic) topic;
@@ -5134,6 +5302,11 @@ public class BrokerService implements Closeable {
             baseTopicName = topicName;
         }
         return topicOrderedExecutor.chooseThread(baseTopicName);
+    }
+
+    @VisibleForTesting
+    Map<String, CompletableFuture<Optional<Topic>>> getTopicsMap() {
+        return topics;
     }
 
     @VisibleForTesting

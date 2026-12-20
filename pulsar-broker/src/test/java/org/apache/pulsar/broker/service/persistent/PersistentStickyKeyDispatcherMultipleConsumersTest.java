@@ -100,6 +100,7 @@ import org.apache.pulsar.broker.service.RedeliveryTracker;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.KeySharedMeta;
 import org.apache.pulsar.common.api.proto.KeySharedMode;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -375,12 +376,50 @@ public class PersistentStickyKeyDispatcherMultipleConsumersTest {
         }
     }
 
+    @Test(timeOut = 10000)
+    public void testMarkDeletePreservesDrainingHashUntilAckAndClose() throws Exception {
+        AtomicReference<Position> markDelete = new AtomicReference<>();
+        doAnswer(invocation -> markDelete.get()).when(cursorMock).getMarkDeletedPosition();
+        doReturn(pulsarMock).when(brokerMock).getPulsar();
+        Consumer owner = new Consumer(subscriptionMock, SubType.Key_Shared, topicName, 1, 0, "owner", false,
+                consumerMock.cnx(), "role", null, false,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT), null, 0);
+        persistentDispatcher.addConsumer(owner).join();
+        PendingAcksMap pending = owner.getPendingAcks();
+        int hash = 123;
+        assertThat(pending.addPendingAckIfAllowed(1, 1, 1, hash)).isTrue();
+        assertThat(pending.addPendingAckIfAllowed(1, 2, 1, hash)).isTrue();
+
+        // Reassignment registers one draining reference per pending entry on the old owner.
+        var tracker = persistentDispatcher.getDrainingHashesTracker();
+        tracker.addEntry(owner, hash);
+        tracker.addEntry(owner, hash);
+        Consumer next = createMockConsumer();
+        assertThat(persistentDispatcher.addMessageToReplay(1, 0, hash)).isTrue();
+        markDelete.set(PositionFactory.create(1, 2));
+        persistentDispatcher.markDeletePositionMoveForward();
+        assertThat(persistentDispatcher.redeliveryMessages.isEmpty()).isTrue();
+        assertThat(pending.size()).isEqualTo(2);
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isTrue();
+
+        assertThat(pending.remove(1, 1)).isTrue();
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isTrue();
+        pending.forEachAndClose((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> { });
+        assertThat(tracker.getEntry(hash)).isNull();
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isFalse();
+    }
+
     /**
      * Removing the last consumer debits its unacked messages but leaves its pending acks in place. A concurrent
      * mark-delete cleanup that releases those pending acks must not debit the same messages again.
      */
     @Test(timeOut = 30_000)
     public void testMarkDeleteCleanupDoesNotDebitConsumerRemovedConcurrently() throws Exception {
+        // Pending-ack cleanup on mark-delete only runs when draining is disabled.
+        persistentDispatcher.close().join();
+        persistentDispatcher = new PersistentStickyKeyDispatcherMultipleConsumers(
+                topicMock, cursorMock, subscriptionMock, configMock,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT).setAllowOutOfOrderDelivery(true));
         Consumer consumer = createMockConsumer();
         persistentDispatcher.addConsumer(consumer).join();
         // the consumer holds one pending ack, counted in both the consumer's and the dispatcher's unacked messages

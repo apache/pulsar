@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -77,6 +78,7 @@ public class ScalableTopicService {
     private final ScalableTopicResources resources;
     private final CoordinationService coordinationService;
     private final ScalableTopicControllerMetrics metrics;
+    private final Set<TopicName> controllerStatsInFlight = ConcurrentHashMap.newKeySet();
 
     /**
      * Active controllers for topics this broker coordinates. The value is a future so
@@ -218,13 +220,22 @@ public class ScalableTopicService {
                     if (owner.isPresent() || !stillLoaded.getAsBoolean()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    try {
-                        return brokerService.getPulsar().getAdminClient().scalableTopics()
-                                .getStatsAsync(parent.toString());
-                    } catch (PulsarServerException e) {
-                        return CompletableFuture.failedFuture(e);
-                    }
+                    return requestControllerStats(parent);
                 });
+    }
+
+    private CompletableFuture<ScalableTopicStats> requestControllerStats(TopicName parent) {
+        // A single stats request already fans out to every segment of this parent.
+        if (!controllerStatsInFlight.add(parent)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return FutureUtil.supplySafely(() -> {
+            try {
+                return brokerService.getPulsar().getAdminClient().scalableTopics().getStatsAsync(parent.toString());
+            } catch (PulsarServerException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }).whenComplete((__, ___) -> controllerStatsInFlight.remove(parent));
     }
 
     /**

@@ -383,6 +383,35 @@ public class AbstractBaseDispatcherTest {
     }
 
     @Test
+    public void testDynamicUpdateOfDispatchThrottlingOnBatchMessageEnabledAppliesToRunningDispatcher() {
+        // The broker starts with the default (false) and the dispatcher is created while the setting is false.
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setDispatchThrottlingOnBatchMessageEnabled(false);
+
+        DispatchRateLimiter topicRateLimiter = mock(DispatchRateLimiter.class);
+        Topic topicMock = mock(Topic.class);
+        when(topicMock.getBrokerDispatchRateLimiter()).thenReturn(Optional.empty());
+        when(topicMock.getDispatchRateLimiter()).thenReturn(Optional.of(topicRateLimiter));
+
+        // The subscription is consuming the backlog, so delivered entries are subject to dispatch throttling.
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        when(cursor.isActive()).thenReturn(false);
+
+        AbstractBaseDispatcherTestHelper dispatcher =
+                new AbstractBaseDispatcherTestHelper(this.subscriptionMock, config, null);
+
+        // Dynamic update on a running broker: the setting flips to true.
+        config.setDispatchThrottlingOnBatchMessageEnabled(true);
+
+        // Deliver 2 batched entries that hold 20 messages in total.
+        dispatcher.acquirePermitsForDeliveredMessages(topicMock, cursor, 2, 20, 1000L);
+
+        // Expected: the running dispatcher starts charging the dispatch rate limiter per entry (batch)
+        // instead of per message inside batches right away.
+        verify(topicRateLimiter).consumeDispatchQuota(2, 1000L);
+    }
+
+    @Test
     public void testFilterEntriesForConsumerOfNullElement() {
         List<Entry> entries = new ArrayList<>();
         entries.add(null);
