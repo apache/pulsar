@@ -1407,6 +1407,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         uninitializedCursors.put(cursorName, cursorFuture);
         long startTimeInit = System.currentTimeMillis();
         AtomicBoolean initializationCallbackEntered = new AtomicBoolean();
+        AtomicReference<Position> persistedInitialPosition = new AtomicReference<>();
         VoidCallback initializationCallback = new VoidCallback() {
             @Override
             public void operationComplete() {
@@ -1418,9 +1419,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     log.info().attr("cursor", cursor)
                             .attr("cost ms", System.currentTimeMillis() - startTimeInit).log("Opened new cursor");
                     cursor.setActive();
-                    // Update the ack position, ignoring entries written while the cursor was being created.
+                    // For Earliest, initialize from the persisted mark-delete position so a trim rollback while the
+                    // cursor metadata write was in flight cannot make in-memory and persisted positions diverge.
+                    // For Latest, update the ack position to ignore entries written while the cursor was being created.
                     cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
-                            ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                            ? getPositionAndCounter(persistedInitialPosition.get()) : getLastPositionAndCounter());
                     addCursor(cursor);
                     if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
                         return;
@@ -1445,6 +1448,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         };
         try {
             Position position = InitialPosition.Earliest == initialPosition ? getFirstPosition() : getLastPosition();
+            persistedInitialPosition.set(position);
             cursor.initialize(position, properties, cursorProperties, initializationCallback);
         } catch (Throwable error) {
             if (initializationCallbackEntered.get()) {
@@ -5344,22 +5348,38 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Restore entries before releasing the metadata and trimmer mutexes. The caller must hold the managed
-     * ledger monitor and ensure no new cursor has observed the shortened ledger list.
+     * Restore entries before releasing the metadata and trimmer mutexes, and reconcile any cursor that observed
+     * the shortened ledger list while the metadata update was in flight. The caller must hold the managed ledger
+     * monitor.
      */
     private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
                                                List<LedgerInfo> offloadedLedgersToDelete) {
         if (!ownsLedgerData()) {
             return;
         }
+        List<LedgerInfo> restored = null;
         for (LedgerInfo ls : ledgersToDelete) {
             if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, ls.getSize());
+                if (ls.getEntries() > 0) {
+                    if (restored == null) {
+                        restored = new ArrayList<>();
+                    }
+                    restored.add(ls);
+                }
             }
         }
         for (LedgerInfo ls : offloadedLedgersToDelete) {
             ledgers.put(ls.getLedgerId(), ls);
+        }
+        if (restored != null) {
+            final List<LedgerInfo> restoredLedgers = restored;
+            cursors.forEach(cursor -> {
+                if (cursor instanceof ManagedCursorImpl cursorImpl) {
+                    cursorImpl.reconcileAfterFailedTrim(restoredLedgers);
+                }
+            });
         }
     }
 
@@ -6614,6 +6634,21 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
         } while (pos.compareTo(getFirstPosition()) != 0
                 || lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
+        return Pair.of(pos, count);
+    }
+
+    /**
+     * Compute the consumed-entry counter associated with a fixed starting position.
+     */
+    Pair<Position, Long> getPositionAndCounter(Position pos) {
+        long count;
+        Pair<Position, Long> lastPositionAndCounter;
+
+        do {
+            lastPositionAndCounter = getLastPositionAndCounter();
+            count = lastPositionAndCounter.getRight()
+                    - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
+        } while (lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
         return Pair.of(pos, count);
     }
 

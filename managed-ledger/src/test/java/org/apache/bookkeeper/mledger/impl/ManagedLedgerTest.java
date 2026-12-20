@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
@@ -6173,7 +6174,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public Object[][] trimStoreFailures() {
-        return new Object[][] {{new IllegalStateException("store threw")}, {new MetaStoreException("failed write")}};
+        return new Object[][] {
+                {new IllegalStateException("store threw")},
+                {new MetaStoreException("failed write")},
+                {new ManagedLedgerException.BadVersionException(
+                        new MetadataStoreException.BadVersionException("bad version"))}
+        };
     }
 
     @Test(dataProvider = "trimStoreFailures", timeOut = 10000)
@@ -6193,26 +6199,37 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             cb.operationComplete(null, mock(Stat.class));
             return null;
         }).when(store).asyncUpdateLedgerIds(any(), any(), any(), any());
-        @Cleanup ManagedLedgerImpl ledger = newLedgerForTrim(store);
-        ledger.ledgers.get(1L).setEntries(2).setSize(20);
-        ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.set(ledger, 2);
-        ManagedLedgerImpl.TOTAL_SIZE_UPDATER.set(ledger, 20);
-        CompletableFuture<Void> trim = new CompletableFuture<>();
-        ledger.internalTrimLedgers(true, trim);
-        if (failure instanceof MetaStoreException error) {
-            assertThat(trim).isNotDone();
-            pending.get().operationFailed(error);
-        }
-        assertThat(trim.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
-        assertExclusiveUnlocked(ledger.metadataMutex);
-        assertExclusiveUnlocked(ledger.trimmerMutex);
-        assertEquals(ledger.getNumberOfEntries(), 2L);
-        assertEquals(ledger.getTotalSize(), 20L);
+        ManagedLedgerImpl ledger = newLedgerForTrim(store);
+        try {
+            ledger.ledgers.get(1L).setEntries(2).setSize(20);
+            ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.set(ledger, 2);
+            ManagedLedgerImpl.TOTAL_SIZE_UPDATER.set(ledger, 20);
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            ledger.internalTrimLedgers(true, trim);
+            if (failure instanceof MetaStoreException error) {
+                assertThat(trim).isNotDone();
+                pending.get().operationFailed(error);
+            }
+            assertThat(trim.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+            assertExclusiveUnlocked(ledger.metadataMutex);
+            assertExclusiveUnlocked(ledger.trimmerMutex);
+            assertEquals(ledger.getNumberOfEntries(), 2L);
+            assertEquals(ledger.getTotalSize(), 20L);
+            if (failure instanceof ManagedLedgerException.BadVersionException) {
+                assertEquals(ledger.getState(), ManagedLedgerImpl.State.Fenced);
+                assertThat(ledger.ledgers.keySet()).containsExactly(1L, 2L);
+                return;
+            }
 
-        // A later metadata write must not drop the ledger whose trim failed.
-        ledger.setProperty("after-failure", "value");
-        assertThat(propertyUpdate.get().getLedgerInfosList()).extracting(LedgerInfo::getLedgerId)
-                .containsExactly(1L, 2L);
+            // A later metadata write must not drop the ledger whose trim failed.
+            ledger.setProperty("after-failure", "value");
+            assertThat(propertyUpdate.get().getLedgerInfosList()).extracting(LedgerInfo::getLedgerId)
+                    .containsExactly(1L, 2L);
+        } finally {
+            if (!ledger.getState().isFenced()) {
+                ledger.close();
+            }
+        }
     }
 
     @DataProvider
@@ -6275,8 +6292,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         try {
             CompletableFuture<Void> trimPromise = new CompletableFuture<>();
             CompletableFuture<Throwable> callbackFailure = trimPromise.handle((ignored, error) -> {
-                assertThat(ledger.trimmerMutex.tryLock()).as("trimmer mutex available in trim callback").isTrue();
-                ledger.trimmerMutex.unlock();
+                assertExclusiveUnlocked(ledger.trimmerMutex);
                 return error;
             });
             ledger.trimConsumedLedgersInBackground(true, trimPromise);
@@ -6285,6 +6301,201 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                     .isSameAs(rejection);
         } finally {
             ledger.metadataMutex.unlock();
+        }
+    }
+
+    @Test(timeOut = 20000)
+    @SuppressWarnings("unchecked")
+    public void testDurableCursorRecoveryConsistentAcrossFailedTrim() throws Exception {
+        String name = "trim-cursor-straddling-rollback";
+        AtomicBoolean pauseTrimPut = new AtomicBoolean();
+        CompletableFuture<Stat> trimPut = new CompletableFuture<>();
+        CompletableFuture<Void> cursorSaved = new CompletableFuture<>();
+        CompletableFuture<Void> releaseCursor = new CompletableFuture<>();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(inv -> pauseTrimPut.compareAndSet(true, false) ? trimPut : inv.callRealMethod())
+                .when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
+        doAnswer(inv -> {
+            CompletableFuture<Stat> actual = (CompletableFuture<Stat>) inv.callRealMethod();
+            return actual.thenCompose(stat -> {
+                cursorSaved.complete(null);
+                return releaseCursor.thenApply(ignored -> stat);
+            });
+        }).when(store).put(eq("/managed-ledgers/" + name + "/reader"), any(byte[].class), any(), anySet());
+
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        try {
+            ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                    .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+            ManagedLedgerImpl ml = (ManagedLedgerImpl) localFactory.open(name, config);
+            Position first = ml.addEntry("zero".getBytes(UTF_8));
+            ml.addEntry("one".getBytes(UTF_8));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ml.getState() == ManagedLedgerImpl.State.LedgerOpened
+                            && ml.getLedgersInfo().size() == 2);
+            Position third = ml.addEntry("two".getBytes(UTF_8));
+            assertNotEquals(third.getLedgerId(), first.getLedgerId());
+
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            config.setRetentionSizeInMB(0);
+            pauseTrimPut.set(true);
+            ml.internalTrimConsumedLedgers(trim);
+            assertFalse(pauseTrimPut.get());
+            assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
+            config.setRetentionSizeInMB(-1);
+
+            CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
+            ml.asyncOpenCursor("reader", InitialPosition.Earliest, new OpenCursorCallback() {
+                @Override
+                public void openCursorComplete(ManagedCursor cursor, Object ctx) {
+                    cursorFuture.complete(cursor);
+                }
+
+                @Override
+                public void openCursorFailed(ManagedLedgerException exception, Object ctx) {
+                    cursorFuture.completeExceptionally(exception);
+                }
+            }, null);
+            cursorSaved.get(5, TimeUnit.SECONDS);
+            assertFalse(cursorFuture.isDone());
+
+            trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
+            assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+            assertTrue(ml.getLedgersInfo().containsKey(first.getLedgerId()));
+
+            releaseCursor.complete(null);
+            ManagedCursor cursor = cursorFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(cursor.getMarkDeletedPosition(), PositionFactory.create(third.getLedgerId(), -1));
+            assertEquals(cursor.getReadPosition(), third);
+            assertEquals(cursor.getNumberOfEntries(), 1L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(true), 1L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1L);
+
+            @Cleanup("shutdown") ManagedLedgerFactoryImpl recovery = new ManagedLedgerFactoryImpl(store, bkc);
+            ManagedLedgerImpl reloaded = (ManagedLedgerImpl) recovery.open(name, config);
+            ManagedCursor recovered = reloaded.openCursor("reader");
+            assertEquals(recovered.getMarkDeletedPosition(), cursor.getMarkDeletedPosition());
+            assertEquals(recovered.getNumberOfEntries(), cursor.getNumberOfEntries());
+        } finally {
+            releaseCursor.complete(null);
+            trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
+        }
+    }
+
+    @DataProvider
+    public Object[][] cursorDurabilityModes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "cursorDurabilityModes", timeOut = 20000)
+    public void testEarliestCursorReconciledOnFailedTrimWithEmptyCurrentLedger(boolean durable) throws Exception {
+        String name = "trim-cursor-empty-current-" + durable;
+        AtomicBoolean pauseTrimPut = new AtomicBoolean();
+        CompletableFuture<Stat> trimPut = new CompletableFuture<>();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(inv -> pauseTrimPut.compareAndSet(true, false) ? trimPut : inv.callRealMethod())
+                .when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
+
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        try {
+            ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                    .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+            ManagedLedgerImpl ml = (ManagedLedgerImpl) localFactory.open(name, config);
+            Position first = ml.addEntry("zero".getBytes(UTF_8));
+            ml.addEntry("one".getBytes(UTF_8));
+            // Wait for rollover to create the empty second ledger while lastConfirmedEntry stays in the first ledger.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ml.getState() == ManagedLedgerImpl.State.LedgerOpened
+                            && ml.getLedgersInfo().size() == 2);
+
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            config.setRetentionSizeInMB(0);
+            pauseTrimPut.set(true);
+            ml.internalTrimConsumedLedgers(trim);
+            assertFalse(pauseTrimPut.get());
+            assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
+            config.setRetentionSizeInMB(-1);
+
+            ManagedCursor cursor = durable
+                    ? ml.openCursor("reader", InitialPosition.Earliest)
+                    : ml.newNonDurableCursor(null, "reader", InitialPosition.Earliest, false);
+
+            trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
+            assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+
+            assertEquals(cursor.getMarkDeletedPosition(), PositionFactory.create(first.getLedgerId(), -1));
+            assertEquals(cursor.getReadPosition(), first);
+            assertTrue(cursor.hasMoreEntries());
+            assertEquals(cursor.getNumberOfEntries(), 2L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(true), 2L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 2L);
+            List<Entry> entries = cursor.readEntries(10);
+            try {
+                assertEquals(entries.size(), 2);
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            if (durable) {
+                @Cleanup("shutdown") ManagedLedgerFactoryImpl recovery = new ManagedLedgerFactoryImpl(store, bkc);
+                ManagedLedgerImpl reloaded = (ManagedLedgerImpl) recovery.open(name, config);
+                ManagedCursor recovered = reloaded.openCursor("reader");
+                assertEquals(recovered.getMarkDeletedPosition(), cursor.getMarkDeletedPosition());
+                assertEquals(recovered.getNumberOfEntries(), 2L);
+            }
+        } finally {
+            trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void testBackgroundTrimFailureDuringDeleteRemovesAllLedgers() throws Exception {
+        String name = "trim-fail-during-delete";
+        AtomicBoolean pauseTrimPut = new AtomicBoolean();
+        CompletableFuture<Stat> trimPut = new CompletableFuture<>();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doAnswer(inv -> pauseTrimPut.compareAndSet(true, false) ? trimPut : inv.callRealMethod())
+                .when(store).put(eq("/managed-ledgers/" + name), any(byte[].class), any());
+
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl localFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        try {
+            ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                    .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+            ManagedLedgerImpl ml = (ManagedLedgerImpl) localFactory.open(name, config);
+            Position first = ml.addEntry("zero".getBytes(UTF_8));
+            ml.addEntry("one".getBytes(UTF_8));
+            Position third = ml.addEntry("two".getBytes(UTF_8));
+            assertNotEquals(third.getLedgerId(), first.getLedgerId());
+
+            CompletableFuture<Void> trim = new CompletableFuture<>();
+            config.setRetentionSizeInMB(0);
+            pauseTrimPut.set(true);
+            ml.internalTrimConsumedLedgers(trim);
+            assertFalse(pauseTrimPut.get());
+            assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
+
+            // Start asyncDelete while the background trim's metadata PUT is still in flight, then fail the PUT.
+            CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
+            ml.asyncDelete(new DeleteLedgerCallback() {
+                @Override
+                public void deleteLedgerComplete(Object ctx) {
+                    deleteFuture.complete(null);
+                }
+
+                @Override
+                public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                    deleteFuture.completeExceptionally(exception);
+                }
+            }, null);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ml.getState() == ManagedLedgerImpl.State.FencedForDeletion);
+
+            trimPut.completeExceptionally(new MetadataStoreException("background trim write failed"));
+            assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+
+            deleteFuture.get(5, TimeUnit.SECONDS);
+            assertTrue(bkc.getLedgers().isEmpty(), "Expected all BookKeeper ledgers deleted, got " + bkc.getLedgers());
+        } finally {
+            trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
         }
     }
 
