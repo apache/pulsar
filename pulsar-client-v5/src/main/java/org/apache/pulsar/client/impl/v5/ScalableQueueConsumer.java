@@ -440,9 +440,10 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
 
     /**
      * Register the segment's consumer future in {@link #segmentConsumers} (creating the consumer if
-     * absent). {@link #closeAsync()} sets {@code closed} before it snapshots the map, so a future put
-     * after that snapshot is never closed by it; re-checking {@code closed} after the put closes such
-     * a consumer here instead. Closing twice is harmless.
+     * absent). {@link #closeAsync()} sets {@code closed} before it iterates the map, so a future put
+     * after that iteration is not closed by it; re-checking {@code closed} after the put closes such
+     * a consumer here instead. A put that races with the iteration may be seen by both, and closing
+     * twice is harmless.
      */
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> subscribeSegment(ActiveSegment segment) {
         var future = segmentConsumers.computeIfAbsent(segment.segmentId(),
