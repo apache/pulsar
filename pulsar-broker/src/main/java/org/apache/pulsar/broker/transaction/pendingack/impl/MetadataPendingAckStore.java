@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +84,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private final Object lock = new Object();
     /** Set of txnIdKeys we believe are OPEN — populated on append + recovery, drained by reconcile. */
     private final Set<String> openTxns = new HashSet<>();
+    /** The txns taken out of {@link #openTxns} whose terminal state is being applied to the handle. */
+    private final Map<String, CompletableFuture<Void>> applyingTxns = new HashMap<>();
     /**
      * The ack appends in progress, which {@link #closeAsync()} waits for: the ack records of a deleted subscription
      * are deleted once it is closed, and none must land after that. Guarded by {@link #lock}, like the
@@ -284,38 +287,75 @@ public class MetadataPendingAckStore implements PendingAckStore {
     }
 
     /**
+     * The TC sends the end-txn response once the header is terminal, before the event reaches this store. Until the
+     * reconcile has applied it, the handle still holds the txn's acks, which conflict with the acks of the next txn:
+     * the handle calls this to apply the txn first when the header is already terminal.
+     */
+    @Override
+    public CompletableFuture<Void> applyIfTerminal(TxnID txnID) {
+        String txnIdKey = TxnIds.toKey(txnID);
+        synchronized (lock) {
+            CompletableFuture<Void> applying = applyingTxns.get(txnIdKey);
+            if (applying != null) {
+                return applying;
+            }
+            if (!openTxns.contains(txnIdKey)) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+        return txnStore.getHeader(txnIdKey).thenCompose(opt -> {
+            TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
+            return state.isTerminal() ? applyTerminal(txnIdKey, state) : CompletableFuture.completedFuture(null);
+        });
+    }
+
+    /**
      * Apply a terminal state for {@code txnIdKey} — call the handle to advance / clear its state,
      * delete the matching op records, drop from {@link #openTxns}. Idempotent: if the handle
      * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
+     *
+     * @return a future that completes once the handle has applied the state, the one of the apply in progress if
+     *         another caller is already applying it
      */
-    private void applyTerminal(String txnIdKey, TxnState state) {
-        boolean removed;
+    private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
+        CompletableFuture<Void> applied = new CompletableFuture<>();
         synchronized (lock) {
-            removed = openTxns.remove(txnIdKey);
-        }
-        if (!removed) {
-            return;
+            if (!openTxns.remove(txnIdKey)) {
+                return applyingTxns.getOrDefault(txnIdKey, CompletableFuture.completedFuture(null));
+            }
+            applyingTxns.put(txnIdKey, applied);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);
         PendingAckHandleImpl h = handle;
         CompletableFuture<Void> handleCall;
-        if (h == null) {
-            handleCall = CompletableFuture.completedFuture(null);
-        } else if (state == TxnState.COMMITTED) {
-            handleCall = h.commitTxn(txnID, Map.of(), 0L);
-        } else {
-            handleCall = h.abortTxn(txnID, null, 0L);
+        try {
+            if (h == null) {
+                handleCall = CompletableFuture.completedFuture(null);
+            } else if (state == TxnState.COMMITTED) {
+                handleCall = h.commitTxn(txnID, Map.of(), 0L);
+            } else {
+                handleCall = h.abortTxn(txnID, null, 0L);
+            }
+        } catch (Throwable t) {
+            // For example, the handle's executor rejects the task: fail this apply like a failed handle call, so
+            // the txn is tracked again and the callers waiting for this apply are not left hanging.
+            handleCall = FutureUtil.failedFuture(t);
         }
         handleCall.whenComplete((__, err) -> {
+            synchronized (lock) {
+                applyingTxns.remove(txnIdKey);
+                if (err != null) {
+                    // Re-add so a future event can retry.
+                    openTxns.add(txnIdKey);
+                }
+            }
             if (err != null) {
                 log.warn().attr("segment", segmentName).attr("sub", subscriptionName).attr("txn", txnID)
                         .exception(err).log("Handle terminal-callback failed; will retry on next reconcile");
-                // Re-add so a future event can retry.
-                synchronized (lock) {
-                    openTxns.add(txnIdKey);
-                }
+                applied.completeExceptionally(err);
                 return;
             }
+            applied.complete(null);
             // Successful handle call → clean up the ack op records on disk.
             txnStore.deleteAckOpsForSegmentSubscriptionAndTxn(segmentName, subscriptionName, txnIdKey)
                     .exceptionally(cleanupErr -> {
@@ -325,6 +365,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                         return null;
                     });
         });
+        return applied;
     }
 
     // ---- Close -------------------------------------------------------------

@@ -496,6 +496,9 @@ public interface ManagedCursor {
     /**
      * Asynchronous mark delete.
      *
+     * <p>The properties of the cursor are replaced with an empty map. To keep the existing properties, use
+     * {@link #asyncMarkDelete(Position, Map, MarkDeleteCallback, Object)} with {@code null} properties.
+     *
      * @see #markDelete(Position)
      * @param position
      *            the last position that have been successfully consumed
@@ -513,7 +516,8 @@ public interface ManagedCursor {
      * @param position
      *            the last position that have been successfully consumed
      * @param properties
-     *            additional user-defined properties that can be associated with a particular cursor position
+     *            additional user-defined properties that can be associated with a particular cursor position;
+     *            {@code null} keeps the existing properties of the cursor
      * @param callback
      *            callback object
      * @param ctx
