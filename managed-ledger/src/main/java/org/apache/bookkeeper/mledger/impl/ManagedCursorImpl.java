@@ -4270,7 +4270,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 entry.callback.markDeleteFailed(exception, entry.ctx);
             } catch (Throwable t) {
                 // A failing callback must not skip the remaining ones or interrupt the caller's cleanup
-                log.warn().exception(t).log("Failed to complete a queued mark-delete callback");
+                log.warn().exception(t).attr("position", entry.newPosition)
+                        .log("Failed to complete a queued mark-delete callback");
             }
         }
     }
