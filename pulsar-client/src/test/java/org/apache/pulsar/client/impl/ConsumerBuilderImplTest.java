@@ -96,6 +96,23 @@ public class ConsumerBuilderImplTest {
     }
 
     @Test
+    public void testPositiveSubMillisecondChunkExpirationStaysEnabled() {
+        ConsumerBuilderImpl<byte[]> consumer = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        ReaderBuilderImpl<byte[]> reader = new ReaderBuilderImpl<>(null, Schema.BYTES);
+        consumer.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        assertEquals(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+        assertEquals(reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+
+        consumer.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        assertThat(List.of(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(),
+                reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis()))
+                .as("consumer and reader chunk expiration in milliseconds")
+                .containsExactly(1L, 1L);
+    }
+
+    @Test
     public void testMaxAcknowledgmentGroupSizeInvalid() {
         try {
             consumerBuilderImpl.maxAcknowledgmentGroupSize(0);
