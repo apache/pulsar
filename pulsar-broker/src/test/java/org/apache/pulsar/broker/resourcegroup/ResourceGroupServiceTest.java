@@ -19,8 +19,10 @@
 package org.apache.pulsar.broker.resourcegroup;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -593,5 +595,39 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+
+    /**
+     * resourceGroupDelete() clears the publish limiter of the group before it removes the group from the map. The
+     * periodic quota calculation must not fail with a NullPointerException when it visits the group in that window.
+     */
+    @Test
+    public void testQuotaCalculationSkipsResourceGroupBeingDeleted() throws Exception {
+        final String deletingRgName = "rg-being-deleted";
+        final String holderRgName = "rg-holder";
+        final String holderTenantName = "holder-tenant";
+
+        // The periodic calculation only runs while some tenant or namespace uses a resource group.
+        rgs.resourceGroupCreate(holderRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        rgs.registerTenant(holderRgName, holderTenantName);
+        rgs.resourceGroupCreate(deletingRgName, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroupService.class)) {
+            // The state of a group between the two first statements of resourceGroupDelete().
+            rgs.getResourceGroupInternal(deletingRgName).resourceGroupPublishLimiter = null;
+
+            rgs.calculateQuotaForAllResourceGroups();
+
+            final List<String> errors = appender.getEvents().stream()
+                    .filter(e -> ResourceGroupService.class.getName().equals(e.getLoggerName()))
+                    .filter(e -> e.getLevel().isMoreSpecificThan(Level.ERROR))
+                    .map(e -> e.getMessage().getFormattedMessage() + "; exception="
+                            + e.getContextData().getValue("exception"))
+                    .collect(Collectors.toList());
+            Assert.assertTrue(errors.isEmpty(), "The quota calculation failed: " + errors);
+        } finally {
+            rgs.resourceGroupDelete(deletingRgName);
+            rgs.unRegisterTenant(holderRgName, holderTenantName);
+            rgs.resourceGroupDelete(holderRgName);
+        }
+    }
 
 }

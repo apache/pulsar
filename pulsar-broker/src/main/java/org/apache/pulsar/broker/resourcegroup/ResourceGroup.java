@@ -427,8 +427,14 @@ public class ResourceGroup {
         monEntity.localUsageStatsLock.lock();
         oldBMCount = monEntity.quotaForNextPeriod;
         try {
+            // resourceGroupDelete clears the limiter before it removes the group from the map, and the periodic
+            // quota calculation may still visit the group in between. There is nothing to update for such a group.
+            final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+            if (publishLimiter == null) {
+                return null;
+            }
             monEntity.quotaForNextPeriod = newQuota;
-            this.resourceGroupPublishLimiter.update(newQuota);
+            publishLimiter.update(newQuota);
         } finally {
             monEntity.localUsageStatsLock.unlock();
         }
@@ -731,7 +737,7 @@ public class ResourceGroup {
 
     // Publish rate limiter for the resource group
     @Getter
-    protected ResourceGroupPublishLimiter resourceGroupPublishLimiter;
+    protected volatile ResourceGroupPublishLimiter resourceGroupPublishLimiter;
 
     protected static class PerMonitoringClassFields {
         // This lock covers all the "local" counts (i.e., except for the per-broker usage stats).
