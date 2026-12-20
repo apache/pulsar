@@ -80,6 +80,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     // Guarded by pendingAcksLock: cleanup invalidates restoration of ACKs taken by earlier flushes.
     private long ackGeneration;
 
+    // Guarded by pendingAcksLock. The array identifies one delivery, even if a later delivery has the same ID.
+    private final Set<MessageIdImpl[]> redeliveringChunks;
+
     /**
      * This is a set of all the individual acks that the application has issued and that were not already sent to
      * broker.
@@ -100,6 +103,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
     public PersistentAcknowledgmentsGroupingTracker(ConsumerImpl<?> consumer, ConsumerConfigurationData<?> conf,
                                                     EventLoopGroup eventLoopGroup) {
         this.consumer = consumer;
+        this.redeliveringChunks = conf.getDeadLetterPolicy() == null ? Collections.emptySet() : new HashSet<>();
         this.pendingIndividualAcks = new ConcurrentSkipListSet<>();
         this.pendingIndividualBatchIndexAcks = new ConcurrentSkipListMap<>();
         this.acknowledgementGroupTimeMicros = conf.getAcknowledgementsGroupTimeMicros();
@@ -306,6 +310,39 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         pendingIndividualBatchIndexAcks.remove(messageId);
         markAcksPending();
         return CompletableFuture.completedFuture(null);
+    }
+
+    boolean shouldDeferChunkExpansion(MessageIdAdv id, MessageIdImpl[] chunks) {
+        synchronized (pendingAcksLock) {
+            return consumer.getPossibleSendToDeadLetterTopicMessages().containsKey(id)
+                    || pendingIndividualAcks.contains(id) || redeliveringChunks.contains(chunks);
+        }
+    }
+
+    // Only one timeout or negative acknowledgment may start a DLQ send for this delivery.
+    boolean beginChunkRedelivery(MessageIdAdv id, MessageIdImpl[] chunks) {
+        synchronized (pendingAcksLock) {
+            return chunks != null && consumer.unAckedChunkedMessageIdSequenceMap.get(id) == chunks
+                    && !pendingIndividualAcks.contains(id) && redeliveringChunks.add(chunks);
+        }
+    }
+
+    void endChunkRedelivery(MessageIdAdv id, MessageIdImpl[] chunks, boolean remove) {
+        synchronized (pendingAcksLock) {
+            redeliveringChunks.remove(chunks);
+            if (remove && !pendingIndividualAcks.contains(id)) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+            }
+        }
+    }
+
+    void removeChunkSequenceIfNotPending(MessageIdAdv id, MessageIdImpl[] chunks) {
+        // A flush dequeues the ACK before looking up its chunks. Keep the sequence through both steps.
+        synchronized (pendingAcksLock) {
+            if (chunks != null && !redeliveringChunks.contains(chunks) && !pendingIndividualAcks.contains(id)) {
+                consumer.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+            }
+        }
     }
 
     @VisibleForTesting

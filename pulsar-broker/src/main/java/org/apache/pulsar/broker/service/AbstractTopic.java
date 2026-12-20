@@ -179,6 +179,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected volatile int userCreatedProducerCount = 0;
 
     protected volatile Optional<Long> topicEpoch = Optional.empty();
+    // Set while its increment of the topic epoch has no result yet; a producer that replaces it meanwhile
+    // overwrites it. Guarded by the write lock.
+    private Producer producerTakingOver;
     // the exclusive producer, or null if there is none; only written with the write lock held
     private volatile Producer exclusiveProducer;
 
@@ -976,6 +979,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
             case ExclusiveWithFencing:
+                if (hasStaleTopicEpoch(producer)) {
+                    // A fenced producer that reconnects must not fence out the producer that replaced it
+                    return FutureUtil.failedFuture(staleTopicEpochException(producer));
+                }
                 if (hasExclusiveProducer() || !producers.isEmpty()) {
                     // clear all waiting producers
                     // otherwise closing any producer will trigger the promotion
@@ -993,7 +1000,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                         log.info()
                                 .attr("currentProducer", currentProducer)
                                 .log("Fencing out producer");
-                        currentProducer.close(true);
+                        currentProducer.fence();
                     });
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
@@ -1025,14 +1032,47 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         }
     }
 
+    // must be called with the write lock held
+    private boolean hasStaleTopicEpoch(Producer producer) {
+        if (producer.getTopicEpoch().isEmpty()) {
+            return false;
+        }
+        long producerEpoch = producer.getTopicEpoch().get();
+        long currentEpoch = topicEpoch.orElse(-1L);
+        // While a new producer takes the topic over, the topic epoch is about to move past the current epoch
+        return producerEpoch < currentEpoch || (producerTakingOver != null && producerEpoch == currentEpoch);
+    }
+
+    private ProducerFencedException staleTopicEpochException(Producer producer) {
+        return new ProducerFencedException(
+                String.format("Topic epoch has already moved. Current epoch: %d, Producer epoch: %d%s",
+                        topicEpoch.get(), producer.getTopicEpoch().get(),
+                        producerTakingOver != null ? ", and a new producer is taking the topic over" : ""));
+    }
+
+    // must be called with the write lock held
+    private CompletableFuture<Long> incrementTopicEpochFor(Producer producer) {
+        producerTakingOver = producer;
+        return FutureUtil.supplySafely(() -> incrementTopicEpoch(topicEpoch)).whenComplete((epoch, ex) -> {
+            lock.writeLock().lock();
+            try {
+                if (ex == null) {
+                    topicEpoch = Optional.of(epoch);
+                }
+                if (producerTakingOver == producer) {
+                    producerTakingOver = null;
+                }
+            } finally {
+                lock.writeLock().unlock();
+            }
+        });
+    }
+
     private CompletableFuture<Optional<Long>> handleTopicEpochForExclusiveProducer(Producer producer) {
-        if (producer.getTopicEpoch().isPresent()
-                && producer.getTopicEpoch().get() < topicEpoch.orElse(-1L)) {
+        if (hasStaleTopicEpoch(producer)) {
             // If a producer reconnects, but all the topic epoch has already moved forward, this producer needs
             // to be fenced, because a new producer had been present in between.
-            return FutureUtil.failedFuture(new ProducerFencedException(
-                    String.format("Topic epoch has already moved. Current epoch: %d, Producer epoch: %d",
-                            topicEpoch.get(), producer.getTopicEpoch().get())));
+            return FutureUtil.failedFuture(staleTopicEpochException(producer));
         }
         // There are currently no existing producers
         exclusiveProducer = producer;
@@ -1041,7 +1081,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         if (producer.getTopicEpoch().isPresent()) {
             future = setTopicEpoch(producer.getTopicEpoch().get());
         } else {
-            future = incrementTopicEpoch(topicEpoch);
+            future = incrementTopicEpochFor(producer);
         }
         future.exceptionally(ex -> {
             releaseExclusiveProducer(producer);
@@ -1319,7 +1359,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             if (nextProducer.getTopicEpoch().isPresent()) {
                 future = setTopicEpoch(nextProducer.getTopicEpoch().get());
             } else {
-                future = incrementTopicEpoch(topicEpoch);
+                future = incrementTopicEpochFor(nextProducer);
             }
 
             future.thenAccept(epoch -> {
@@ -1418,34 +1458,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     public void updateEntryFilters() {
-        final List<EntryFilter> replaced;
-        synchronized (entryFiltersUpdateLock) {
-            if (entryFiltersClosed) {
-                // The topic is closed, so a list loaded now would never be closed.
-                return;
-            }
-            final Pair<String, List<EntryFilter>> previous = entryFilters;
-            final EntryFilters entryFiltersPolicy = isSystemTopic() ? null : getEntryFiltersPolicy();
-            if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
-                entryFilters = Pair.of(null, Collections.emptyList());
-            } else {
-                final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
-                if (previous != null && entryFilterNames.equals(previous.getLeft())) {
-                    return;
-                }
-                try {
-                    final List<EntryFilter> filters =
-                            brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
-                    entryFilters = Pair.of(entryFilterNames, filters);
-                } catch (Throwable e) {
-                    log.error()
-                            .exceptionMessage(e)
-                            .log("Failed to load entry filters on topic");
-                    throw new RuntimeException(e);
-                }
-            }
-            replaced = previous == null ? Collections.emptyList() : previous.getRight();
-        }
+        final List<EntryFilter> replaced = reloadEntryFilters();
         // The existing dispatchers cache the filters, so they have to switch to the new ones before the replaced
         // filters are closed.
         refreshSubscriptionEntryFilters();
@@ -1453,23 +1466,66 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         brokerService.closeReplacedEntryFilters(replaced);
     }
 
-    private void refreshSubscriptionEntryFilters() {
+    /**
+     * Makes the dispatchers of the existing subscriptions resolve their entry filters again. The dispatchers resolve
+     * them when they are created, so they have to be told when the entry filters of the topic or the dynamic
+     * {@code allowOverrideEntryFilters} configuration change.
+     */
+    public void refreshSubscriptionEntryFilters() {
+        // Called from the constructor before the subclass has initialized its subscriptions.
         final Map<String, ? extends Subscription> subscriptions = getSubscriptions();
         if (subscriptions == null) {
-            // The entry filters are also updated while the topic is constructed, before it has any subscription.
             return;
         }
         subscriptions.values().forEach(subscription -> {
+            // A failure of one subscription must not stop the others or the policy update that triggered this.
             try {
                 if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
                     entryFilterSupport.refreshEntryFilters();
                 }
             } catch (Throwable e) {
-                // A failure of one subscription must not abort the policy update of the topic.
-                log.warn().attr("subscription", subscription.getName()).exception(e)
-                        .log("Failed to refresh the entry filters of the dispatcher");
+                log.warn()
+                        .exception(e)
+                        .attr("subscription", subscription.getName())
+                        .log("Failed to refresh the entry filters of the subscription");
             }
         });
+    }
+
+    /**
+     * Loads the entry filters of the current policy.
+     *
+     * @return the filters that were replaced and have to be closed once no dispatcher uses them any more
+     */
+    private List<EntryFilter> reloadEntryFilters() {
+        synchronized (entryFiltersUpdateLock) {
+            if (entryFiltersClosed) {
+                // The topic is closed, so a list loaded now would never be closed.
+                return Collections.emptyList();
+            }
+            final Pair<String, List<EntryFilter>> previous = entryFilters;
+            final List<EntryFilter> replaced = previous == null ? Collections.emptyList() : previous.getRight();
+            final EntryFilters entryFiltersPolicy = isSystemTopic() ? null : getEntryFiltersPolicy();
+            if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
+                entryFilters = Pair.of(null, Collections.emptyList());
+                return replaced;
+            }
+            final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
+            if (previous != null && entryFilterNames.equals(previous.getLeft())) {
+                return Collections.emptyList();
+            }
+            try {
+                final List<EntryFilter> filters =
+                        brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
+                entryFilters = Pair.of(entryFilterNames, filters);
+            } catch (Throwable e) {
+                log.error()
+                        .exceptionMessage(e)
+                        .log("Failed to load entry filters on topic");
+                throw new RuntimeException(e);
+            }
+            return replaced;
+        }
     }
 
     /**

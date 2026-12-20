@@ -20,6 +20,11 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -38,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -49,6 +55,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
@@ -238,6 +245,76 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         assertLedgersRemainInBookKeeper(sourceLedgerIds);
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
+    }
+
+    @Test(timeOut = 20000)
+    public void testShadowTrimSkipsMissingCandidates() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_missing");
+        ShadowManagedLedgerImpl shadow = spy(openShadowManagedLedger("shadow_trim_missing", source.getName()));
+        long missingRegularId = shadow.ledgers.firstKey();
+        long missingOffloadedId = shadow.ledgers.higherKey(missingRegularId);
+        shadow.ledgers.get(missingOffloadedId)
+                .setTimestamp(shadow.getClock().millis()).setOffloadContext().setComplete(true);
+
+        OffloadPrefixTest.MockLedgerOffloader offloader = new OffloadPrefixTest.MockLedgerOffloader();
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+        shadow.getConfig().setLedgerOffloader(offloader).setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
+        doAnswer(inv -> {
+            boolean needsDelete = (boolean) inv.callRealMethod();
+            if (needsDelete) {
+                shadow.ledgers.remove(missingRegularId);
+                shadow.ledgers.remove(missingOffloadedId);
+            }
+            return needsDelete;
+        }).when(shadow).isOffloadedNeedsDelete(any(), any());
+
+        CompletableFuture<Void> trim = new CompletableFuture<>();
+        shadow.internalTrimLedgers(false, trim);
+        trim.get(5, TimeUnit.SECONDS);
+        assertFalse(shadow.ledgers.containsKey(missingRegularId));
+        assertFalse(shadow.ledgers.containsKey(missingOffloadedId));
+    }
+
+    @Test(timeOut = 20000)
+    public void testFailedShadowDeleteTruncateDoesNotRestoreLedgersDeletedBySource() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_delete_trim_failure");
+        long lastLedger = source.ledgers.lastKey();
+        var store = spy(metadataStore);
+        @Cleanup("shutdown") ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+        ShadowManagedLedgerImpl shadow =
+                (ShadowManagedLedgerImpl) shadowFactory.open("shadow_delete_trim_failure", config);
+
+        CompletableFuture<Stat> write = new CompletableFuture<>();
+        doReturn(write).doCallRealMethod().when(store)
+                .put(eq("/managed-ledgers/" + shadow.getName()), any(byte[].class), any());
+
+        CompletableFuture<Void> shadowDelete = new CompletableFuture<>();
+        shadow.asyncDelete(new AsyncCallbacks.DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                shadowDelete.complete(null);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                shadowDelete.completeExceptionally(exception);
+            }
+        }, null);
+        try {
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ledgerIds(shadow).equals(Set.of(lastLedger)));
+            source.asyncTruncate().get(5, TimeUnit.SECONDS);
+            source.addEntry(new byte[10]);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                    shadow.ledgers.lastKey() > lastLedger && ledgerIds(shadow).equals(ledgerIds(source)));
+        } finally {
+            write.completeExceptionally(new MetadataStoreException("shadow delete truncate failed"));
+        }
+        assertThatThrownBy(() -> shadowDelete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        assertEquals(ledgerIds(shadow), ledgerIds(source));
     }
 
     @Test
