@@ -1054,9 +1054,8 @@ public class FunctionConfigUtils {
             mergedConfig.setJar(newConfig.getJar());
         }
 
-        if (newConfig.getInputSpecs() == null) {
-            newConfig.setInputSpecs(new HashMap<>());
-        }
+        Map<String, ConsumerConfig> inputSpecs = newConfig.getInputSpecs() == null
+                ? new HashMap<>() : new HashMap<>(newConfig.getInputSpecs());
 
         if (mergedConfig.getInputSpecs() == null) {
             mergedConfig.setInputSpecs(new HashMap<>());
@@ -1064,19 +1063,19 @@ public class FunctionConfigUtils {
 
         if (newConfig.getInputs() != null) {
             newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().put(topicName,
+                inputSpecs.put(topicName,
                         ConsumerConfig.builder().isRegexPattern(false).build());
             }));
         }
         if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
-            newConfig.getInputSpecs().put(newConfig.getTopicsPattern(),
+            inputSpecs.put(newConfig.getTopicsPattern(),
                     ConsumerConfig.builder()
                             .isRegexPattern(true)
                             .build());
         }
         if (newConfig.getCustomSerdeInputs() != null) {
             newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
-                newConfig.getInputSpecs().put(topicName,
+                inputSpecs.put(topicName,
                         ConsumerConfig.builder()
                                 .serdeClassName(serdeClassName)
                                 .isRegexPattern(false)
@@ -1085,23 +1084,26 @@ public class FunctionConfigUtils {
         }
         if (newConfig.getCustomSchemaInputs() != null) {
             newConfig.getCustomSchemaInputs().forEach((topicName, schemaClassname) -> {
-                newConfig.getInputSpecs().put(topicName,
+                inputSpecs.put(topicName,
                         ConsumerConfig.builder()
                                 .schemaType(schemaClassname)
                                 .isRegexPattern(false)
                                 .build());
             });
         }
-        if (!newConfig.getInputSpecs().isEmpty()) {
-            newConfig.getInputSpecs().forEach((topicName, consumerConfig) -> {
-                if (!existingConfig.getInputSpecs().containsKey(topicName)) {
+        if (!inputSpecs.isEmpty()) {
+            // toBuilder() shares the map with the existing config used to detect changes.
+            mergedConfig.setInputSpecs(new HashMap<>(mergedConfig.getInputSpecs()));
+            inputSpecs.forEach((topicName, consumerConfig) -> {
+                ConsumerConfig existing = mergedConfig.getInputSpecs().get(topicName);
+                if (existing == null) {
                     throw new IllegalArgumentException("Input Topics cannot be altered");
                 }
-                if (consumerConfig.isRegexPattern() != existingConfig.getInputSpecs().get(topicName).isRegexPattern()) {
+                if (consumerConfig.isRegexPattern() != existing.isRegexPattern()) {
                     throw new IllegalArgumentException(
                             "isRegexPattern for input topic " + topicName + " cannot be altered");
                 }
-                mergedConfig.getInputSpecs().put(topicName, consumerConfig);
+                mergedConfig.getInputSpecs().put(topicName, mergeInputSpec(existing, consumerConfig));
             });
         }
         if (!StringUtils.isEmpty(newConfig.getOutputSerdeClassName()) && !newConfig.getOutputSerdeClassName()
@@ -1187,5 +1189,32 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update) {
+        boolean changeEncoding = isNotBlank(update.getSchemaType()) || isNotBlank(update.getSerdeClassName());
+        return ConsumerConfig.builder()
+                .isRegexPattern(existing.isRegexPattern())
+                .schemaType(changeEncoding ? update.getSchemaType() : existing.getSchemaType())
+                .serdeClassName(changeEncoding ? update.getSerdeClassName() : existing.getSerdeClassName())
+                .receiverQueueSize(update.getReceiverQueueSize() != null
+                        ? update.getReceiverQueueSize() : existing.getReceiverQueueSize())
+                .cryptoConfig(update.getCryptoConfig() != null ? update.getCryptoConfig() : existing.getCryptoConfig())
+                .messagePayloadProcessorConfig(update.getMessagePayloadProcessorConfig() != null
+                        ? update.getMessagePayloadProcessorConfig() : existing.getMessagePayloadProcessorConfig())
+                .schemaProperties(mergeProperties(existing.getSchemaProperties(), update.getSchemaProperties()))
+                .consumerProperties(mergeProperties(existing.getConsumerProperties(), update.getConsumerProperties()))
+                // ConsumerConfig uses a primitive boolean, so false can also mean the field was omitted.
+                .poolMessages(existing.isPoolMessages() || update.isPoolMessages())
+                .build();
+    }
+
+    private static Map<String, String> mergeProperties(Map<String, String> existing, Map<String, String> update) {
+        if (update == null || update.isEmpty()) {
+            return existing;
+        }
+        Map<String, String> merged = existing == null ? new HashMap<>() : new HashMap<>(existing);
+        merged.putAll(update);
+        return merged;
     }
 }

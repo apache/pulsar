@@ -330,14 +330,37 @@ public class FunctionConfigUtilsTest {
 
     @Test
     public void testMergeDifferentInputSpec() {
-        FunctionConfig functionConfig = createFunctionConfig();
-        Map<String, ConsumerConfig> inputSpecs = new HashMap<>();
-        inputSpecs.put("test-input", ConsumerConfig.builder().isRegexPattern(true)
-                .serdeClassName("test-serde").receiverQueueSize(58).build());
-        FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("inputSpecs", inputSpecs);
-        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
-        assertEquals(mergedConfig.getInputSpecs().get("test-input"),
-                newFunctionConfig.getInputSpecs().get("test-input"));
+        FunctionConfig existingConfig = createFunctionConfig();
+        ConsumerConfig previous = existingConfig.getInputSpecs().get("test-input");
+        previous.setReceiverQueueSize(10);
+        previous.setConsumerProperties(Map.of("a", "1"));
+        FunctionConfig newConfig = createFunctionConfig();
+        newConfig.getInputSpecs().get("test-input").setReceiverQueueSize(20);
+        newConfig.getInputSpecs().get("test-input").setConsumerProperties(Map.of("b", "2"));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newConfig);
+
+        assertThat(existingConfig.getInputSpecs().get("test-input").getReceiverQueueSize()).isEqualTo(10);
+        assertThat(previous.getConsumerProperties()).containsOnlyKeys("a");
+        ConsumerConfig merged = mergedConfig.getInputSpecs().get("test-input");
+        assertThat(merged.getReceiverQueueSize()).isEqualTo(20);
+        assertThat(merged.getConsumerProperties()).containsExactlyInAnyOrderEntriesOf(Map.of("a", "1", "b", "2"));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+    }
+
+    @Test
+    public void testMergeUnchangedInputSpecWithUnmodifiableMap() {
+        FunctionConfig existingConfig = createFunctionConfig();
+        existingConfig.getInputSpecs().get("test-input").setReceiverQueueSize(10);
+        existingConfig.getInputSpecs().get("test-input").setPoolMessages(true);
+        existingConfig.setInputSpecs(Map.copyOf(existingConfig.getInputSpecs()));
+        FunctionConfig update = createFunctionConfig();
+        update.setInputSpecs(Map.of("test-input", ConsumerConfig.builder()
+                .isRegexPattern(true).receiverQueueSize(10).build()));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+
+        assertThat(mergedConfig).isEqualTo(existingConfig);
     }
 
     @Test
