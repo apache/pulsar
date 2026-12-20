@@ -97,7 +97,7 @@ public class NamespaceStatsAggregatorTest {
         TopicStatsImpl topicStats = new TopicStatsImpl();
         topicStats.subscriptions.put("my-subscription", subStats);
         GetStatsOptions statsOptions = GetStatsOptions.builder()
-                .skipDrainingHashStats(true).build();
+                .skipKeySharedConsumerDetails(true).build();
         when(topic.getStats(statsOptions)).thenReturn(topicStats);
         when(topic.getBrokerService()).thenReturn(broker);
         when(topic.getSubscriptions()).thenReturn(subscriptionsMaps);
