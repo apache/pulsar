@@ -4910,17 +4910,16 @@ public class ManagedCursorImpl implements ManagedCursor {
      * Fails the mark-deletes queued behind in-flight reads. {@link #readOperationCompleted()} flushes the queue only
      * while the cursor is open, so after the cursor was moved to {@link State#Deleting} they would never complete.
      */
-    void failPendingMarkDeletesOnDelete() {
+    void failPendingMarkDeletesOnDelete(String reason) {
         List<MarkDeleteEntry> failedMarkDeletes;
         synchronized (pendingMarkDeleteOps) {
             failedMarkDeletes = drainPendingMarkDeletes();
         }
-        failMarkDeletes(failedMarkDeletes, new ManagedLedgerException.CursorAlreadyClosedException(
-                "Cursor was deleted"));
+        failMarkDeletes(failedMarkDeletes, new ManagedLedgerException.CursorAlreadyClosedException(reason));
     }
 
     void asyncDeleteCursorLedger() {
-        failPendingMarkDeletesOnDelete();
+        failPendingMarkDeletesOnDelete("Cursor was deleted");
         closeReadOnlyCursorLedger();
         // The cursor z-node has been removed, so it cannot reference a retained ledger anymore.
         deleteRetainedCursorLedgers();
