@@ -292,6 +292,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     protected final CallbackMutex metadataMutex = new CallbackMutex();
     protected final CallbackMutex trimmerMutex = new CallbackMutex();
+    // Non-null while an async trim metadata update that removed ledgers from memory is in flight.
+    // Completes only after ledgers are restored (on failure) and this field is cleared.
+    private volatile CompletableFuture<Void> inFlightTrim;
 
     protected final CallbackMutex offloadMutex = new CallbackMutex();
     private final AutomaticOffloadTriggerController automaticOffloadTriggerController =
@@ -1400,6 +1403,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        // Wait for an in-flight trim to settle before initializing a new Earliest cursor when the first
+        // remaining ledger is an empty newer ledger, so getFirstPosition() keeps entryId == -1
+        // (required by compacted topic readers) without diverging if the trim rolls back.
+        CompletableFuture<Void> pendingTrim = inFlightTrim;
+        if (pendingTrim != null && InitialPosition.Earliest == initialPosition
+                && isEmptyCurrentLedgerAheadOfLastConfirmed()) {
+            pendingTrim.whenComplete((ignored, error) ->
+                    asyncOpenCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx));
+            return;
+        }
+
         // Create a new one and persist it
         log.debug().attr("cursorName", cursorName).log("Creating new cursor");
         final ManagedCursorImpl cursor = createCursor(bookKeeper, cursorName);
@@ -1447,8 +1461,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
         };
         try {
-            Position position = InitialPosition.Earliest == initialPosition
-                    ? getInitialEarliestPosition() : getLastPosition();
+            Position position = InitialPosition.Earliest == initialPosition ? getFirstPosition() : getLastPosition();
             persistedInitialPosition.set(position);
             cursor.initialize(position, properties, cursorProperties, initializationCallback);
         } catch (Throwable error) {
@@ -5091,7 +5104,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     /**
      * Attempts to trim after the caller has acquired the trimmer mutex. If this method throws, the caller
-     * releases it. Once both mutexes are held, only the first completion of the metadata update releases them.
+     * releases it. Once both mutexes are held, either an empty refreshed candidate list or the first completion
+     * of the metadata update releases them.
      *
      * @return true if a retry or metadata callback will complete the promise, false if there is nothing to trim
      */
@@ -5100,6 +5114,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         List<LedgerInfo> offloadedLedgersToDelete = new ArrayList<>();
         Optional<OffloadPolicies> optionalOffloadPolicies = getOffloadPoliciesIfAppendable();
         final CompletableFuture<Stat> trimResult;
+        final CompletableFuture<Void> currentInFlightTrim;
         synchronized (this) {
             log.debug().attr("ledgers", ledgers.keySet())
                     .attr("totalSize", TOTAL_SIZE_UPDATER.get(this))
@@ -5253,6 +5268,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return true;
             }
 
+            CompletableFuture<Void> trimFinished = null;
             try {
                 // A metadata update may have replaced a candidate while we were selecting ledgers.
                 ledgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
@@ -5267,6 +5283,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
                 advanceCursorsIfNecessary(ledgersToDelete);
                 doDeleteLedgers(ledgersToDelete);
+                if (!ledgersToDelete.isEmpty()) {
+                    trimFinished = new CompletableFuture<>();
+                    inFlightTrim = trimFinished;
+                }
 
                 for (LedgerInfo ls : offloadedLedgersToDelete) {
                     LedgerInfo newInfo = new LedgerInfo();
@@ -5296,11 +5316,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 update.completeExceptionally(t);
             }
 
+            currentInFlightTrim = trimFinished;
             // Restore before releasing either mutex. A shadow's source may already have deleted these ledgers.
             trimResult = update.whenComplete((stat, error) -> {
-                if (error != null) {
-                    synchronized (this) {
+                synchronized (this) {
+                    if (error != null) {
                         restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                    }
+                    if (currentInFlightTrim != null && inFlightTrim == currentInFlightTrim) {
+                        inFlightTrim = null;
                     }
                 }
             });
@@ -5342,6 +5366,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 });
             }
         }).whenComplete((stat, error) -> {
+            if (currentInFlightTrim != null) {
+                currentInFlightTrim.complete(null);
+            }
             if (error == null) {
                 promise.complete(null);
             } else {
@@ -6558,13 +6585,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return PositionFactory.create(ledgerId, -1);
     }
 
+    private boolean isEmptyCurrentLedgerAheadOfLastConfirmed() {
+        Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
+        return firstLedger != null && firstLedger.getKey() > lastConfirmedEntry.getLedgerId();
+    }
+
     /**
-     * Returns the initial mark-delete position for a new {@link InitialPosition#Earliest} cursor.
-     * When all retained entries belong to older ledgers that have already been removed and the first
-     * remaining ledger is an empty newer ledger, return {@code lastConfirmedEntry} so the mark-delete
-     * position matches the empty backlog even if an in-flight trim rolls back those older ledgers.
+     * Returns the initial mark-delete position for a new non-durable {@link InitialPosition#Earliest} cursor.
+     * While an in-flight trim has temporarily removed older ledgers ahead of an empty current ledger,
+     * return {@code lastConfirmedEntry} so the mark-delete position matches the empty backlog even if the trim
+     * rolls back. Outside an in-flight trim this behaves identically to {@link #getFirstPosition()}.
      */
-    private Position getInitialEarliestPosition() {
+    private Position getInitialNonDurableEarliestPosition() {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
         Position lastPosition = lastConfirmedEntry;
         if (firstLedger == null) {
@@ -6573,7 +6605,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long ledgerId = firstLedger.getKey();
         if (ledgerId > lastPosition.getLedgerId()) {
             checkState(firstLedger.getValue().getEntries() == 0);
-            return lastPosition;
+            if (inFlightTrim != null) {
+                return lastPosition;
+            }
+            ledgerId = lastPosition.getLedgerId();
         }
         return PositionFactory.create(ledgerId, -1);
     }
@@ -6638,11 +6673,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Pair<Position, Long> lastPositionAndCounter;
 
         do {
-            pos = getInitialEarliestPosition();
+            pos = getInitialNonDurableEarliestPosition();
             lastPositionAndCounter = getLastPositionAndCounter();
             count = lastPositionAndCounter.getRight()
                     - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
-        } while (pos.compareTo(getInitialEarliestPosition()) != 0
+        } while (pos.compareTo(getInitialNonDurableEarliestPosition()) != 0
                 || lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
         return Pair.of(pos, count);
     }

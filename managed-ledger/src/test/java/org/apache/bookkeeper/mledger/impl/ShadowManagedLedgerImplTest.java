@@ -268,11 +268,25 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             return needsDelete;
         }).when(shadow).isOffloadedNeedsDelete(any(), any());
 
+        long versionBefore = shadow.ledgersStat.getVersion();
         CompletableFuture<Void> trim = new CompletableFuture<>();
         shadow.internalTrimLedgers(false, trim);
         trim.get(5, TimeUnit.SECONDS);
         assertFalse(shadow.ledgers.containsKey(missingRegularId));
         assertFalse(shadow.ledgers.containsKey(missingOffloadedId));
+        assertEquals(shadow.ledgersStat.getVersion(), versionBefore);
+        assertTrue(shadow.metadataMutex.tryLock());
+        try {
+            assertFalse(shadow.metadataMutex.tryLock());
+        } finally {
+            shadow.metadataMutex.unlock();
+        }
+        assertTrue(shadow.trimmerMutex.tryLock());
+        try {
+            assertFalse(shadow.trimmerMutex.tryLock());
+        } finally {
+            shadow.trimmerMutex.unlock();
+        }
     }
 
     @Test(timeOut = 20000)
