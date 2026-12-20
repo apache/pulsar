@@ -872,11 +872,18 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public void markDeletePositionMoveForward() {
+        markDeletePositionMoveForward(true);
+    }
+
+    protected void markDeletePositionMoveForward(boolean removePendingAcks) {
         Position markDeletePosition = cursor.getMarkDeletedPosition();
         if (markDeletePosition != null) {
             synchronized (this) {
                 // Replay positions and sticky-key hash counts must be updated under the dispatcher lock.
                 redeliveryMessages.removeAllUpTo(markDeletePosition.getLedgerId(), markDeletePosition.getEntryId());
+                if (!removePendingAcks) {
+                    return;
+                }
                 // removeConsumer debits a removed consumer's unacked messages under the same lock. Holding it here
                 // keeps a consumer that removeConsumer has already debited from being debited again for the same
                 // pending acks: consumerList only holds consumers that are still registered.
@@ -975,6 +982,15 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     @Override
     public SubType getType() {
         return SubType.Shared;
+    }
+
+    @Override
+    protected void onEntryRescheduled(MessageMetadata msgMetadata, Consumer consumer) {
+        // The assignor dropped the uuid of a last chunk when it assigned the chunk. The chunk is replayed, and the
+        // replay must go to the consumer that holds the earlier chunks. Key_Shared does not use the assignor.
+        if (msgMetadata != null && getType() == SubType.Shared) {
+            assignor.pinLastChunk(msgMetadata, consumer);
+        }
     }
 
     @Override

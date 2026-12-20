@@ -1090,14 +1090,15 @@ public class ScalableTopicControllerTest {
         when(pulsar.getConfig()).thenReturn(new ServiceConfiguration());
         controller.initialize().get();
         controller.createSubscription("stream-sub", SubscriptionType.STREAM).get();
-        managedLedgers.put(managedLedgerOf(0), List.of("stream-sub", "queue-sub",
-                Compactor.COMPACTION_SUBSCRIPTION, "pulsar.dedup", "pulsar.repl.remote-cluster"));
+        managedLedgers.put(managedLedgerOf(0), List.of("stream-sub", "queue-sub", "pulsar.replay", "pulsar.repl",
+                Compactor.COMPACTION_SUBSCRIPTION, "pulsar.dedup", "pulsar.repl.remote-cluster", "pulsar.repl-shadow"));
         clearInvocations(scalableTopics);
 
         controller.splitSegment(0).get();
 
         verify(scalableTopics, times(2)).createSegmentAsync(anyString(),
-                argThat(subs -> subs.size() == 2 && subs.containsAll(List.of("stream-sub", "queue-sub"))));
+                argThat(subs -> subs.size() == 4
+                        && subs.containsAll(List.of("stream-sub", "queue-sub", "pulsar.replay", "pulsar.repl"))));
     }
 
     /** A merge creates on the child the durable subscriptions of both parents. */
@@ -1789,6 +1790,42 @@ public class ScalableTopicControllerTest {
         controller.runGcTickAsync().get();
         assertTrue(controller.getLayout().get().getAllSegments().containsKey(0L),
                 "local keep-forever retention must win over the global one");
+    }
+
+    @DataProvider(name = "replicatorPrefixSubscriptions")
+    public Object[][] replicatorPrefixSubscriptions() {
+        return new Object[][] {
+                {"pulsar.repl", "pulsar.replay"},
+                {"pulsar.repl", "pulsar.repl"},
+                {"custom-repl", "custom-replay"}
+        };
+    }
+
+    @Test(dataProvider = "replicatorPrefixSubscriptions")
+    public void testGcKeepsSubscriptionOverlappingReplicatorPrefix(String prefix, String subscription)
+            throws Exception {
+        installGcMocks(0);
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setReplicatorPrefix(prefix);
+        when(pulsar.getConfig()).thenReturn(config);
+        controller.initialize().get();
+        controller.splitSegment(0).get();
+        managedLedgers.put(managedLedgerOf(0), List.of(subscription, prefix + ".remote-cluster", prefix + "-shadow"));
+        SegmentTopicStats stats = segmentTopicStats();
+        stats.getSubscriptions().put(subscription, subscriptionStats(10));
+        when(scalableTopics.getSegmentStatsAsync(topicName.toString(), 0L))
+                .thenReturn(CompletableFuture.completedFuture(stats));
+
+        controller.runGcTickAsync().get();
+        assertTrue(controller.getLayout().get().getAllSegments().containsKey(0L),
+                "a user subscription sharing the replicator prefix must keep its backlog");
+        verify(scalableTopics, never()).deleteSegmentAsync(anyString(), anyBoolean());
+
+        stats.getSubscriptions().get(subscription).setMsgBacklog(0);
+        controller.runGcTickAsync().get();
+        assertFalse(controller.getLayout().get().getAllSegments().containsKey(0L),
+                "a replication cursor must not prevent pruning after the user subscription drains");
+        verify(scalableTopics).deleteSegmentAsync(anyString(), anyBoolean());
     }
 
     /**
