@@ -282,6 +282,19 @@ public class ManagedCursorImpl implements ManagedCursor {
     private record FlushContext(Position originalPosition) {
     }
 
+    // A flush may advance old:last to next:-1. Preserve this equivalence across failed resets
+    // without publishing the flush's stale properties over an ACK that is still being admitted.
+    private record FlushRollover(Position from, Position to) {
+    }
+
+    private volatile FlushRollover flushRollover;
+
+    private Position positionAfterRollover(Position position) {
+        FlushRollover rollover = flushRollover;
+        return rollover != null && rollover.from().equals(position) && rollover.to().equals(markDeletePosition)
+                ? rollover.to() : position;
+    }
+
     class MarkDeleteEntry {
         final Position newPosition;
         final MarkDeleteCallback callback;
@@ -326,7 +339,16 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         MarkDeleteEntry withProperties(Map<String, Long> newProperties) {
-            MarkDeleteEntry entry = new MarkDeleteEntry(newPosition, newProperties, callback, ctx);
+            return copy(newPosition, newProperties);
+        }
+
+        MarkDeleteEntry forPersistence() {
+            Position position = resetsCursor ? newPosition : positionAfterRollover(newPosition);
+            return position == newPosition ? this : copy(position, properties);
+        }
+
+        private MarkDeleteEntry copy(Position position, Map<String, Long> newProperties) {
+            MarkDeleteEntry entry = new MarkDeleteEntry(position, newProperties, callback, ctx);
             entry.callbackGroup = callbackGroup;
             entry.inheritsCursorProperties = inheritsCursorProperties;
             return entry;
@@ -2028,6 +2050,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             });
             MSG_CONSUMED_COUNTER_UPDATER.addAndGet(ManagedCursorImpl.this,
                     -ackedEntriesAfterMdPosition.get().longValue());
+            flushRollover = null;
             markDeletePosition = newMarkDeletePosition;
             lastMarkDeleteEntry = new MarkDeleteEntry(newMarkDeletePosition, isCompactionCursor()
                     ? getProperties() : Collections.emptyMap(), null, null);
@@ -2980,6 +3003,12 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.writeLock().lock();
         try {
             moveForwardPosition = setAcknowledgedPosition(moveForwardPosition);
+            // Preserve the validated boundary even if the old ledger is trimmed before the retry.
+            // An ACK that already passed validation can still be waiting for pendingMarkDeleteOps.
+            if (ctx instanceof FlushContext flush && moveForwardPosition.getEntryId() == -1
+                    && moveForwardPosition.getLedgerId() > newPosition.getLedgerId()) {
+                flushRollover = new FlushRollover(flush.originalPosition(), moveForwardPosition);
+            }
         } catch (IllegalArgumentException e) {
             // A concurrent mark-delete may have already advanced past the requested position. The skip/clear
             // wrappers treat that failure as completion, so this callback can reenter the dispatcher.
@@ -2997,9 +3026,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            if (ctx instanceof FlushContext flush) {
-                advanceThrottledFlush(flush.originalPosition(), moveForwardPosition);
-            } else {
+            if (!(ctx instanceof FlushContext)) {
                 updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties);
             }
             // Publish the deferred entry first because flush() clears the flag before reading the entry.
@@ -3008,38 +3035,6 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
         internalAsyncMarkDelete(moveForwardPosition, properties, callback, ctx, null);
-    }
-
-    private void advanceThrottledFlush(Position originalPosition, Position newPosition) {
-        if (newPosition.compareTo(originalPosition) <= 0) {
-            return;
-        }
-        // Rollover can advance the cursor even when the flush is throttled. Retry at the new position
-        // because the original ledger may be trimmed before the next flush.
-        synchronized (pendingMarkDeleteOps) {
-            MarkDeleteEntry current = lastMarkDeleteEntry;
-            if (activeReset != null || current.resetsCursor || !current.newPosition.equals(originalPosition)
-                    || !markDeletePosition.equals(newPosition)) {
-                return;
-            }
-            // A queued ACK or property edit may have superseded the flush's snapshot.
-            MarkDeleteEntry pending = pendingMarkDeleteOps.peekLast();
-            if (pending != null && pending.newPosition.compareTo(newPosition) > 0) {
-                return;
-            }
-            Map<String, Long> properties = pending != null && pending.newPosition.compareTo(originalPosition) >= 0
-                    ? inheritedProperties(newPosition, pending) : current.properties;
-            if (!LAST_MARK_DELETE_ENTRY_UPDATER.compareAndSet(this, current,
-                    new MarkDeleteEntry(newPosition, properties, null, null))) {
-                return;
-            }
-            // Once the cursor is ahead, a queued write at the old position can no longer inherit from it.
-            if (pending != null && pending.inheritsCursorProperties && pending.newPosition.equals(originalPosition)
-                    && pending.properties != properties) {
-                pendingMarkDeleteOps.removeLast();
-                pendingMarkDeleteOps.addLast(pending.withProperties(properties));
-            }
-        }
     }
 
     private Position ackBatchPosition(Position position) {
@@ -3080,7 +3075,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         if (pending.inheritsCursorProperties) {
             MarkDeleteEntry current = lastMarkDeleteEntry;
-            if (current != null && !current.resetsCursor && current.newPosition.compareTo(position) <= 0) {
+            if (current != null && !current.resetsCursor
+                    && current.newPosition.compareTo(positionAfterRollover(position)) <= 0) {
                 return current.properties;
             }
         }
@@ -3151,7 +3147,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    void internalMarkDelete(final MarkDeleteEntry mdEntry) {
+    void internalMarkDelete(final MarkDeleteEntry entry) {
+        MarkDeleteEntry mdEntry = entry.forPersistence();
         // A cursor reset may move the mark-delete position backward, so it is never skipped in favor of a later
         // position persisted or being persisted by an acknowledgment
         if (!mdEntry.resetsCursor && persistentMarkDeletePosition != null
@@ -3532,9 +3529,10 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     // update lastMarkDeleteEntry field if newPosition is later than the current lastMarkDeleteEntry.newPosition
-    private void updateLastMarkDeleteEntryToLatest(final Position newPosition,
+    private void updateLastMarkDeleteEntryToLatest(final Position position,
                                                    final Map<String, Long> properties) {
         synchronized (pendingMarkDeleteOps) {
+            Position newPosition = positionAfterRollover(position);
             MarkDeleteEntry lastPending = pendingMarkDeleteOps.peekLast();
             Map<String, Long> propertiesToUse =
                     properties != null ? properties : inheritedProperties(newPosition, lastPending);
@@ -4118,7 +4116,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
-        MarkDeleteEntry entry = lastMarkDeleteEntry;
+        MarkDeleteEntry entry = lastMarkDeleteEntry.forPersistence();
         persistPositionWhenClosing(entry.newPosition, entry.properties,
                 new AsyncCallbacks.CloseCallback(){
 
@@ -4386,7 +4384,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         new ManagedLedgerException("Cursor ledger creation completed without a handle"));
                 return;
             }
-            MarkDeleteEntry mdEntry = lastMarkDeleteEntry;
+            MarkDeleteEntry mdEntry = lastMarkDeleteEntry.forPersistence();
             // Created the ledger, now write the last position content
             persistPositionToLedger(newLedgerHandle, mdEntry, new VoidCallback() {
                 @Override
@@ -5363,13 +5361,13 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     void flush() {
-        if (!isDirty) {
+        if (!isDirty || activeReset != null) {
             return;
         }
 
         isDirty = false;
         MarkDeleteEntry entry = lastMarkDeleteEntry;
-        asyncMarkDelete(entry.newPosition, entry.properties, new MarkDeleteCallback() {
+        asyncMarkDelete(positionAfterRollover(entry.newPosition), entry.properties, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 log.debug("Flushed dirty mark-delete position");
