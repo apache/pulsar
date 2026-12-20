@@ -2640,7 +2640,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (lh != null) {
             log.warn().attr("ledgerId", lh.getId())
                     .log("Ledger created after its creation was given up on, deleting it");
-            lh.closeAsync().whenComplete((ignore, ex) -> asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES));
+            FutureUtil.supplySafely(lh::closeAsync)
+                    .whenComplete((ignore, ex) -> asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES));
         }
     }
 
@@ -4594,14 +4595,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // start a new eviction task that will invalidate entries up to slowest reader position when the task
             // gets executed. The cacheEvictionPosition could get updates by other threads before the task gets
             // executed. This minimizes the number of eviction tasks that get executed.
-            executor.execute(() -> {
-                Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
-                if (latestEvictionPosition == PositionFactory.LATEST) {
-                    entryCache.clear();
-                } else if (latestEvictionPosition != null) {
-                    entryCache.invalidateEntries(latestEvictionPosition);
-                }
-            });
+            try {
+                executor.execute(() -> {
+                    Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
+                    if (latestEvictionPosition == PositionFactory.LATEST) {
+                        entryCache.clear();
+                    } else if (latestEvictionPosition != null) {
+                        entryCache.invalidateEntries(latestEvictionPosition);
+                    }
+                });
+            } catch (RejectedExecutionException rejected) {
+                // No task owns this slot. Keep publishing cursor positions during worker shutdown.
+                cacheEvictionPosition.set(null);
+                log.debug().exception(rejected).log("Could not schedule cache eviction");
+            }
         }
     }
 
@@ -7045,7 +7052,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(() -> {
+        Runnable checkTimeout = () -> {
             if (!ledgerFutureHook.isDone()
                     && ledgerFutureHook.completeExceptionally(new TimeoutException(name + " Create ledger timeout"))) {
                 log.debug("Timeout creating ledger");
@@ -7053,11 +7060,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 log.debug("Ledger already created when timeout task is triggered");
             }
-        }, config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
-
-        ledgerFutureHook.whenComplete((ignore, ex) -> {
-            timeoutChecker.cancel(false);
-        });
+        };
+        try {
+            ScheduledFuture<?> timeoutChecker = scheduledExecutor.schedule(checkTimeout,
+                    config.getMetadataOperationsTimeoutSeconds(), TimeUnit.SECONDS);
+            ledgerFutureHook.whenComplete((ignore, ex) -> timeoutChecker.cancel(false));
+        } catch (RejectedExecutionException rejected) {
+            // BookKeeper may still complete the create. Use the timeout hook to discard a late ledger.
+            log.debug().exception(rejected).log("Could not schedule ledger creation timeout");
+            checkTimeout.run();
+        }
     }
 
     public Clock getClock() {
@@ -7076,8 +7088,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return false;
             } else {
                 if (rc == BKException.Code.OK) {
-                    log.warn().attr("ledgerId", lh.getId()).log("Ledger creation timed-out, deleting ledger");
-                    asyncDeleteLedger(lh.getId(), DEFAULT_LEDGER_DELETE_RETRIES);
+                    discardStaleLedger(lh);
                 }
                 return true;
             }

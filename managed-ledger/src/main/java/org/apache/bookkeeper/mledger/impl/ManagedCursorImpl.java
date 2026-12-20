@@ -3182,7 +3182,13 @@ public class ManagedCursorImpl implements ManagedCursor {
                     lock.writeLock().unlock();
                 }
 
-                ledger.onCursorMarkDeletePositionUpdated(ManagedCursorImpl.this, mdEntry.newPosition);
+                try {
+                    ledger.onCursorMarkDeletePositionUpdated(ManagedCursorImpl.this, mdEntry.newPosition);
+                } catch (RejectedExecutionException rejected) {
+                    // The position is already durable. A stopped worker can reject background trimming.
+                    log.debug().exception(rejected).attr("position", mdEntry.newPosition)
+                            .log("Worker stopped after persisting cursor position");
+                }
 
                 decrementPendingMarkDeleteCount();
 
@@ -3222,7 +3228,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             persistPositionToMetaStore(mdEntry, cb, resetAckStateSnapshot);
         } else {
             // A regular ACK still needs the failure path to make the checkpoint available for retry.
-            cb.operationFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
+            return () -> cb.operationFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
         }
         return null;
     }
@@ -5390,6 +5396,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                             .exceptionMessage(exception.getCause())
                             .log("Cannot flush mark-delete position");
                 } else {
+                    // A queued reset can supersede the flush and then fail before submitting a write.
+                    if (!state.isClosed()) {
+                        isDirty = true;
+                    }
                     log.warn().exception(exception).log("Failed to flush mark-delete position");
                 }
             }
