@@ -1455,7 +1455,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             dynamic = true,
             doc = "Whether allow topic level entry filters policies overrides broker configuration."
     )
-    private boolean allowOverrideEntryFilters = false;
+    private volatile boolean allowOverrideEntryFilters = false;
 
     @FieldContext(
         dynamic = true,
