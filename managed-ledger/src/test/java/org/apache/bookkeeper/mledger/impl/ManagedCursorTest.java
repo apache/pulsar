@@ -2483,8 +2483,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             // A reset that resumes reading at second must still be able to rewind to first.
             cursor.resetCursor(second);
         }
-        // A reset clears the properties on this branch.
-        assertRecoveredCheckpoint(ledger, resetAfterAck ? first : third, resetAfterAck ? Map.of() : latest);
+        assertRecoveredCheckpoint(ledger, resetAfterAck ? first : third, latest);
     }
 
     @Test(timeOut = 20000)
@@ -2592,13 +2591,10 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void testResetKeepsThrottledPropertiesAheadOfQueuedAck() throws Exception {
         ManagedLedger ledger = factory.open("reset-after-throttled-ack", defaultConfig().setThrottleMarkDelete(0));
-        // Only the compaction cursor keeps its properties on reset on this branch, and its position doesn't move.
-        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("__compaction");
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         Position first = ledger.addEntry(new byte[] {1});
         Position second = ledger.addEntry(new byte[] {2});
         Position third = ledger.addEntry(new byte[] {3});
-        // Keep third away from the ledger boundary on recovery.
-        ledger.addEntry(new byte[] {4});
         cursor.markDelete(first, Map.of("version", 1L));
         cursor.setThrottleMarkDelete(0.001);
         Map<String, Long> latest = Map.of("version", 4L);
@@ -2616,7 +2612,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
         pending.get(5, TimeUnit.SECONDS);
         verify(reset, Mockito.timeout(5000)).resetComplete(second);
-        assertRecoveredCheckpoint(ledger, "__compaction", third, latest);
+        assertRecoveredCheckpoint(ledger, first, latest);
     }
 
     @Test(dataProvider = "booleans", timeOut = 20000)
@@ -8185,19 +8181,19 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
             ManagedCursorImpl.MarkDeleteEntry queuedReset = cursor.pendingMarkDeleteOps.getFirst();
             assertTrue(queuedReset.resetsCursor);
-            assertEquals(queuedReset.properties, Map.of());
+            assertEquals(queuedReset.properties, Map.of("a", 1L));
         }
 
         cursor.readOperationCompleted();
         resetDone.get(10, TimeUnit.SECONDS);
 
-        // The reset replaces the properties, and the entry it persisted must match the state it installed.
-        assertEquals(cursor.getProperties(), Map.of());
+        // Reset retains the properties at admission, without the later putProperty change.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
 
         ledger.close();
         ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
-        assertEquals(reopenedCursor.getProperties(), Map.of());
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
         reopenedLedger.close();
     }
 
@@ -8229,6 +8225,27 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 super.asyncOpenLedger(lId, digestType, passwd, cb, ctx, keepMetadataUpdate);
             }
         }
+    }
+
+    @Test(timeOut = 20000)
+    void testResetCursorKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        Map<String, Long> properties = Map.of("a", 1L, "rs", 1L);
+        c1.markDelete(positions.get(1), properties);
+        assertEquals(c1.getProperties(), properties);
+
+        c1.resetCursor(positions.get(3));
+        assertEquals(c1.getProperties(), properties, "cursor properties must survive resetCursor");
+
+        ledger.close();
+        ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+        assertEquals(c1.getProperties(), properties, "persisted cursor properties must survive resetCursor");
     }
 
     private static final Logger log = LoggerFactory.getLogger(ManagedCursorTest.class);
