@@ -2069,7 +2069,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                     lock.writeLock().unlock();
                 }
                 synchronized (pendingMarkDeleteOps) {
-                    pendingMarkDeleteOps.clear();
+                    // The reset owns only its submitted batch. Individual ACKs may already be queued
+                    // against the new position while the ledger is being notified of the reset.
                     if (activeReset == snapshot) {
                         activeReset = null;
                     } else {
@@ -3047,6 +3048,12 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     protected void internalAsyncMarkDelete(final Position newPosition, Map<String, Long> properties,
             final MarkDeleteCallback callback, final Object ctx, Runnable alignAcknowledgeStatusAfterPersisted) {
+        internalAsyncMarkDelete(newPosition, properties, callback, ctx, alignAcknowledgeStatusAfterPersisted, null);
+    }
+
+    private void internalAsyncMarkDelete(Position newPosition, Map<String, Long> properties,
+            MarkDeleteCallback callback, Object ctx, Runnable alignAcknowledgeStatusAfterPersisted,
+            @Nullable MarkDeleteEntry retryCheckpoint) {
         ledger.mbean.addMarkDeleteOp();
 
         Runnable afterUnlock = null;
@@ -3061,6 +3068,18 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             // The state might have changed while we were waiting on the queue mutex
             State current = state;
+            if (retryCheckpoint != null) {
+                // A successful reset replaces the checkpoint. Never replay its predecessor or put it
+                // behind another pending write that may already cover it.
+                if (current.isClosed()) {
+                    return;
+                }
+                if (activeReset != null || lastMarkDeleteEntry != retryCheckpoint || !pendingMarkDeleteOps.isEmpty()
+                        || (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire())) {
+                    isDirty = true;
+                    return;
+                }
+            }
             switch (current) {
             case Closed:
                 afterUnlock = () -> mdEntry.triggerFailed(
@@ -3098,7 +3117,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    // Called under pendingMarkDeleteOps. Return any synchronous failure notification to run after unlocking.
+    // Called under pendingMarkDeleteOps. Return any synchronous notification to run after unlocking.
     private @Nullable Runnable internalMarkDelete(final MarkDeleteEntry mdEntry) {
         // Deletion can start without the queue lock. In particular, don't mistake a failed switch
         // that entered Deleting for a successful switch with a writable ledger.
@@ -3121,9 +3140,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .attr("position", mdEntry.newPosition)
                     .attr("persistentMarkDeletePosition", persistentMarkDeletePosition)
                     .log("Skipping mark delete update, persisted position is later");
-            // run with executor to prevent deadlock
-            ledger.getExecutor().execute(() -> mdEntry.triggerComplete());
-            return null;
+            return mdEntry::triggerComplete;
         }
 
         Position inProgressLatest = INPROGRESS_MARKDELETE_PERSIST_POSITION_UPDATER.updateAndGet(this, current -> {
@@ -3140,9 +3157,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .attr("position", mdEntry.newPosition)
                     .attr("inProgressLatest", inProgressLatest)
                     .log("Skipping mark delete update, in-progress position is later");
-            // run with executor to prevent deadlock
-            ledger.getExecutor().execute(() -> mdEntry.triggerComplete());
-            return null;
+            return mdEntry::triggerComplete;
         }
 
         // The counter is used to mark all the pending mark-delete request that were submitted to BK and that are not
@@ -3336,6 +3351,13 @@ public class ManagedCursorImpl implements ManagedCursor {
         Position newMarkDeletePosition = null;
 
         lock.writeLock().lock();
+        // Once the reset batch has been submitted, an individual ACK computed against the old
+        // position cannot join it. Alignment replaces the reset entry under this same write lock.
+        if (activeReset != null && lastMarkDeleteEntry.resetsCursor) {
+            lock.writeLock().unlock();
+            callback.deleteFailed(new ManagedLedgerException("Cursor reset is being persisted"), ctx);
+            return;
+        }
         boolean skipMarkDeleteBecauseAckedNothing = false;
         boolean batchAckChanged = false;
         try {
@@ -5391,10 +5413,15 @@ public class ManagedCursorImpl implements ManagedCursor {
             @Override
             public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
                 if (exception.getCause() instanceof MarkDeletingMarkedPosition) {
-                    // this is not actually a problem, we should not log a stacktrace
-                    log.info()
-                            .exceptionMessage(exception.getCause())
-                            .log("Cannot flush mark-delete position");
+                    // A failed ACK can leave the live position ahead of an accepted, throttled
+                    // checkpoint. Persist that checkpoint without moving the live position back.
+                    MarkDeleteEntry checkpoint = lastMarkDeleteEntry;
+                    if (activeReset != null || checkpoint.resetsCursor) {
+                        isDirty = true;
+                    } else if (isDurable() && checkpoint.newPosition.compareTo(markDeletePosition) < 0) {
+                        internalAsyncMarkDelete(checkpoint.newPosition, checkpoint.properties, this, ctx,
+                                null, checkpoint);
+                    }
                 } else {
                     // A queued reset can supersede the flush and then fail before submitting a write.
                     if (!state.isClosed()) {
