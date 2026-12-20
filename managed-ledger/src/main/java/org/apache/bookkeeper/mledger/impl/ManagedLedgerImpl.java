@@ -1447,7 +1447,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
         };
         try {
-            Position position = InitialPosition.Earliest == initialPosition ? getFirstPosition() : getLastPosition();
+            Position position = InitialPosition.Earliest == initialPosition
+                    ? getInitialEarliestPosition() : getLastPosition();
             persistedInitialPosition.set(position);
             cursor.initialize(position, properties, cursorProperties, initializationCallback);
         } catch (Throwable error) {
@@ -5259,6 +5260,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // A shadow's source ledger open callback may have removed a candidate.
                 ledgersToDelete.removeIf(Objects::isNull);
                 offloadedLedgersToDelete.removeIf(Objects::isNull);
+                if (ledgersToDelete.isEmpty() && offloadedLedgersToDelete.isEmpty()) {
+                    metadataMutex.unlock();
+                    trimmerMutex.unlock();
+                    return false;
+                }
                 advanceCursorsIfNecessary(ledgersToDelete);
                 doDeleteLedgers(ledgersToDelete);
 
@@ -5348,38 +5354,22 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     /**
-     * Restore entries before releasing the metadata and trimmer mutexes, and reconcile any cursor that observed
-     * the shortened ledger list while the metadata update was in flight. The caller must hold the managed ledger
-     * monitor.
+     * Restore entries before releasing the metadata and trimmer mutexes. The caller must hold the managed
+     * ledger monitor.
      */
     private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
                                                List<LedgerInfo> offloadedLedgersToDelete) {
         if (!ownsLedgerData()) {
             return;
         }
-        List<LedgerInfo> restored = null;
         for (LedgerInfo ls : ledgersToDelete) {
             if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, ls.getSize());
-                if (ls.getEntries() > 0) {
-                    if (restored == null) {
-                        restored = new ArrayList<>();
-                    }
-                    restored.add(ls);
-                }
             }
         }
         for (LedgerInfo ls : offloadedLedgersToDelete) {
             ledgers.put(ls.getLedgerId(), ls);
-        }
-        if (restored != null) {
-            final List<LedgerInfo> restoredLedgers = restored;
-            cursors.forEach(cursor -> {
-                if (cursor instanceof ManagedCursorImpl cursorImpl) {
-                    cursorImpl.reconcileAfterFailedTrim(restoredLedgers);
-                }
-            });
         }
     }
 
@@ -6568,6 +6558,26 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return PositionFactory.create(ledgerId, -1);
     }
 
+    /**
+     * Returns the initial mark-delete position for a new {@link InitialPosition#Earliest} cursor.
+     * When all retained entries belong to older ledgers that have already been removed and the first
+     * remaining ledger is an empty newer ledger, return {@code lastConfirmedEntry} so the mark-delete
+     * position matches the empty backlog even if an in-flight trim rolls back those older ledgers.
+     */
+    private Position getInitialEarliestPosition() {
+        Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
+        Position lastPosition = lastConfirmedEntry;
+        if (firstLedger == null) {
+            return lastPosition;
+        }
+        long ledgerId = firstLedger.getKey();
+        if (ledgerId > lastPosition.getLedgerId()) {
+            checkState(firstLedger.getValue().getEntries() == 0);
+            return lastPosition;
+        }
+        return PositionFactory.create(ledgerId, -1);
+    }
+
     Position getLastPosition() {
         return lastConfirmedEntry;
     }
@@ -6628,11 +6638,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Pair<Position, Long> lastPositionAndCounter;
 
         do {
-            pos = getFirstPosition();
+            pos = getInitialEarliestPosition();
             lastPositionAndCounter = getLastPositionAndCounter();
             count = lastPositionAndCounter.getRight()
                     - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
-        } while (pos.compareTo(getFirstPosition()) != 0
+        } while (pos.compareTo(getInitialEarliestPosition()) != 0
                 || lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
         return Pair.of(pos, count);
     }

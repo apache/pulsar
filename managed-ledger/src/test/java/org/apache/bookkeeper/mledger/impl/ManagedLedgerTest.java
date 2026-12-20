@@ -6335,14 +6335,13 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                             && ml.getLedgersInfo().size() == 2);
             Position third = ml.addEntry("two".getBytes(UTF_8));
             assertNotEquals(third.getLedgerId(), first.getLedgerId());
+            drainExecutor(ml);
 
             CompletableFuture<Void> trim = new CompletableFuture<>();
-            config.setRetentionSizeInMB(0);
             pauseTrimPut.set(true);
-            ml.internalTrimConsumedLedgers(trim);
+            ml.internalTrimLedgers(true, trim);
             assertFalse(pauseTrimPut.get());
             assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
-            config.setRetentionSizeInMB(-1);
 
             CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
             ml.asyncOpenCursor("reader", InitialPosition.Earliest, new OpenCursorCallback() {
@@ -6388,7 +6387,7 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
     }
 
     @Test(dataProvider = "cursorDurabilityModes", timeOut = 20000)
-    public void testEarliestCursorReconciledOnFailedTrimWithEmptyCurrentLedger(boolean durable) throws Exception {
+    public void testEarliestCursorConsistentAcrossFailedTrimWithEmptyCurrentLedger(boolean durable) throws Exception {
         String name = "trim-cursor-empty-current-" + durable;
         AtomicBoolean pauseTrimPut = new AtomicBoolean();
         CompletableFuture<Stat> trimPut = new CompletableFuture<>();
@@ -6402,19 +6401,20 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                     .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
             ManagedLedgerImpl ml = (ManagedLedgerImpl) localFactory.open(name, config);
             Position first = ml.addEntry("zero".getBytes(UTF_8));
-            ml.addEntry("one".getBytes(UTF_8));
+            Position second = ml.addEntry("one".getBytes(UTF_8));
             // Wait for rollover to create the empty second ledger while lastConfirmedEntry stays in the first ledger.
             Awaitility.await().atMost(5, TimeUnit.SECONDS)
                     .until(() -> ml.getState() == ManagedLedgerImpl.State.LedgerOpened
                             && ml.getLedgersInfo().size() == 2);
+            long secondLedgerId = ml.getLedgersInfo().lastKey();
+            assertNotEquals(secondLedgerId, first.getLedgerId());
+            drainExecutor(ml);
 
             CompletableFuture<Void> trim = new CompletableFuture<>();
-            config.setRetentionSizeInMB(0);
             pauseTrimPut.set(true);
-            ml.internalTrimConsumedLedgers(trim);
+            ml.internalTrimLedgers(true, trim);
             assertFalse(pauseTrimPut.get());
             assertFalse(ml.getLedgersInfo().containsKey(first.getLedgerId()));
-            config.setRetentionSizeInMB(-1);
 
             ManagedCursor cursor = durable
                     ? ml.openCursor("reader", InitialPosition.Earliest)
@@ -6422,25 +6422,49 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
 
             trimPut.completeExceptionally(new MetadataStoreException("trim write failed"));
             assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+            assertTrue(ml.getLedgersInfo().containsKey(first.getLedgerId()));
 
-            assertEquals(cursor.getMarkDeletedPosition(), PositionFactory.create(first.getLedgerId(), -1));
-            assertEquals(cursor.getReadPosition(), first);
-            assertTrue(cursor.hasMoreEntries());
-            assertEquals(cursor.getNumberOfEntries(), 2L);
-            assertEquals(cursor.getNumberOfEntriesInBacklog(true), 2L);
-            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 2L);
-            List<Entry> entries = cursor.readEntries(10);
+            assertEquals(cursor.getMarkDeletedPosition(), second);
+            assertEquals(cursor.getReadPosition(), PositionFactory.create(secondLedgerId, 0));
+            assertFalse(cursor.hasMoreEntries());
+            assertEquals(cursor.getNumberOfEntries(), 0L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(true), 0L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 0L);
+
+            ManagedLedgerImpl activeMl = ml;
+            ManagedCursor activeCursor = cursor;
+            @Cleanup("shutdown") ManagedLedgerFactoryImpl recovery = null;
+            if (durable) {
+                ml.close();
+                recovery = new ManagedLedgerFactoryImpl(store, bkc);
+                activeMl = (ManagedLedgerImpl) recovery.open(name, config);
+                activeCursor = activeMl.openCursor("reader");
+                assertTrue(activeMl.getLedgersInfo().containsKey(first.getLedgerId()));
+                assertTrue(activeCursor.getMarkDeletedPosition().compareTo(second) >= 0);
+                assertFalse(activeCursor.hasMoreEntries());
+                assertEquals(activeCursor.getNumberOfEntries(), 0L);
+                assertEquals(activeCursor.getNumberOfEntriesInBacklog(true), 0L);
+                assertEquals(activeCursor.getNumberOfEntriesInBacklog(false), 0L);
+            }
+
+            // A subsequent trim can still remove the rolled-back ledger because markDeletePosition
+            // is at or past its last entry.
+            CompletableFuture<Void> retryTrim = new CompletableFuture<>();
+            activeMl.internalTrimLedgers(true, retryTrim);
+            retryTrim.get(5, TimeUnit.SECONDS);
+            assertFalse(activeMl.getLedgersInfo().containsKey(first.getLedgerId()));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertFalse(bkc.getLedgers().contains(first.getLedgerId())));
+
+            // New entries written to the current ledger are immediately readable.
+            Position next = activeMl.addEntry("two".getBytes(UTF_8));
+            assertEquals(next.getLedgerId(), activeMl.getLedgersInfo().lastKey().longValue());
+            List<Entry> entries = activeCursor.readEntries(10);
             try {
-                assertEquals(entries.size(), 2);
+                assertEquals(entries.size(), 1);
+                assertEquals(entries.get(0).getPosition(), next);
             } finally {
                 entries.forEach(Entry::release);
-            }
-            if (durable) {
-                @Cleanup("shutdown") ManagedLedgerFactoryImpl recovery = new ManagedLedgerFactoryImpl(store, bkc);
-                ManagedLedgerImpl reloaded = (ManagedLedgerImpl) recovery.open(name, config);
-                ManagedCursor recovered = reloaded.openCursor("reader");
-                assertEquals(recovered.getMarkDeletedPosition(), cursor.getMarkDeletedPosition());
-                assertEquals(recovered.getNumberOfEntries(), 2L);
             }
         } finally {
             trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
@@ -6463,8 +6487,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             ManagedLedgerImpl ml = (ManagedLedgerImpl) localFactory.open(name, config);
             Position first = ml.addEntry("zero".getBytes(UTF_8));
             ml.addEntry("one".getBytes(UTF_8));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> ml.getState() == ManagedLedgerImpl.State.LedgerOpened
+                            && ml.getLedgersInfo().size() == 2);
             Position third = ml.addEntry("two".getBytes(UTF_8));
             assertNotEquals(third.getLedgerId(), first.getLedgerId());
+            drainExecutor(ml);
 
             CompletableFuture<Void> trim = new CompletableFuture<>();
             config.setRetentionSizeInMB(0);
@@ -6497,6 +6525,12 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         } finally {
             trimPut.completeExceptionally(new MetadataStoreException("cleanup"));
         }
+    }
+
+    private static void drainExecutor(ManagedLedgerImpl ml) throws Exception {
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        ml.executor.execute(() -> drained.complete(null));
+        drained.get(5, TimeUnit.SECONDS);
     }
 
     @Test

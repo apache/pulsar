@@ -2802,57 +2802,6 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     /**
-     * Reconciles a cursor whose initial read position skipped over ledgers that were temporarily removed by an
-     * in-flight trim whose metadata update subsequently failed and rolled back.
-     */
-    void reconcileAfterFailedTrim(List<LedgerInfo> restoredLedgers) {
-        if (restoredLedgers.isEmpty()
-                || (this instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted())) {
-            return;
-        }
-        Position updatedReadPosition = null;
-        lock.writeLock().lock();
-        try {
-            Position mdPosition = markDeletePosition;
-            Position currentReadPosition = readPosition;
-            if (mdPosition == null || currentReadPosition == null) {
-                return;
-            }
-            Position nextValidFromMarkDelete = ledger.getNextValidPosition(mdPosition);
-            if (nextValidFromMarkDelete.compareTo(currentReadPosition) >= 0) {
-                return;
-            }
-            long restoredEntries = 0;
-            for (LedgerInfo ls : restoredLedgers) {
-                long ledgerId = ls.getLedgerId();
-                long entries = ls.getEntries();
-                if (entries <= 0) {
-                    continue;
-                }
-                long startEntryId = ledgerId < mdPosition.getLedgerId() ? entries
-                        : (ledgerId == mdPosition.getLedgerId() ? Math.max(0L, mdPosition.getEntryId() + 1) : 0L);
-                long endEntryIdExclusive = ledgerId < currentReadPosition.getLedgerId() ? entries
-                        : (ledgerId == currentReadPosition.getLedgerId()
-                                ? Math.min(entries, Math.max(0L, currentReadPosition.getEntryId())) : 0L);
-                if (endEntryIdExclusive > startEntryId) {
-                    restoredEntries += endEntryIdExclusive - startEntryId;
-                }
-            }
-            if (restoredEntries <= 0) {
-                return;
-            }
-            readPosition = nextValidFromMarkDelete;
-            updatedReadPosition = nextValidFromMarkDelete;
-            MSG_CONSUMED_COUNTER_UPDATER.addAndGet(this, -restoredEntries);
-        } finally {
-            lock.writeLock().unlock();
-        }
-        if (updatedReadPosition != null) {
-            ledger.onCursorReadPositionUpdated(this, updatedReadPosition);
-        }
-    }
-
-    /**
      *
      * @param newMarkDeletePosition
      *            the new acknowledged position

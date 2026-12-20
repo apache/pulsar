@@ -317,7 +317,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertEquals(ledgerIds(shadow), ledgerIds(source));
     }
 
-    @Test
+    @Test(timeOut = 20000)
     public void testFailedShadowTrimDoesNotRestoreLedgersDeletedBySource() throws Exception {
         ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_failure");
         long lastLedger = source.ledgers.lastKey();
@@ -342,7 +342,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             assertEquals(ledgerIds(source), Set.of(lastLedger));
             // Roll the source so the shadow observes a newer ledger list before its own write fails.
             source.addEntry(new byte[10]);
-            Awaitility.await().until(() -> shadow.ledgers.lastKey() > lastLedger
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> shadow.ledgers.lastKey() > lastLedger
                     && ledgerIds(shadow).equals(ledgerIds(source)));
         } finally {
             write.completeExceptionally(new MetadataStoreException("shadow trim failed"));
