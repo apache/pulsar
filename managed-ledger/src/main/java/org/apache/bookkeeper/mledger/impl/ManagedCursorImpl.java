@@ -355,7 +355,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 } else {
                     callback.markDeleteFailed(failure, ctx);
                 }
-            } catch (RuntimeException t) {
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable t) {
                 // A callback must not skip the rest of a batch or turn a successful metadata write into a
                 // second completion that decrements the pending write count again.
                 log.warn().attr("position", newPosition).exception(t).log("Mark delete callback failed");
@@ -3047,6 +3049,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             final MarkDeleteCallback callback, final Object ctx, Runnable alignAcknowledgeStatusAfterPersisted) {
         ledger.mbean.addMarkDeleteOp();
 
+        Runnable afterUnlock = null;
         // We cannot write to the ledger during the switch, need to wait until the new metadata ledger is available
         synchronized (pendingMarkDeleteOps) {
             // use given properties or when missing, use the properties from the previous field value
@@ -3057,18 +3060,18 @@ public class ManagedCursorImpl implements ManagedCursor {
                     alignAcknowledgeStatusAfterPersisted);
 
             // The state might have changed while we were waiting on the queue mutex
-            switch (state) {
+            State current = state;
+            switch (current) {
             case Closed:
-                callback.markDeleteFailed(new ManagedLedgerException
-                        .CursorAlreadyClosedException("Cursor was already closed"), ctx);
-                return;
+                afterUnlock = () -> mdEntry.triggerFailed(
+                        new CursorAlreadyClosedException("Cursor was already closed"));
+                break;
 
             case NoLedger:
                 pendingMarkDeleteOps.add(mdEntry);
-                // We need to create a new ledger to write into.
-                startCreatingNewMetadataLedger();
+                afterUnlock = beginLedgerSwitch();
                 break;
-                // fall through
+
             case SwitchingLedger:
                 pendingMarkDeleteOps.add(mdEntry);
                 break;
@@ -3079,19 +3082,37 @@ public class ManagedCursorImpl implements ManagedCursor {
                     pendingMarkDeleteOps.add(mdEntry);
                 } else {
                     // Execute the mark delete immediately
-                    internalMarkDelete(mdEntry);
+                    afterUnlock = internalMarkDelete(mdEntry);
                 }
                 break;
 
             default:
-                log.error().attr("state", state).log("Invalid cursor state");
-                callback.markDeleteFailed(new ManagedLedgerException("Cursor was in invalid state: " + state), ctx);
+                log.error().attr("state", current).log("Invalid cursor state");
+                afterUnlock = () -> mdEntry.triggerFailed(
+                        new ManagedLedgerException("Cursor was in invalid state: " + current));
                 break;
             }
         }
+        if (afterUnlock != null) {
+            afterUnlock.run();
+        }
     }
 
-    void internalMarkDelete(final MarkDeleteEntry mdEntry) {
+    // Called under pendingMarkDeleteOps. Return any synchronous failure notification to run after unlocking.
+    private @Nullable Runnable internalMarkDelete(final MarkDeleteEntry mdEntry) {
+        // Deletion can start without the queue lock. In particular, don't mistake a failed switch
+        // that entered Deleting for a successful switch with a writable ledger.
+        State writeState = state;
+        if (writeState.isClosed() && writeState != State.Closing) {
+            return () -> mdEntry.triggerFailed(new CursorAlreadyClosedException("Cursor was already closed"));
+        }
+        // Decide once, before publishing a reset checkpoint or counting a write. A concurrent delete
+        // can invalidate the fallback, but it cannot turn a failed creation into a writable ledger.
+        boolean canFallback = writeState == State.NoLedger && ledger.isNoMessagesAfterPos(mdEntry.newPosition)
+                && state == State.NoLedger;
+        if (writeState == State.NoLedger && mdEntry.resetsCursor && !canFallback) {
+            return () -> mdEntry.triggerFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
+        }
         // A cursor reset may move the mark-delete position backward, so it is never skipped in favor of a later
         // position persisted or being persisted by an acknowledgment
         if (!mdEntry.resetsCursor && persistentMarkDeletePosition != null
@@ -3102,7 +3123,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .log("Skipping mark delete update, persisted position is later");
             // run with executor to prevent deadlock
             ledger.getExecutor().execute(() -> mdEntry.triggerComplete());
-            return;
+            return null;
         }
 
         Position inProgressLatest = INPROGRESS_MARKDELETE_PERSIST_POSITION_UPDATER.updateAndGet(this, current -> {
@@ -3121,7 +3142,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .log("Skipping mark delete update, in-progress position is later");
             // run with executor to prevent deadlock
             ledger.getExecutor().execute(() -> mdEntry.triggerComplete());
-            return;
+            return null;
         }
 
         // The counter is used to mark all the pending mark-delete request that were submitted to BK and that are not
@@ -3194,16 +3215,16 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // A subclass can wrap the alignment callback. The pending queue still identifies the active reset.
         ResetAckStateSnapshot resetAckStateSnapshot = mdEntry.resetsCursor ? activeReset : null;
-        if (state == State.NoLedger) {
-            if (ledger.isNoMessagesAfterPos(mdEntry.newPosition)) {
-                log.error("Metadata ledger creation failed, try to persist the position in the metadata store.");
-                persistPositionToMetaStore(mdEntry, cb, resetAckStateSnapshot);
-            } else {
-                cb.operationFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
-            }
-        } else {
+        if (writeState != State.NoLedger) {
             persistPositionToLedger(cursorLedger, mdEntry, cb, false, resetAckStateSnapshot);
+        } else if (canFallback) {
+            log.error("Metadata ledger creation failed, try to persist the position in the metadata store.");
+            persistPositionToMetaStore(mdEntry, cb, resetAckStateSnapshot);
+        } else {
+            // A regular ACK still needs the failure path to make the checkpoint available for retry.
+            cb.operationFailed(new ManagedLedgerException("Switch new cursor ledger failed"));
         }
+        return null;
     }
 
     @Override
@@ -4230,10 +4251,11 @@ public class ManagedCursorImpl implements ManagedCursor {
             @Override
             public void operationComplete() {
                 CompletableFuture<Void> completedSwitch = null;
+                Runnable afterUnlock;
                 // We now have a new ledger where we can write
                 synchronized (pendingMarkDeleteOps) {
                     CompletableFuture<Void> switchFuture = ledgerSwitchFuture;
-                    flushPendingMarkDeletes();
+                    afterUnlock = flushPendingMarkDeletes();
 
                     if (ledgerSwitchFuture == switchFuture) {
                         // Resume normal mark-delete operations
@@ -4244,6 +4266,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                     }
                 }
+                if (afterUnlock != null) {
+                    afterUnlock.run();
+                }
                 completeLedgerSwitch(completedSwitch);
             }
 
@@ -4251,19 +4276,17 @@ public class ManagedCursorImpl implements ManagedCursor {
             public void operationFailed(ManagedLedgerException exception) {
                 log.error().attr("error", exception).log("Metadata ledger creation failed");
                 CompletableFuture<Void> completedSwitch = null;
-                List<MarkDeleteEntry> failedMarkDeletes = Collections.emptyList();
+                Runnable afterUnlock;
                 synchronized (pendingMarkDeleteOps) {
                     CompletableFuture<Void> switchFuture = ledgerSwitchFuture;
                     // At this point we don't have a ledger ready
                     changeStateIfNotClosed(State.NoLedger);
-                    // Keep normal ACKs on the existing persistence path. A reset with unread messages
-                    // cannot fall back to the metadata store, so fail it outside the queue lock.
-                    MarkDeleteEntry pending = pendingMarkDeleteOps.isEmpty() ? null : pendingEntryToPersist();
-                    if (!(exception instanceof MetaStoreException) && !state.isClosed() && pending != null
-                            && (!pending.resetsCursor || ledger.isNoMessagesAfterPos(pending.newPosition))) {
-                        internalFlushPendingMarkDeletes(pending);
+                    // If BookKeeper is unavailable, try the metadata store for an eligible position.
+                    if (!(exception instanceof MetaStoreException) && !state.isClosed()) {
+                        afterUnlock = flushPendingMarkDeletes();
                     } else {
-                        failedMarkDeletes = drainPendingMarkDeletes();
+                        List<MarkDeleteEntry> failedMarkDeletes = drainPendingMarkDeletes();
+                        afterUnlock = () -> notifyMarkDeleteCallbacks(failedMarkDeletes, exception);
                     }
                     if (ledgerSwitchFuture == switchFuture) {
                         ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
@@ -4272,7 +4295,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                         }
                     }
                 }
-                notifyMarkDeleteCallbacks(failedMarkDeletes, exception);
+                if (afterUnlock != null) {
+                    afterUnlock.run();
+                }
                 completeLedgerSwitch(completedSwitch);
             }
         });
@@ -4310,13 +4335,10 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
-    private void flushPendingMarkDeletes() {
-        if (!pendingMarkDeleteOps.isEmpty()) {
-            internalFlushPendingMarkDeletes(pendingEntryToPersist());
+    private @Nullable Runnable flushPendingMarkDeletes() {
+        if (pendingMarkDeleteOps.isEmpty()) {
+            return null;
         }
-    }
-
-    private MarkDeleteEntry pendingEntryToPersist() {
         // Persist the last entry, unless a cursor reset is queued: the entries queued behind it were computed
         // from the acknowledgment state before the reset, which the reset replaces once it is persisted
         MarkDeleteEntry entryToPersist = pendingMarkDeleteOps.getLast();
@@ -4325,14 +4347,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                 entryToPersist = entry;
             }
         }
-        return entryToPersist;
-    }
-
-    private void internalFlushPendingMarkDeletes(MarkDeleteEntry entryToPersist) {
         entryToPersist.callbackGroup = Lists.newArrayList(pendingMarkDeleteOps);
         pendingMarkDeleteOps.clear();
 
-        internalMarkDelete(entryToPersist);
+        return internalMarkDelete(entryToPersist);
     }
 
     void createNewMetadataLedger(final VoidCallback callback) {
@@ -4378,7 +4396,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            ledger.getExecutor().execute(() -> {
+            Runnable completion = () -> {
                 if (rc != BKException.Code.OK) {
                     log.warn().attr("errorMessage", BKException.getMessage(rc)).log("Error creating cursor ledger");
                     future.completeExceptionally(new ManagedLedgerException(BKException.getMessage(rc)));
@@ -4387,7 +4405,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
                 log.debug().attr("ledgerId", lh.getId()).log("Created cursor ledger");
                 future.complete(lh);
-            });
+            };
+            try {
+                ledger.getExecutor().execute(completion);
+            } catch (RejectedExecutionException rejected) {
+                // The creation timeout has already been cancelled. Fail the switch before attempting cleanup.
+                future.completeExceptionally(new ManagedLedgerException(rejected));
+                if (rc == BKException.Code.OK && lh != null) {
+                    // The new write handle was never published, so no cursor will close it.
+                    FutureUtil.supplySafely(lh::closeAsync).whenComplete((ignored, error) -> asyncDeleteLedger(lh));
+                }
+            }
         }, LedgerMetadataUtils.buildAdditionalMetadataForCursor(name), log);
 
         return future;
@@ -4935,7 +4963,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             Runnable afterUnlock = null;
             synchronized (pendingMarkDeleteOps) {
                 if (state == State.Open) {
-                    flushPendingMarkDeletes();
+                    afterUnlock = flushPendingMarkDeletes();
                 } else if (state == State.NoLedger && !pendingMarkDeleteOps.isEmpty()) {
                     // An earlier write lost the cursor ledger while these writes waited for reads.
                     // A queued reset prevents subsequent mark-deletes from starting a switch for us.
