@@ -339,8 +339,10 @@ public class TemporaryReadHandleLifecycleTest extends MockedBookKeeperTestCase {
             assertThat(deletion).isNotDone();
             Futures.CloseFuture closing = new Futures.CloseFuture();
             reopened.asyncClose(closing, null);
-            closing.get(5, TimeUnit.SECONDS);
+            // Unload waits for the in-flight cursor metadata delete, including a failed delete.
+            assertThat(closing).isNotDone();
             releaseDelete.complete(null);
+            closing.get(5, TimeUnit.SECONDS);
             assertThatThrownBy(() -> deletion.get(5, TimeUnit.SECONDS))
                     .hasRootCauseMessage("injected cursor metadata delete failure");
             assertThat(recovered.getState()).isEqualTo("DeletingFailed");
