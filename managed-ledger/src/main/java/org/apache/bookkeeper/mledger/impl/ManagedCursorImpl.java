@@ -290,7 +290,14 @@ public class ManagedCursorImpl implements ManagedCursor {
     // This is used to track if the cursor is registered in the managed ledger's waitingCursors queue
     boolean registeredToWaitingCursors = false;
 
-    private record ResetAckStateSnapshot(Map<Position, BitSet> batchDeletedIndexes) {
+    private static final class ResetAckStateSnapshot {
+        final Map<Position, BitSet> batchDeletedIndexes;
+        // Captured at submission, when the reset temporarily replaces lastMarkDeleteEntry.
+        MarkDeleteEntry previousCheckpoint;
+
+        ResetAckStateSnapshot(Map<Position, BitSet> batchDeletedIndexes) {
+            this.batchDeletedIndexes = batchDeletedIndexes;
+        }
     }
 
     private static final class AckGeneration {
@@ -2055,12 +2062,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
 
-        final Position newMarkDeletePosition;
-        if (isCompactionCursor()) {
-            newMarkDeletePosition = markDeletePosition;
-        } else {
-            newMarkDeletePosition = ledger.getPreviousPosition(newReadPosition);
-        }
+        final boolean compaction = isCompactionCursor();
+        final Position newMarkDeletePosition = compaction ? markDeletePosition
+                : ledger.getPreviousPosition(newReadPosition);
 
         Runnable alignAcknowledgeStatusAfterPersisted = () -> {
             // Correct the variable "messagesConsumedCounter".
@@ -2096,7 +2100,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             individualDeletedMessages.clear();
             if (batchDeletedIndexes != null) {
                 batchDeletedIndexes.clear();
-                batchDeletedIndexes.putAll(snapshot.batchDeletedIndexes());
+                batchDeletedIndexes.putAll(snapshot.batchDeletedIndexes);
             }
 
             Position oldReadPosition = readPosition;
@@ -2122,6 +2126,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             public void markDeleteComplete(Object ctx) {
                 lock.writeLock().lock();
                 try {
+                    if (compaction) {
+                        readPosition = newReadPosition;
+                    }
                     ledger.onCursorReadPositionUpdated(ManagedCursorImpl.this, newReadPosition);
                 } finally {
                     lock.writeLock().unlock();
@@ -3152,7 +3159,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
 
-        if (covered || (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()
+        // The compactor deletes its previous ledger on success. Its new ledger ID must be durable first.
+        if (covered || (markDeleteLimiter != null && !isCompactionCursor() && !markDeleteLimiter.tryAcquire()
                 && updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties, generation))) {
             callback.markDeleteComplete(ctx);
             return;
@@ -3222,8 +3230,12 @@ public class ManagedCursorImpl implements ManagedCursor {
             boolean resetting = resetWriteInProgress();
             MarkDeleteEntry last = lastPendingMarkDelete();
             Map<String, Long> propertiesToUse = resolveMarkDeleteProperties(properties, last);
-            MarkDeleteEntry mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, context,
-                    alignAcknowledgeStatusAfterPersisted);
+            // A compactor reset only seeks. Queue it behind outstanding reads like an ordinary write,
+            // using the accepted checkpoint, so a concurrent compaction ACK keeps its ledger ID.
+            MarkDeleteEntry mdEntry = alignAcknowledgeStatusAfterPersisted != null && isCompactionCursor()
+                    ? new MarkDeleteEntry(lastMarkDeleteEntry.newPosition, propertiesToUse, callback, context)
+                    : new MarkDeleteEntry(newPosition, propertiesToUse, callback, context,
+                            alignAcknowledgeStatusAfterPersisted);
 
             if (coveredByReset(mdEntry)) {
                 afterUnlock = mdEntry::triggerComplete;
@@ -3254,7 +3266,11 @@ public class ManagedCursorImpl implements ManagedCursor {
             return properties;
         }
         MarkDeleteEntry accepted = lastMarkDeleteEntry;
-        if (pending != null && (pending.resetsCursor || accepted == null || accepted.resetsCursor
+        if (accepted != null && accepted.resetsCursor) {
+            // If the reset fails, a delayed lower ACK must not replace newer accepted properties.
+            accepted = activeReset.previousCheckpoint;
+        }
+        if (pending != null && (pending.resetsCursor || accepted == null
                 || pending.newPosition.compareTo(accepted.newPosition) >= 0)) {
             return pending.properties;
         }
@@ -3329,14 +3345,13 @@ public class ManagedCursorImpl implements ManagedCursor {
         // ledger is postponed to when the counter goes to 0.
         PENDING_MARK_DELETED_SUBMITTED_COUNT_UPDATER.incrementAndGet(this);
 
-        final MarkDeleteEntry previousLastMarkDeleteEntry;
+        ResetAckStateSnapshot resetAckStateSnapshot = mdEntry.resetsCursor ? activeReset : null;
         final CompletableFuture<Void> resetWrite;
         if (mdEntry.resetsCursor) {
             resetWrite = new CompletableFuture<>();
             resetWriteFuture = resetWrite;
-            previousLastMarkDeleteEntry = LAST_MARK_DELETE_ENTRY_UPDATER.getAndSet(this, mdEntry);
+            resetAckStateSnapshot.previousCheckpoint = LAST_MARK_DELETE_ENTRY_UPDATER.getAndSet(this, mdEntry);
         } else {
-            previousLastMarkDeleteEntry = null;
             resetWrite = null;
             advanceLastMarkDelete(mdEntry);
         }
@@ -3371,7 +3386,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             public void operationFailed(ManagedLedgerException exception) {
                 if (mdEntry.resetsCursor) {
                     LAST_MARK_DELETE_ENTRY_UPDATER.compareAndSet(ManagedCursorImpl.this, mdEntry,
-                            previousLastMarkDeleteEntry);
+                            resetAckStateSnapshot.previousCheckpoint);
                 }
                 isDirty = true;
                 log.warn()
@@ -3397,8 +3412,6 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
         };
 
-        // A subclass can wrap the alignment callback. The pending queue still identifies the active reset.
-        ResetAckStateSnapshot resetAckStateSnapshot = mdEntry.resetsCursor ? activeReset : null;
         if (writeState != State.NoLedger) {
             persistPositionToLedger(cursorLedger, mdEntry, cb, false, resetAckStateSnapshot);
         } else if (canFallback) {
@@ -3406,7 +3419,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             PositionInfo resetAcks = resetAckStateSnapshot == null ? null : new PositionInfo()
                     .addAllProperties(buildPropertiesMap(mdEntry.properties))
                     .addAllBatchedEntryDeletionIndexInfos(
-                            buildBatchEntryDeletionIndexInfoList(resetAckStateSnapshot.batchDeletedIndexes()));
+                            buildBatchEntryDeletionIndexInfoList(resetAckStateSnapshot.batchDeletedIndexes));
             return () -> persistPositionToMetaStore(mdEntry, cb, resetAcks);
         } else {
             // A regular ACK still needs the failure path to make the checkpoint available for retry.
@@ -4949,7 +4962,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     private AckSnapshot snapshotAcknowledgments(Position position, @Nullable ResetAckStateSnapshot reset,
                                                  boolean allowBitmaps) {
         if (reset != null) {
-            return new AckSnapshot(buildBatchEntryDeletionIndexInfoList(reset.batchDeletedIndexes()),
+            return new AckSnapshot(buildBatchEntryDeletionIndexInfoList(reset.batchDeletedIndexes),
                     Collections.emptyList(), Collections.emptyMap());
         }
         lock.writeLock().lock();

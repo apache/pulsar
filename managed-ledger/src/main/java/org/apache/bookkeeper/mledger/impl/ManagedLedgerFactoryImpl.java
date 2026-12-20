@@ -77,6 +77,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenReadOnlyCursorCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
@@ -162,6 +163,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
 
     //indicate whether shutdown() is called.
     private volatile boolean closed;
+    private final CompletableFuture<Void> shutdownStarted = new CompletableFuture<>();
     // Only guards open registration and the transition to closed, never initialization or callbacks.
     private final Object ledgerRegistrationLock = new Object();
     // How long shutdown waits for each managed ledger to close
@@ -510,31 +512,26 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         CompletableFuture<ManagedLedgerImpl> existingFuture = ledgers.get(name);
         if (existingFuture != null) {
             if (existingFuture.isDone()) {
-                try {
-                    ManagedLedgerImpl l = existingFuture.get();
-                    State state = l.getState();
-                    if (state.isFenced() || state == State.Closed) {
-                        // A close sets Closed before writing its final cursor positions. Keep the mapping
-                        // until those writes finish, even if the close reports a failure.
-                        if (state == State.Closed && !l.getCloseResult().isDone()) {
-                            l.getCloseResult().whenComplete((__, error) ->
-                                    asyncOpen(name, config, callback, mlOwnershipChecker, ctx));
-                            return;
+                if (existingFuture.isCompletedExceptionally()) {
+                    removeLedgerFuture(name, existingFuture);
+                } else {
+                    ManagedLedgerImpl ledger = existingFuture.getNow(null);
+                    State state = ledger.getState();
+                    if (state == State.Closed && !ledger.getCloseResult().isDone()) {
+                        // A broker load may expire while close writes the final cursor positions.
+                        // Only an open without an ownership check can wait and retry here.
+                        if (mlOwnershipChecker != null) {
+                            callback.openLedgerFailed(new ManagedLedgerAlreadyClosedException(name + " is closing"),
+                                    ctx);
+                        } else {
+                            CompletableFuture.anyOf(ledger.getCloseResult(), shutdownStarted).whenComplete(
+                                    (__, error) -> asyncOpen(name, config, callback, null, ctx));
                         }
-                        // Managed ledger is in unusable state. Recreate it.
-                        log.warn().attr("managedLedger", name)
-                                .attr("state", state)
-                                .log("Attempted to open ledger in unusable"
-                                        + " state. Removing from the map to"
-                                        + " recreate it");
+                        return;
+                    }
+                    if (state.isFenced() || state == State.Closed) {
                         removeLedgerFuture(name, existingFuture);
                     }
-                } catch (Exception e) {
-                    // Unable to get the future. Remove it, so that a failed open is retried.
-                    log.warn().attr("managedLedger", name).exception(e)
-                            .log("Got exception while trying to"
-                                    + " retrieve ledger");
-                    removeLedgerFuture(name, existingFuture);
                 }
             } else {
                 PendingInitializeManagedLedger pendingLedger = pendingInitializeLedgers.get(name);
@@ -827,6 +824,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             }
             closed = true;
         }
+        // Opens waiting on a previous close have no initialization future in the factory yet.
+        shutdownStarted.complete(null);
 
         statsTask.cancel(true);
         flushCursorsTask.cancel(true);
@@ -1174,8 +1173,9 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         } else {
             future.thenAccept(ml -> {
                 if (ml.getState() == State.Closed) {
-                    ml.getCloseResult().whenComplete((__, error) -> asyncDelete(name, mlConfigFuture, callback, ctx));
-                    return;
+                    // Retrying by name after close could delete a different owner's ledger.
+                    throw FutureUtil.wrapToCompletionException(
+                            new ManagedLedgerAlreadyClosedException(name + " is closing"));
                 }
                 // If it's open, delete in the normal way
                 ml.asyncDelete(callback, ctx);
