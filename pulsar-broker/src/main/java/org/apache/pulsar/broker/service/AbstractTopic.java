@@ -1455,6 +1455,37 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     public void updateEntryFilters() {
+        reloadEntryFilters();
+        refreshSubscriptionEntryFilters();
+    }
+
+    /**
+     * Makes the dispatchers of the existing subscriptions resolve their entry filters again. The dispatchers resolve
+     * them when they are created, so they have to be told when the entry filters of the topic or the dynamic
+     * {@code allowOverrideEntryFilters} configuration change.
+     */
+    public void refreshSubscriptionEntryFilters() {
+        // Called from the constructor before the subclass has initialized its subscriptions.
+        final Map<String, ? extends Subscription> subscriptions = getSubscriptions();
+        if (subscriptions == null) {
+            return;
+        }
+        subscriptions.values().forEach(subscription -> {
+            // A failure of one subscription must not stop the others or the policy update that triggered this.
+            try {
+                if (subscription.getDispatcher() instanceof EntryFilterSupport entryFilterSupport) {
+                    entryFilterSupport.refreshEntryFilters();
+                }
+            } catch (Throwable e) {
+                log.warn()
+                        .exception(e)
+                        .attr("subscription", subscription.getName())
+                        .log("Failed to refresh the entry filters of the subscription");
+            }
+        });
+    }
+
+    private void reloadEntryFilters() {
         if (isSystemTopic()) {
             entryFilters = Pair.of(null, Collections.emptyList());
             return;
