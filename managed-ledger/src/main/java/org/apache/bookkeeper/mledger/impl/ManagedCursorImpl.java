@@ -2626,7 +2626,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void asyncClearBacklog(final ClearBacklogCallback callback, Object ctx) {
-        asyncMarkDelete(ledger.getLastPosition(), new MarkDeleteCallback() {
+        asyncMarkDelete(ledger.getLastPosition(), null, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 callback.clearBacklogComplete(ctx);
@@ -2689,7 +2689,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             lock.readLock().unlock();
         }
 
-        asyncMarkDelete(positionAfterN, new MarkDeleteCallback() {
+        asyncMarkDelete(positionAfterN, null, new MarkDeleteCallback() {
                     @Override
                     public void markDeleteComplete(Object ctx) {
                         callback.skipEntriesComplete(ctx);
