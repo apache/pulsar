@@ -42,6 +42,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -389,6 +390,20 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
 
     @Test(timeOut = 20000)
     void testQueuedCursorRemovalSurvivesCloseExactlyOnce() throws Exception {
+        assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncRemoveCursor("ledger", "missing", callback));
+    }
+
+    @Test(timeOut = 20000)
+    void testQueuedCursorPublicationSurvivesCloseExactlyOnce() throws Exception {
+        ManagedCursorInfo info = new ManagedCursorInfo().setCursorsLedgerId(1);
+        Stat version = assertQueuedCursorCallbackSurvivesClose((store, callback) ->
+                store.asyncUpdateCursorInfo("ledger", "cursor", info, null, callback));
+        assertThat(version.getVersion()).isZero();
+    }
+
+    private Stat assertQueuedCursorCallbackSurvivesClose(BiConsumer<MetaStore, MetaStoreCallback<Void>> operation)
+            throws Exception {
         OrderedScheduler scheduler = mock(OrderedScheduler.class);
         CompletableFuture<Runnable> queued = new CompletableFuture<>();
         doAnswer(invocation -> {
@@ -396,28 +411,29 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
             return null;
         }).when(scheduler).executeOrdered(eq("ledger"), any(Runnable.class));
         MetaStoreImpl store = new MetaStoreImpl(metadataStore, scheduler);
-        CompletableFuture<Void> removed = new CompletableFuture<>();
+        CompletableFuture<Stat> result = new CompletableFuture<>();
         AtomicInteger callbacks = new AtomicInteger();
-        store.asyncRemoveCursor("ledger", "missing", new MetaStoreCallback<>() {
+        operation.accept(store, new MetaStoreCallback<>() {
             @Override
-            public void operationComplete(Void result, Stat version) {
+            public void operationComplete(Void ignored, Stat version) {
                 callbacks.incrementAndGet();
-                removed.complete(null);
+                result.complete(version);
             }
 
             @Override
             public void operationFailed(MetaStoreException e) {
                 callbacks.incrementAndGet();
-                removed.completeExceptionally(e);
+                result.completeExceptionally(e);
             }
         });
         // The scheduler accepted the result but shutdownNow may discard it before it starts.
         Runnable accepted = queued.get(5, TimeUnit.SECONDS);
         store.close();
-        removed.get(5, TimeUnit.SECONDS);
+        Stat version = result.get(5, TimeUnit.SECONDS);
         // A worker that did pick the task up during close must not complete it again.
         accepted.run();
         assertThat(callbacks.get()).isEqualTo(1);
+        return version;
     }
 
     private static <T> void assertCallbackInvoked(String operation, Consumer<MetaStoreCallback<T>> call)

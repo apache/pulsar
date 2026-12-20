@@ -65,8 +65,8 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     private final MetadataStore store;
     private final OrderedExecutor executor;
     private final Runnable cancelListener;
-    // Guarded by queuedCursorRemovals. The factory calls close() before shutdownNow() on the ordered executor.
-    private final Set<Runnable> queuedCursorRemovals = new HashSet<>();
+    // Guarded by queuedCursorCallbacks. The factory calls close() before shutdownNow() on the ordered executor.
+    private final Set<Runnable> queuedCursorCallbacks = new HashSet<>();
     private boolean closed;
 
     private static final int MAGIC_MANAGED_INFO_METADATA = 0x4778; // 0100 0111 0111 1000
@@ -107,10 +107,10 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
     public void close() {
         cancelListener.run();
         List<Runnable> pending;
-        synchronized (queuedCursorRemovals) {
+        synchronized (queuedCursorCallbacks) {
             closed = true;
-            pending = new ArrayList<>(queuedCursorRemovals);
-            queuedCursorRemovals.clear();
+            pending = new ArrayList<>(queuedCursorCallbacks);
+            queuedCursorCallbacks.clear();
         }
         pending.forEach(CompletableFuture::runAsync);
     }
@@ -254,23 +254,20 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         String path = PREFIX + ledgerName + "/" + cursorName;
         log.debug().attr("path", path).log("Reading cursor info");
 
-        store.get(path)
-                .thenAcceptAsync(optRes -> {
-                    if (optRes.isPresent()) {
-                        try {
-                            ManagedCursorInfo info = parseManagedCursorInfo(optRes.get().getValue());
-                            callback.operationComplete(info, optRes.get().getStat());
-                        } catch (Exception e) {
-                            callback.operationFailed(getException(e));
-                        }
-                    } else {
-                        callback.operationFailed(new MetadataNotFoundException("Cursor metadata not found"));
-                    }
-                }, executor.chooseThread(ledgerName))
-                .exceptionally(ex -> {
-                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
-                    return null;
-                });
+        store.get(path).whenComplete((optRes, error) -> dispatchCursorInfo(ledgerName, callback, error, () -> {
+            if (optRes.isEmpty()) {
+                callback.operationFailed(new MetadataNotFoundException("Cursor metadata not found"));
+            } else {
+                ManagedCursorInfo info;
+                try {
+                    info = parseManagedCursorInfo(optRes.get().getValue());
+                } catch (Exception e) {
+                    callback.operationFailed(getException(e));
+                    return;
+                }
+                callback.operationComplete(info, optRes.get().getStat());
+            }
+        }));
     }
 
     @Override
@@ -309,32 +306,51 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         }
         FutureUtil.supplySafely(() -> store.put(path, compressCursorInfo(info), Optional.of(expectedVersion),
                         Set.of(VerifyPublication.INSTANCE)))
-                .thenAcceptAsync(optStat -> callback.operationComplete(null, optStat), executor
-                        .chooseThread(ledgerName))
-                .exceptionally(ex -> {
-                    executeOrderedOrAsync(ledgerName, () -> callback.operationFailed(getException(ex)));
-                    return null;
-                });
+                .whenComplete((version, error) -> dispatchCursorInfo(ledgerName, callback, error,
+                        () -> callback.operationComplete(null, version)));
     }
 
-    // A deletion result can be accepted by the executor and still be discarded by shutdownNow().
-    // Either the worker or close() claims the callback by removing it from the set.
-    private void dispatchCursorRemoval(String ledgerName, Runnable callback) {
-        synchronized (queuedCursorRemovals) {
-            if (closed) {
-                CompletableFuture.runAsync(callback);
-                return;
-            }
-            queuedCursorRemovals.add(callback);
+    private void dispatchCursorInfo(String ledgerName, MetaStoreCallback<?> callback, Throwable error,
+                                    Runnable success) {
+        Runnable result = error == null ? success : () -> callback.operationFailed(getException(error));
+        if (!submitCursorCallback(ledgerName, result)) {
+            // A late response must not start a new write on a cursor whose factory has already shut down.
+            CompletableFuture.runAsync(() -> callback.operationFailed(getException(error != null ? error
+                    : new RejectedExecutionException("Cursor metadata executor closed"))));
         }
-        executeOrderedOrAsync(ledgerName, () -> {
-            synchronized (queuedCursorRemovals) {
-                if (!queuedCursorRemovals.remove(callback)) {
-                    return;
-                }
+    }
+
+    // A cursor metadata result can be accepted by the executor and still be discarded by shutdownNow().
+    // Either the worker or close() claims the callback by removing it from the set.
+    private boolean submitCursorCallback(String ledgerName, Runnable callback) {
+        synchronized (queuedCursorCallbacks) {
+            if (closed) {
+                return false;
             }
-            callback.run();
-        });
+            queuedCursorCallbacks.add(callback);
+        }
+        try {
+            executor.executeOrdered(ledgerName, () -> {
+                synchronized (queuedCursorCallbacks) {
+                    if (!queuedCursorCallbacks.remove(callback)) {
+                        return;
+                    }
+                }
+                callback.run();
+            });
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            synchronized (queuedCursorCallbacks) {
+                // If close() already claimed the result, the caller must not invoke the fallback.
+                return !queuedCursorCallbacks.remove(callback);
+            }
+        }
+    }
+
+    private void dispatchCursorRemoval(String ledgerName, Runnable callback) {
+        if (!submitCursorCallback(ledgerName, callback)) {
+            CompletableFuture.runAsync(callback);
+        }
     }
 
     @Override
