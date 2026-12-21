@@ -254,7 +254,7 @@ public class BrokerService implements Closeable {
     public static final GetStatsOptions SCALAR_STATS_OPTIONS = GetStatsOptions.builder()
             .excludePublishers(true)
             .excludeConsumers(true)
-            .skipDrainingHashStats(true)
+            .skipKeySharedConsumerDetails(true)
             .build();
     private static final double GRACEFUL_SHUTDOWN_QUIET_PERIOD_RATIO_OF_TOTAL_TIMEOUT = 0.25d;
     private static final double GRACEFUL_SHUTDOWN_TIMEOUT_RATIO_OF_TOTAL_TIMEOUT = 0.5d;
