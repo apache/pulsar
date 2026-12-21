@@ -78,7 +78,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     private static final int MIN_SERIALIZED_BATCHED_MESSAGE_SIZE = 4;
 
     protected final ServiceConfiguration serviceConfig;
-    protected final boolean dispatchThrottlingOnBatchMessageEnabled;
     private final LongAdder filterProcessedMsgs = new LongAdder();
     private final LongAdder filterAcceptedMsgs = new LongAdder();
     private final LongAdder filterRejectedMsgs = new LongAdder();
@@ -94,7 +93,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     protected AbstractBaseDispatcher(Subscription subscription, ServiceConfiguration serviceConfig) {
         super(subscription);
         this.serviceConfig = serviceConfig;
-        this.dispatchThrottlingOnBatchMessageEnabled = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled();
     }
 
 
@@ -189,6 +187,9 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int filteredMessageCount = 0;
         int filteredEntryCount = 0;
         long filteredBytesCount = 0;
+        // The entry filters can be refreshed while this batch is processed, so use one snapshot of them for all of it.
+        final List<EntryFilter> filters = entryFilters;
+        final boolean hasFilter = CollectionUtils.isNotEmpty(filters);
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
         try {
@@ -234,7 +235,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 this.filterProcessedMsgs.add(entryMsgCnt);
             }
 
-            EntryFilter.FilterResult filterResult = runFiltersForEntry(entry, msgMetadata, consumer);
+            EntryFilter.FilterResult filterResult = runFiltersForEntry(filters, entry, msgMetadata, consumer);
             if (filterResult == EntryFilter.FilterResult.REJECT) {
                 entriesToFiltered.add(entry.getPosition());
                 entries.set(i, null);
@@ -248,6 +249,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 continue;
             } else if (filterResult == EntryFilter.FilterResult.RESCHEDULE) {
                 entriesToRedeliver.add(entry.getPosition());
+                onEntryRescheduled(msgMetadata, consumer);
                 entries.set(i, null);
                 // FilterResult will be always `ACCEPTED` when there is No Filter
                 // dont need to judge whether `hasFilter` is true or not.
@@ -403,6 +405,13 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     }
 
     /**
+     * Called when an entry filter returned RESCHEDULE for an entry that was about to be dispatched to the consumer.
+     * The entry is added to the replay queue later by {@link #settleFilteredEntries}.
+     */
+    protected void onEntryRescheduled(@Nullable MessageMetadata msgMetadata, Consumer consumer) {
+    }
+
+    /**
      * Acknowledge the entries the entry filters REJECTed and schedule the redelivery of the entries the entry
      * filters RESCHEDULEd. This runs when the filtering loop completed, and also when it failed midway: the read
      * completion only logs a dispatch failure, so without this the decided outcomes of the processed entries would
@@ -439,7 +448,8 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                                                       long totalMessagesSent, long totalBytesSent) {
         if (serviceConfig.isDispatchThrottlingOnNonBacklogConsumerEnabled()
                 || (cursor != null && !cursor.isActive())) {
-            long permits = dispatchThrottlingOnBatchMessageEnabled ? totalEntries : totalMessagesSent;
+            long permits = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()
+                    ? totalEntries : totalMessagesSent;
             topic.getBrokerDispatchRateLimiter().ifPresent(rateLimiter ->
                     rateLimiter.consumeDispatchQuota(permits, totalBytesSent));
             topic.getDispatchRateLimiter().ifPresent(rateLimter ->
@@ -527,7 +537,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int availablePermitsOnMsg = (int) rateLimiter.getAvailableDispatchRateLimitOnMsg();
         if (availablePermitsOnMsg >= 0) {
             int maxEntriesByRateLimit = availablePermitsOnMsg;
-            if (!dispatchThrottlingOnBatchMessageEnabled) {
+            if (!serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()) {
                 if (availablePermitsOnMsg == 0) {
                     maxEntriesByRateLimit = 0;
                 } else {
