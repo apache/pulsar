@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -182,6 +183,27 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
                 fixture.runRetryScheduledAfter(expectedSeconds);
             }
         }
+    }
+
+    @Test(dataProvider = "replicatorTypes")
+    public void testRetryDelayDoesNotGrowForReadsBeforeThePendingRetry(boolean shadow) throws Exception {
+        try (RetryFixture fixture = new RetryFixture(shadow)) {
+            fixture.completeReadWithFailingEntry(8);
+            // Each acknowledgement resumes the reads before the retry, and the same entry fails again.
+            for (SendCallback acknowledgement : fixture.sentMessages()) {
+                acknowledgement.sendComplete(null, null);
+                fixture.completeReadWithFailingEntry(0);
+            }
+
+            fixture.runRetryScheduledAfter(1);
+            fixture.completeReadWithFailingEntry(0);
+            fixture.runRetryScheduledAfter(2);
+        }
+    }
+
+    @DataProvider
+    public Object[][] replicatorTypes() {
+        return new Object[][] {{false}, {true}};
     }
 
     @DataProvider
@@ -343,10 +365,15 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
 
         private RetryFixture(boolean shadow) throws Exception {
             ReplicatorFixture fixture = newReplicatorFixture();
+            when(producer.isWritable()).thenReturn(true);
             doAnswer(invocation -> {
                 reads.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
                 return null;
             }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+            doAnswer(invocation -> {
+                invocation.<Runnable>getArgument(0).run();
+                return null;
+            }).when(fixture.executor).execute(any(Runnable.class));
             doAnswer(invocation -> {
                 retries.add(new ScheduledRetry(invocation.getArgument(0), invocation.getArgument(1)));
                 return null;
@@ -382,6 +409,12 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
             }
             when(batch[sentEntries].entry.getLedgerId()).thenThrow(new IllegalStateException("entry always fails"));
             completeRead(batch);
+        }
+
+        private List<SendCallback> sentMessages() {
+            ArgumentCaptor<SendCallback> callbacks = ArgumentCaptor.forClass(SendCallback.class);
+            verify(producer, atLeastOnce()).sendAsync(any(), callbacks.capture());
+            return callbacks.getAllValues();
         }
 
         private void completeSuccessfulReads(int count, boolean discarded) {
