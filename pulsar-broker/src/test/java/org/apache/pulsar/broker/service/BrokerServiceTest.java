@@ -2433,6 +2433,10 @@ public class BrokerServiceTest extends BrokerTestBase {
                 OffloadedReadPriority.TIERED_STORAGE_FIRST
         );
 
+        // The broker caches an offloader only if its policies equal the merged (applied) policies.
+        final OffloadPoliciesImpl appliedOffloadPolicies = OffloadPoliciesImpl.mergeConfiguration(
+                null, offloadPolicies, pulsar.getConfig().getProperties());
+
         var fakeOffloader = new LedgerOffloader() {
             @Override
             public String getOffloadDriverName() {
@@ -2458,7 +2462,7 @@ public class BrokerServiceTest extends BrokerTestBase {
 
             @Override
             public OffloadPolicies getOffloadPolicies() {
-                return offloadPolicies;
+                return appliedOffloadPolicies;
             }
 
             @Override
