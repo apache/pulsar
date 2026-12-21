@@ -210,16 +210,25 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(message, "unqueued message can't be null");
 
         externalPinnedExecutor.get().execute(() -> {
-            stats.updateNumMsgsReceived(message);
             try {
+                MessageId id = MessageIdAdvUtils.discardBatch(message.getMessageId());
+                if (message instanceof MessageImpl<?> msgImpl) {
+                    if (!trackIfStillDeliverable(this, msgImpl, id, message.getRedeliveryCount())) {
+                        log.debug().attr("messageId", message.getMessageId())
+                                .log("Skipping an unqueued message received before a cluster switch");
+                        message.release();
+                        // No permit, and waitingOnListenerForZeroQueueSize was never set: the subscription on the new
+                        // cluster grants its own
+                        return;
+                    }
+                } else if (isAckTimeoutTrackingEnabled()) {
+                    unAckedMessageTracker.add(id, message.getRedeliveryCount());
+                }
+                stats.updateNumMsgsReceived(message);
                     log.debug().attr("messageId", message.getMessageId())
                             .log("Calling message listener for unqueued message");
                 waitingOnListenerForZeroQueueSize = true;
                 trackMessage(message);
-                if (isAckTimeoutTrackingEnabled()) {
-                    unAckedMessageTracker.add(
-                            MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
-                }
                 if (decryptFailListener != null
                         && message.getEncryptionCtx().isPresent()
                         && message.getEncryptionCtx().get().isEncrypted()

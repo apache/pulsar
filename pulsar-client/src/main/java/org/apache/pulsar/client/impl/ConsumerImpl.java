@@ -216,6 +216,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // a seek can be told apart from one that arrived after it, wherever it is when the seek completes. A cluster switch
     // makes the earlier messages stale like a seek does, so it counts as one.
     private final AtomicLong seekCount = new AtomicLong();
+    // The seek count of the last cluster switch. Tells the previous cluster's messages apart wherever they are, such as
+    // in a listener task queued before the switch: their IDs must neither reach the app nor be tracked for the new
+    // cluster. A seek must not change that, so seekCount alone can't tell.
+    private volatile long seekCountAtLastSwitch;
+    // Orders a listener task's check of a message and its tracking against a cluster switch. Its own lock, since a
+    // listener task takes it for every message: the consumer's monitor is busy on the message path.
+    final Object clusterSwitchLock = new Object();
     // A parent consumer keeps its own queue of this consumer's messages, out of reach of this consumer's reset: it has
     // to learn when they become stale after a cluster switch.
     private volatile Runnable clusterSwitchListener;
@@ -1090,8 +1097,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     private void resetForClusterSwitch(long generation) {
         log.info().attr("clusterGeneration", generation).log("Resetting the consumer state for the new cluster");
-        seekCount.incrementAndGet();
-        unAckedMessageTracker.reset();
+        final long switchSeekCount = seekCount.incrementAndGet();
+        // A listener task either tracks before the reset, or sees the message is from the previous cluster
+        synchronized (clusterSwitchLock) {
+            seekCountAtLastSwitch = switchSeekCount;
+            unAckedMessageTracker.reset();
+        }
         negativeAcksTracker.clear();
         // Sends nothing: the consumer stays Connecting until the new cluster confirms the subscription
         acknowledgmentsGroupingTracker.flushAndClean();
@@ -3532,6 +3543,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     long getSeekCount() {
         return seekCount.get();
+    }
+
+    /**
+     * Whether {@code msg} was received from the cluster before the last cluster switch. Ordered against the switch
+     * only when the caller holds {@link #clusterSwitchLock}.
+     */
+    boolean isFromPreviousCluster(MessageImpl<?> msg) {
+        return msg.getConsumerSeekCount() < seekCountAtLastSwitch;
     }
 
     void setClusterSwitchListener(Runnable clusterSwitchListener) {

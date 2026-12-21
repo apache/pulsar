@@ -32,6 +32,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -290,6 +292,79 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
 
             assertThat(receive(consumer, onB).keySet()).as("messages of B delivered after the switch")
                     .isEqualTo(onB.keySet());
+        }
+    }
+
+    /**
+     * The messages of A that the consumer already handed to the listener executor, queued behind a message that the
+     * listener is still processing at the switch, are dropped: the listener gets only B's messages after it.
+     */
+    @Test
+    public void testQueuedListenerTasksOfPreviousClusterAreDropped() throws Exception {
+        String topic = newTopic();
+        assertQueuedListenerTasksOfPreviousClusterAreDropped(topic, topic);
+    }
+
+    /**
+     * As {@link #testQueuedListenerTasksOfPreviousClusterAreDropped()}, for a partitioned consumer: its listener tasks
+     * hold the messages of its partition's consumer, whose switch tells them apart.
+     */
+    @Test
+    public void testQueuedListenerTasksOfPreviousClusterAreDroppedByPartitionedConsumer() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/cluster-switch-partitioned");
+        admin1.topics().createPartitionedTopic(topic, 1);
+        String partition = TopicName.get(topic).getPartition(0).toString();
+        alignLedgers(partition);
+        assertQueuedListenerTasksOfPreviousClusterAreDropped(topic, partition);
+    }
+
+    /**
+     * Subscribe a listener to {@code topic} on A, hold it on a-0 while the rest of A's messages queue behind it, switch
+     * to B, then release it: only a-0 of A's messages reaches the listener, and all of B's do.
+     *
+     * @param partition where the messages are produced and the subscription is looked up: {@code topic} itself, or its
+     *                  only partition
+     */
+    private void assertQueuedListenerTasksOfPreviousClusterAreDropped(String topic, String partition)
+            throws Exception {
+        produce(pulsar1, partition, "a-");
+        Map<String, MessageId> onB = produce(pulsar2, partition, "b-");
+        CountDownLatch processing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).build();
+             Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                     // Tracks the messages for the ack timeout, without any timeout during the test
+                     .ackTimeout(1, TimeUnit.HOURS)
+                     .messageListener((c, message) -> {
+                         delivered.add(message.getValue());
+                         if (message.getValue().equals("a-0")) {
+                             processing.countDown();
+                             try {
+                                 release.await();
+                             } catch (InterruptedException e) {
+                                 Thread.currentThread().interrupt();
+                             }
+                         }
+                     }).subscribe()) {
+            try {
+                assertThat(processing.await(TIMEOUT.toMillis(), MILLISECONDS)).as("listener processing a-0").isTrue();
+                // With a listener, the stat counts the listener tasks: a-0's, and the rest of A's queued behind it
+                await().atMost(TIMEOUT).until(() -> consumer.getStats().getMsgNumInReceiverQueue() == MESSAGES);
+
+                client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+                await().atMost(TIMEOUT).until(() -> !admin2.topics().getStats(partition).getSubscriptions()
+                        .get(SUBSCRIPTION).getConsumers().isEmpty());
+                release.countDown();
+
+                await().atMost(TIMEOUT).until(() -> delivered.containsAll(onB.keySet()));
+                assertThat(delivered).as("messages of A delivered").filteredOn(value -> value.startsWith("a-"))
+                        .containsExactly("a-0");
+            } finally {
+                // Before the close, not to leave the listener thread blocked
+                release.countDown();
+            }
         }
     }
 
