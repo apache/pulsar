@@ -66,15 +66,20 @@ import org.apache.pulsar.metadata.api.ScanConsumer;
  *       (segment DAG and global topic state)</li>
  *   <li>{@code /topics/{tenant}/{namespace}/{encodedTopicName}/controller} — controller leader
  *       lock (ephemeral, broker URL as value)</li>
- *   <li>{@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{subscription}} —
+ *   <li>{@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{encodedSubscription}} —
  *       {@link SubscriptionMetadata}</li>
- *   <li>{@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{subscription}
- *       /consumers/{consumerName}} — {@link ConsumerRegistration} (durable session entry)</li>
+ *   <li>{@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{encodedSubscription}
+ *       /consumers/{encodedConsumerName}} — {@link ConsumerRegistration} (durable session entry)</li>
  *   <li>{@code /topic-creation-locks/{tenant}/{namespace}/{encodedTopicName}:{token}} — one
  *       ephemeral record per acquisition of the topic's creation lock, held while the topic is
  *       created or a regular topic is migrated to it (see {@link #runWithCreationLock}); outside
  *       the topic's path, so taking it doesn't create the topic's node</li>
  * </ul>
+ *
+ * <p>The topic, subscription and consumer names are each stored as a single path element, encoded
+ * with {@link Codec#encode(String)} like the local name of a topic ({@code .} and {@code ..} as
+ * {@code %2E} and {@code %2E%2E}), so a {@code /} in a name doesn't
+ * create a deeper record that the listing of its parent would report under another name.
  */
 @CustomLog
 public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata> {
@@ -803,8 +808,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         String subPath = subscriptionPath(tn, subscription);
         String consumersPath = joinPath(subPath, CONSUMERS_SEGMENT);
         // Delete all consumer children first, then the consumers dir, then the subscription:
-        // ZooKeeper and Oxia refuse to delete a record that has children. Not recursive: the
-        // records of a subscription named "<subscription>/<name>" are under this one's.
+        // ZooKeeper and Oxia refuse to delete a record that has children.
         return subscriptionCache.getChildren(consumersPath)
                 .thenCompose(children -> {
                     if (children == null || children.isEmpty()) {
@@ -824,7 +828,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
 
     /**
      * Retire only the empty parents created for a consumer registration. Never recursively delete a
-     * child or remove a subscription record, including one whose name ends in "/consumers".
+     * child or remove a subscription record.
      */
     public CompletableFuture<Void> removeEmptySubscriptionParentsAsync(TopicName tn, String subscription) {
         String path = subscriptionPath(tn, subscription);
@@ -851,7 +855,8 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     public CompletableFuture<List<String>> listSubscriptionsAsync(TopicName tn) {
         // Stores with implicit parents can still cache a group after its last leaf has gone.
         // A layout transition must never copy such a stale entry onto its successors.
-        return getStore().getChildrenFromStore(joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT));
+        return getStore().getChildrenFromStore(joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT))
+                .thenApply(ScalableTopicResources::decodeNames);
     }
 
     // --- Consumer registrations ---
@@ -892,7 +897,7 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     public CompletableFuture<List<String>> listConsumersAsync(TopicName tn, String subscription) {
         return consumerRegistrationCache
                 .getChildren(joinPath(subscriptionPath(tn, subscription), CONSUMERS_SEGMENT))
-                .thenApply(list -> list == null ? List.of() : list);
+                .thenApply(ScalableTopicResources::decodeNames);
     }
 
     // --- Paths ---
@@ -965,11 +970,40 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
     }
 
     public String subscriptionPath(TopicName tn, String subscription) {
-        return joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT, subscription);
+        return joinPath(topicPath(tn), SUBSCRIPTIONS_SEGMENT, encodeName(subscription));
     }
 
     public String consumerPath(TopicName tn, String subscription, String consumerName) {
-        return joinPath(subscriptionPath(tn, subscription), CONSUMERS_SEGMENT, consumerName);
+        return joinPath(subscriptionPath(tn, subscription), CONSUMERS_SEGMENT, encodeName(consumerName));
+    }
+
+    /**
+     * Encode a subscription or consumer name as one path element. {@link Codec#encode(String)} keeps {@code .},
+     * and a path element that is {@code .} or {@code ..} is invalid in ZooKeeper, so those are escaped too.
+     */
+    private static String encodeName(String name) {
+        String encoded = Codec.encode(name);
+        return encoded.equals(".") || encoded.equals("..") ? encoded.replace(".", "%2E") : encoded;
+    }
+
+    private static List<String> decodeNames(List<String> encodedNames) {
+        if (encodedNames == null) {
+            return List.of();
+        }
+        return encodedNames.stream().map(ScalableTopicResources::decodeName).collect(Collectors.toList());
+    }
+
+    /**
+     * Decode a subscription or consumer name listed from the store. A record written before the names were encoded
+     * may not be valid percent-encoding (for example {@code 100%off}): it is listed under its raw name, so that it
+     * can't fail the listing of the other names.
+     */
+    private static String decodeName(String encodedName) {
+        try {
+            return Codec.decode(encodedName);
+        } catch (IllegalArgumentException e) {
+            return encodedName;
+        }
     }
 
     private static <T> Function<Throwable, T> ignoreMissing() {

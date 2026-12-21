@@ -107,6 +107,9 @@ import org.glassfish.jersey.client.spi.Connector;
  */
 @CustomLog
 public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
+    /** Jersey request property for operations whose caller must resolve an uncertain outcome before retrying. */
+    public static final String DISABLE_RETRIES = AsyncHttpConnector.class.getName() + ".disableRetries";
+
     private static final TimeoutException REQUEST_TIMEOUT_EXCEPTION =
             FutureUtil.createTimeoutException("Request timeout", AsyncHttpConnector.class, "retryOrTimeout(...)");
     private static final int DEFAULT_MAX_QUEUE_SIZE_PER_HOST = 10000;
@@ -555,7 +558,8 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         } else {
             requestTimedOut = () -> false;
         }
-        retryOperation(resultFuture, () -> oneShot(serviceNameResolver.resolveHost(), request), maxRetries,
+        int retries = retriesDisabled(request) ? 0 : maxRetries;
+        retryOperation(resultFuture, () -> oneShot(serviceNameResolver.resolveHost(), request), retries,
                 requestTimedOut);
         return resultFuture;
     }
@@ -636,12 +640,25 @@ public class AsyncHttpConnector implements Connector, AsyncHttpRequestExecutor {
         }
     }
 
+    private static boolean retriesDisabled(ClientRequest request) {
+        return Boolean.TRUE.equals(request.getProperty(DISABLE_RETRIES));
+    }
+
     protected CompletableFuture<Response> oneShot(InetSocketAddress host, ClientRequest request) {
         Request preparedRequest;
         try {
             preparedRequest = prepareRequest(host, request);
         } catch (IOException e) {
             return FutureUtil.failedFuture(e);
+        }
+        if (retriesDisabled(request)) {
+            // AsyncHttpClient also retries below Jersey. Its onRetry hook can veto a transport replay.
+            return executeRequest(preparedRequest, () -> new AsyncCompletionHandlerBase() {
+                @Override
+                public void onRetry() {
+                    throw new IllegalStateException("Transport retries disabled for this request");
+                }
+            });
         }
         return executeRequest(preparedRequest);
     }

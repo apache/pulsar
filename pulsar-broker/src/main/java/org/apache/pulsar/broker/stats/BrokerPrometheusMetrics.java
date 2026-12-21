@@ -18,12 +18,21 @@
  */
 package org.apache.pulsar.broker.stats;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.common.Attributes;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Gauge;
 import io.prometheus.metrics.core.metrics.Histogram;
+import io.prometheus.metrics.model.registry.MultiCollector;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import io.prometheus.metrics.model.snapshots.GaugeSnapshot;
+import io.prometheus.metrics.model.snapshots.GaugeSnapshot.GaugeDataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.Labels;
+import io.prometheus.metrics.model.snapshots.MetricFamilyDescriptor;
+import io.prometheus.metrics.model.snapshots.MetricSnapshots;
+import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsGeneratorUtils;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusRawMetricsProvider;
 import org.apache.pulsar.common.stats.BrokerMetrics;
@@ -50,7 +59,8 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
     private final Counter tlsReloads;
     private final Gauge lastTlsSuccess;
 
-    BrokerPrometheusMetrics(String cluster) {
+    @VisibleForTesting
+    public BrokerPrometheusMetrics(String cluster) {
         this.cluster = cluster;
         // Keep the resource label used by OTel queries in addition to the servlet's standard cluster label.
         labels = Labels.of("pulsar_cluster", cluster);
@@ -82,6 +92,56 @@ public final class BrokerPrometheusMetrics implements BrokerMetrics, PrometheusR
                 .classicOnly().classicUpperBounds(OpenTelemetryMessageFinderStats.DURATION_BUCKETS.stream()
                         .mapToDouble(Double::doubleValue).toArray())
                 .withoutExemplars().register(registry);
+    }
+
+    /** The two byte counts from one successful allocator sample. */
+    public interface RequestFrameMemorySample {
+        long usage();
+
+        long reserved();
+    }
+
+    /** Returns the action that unregisters the controller's gauges on shutdown. */
+    public Runnable registerRequestFrameMemory(Supplier<RequestFrameMemorySample> lastSample,
+                                               BooleanSupplier throttled) {
+        var gauges = new RequestFrameMemoryGauges(labels, lastSample, throttled);
+        registry.register(gauges);
+        return () -> registry.unregister(gauges);
+    }
+
+    private record RequestFrameMemoryGauges(Labels labels, Supplier<RequestFrameMemorySample> lastSample,
+                                            BooleanSupplier throttled) implements MultiCollector {
+        private static final String PREFIX = "pulsar_broker_publish_in_progress_buffer_memory_";
+        private static final MetricFamilyDescriptor USAGE = gauge("usage_bytes",
+                "Direct memory pinned by live plaintext channel allocations in bytes.");
+        private static final MetricFamilyDescriptor RESERVED = gauge("reserved_bytes",
+                "Direct memory reserved by the plaintext channel allocator in bytes.");
+        private static final MetricFamilyDescriptor THROTTLED = gauge("throttled",
+                "Whether plaintext reads are throttled by allocator memory pressure.");
+
+        private static MetricFamilyDescriptor gauge(String name, String help) {
+            return MetricFamilyDescriptor.gauge(PREFIX + name).help(help).labelNames("pulsar_cluster").build();
+        }
+
+        @Override
+        public List<MetricFamilyDescriptor> getMetricFamilyDescriptors() {
+            return List.of(USAGE, RESERVED, THROTTLED);
+        }
+
+        @Override
+        public MetricSnapshots collect() {
+            // Both byte gauges must come from the same successful sample. The decision can change independently.
+            var sample = lastSample.get();
+            var decision = snapshot(THROTTLED, throttled.getAsBoolean() ? 1 : 0);
+            if (sample == null) {
+                return MetricSnapshots.of(decision);
+            }
+            return MetricSnapshots.of(snapshot(USAGE, sample.usage()), snapshot(RESERVED, sample.reserved()), decision);
+        }
+
+        private GaugeSnapshot snapshot(MetricFamilyDescriptor family, long value) {
+            return new GaugeSnapshot(family.getMetadata(), List.of(new GaugeDataPointSnapshot(value, labels, null)));
+        }
     }
 
     @Override
