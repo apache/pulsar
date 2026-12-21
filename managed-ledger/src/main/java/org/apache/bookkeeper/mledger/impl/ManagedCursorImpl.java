@@ -3446,6 +3446,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                     if (!(exception instanceof MetaStoreException)) {
                         flushPendingMarkDeletes();
                     } else {
+                        if (!pendingMarkDeleteOps.isEmpty()) {
+                            // The dropped mark-deletes were never persisted. A queued flush() has already cleared
+                            // the dirty flag and its callback only logs, so arm it again like
+                            // internalMarkDelete does on failure, to let the next flush retry the position.
+                            isDirty = true;
+                        }
                         while (!pendingMarkDeleteOps.isEmpty()) {
                             MarkDeleteEntry entry = pendingMarkDeleteOps.poll();
                             entry.callback.markDeleteFailed(exception, entry.ctx);
