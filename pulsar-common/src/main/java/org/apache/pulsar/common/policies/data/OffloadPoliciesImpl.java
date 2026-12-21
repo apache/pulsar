@@ -106,7 +106,7 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     // common config
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private String offloadersDirectory = DEFAULT_OFFLOADER_DIRECTORY;
+    private String offloadersDirectory = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
     private String managedLedgerOffloadDriver = null;
@@ -146,10 +146,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String s3ManagedLedgerOffloadServiceEndpoint = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer s3ManagedLedgerOffloadMaxBlockSizeInBytes = DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+    private Integer s3ManagedLedgerOffloadMaxBlockSizeInBytes = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer s3ManagedLedgerOffloadReadBufferSizeInBytes = DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+    private Integer s3ManagedLedgerOffloadReadBufferSizeInBytes = null;
     // s3 config, set by service configuration
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
@@ -173,10 +173,10 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     private String gcsManagedLedgerOffloadBucket = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer gcsManagedLedgerOffloadMaxBlockSizeInBytes = DEFAULT_GCS_MAX_BLOCK_SIZE_IN_BYTES;
+    private Integer gcsManagedLedgerOffloadMaxBlockSizeInBytes = null;
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
-    private Integer gcsManagedLedgerOffloadReadBufferSizeInBytes = DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+    private Integer gcsManagedLedgerOffloadReadBufferSizeInBytes = null;
     // gcs config, set by service configuration
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
