@@ -168,7 +168,6 @@ public class Consumer {
     private static final long [] EMPTY_ACK_SET = new long[0];
 
     private static final double avgPercent = 0.9;
-    private boolean preciseDispatcherFlowControl;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
     private final boolean isAcknowledgmentAtBatchIndexLevelEnabled;
@@ -270,7 +269,6 @@ public class Consumer {
         // Ensure we start from compacted view
         this.startMessageId = (readCompacted && startMessageId == null) ? MessageId.earliest : startMessageId;
 
-        this.preciseDispatcherFlowControl = cnx.isPreciseDispatcherFlowControl();
         PERMITS_RECEIVED_WHILE_CONSUMER_BLOCKED_UPDATER.set(this, 0);
         MESSAGE_PERMITS_UPDATER.set(this, 0);
         UNACKED_MESSAGES_UPDATER.set(this, 0);
@@ -436,9 +434,15 @@ public class Consumer {
                     } else {
                         remainingUnacked = batchSize;
                     }
-                    sendingAllowed =
-                            pendingAcks.addPendingAckIfAllowed(entry.getLedgerId(), entry.getEntryId(),
+                    int replacedRemainingUnacked =
+                            pendingAcks.addPendingAckAndGetReplaced(entry.getLedgerId(), entry.getEntryId(),
                                     remainingUnacked, stickyKeyHash);
+                    sendingAllowed = replacedRemainingUnacked != PendingAcksMap.PENDING_ACK_ADD_NOT_ALLOWED;
+                    if (replacedRemainingUnacked > 0) {
+                        // The entry is sent again while it is still pending, for example after an aborted
+                        // transaction. Its replaced remaining count is already in unackedMessages.
+                        unackedMessages -= replacedRemainingUnacked;
+                    }
                     if (!sendingAllowed) {
                         // sending isn't allowed when pending acks doesn't accept adding the entry
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
@@ -739,10 +743,8 @@ public class Consumer {
                 }
                 txnPositions.add(Pair.of(ackOwnerConsumer, MutablePair.of(position, batchSize)));
 
-                // TODO: If the transaction is later aborted, the unacked count is NOT restored, leading
-                // to an incorrect (lower) unacked message count. Fixing this requires coordinating
-                // with PendingAckHandle's commit/abort callbacks to defer consumer-level state
-                // updates until the transaction outcome is determined.
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (hasAckSet && ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);
@@ -1579,6 +1581,22 @@ public class Consumer {
         }
     }
 
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        int removed = removePendingAckAndGetRemainingUnacked(ledgerId, entryId);
+        if (removed != PENDING_ACK_NOT_FOUND) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed);
+        }
+    }
+
     public int getPriorityLevel() {
         return priorityLevel;
     }
@@ -1684,7 +1702,7 @@ public class Consumer {
     }
 
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return cnx.isPreciseDispatcherFlowControl();
     }
 
     public int getMaxUnackedMessages() {

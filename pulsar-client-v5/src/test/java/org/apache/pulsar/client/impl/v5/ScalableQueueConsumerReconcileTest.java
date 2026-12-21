@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
@@ -34,8 +35,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import org.apache.pulsar.client.api.Consumer;
@@ -208,6 +213,67 @@ public class ScalableQueueConsumerReconcileTest {
             assertTrue(segment2Closed.get(), "a segment that left the layout must be closed once subscribed");
             assertEquals(attempts.get(2L), 1);
         } finally {
+            consumer.close();
+        }
+    }
+
+    /**
+     * A segment consumer that a concurrent reconcile creates after {@code closeAsync()} has taken
+     * its snapshot of {@code segmentConsumers} must still be closed, or it keeps its connection
+     * and its broker-side subscription until the client itself is closed.
+     */
+    @Test
+    public void closesSegmentConsumerCreatedAfterCloseAsyncTookItsSnapshot() throws Exception {
+        // Segment 1's subscribe is held inside the mapping function of
+        // segmentConsumers.computeIfAbsent: reconcile() has passed its closed check, but the new
+        // segment is not in the map yet — the window between the check and the put.
+        CountDownLatch splitSubscribeStarted = new CountDownLatch(1);
+        CountDownLatch releaseSplitSubscribe = new CountDownLatch(1);
+        CountDownLatch initialSegmentClosed = new CountDownLatch(1);
+        AtomicBoolean segment1Closed = new AtomicBoolean();
+        subscribeSegments((segmentId, attempt) -> {
+            if (segmentId == 1) {
+                splitSubscribeStarted.countDown();
+                try {
+                    releaseSplitSubscribe.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(consumer(() -> segment1Closed.set(true)));
+            }
+            return CompletableFuture.completedFuture(
+                    consumer(() -> initialSegmentClosed.countDown()));
+        });
+        DagWatchClient.LayoutChangeListener[] listener = new DagWatchClient.LayoutChangeListener[1];
+        ClientSegmentLayout initial = layout(0);
+        ScalableQueueConsumer<byte[]> consumer = create(initial, listener);
+        ExecutorService closer = Executors.newSingleThreadExecutor();
+        Thread reconciler = new Thread(() -> listener[0].onLayoutChange(layout(1), initial),
+                "reconcile-test-thread");
+        reconciler.setDaemon(true);
+        try {
+            reconciler.start();
+            assertTrue(splitSubscribeStarted.await(30, TimeUnit.SECONDS),
+                    "the split's subscribe must start");
+            // closeAsync() runs completely — snapshot, closes, map clear — while the reconcile
+            // thread sits between its closed check and the put into segmentConsumers.
+            Future<CompletableFuture<Void>> closing = closer.submit(consumer::closeAsync);
+            // The snapshot closes segment 0, the only map entry at that point. If closeAsync()
+            // instead waits for the in-flight reconcile before snapshotting (an alternative
+            // fix), this flag never appears; release below either way.
+            boolean snapshotTaken = initialSegmentClosed.await(10, TimeUnit.SECONDS);
+            releaseSplitSubscribe.countDown();
+            reconciler.join(30_000);
+            assertFalse(reconciler.isAlive(), "the reconcile must finish after the split subscribe");
+            // The closeAsync() call returns once its snapshot and map clear are done, and the
+            // future it returns completes once the whole close chain is done.
+            closing.get(30, TimeUnit.SECONDS).get(30, TimeUnit.SECONDS);
+            assertTrue(segment1Closed.get(),
+                    "a segment consumer created after closeAsync took its snapshot"
+                            + " must still be closed (snapshotTaken=" + snapshotTaken + ")");
+        } finally {
+            releaseSplitSubscribe.countDown();
+            closer.shutdownNow();
             consumer.close();
         }
     }

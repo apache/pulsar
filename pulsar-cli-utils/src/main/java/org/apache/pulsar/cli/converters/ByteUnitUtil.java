@@ -46,25 +46,37 @@ public class ByteUnitUtil {
             throw new IllegalArgumentException(String.format("Invalid size '%s'. Valid formats are: %s",
                     byteStr, "(4096, 100K, 10M, 16G, 2T)"));
         }
+        final long factor;
         switch (last) {
             case 'k':
             case 'K':
-                return size * 1024;
+                factor = 1024L;
+                break;
 
             case 'm':
             case 'M':
-                return size * 1024 * 1024;
+                factor = 1024L * 1024;
+                break;
 
             case 'g':
             case 'G':
-                return size * 1024 * 1024 * 1024;
+                factor = 1024L * 1024 * 1024;
+                break;
 
             case 't':
             case 'T':
-                return size * 1024 * 1024 * 1024 * 1024;
+                factor = 1024L * 1024 * 1024 * 1024;
+                break;
 
             default:
                 return size;
+        }
+        try {
+            return Math.multiplyExact(size, factor);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(
+                    String.format("Invalid size '%s'. The size must be between %d and %d bytes",
+                            byteStr, Long.MIN_VALUE, Long.MAX_VALUE), e);
         }
     }
 }

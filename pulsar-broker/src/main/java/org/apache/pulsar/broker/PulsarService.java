@@ -1836,13 +1836,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             throws PulsarServerException {
         try {
             if (StringUtils.isNotBlank(offloadPolicies.getManagedLedgerOffloadDriver())) {
-                checkNotNull(offloadPolicies.getOffloadersDirectory(),
+                // Policies that do not set the offloaders directory use the broker's one.
+                String offloadersDirectory = offloadPolicies.getOffloadersDirectory();
+                if (offloadersDirectory == null) {
+                    offloadersDirectory = config.getOffloadersDirectory();
+                }
+                checkNotNull(offloadersDirectory,
                     "Offloader driver is configured to be '%s' but no offloaders directory is configured.",
                         offloadPolicies.getManagedLedgerOffloadDriver());
 
                 synchronized (this) {
                     Offloaders offloaders = offloadersCache.getOrLoadOffloaders(
-                            offloadPolicies.getOffloadersDirectory(), config.getNarExtractionDirectory());
+                            offloadersDirectory, config.getNarExtractionDirectory());
 
                     LedgerOffloaderFactory<?> offloaderFactory = offloaders.getOffloaderFactory(
                             offloadPolicies.getManagedLedgerOffloadDriver());
@@ -1933,8 +1938,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     protected synchronized OrderedScheduler getOffloaderReadScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderReadExecutor == null) {
+            Integer readThreads = offloadPolicies.getManagedLedgerOffloadReadThreads();
             this.offloaderReadExecutor = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadReadThreads())
+                    .numThreads(readThreads != null ? readThreads
+                            : OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS)
                     .name("offloader-read").build();
         }
         return this.offloaderReadExecutor;

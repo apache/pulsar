@@ -24,11 +24,13 @@ import io.prometheus.metrics.core.datapoints.Timer;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
 import io.prometheus.metrics.model.snapshots.SummarySnapshot;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.val;
@@ -148,7 +150,10 @@ public class ResourceGroupService implements AutoCloseable{
         if (rg == null) {
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
-        rg.updateResourceGroup(rgConfig);
+        if (!rg.updateResourceGroup(rgConfig)) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
         rgUpdates.labelValues(rgName).inc();
     }
 
@@ -175,9 +180,30 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
+        rg.markDeleted();
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
         rg.removeRemoteUsageMetrics();
+        removeMetricSeries(name);
+    }
+
+    /**
+     * Removes the series of the deleted resource group from the static counters. A child created by
+     * {@code labelValues(...)} stays registered (and exported) until it is removed explicitly, so otherwise the
+     * series of a deleted group would be exported with their last value for the lifetime of the JVM.
+     */
+    private static void removeMetricSeries(String rgName) {
+        final Function<List<String>, Boolean> belongsToGroup = labelValues -> rgName.equals(labelValues.get(0));
+        rgCalculatedQuotaBytes.removeIf(belongsToGroup);
+        rgCalculatedQuotaMessages.removeIf(belongsToGroup);
+        rgLocalUsageBytes.removeIf(belongsToGroup);
+        rgLocalUsageMessages.removeIf(belongsToGroup);
+        rgUpdates.removeIf(belongsToGroup);
+        rgTenantRegisters.removeIf(belongsToGroup);
+        rgTenantUnRegisters.removeIf(belongsToGroup);
+        rgNamespaceRegisters.removeIf(belongsToGroup);
+        rgNamespaceUnRegisters.removeIf(belongsToGroup);
+        ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
 
     /**
@@ -424,7 +450,8 @@ public class ResourceGroupService implements AutoCloseable{
     /**
      * Get the RG with the given name. For internal operations only.
      */
-    private ResourceGroup getResourceGroupInternal(String resourceGroupName) {
+    @VisibleForTesting
+    ResourceGroup getResourceGroupInternal(String resourceGroupName) {
         if (resourceGroupName == null) {
             throw new IllegalArgumentException("Invalid null resource group name: " + resourceGroupName);
         }
@@ -506,7 +533,12 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
 
-        return rg.getRgPublishRateLimiterValues();
+        final BytesAndMessagesCount values = rg.getRgPublishRateLimiterValues();
+        if (values == null) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
+        return values;
     }
 
     // Visibility for testing.

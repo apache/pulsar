@@ -21,10 +21,14 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.time.Duration;
@@ -34,6 +38,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -46,6 +55,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -178,6 +188,48 @@ public class MetadataPendingAckStoreTest {
     }
 
     @Test
+    public void replayAsync_failsTheHandleWhenTheExecutorIsShutDown() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        executor.shutdownNow();
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        // The handle future must not stay pending: the hand-off to the shut down executor is rejected.
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).exceptionHandleFuture(any(RejectedExecutionException.class)));
+        verify(handle, never()).completeHandleFuture();
+    }
+
+    @Test
+    public void replayAsync_completesTheHandleWhenShutdownNowDiscardsTheQueuedHandOff() throws Exception {
+        when(handle.changeToReadyState()).thenReturn(true);
+        ExecutorProvider provider = new ExecutorProvider(1, "pending-ack-test");
+        ExecutorService executor = provider.getExecutor();
+        CountDownLatch blockerStarted = new CountDownLatch(1);
+        executor.execute(() -> {
+            blockerStarted.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(blockerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // The executor is busy, so the hand-off of the replay completion stays queued.
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        verify(handle, never()).completeHandleFuture();
+
+        // shutdownNow() must not discard the queued hand-off, otherwise the handle future stays pending.
+        provider.shutdownNow();
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).completeHandleFuture());
+    }
+
+    @Test
     public void appendCommitMarkAndAbortMark_areNoOps() throws Exception {
         MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
         ackStore.replayAsync(handle, null);
@@ -241,6 +293,61 @@ public class MetadataPendingAckStoreTest {
             txnStore.listAcksBySegmentSubscription(SEGMENT, SUB, collectOps(remaining)).get();
             assertThat(remaining).isEmpty();
         });
+    }
+
+    @Test
+    public void applyIfTerminal_failsAndKeepsTheTxnTrackedWhenTheHandleRejectsTheApply() throws Exception {
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5)).get();
+        commitHeader(txnId);
+
+        // The handle's executor is shut down: commitTxn throws instead of returning a future.
+        doThrow(new RejectedExecutionException("executor shut down"))
+                .when(handle).commitTxn(any(), any(), anyLong());
+        assertThatThrownBy(() -> ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(RejectedExecutionException.class);
+
+        // The failed apply is not left in progress: the next attempt applies the txn instead of waiting forever.
+        doReturn(CompletableFuture.completedFuture(null)).when(handle).commitTxn(any(), any(), anyLong());
+        ackStore.applyIfTerminal(txnId).get(5, TimeUnit.SECONDS);
+        verify(handle, times(2)).commitTxn(eq(txnId), eq(Map.of()), eq(0L));
+    }
+
+    @Test
+    public void applyIfTerminal_waitsForTheApplyInProgress() throws Exception {
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, null);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        ackStore.appendCumulativeAck(txnId, PositionFactory.create(3, 5)).get();
+        commitHeader(txnId);
+
+        // The handle is still applying the commit, for example when the reconcile started it.
+        CompletableFuture<Void> handleApply = new CompletableFuture<>();
+        doReturn(handleApply).when(handle).commitTxn(any(), any(), anyLong());
+
+        CompletableFuture<Void> first = ackStore.applyIfTerminal(txnId);
+        Awaitility.await().untilAsserted(() ->
+                verify(handle).commitTxn(eq(txnId), eq(Map.of()), eq(0L)));
+        CompletableFuture<Void> second = ackStore.applyIfTerminal(txnId);
+
+        // The second caller waits for the apply in progress instead of re-applying or returning at once.
+        assertThat(second).isNotDone();
+        assertThat(first).isNotDone();
+        verify(handle, times(1)).commitTxn(any(), any(), anyLong());
+
+        handleApply.complete(null);
+        first.get(5, TimeUnit.SECONDS);
+        second.get(5, TimeUnit.SECONDS);
+        verify(handle, times(1)).commitTxn(any(), any(), anyLong());
     }
 
     @Test

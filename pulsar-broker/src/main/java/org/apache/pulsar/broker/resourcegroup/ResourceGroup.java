@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.val;
@@ -145,12 +146,23 @@ public class ResourceGroup {
         }
     }
 
-    protected void updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+    /**
+     * Applies the config to the group.
+     *
+     * @return false if the group is being deleted (its publish limiter is already cleared), true otherwise
+     */
+    protected boolean updateResourceGroup(org.apache.pulsar.common.policies.data.ResourceGroup rgConfig) {
+        // resourceGroupDelete clears the limiter before it removes the group from the map.
+        final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+        if (publishLimiter == null) {
+            return false;
+        }
         this.setResourceGroupConfigParameters(rgConfig);
         val pubBmc = new BytesAndMessagesCount();
         pubBmc.messages = rgConfig.getPublishRateInMsgs();
         pubBmc.bytes = rgConfig.getPublishRateInBytes();
-        this.resourceGroupPublishLimiter.update(pubBmc);
+        publishLimiter.update(pubBmc);
+        return true;
     }
 
     protected long getResourceGroupNumOfNSRefs() {
@@ -236,15 +248,37 @@ public class ResourceGroup {
 
     // Transport manager mandated op.
     public void rgResourceUsageListener(String broker, ResourceUsage resourceUsage) {
-        if (resourceUsage.hasPublish()) {
-            this.getUsageFromMonitoredEntity(ResourceGroupMonitoringClass.Publish, resourceUsage.getPublish(), broker);
-        }
+        deletionLock.readLock().lock();
+        try {
+            if (deleted) {
+                return;
+            }
+            if (resourceUsage.hasPublish()) {
+                this.getUsageFromMonitoredEntity(ResourceGroupMonitoringClass.Publish, resourceUsage.getPublish(),
+                        broker);
+            }
 
-        if (resourceUsage.hasDispatch()) {
-            this.getUsageFromMonitoredEntity(ResourceGroupMonitoringClass.Dispatch, resourceUsage.getDispatch(),
-                    broker);
+            if (resourceUsage.hasDispatch()) {
+                this.getUsageFromMonitoredEntity(ResourceGroupMonitoringClass.Dispatch, resourceUsage.getDispatch(),
+                        broker);
+            }
+            // Punt storage for now.
+        } finally {
+            deletionLock.readLock().unlock();
         }
-        // Punt storage for now.
+    }
+
+    /**
+     * Marks this resource group as deleted: remote usage reports that arrive after this method has returned are
+     * ignored, and the reports that were being applied have completed.
+     */
+    void markDeleted() {
+        deletionLock.writeLock().lock();
+        try {
+            deleted = true;
+        } finally {
+            deletionLock.writeLock().unlock();
+        }
     }
 
     protected BytesAndMessagesCount getConfLimits(ResourceGroupMonitoringClass monClass) throws PulsarAdminException {
@@ -404,8 +438,14 @@ public class ResourceGroup {
         monEntity.localUsageStatsLock.lock();
         oldBMCount = monEntity.quotaForNextPeriod;
         try {
+            // resourceGroupDelete clears the limiter before it removes the group from the map, and the periodic
+            // quota calculation may still visit the group in between. There is nothing to update for such a group.
+            final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+            if (publishLimiter == null) {
+                return null;
+            }
             monEntity.quotaForNextPeriod = newQuota;
-            this.resourceGroupPublishLimiter.update(newQuota);
+            publishLimiter.update(newQuota);
         } finally {
             monEntity.localUsageStatsLock.unlock();
         }
@@ -418,18 +458,29 @@ public class ResourceGroup {
                 return oldBMCount;
     }
 
+    /**
+     * @return the publish rate of the limiter, or null if the group is being deleted (its limiter is already cleared)
+     */
     protected BytesAndMessagesCount getRgPublishRateLimiterValues() {
         BytesAndMessagesCount retVal;
         final PerMonitoringClassFields monEntity =
                                         this.monitoringClassFields[ResourceGroupMonitoringClass.Publish.ordinal()];
         monEntity.localUsageStatsLock.lock();
         try {
-            retVal = this.resourceGroupPublishLimiter.getResourceGroupPublishValues();
+            final ResourceGroupPublishLimiter publishLimiter = this.resourceGroupPublishLimiter;
+            retVal = publishLimiter == null ? null : publishLimiter.getResourceGroupPublishValues();
         } finally {
             monEntity.localUsageStatsLock.unlock();
         }
 
         return retVal;
+    }
+
+    // Removes the series of the static local-usage-report counter that belong to the given resource group.
+    // Called when the resource group is deleted: the counter is static, so otherwise the series would stay
+    // exported for the lifetime of the JVM.
+    static void removeLocalUsageReportMetrics(String rgName) {
+        rgLocalUsageReportCount.removeIf(labelValues -> rgName.equals(labelValues.get(0)));
     }
 
     // Removes the per-remote-broker series of the static remote-usage counters that belong to this resource group.
@@ -662,6 +713,13 @@ public class ResourceGroup {
     ResourceUsageConsumer ruConsumer;
     ResourceUsagePublisher ruPublisher;
 
+    // Set by markDeleted() once the resource group has been deleted. Remote usage reports delivered afterwards are
+    // ignored: the transport manager can still hand a report to a consumer it looked up before the consumer was
+    // unregistered. A report holds the read lock while it is applied, so markDeleted() also waits for the reports
+    // that are in flight, and none of them can touch the metrics after it has returned.
+    private final ReentrantReadWriteLock deletionLock = new ReentrantReadWriteLock();
+    private boolean deleted;
+
     // The creator resource-group-service [ToDo: remove later with a strict singleton ResourceGroupService]
     ResourceGroupService rgs;
 
@@ -693,7 +751,7 @@ public class ResourceGroup {
 
     // Publish rate limiter for the resource group
     @Getter
-    protected ResourceGroupPublishLimiter resourceGroupPublishLimiter;
+    protected volatile ResourceGroupPublishLimiter resourceGroupPublishLimiter;
 
     protected static class PerMonitoringClassFields {
         // This lock covers all the "local" counts (i.e., except for the per-broker usage stats).
