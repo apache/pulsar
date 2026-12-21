@@ -1664,7 +1664,9 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         return new Object[][] {
                 {"delete", false},
                 {"delete", true},
+                {"trim", false},
                 {"trim", true},
+                {"truncate", false},
                 {"truncate", true}
         };
     }
