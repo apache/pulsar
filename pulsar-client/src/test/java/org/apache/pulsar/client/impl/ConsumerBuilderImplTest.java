@@ -52,6 +52,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ConsumerEventListener;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.KeySharedPolicy;
@@ -583,6 +584,21 @@ public class ConsumerBuilderImplTest {
         assertEquals(subscribed.get(1).getDeadLetterPolicy().getRetryLetterTopic(),
                 "persistent://public/default/topic-b-sub-b-RETRY");
         assertNull(((ConsumerBuilderImpl<byte[]>) template).getConf().getDeadLetterPolicy().getDeadLetterTopic());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testClonePreservesInterceptorsIndependently() {
+        ConsumerBuilderImpl<byte[]> template = createConsumerBuilder();
+        ConsumerInterceptor<byte[]> shared = mock(ConsumerInterceptor.class);
+        ConsumerInterceptor<byte[]> additional = mock(ConsumerInterceptor.class);
+        template.intercept(shared);
+
+        ConsumerBuilderImpl<byte[]> copy = (ConsumerBuilderImpl<byte[]>) template.clone();
+        copy.intercept(additional);
+
+        assertThat(copy.getInterceptorList()).containsExactly(shared, additional);
+        assertThat(template.getInterceptorList()).containsExactly(shared);
     }
 
     @Test
