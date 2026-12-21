@@ -1353,6 +1353,45 @@ public class ConsumerImplTest {
         }
     }
 
+    /**
+     * A seek retry that passed its ownership check just before a cluster switch must not send the previous cluster's
+     * position on the new cluster's connection.
+     */
+    @Test
+    public void testSeekRetryInterruptedByClusterSwitchIsNotSentOnNewCluster() {
+        // The subscribe on the new cluster needs a schema
+        createConsumer(consumerConf, topic, null, Schema.BYTES);
+        PulsarClientImpl client = consumer.getClient();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(client.getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        ConsumerImpl<byte[]> seekingConsumer = spy(consumer);
+        // Without a connection, the seek waits for a retry
+        CompletableFuture<Void> seek = seekingConsumer.seekAsync(1L);
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retry.capture(), anyLong(), any(TimeUnit.class));
+
+        ClientCnx newCluster = ClientTestFixtures.mockClientCnx();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(newCluster).sendRequestWithId(any(), anyLong());
+        when(client.getClusterGeneration()).thenReturn(1L);
+        AtomicBoolean switchOnRead = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (switchOnRead.getAndSet(false)) {
+                // The switch completes between the retry's ownership check and its read of the connection
+                seekingConsumer.connectionOpened(newCluster).join();
+            }
+            return invocation.callRealMethod();
+        }).when(seekingConsumer).cnx();
+
+        retry.getValue().run();
+
+        assertThatThrownBy(seek::join).hasCauseInstanceOf(PulsarClientException.ConnectException.class);
+        // Only the subscribe
+        verify(newCluster, times(1)).sendRequestWithId(any(), anyLong());
+    }
+
     @Test
     public void testSeekPropagatesPositionFunctionFailure() {
         IllegalArgumentException failure = new IllegalArgumentException("invalid seek position");

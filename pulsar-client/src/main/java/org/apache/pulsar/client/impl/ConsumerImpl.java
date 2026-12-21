@@ -3401,10 +3401,28 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 failSeek(future, t);
                 return;
             }
-            // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
-            state = getState();
-            if (state == State.Ready && cnx == cnx()) {
-                sendSeek(future, cnx, requestId, seek, seekId, byTimestamp, seekBy);
+            final boolean send;
+            final MessageIdAdv originSeekMessageId;
+            final boolean originHasSoughtByTimestamp;
+            // resetForClusterSwitch() may have run since the first check. Checking the seek and the connection
+            // together under its lock keeps the previous cluster's seek off the new cluster's connection.
+            synchronized (this) {
+                if (seekFuture != future) {
+                    seek.release();
+                    return;
+                }
+                originSeekMessageId = seekMessageId;
+                originHasSoughtByTimestamp = hasSoughtByTimestamp;
+                // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
+                state = getState();
+                send = state == State.Ready && cnx == cnx();
+                if (send) {
+                    seekMessageId = seekId;
+                    hasSoughtByTimestamp = byTimestamp;
+                }
+            }
+            if (send) {
+                sendSeek(future, cnx, requestId, seek, seekBy, originSeekMessageId, originHasSoughtByTimestamp);
                 return;
             }
             seek.release();
@@ -3435,15 +3453,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    private void sendSeek(CompletableFuture<Void> future, ClientCnx cnx, long requestId, ByteBuf seek,
-                          MessageIdAdv seekId, boolean byTimestamp, String seekBy) {
-        MessageIdAdv originSeekMessageId = seekMessageId;
-        seekMessageId = seekId;
+    /**
+     * Send the seek of {@code future} on {@code cnx}, with the seek fields already set. On failure, restore them to
+     * {@code originSeekMessageId} and {@code originHasSoughtByTimestamp}.
+     */
+    private void sendSeek(CompletableFuture<Void> future, ClientCnx cnx, long requestId, ByteBuf seek, String seekBy,
+                          MessageIdAdv originSeekMessageId, boolean originHasSoughtByTimestamp) {
         log.info().attr("seekBy", seekBy)
                 .log("Seeking subscription to");
 
-        final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
-        hasSoughtByTimestamp = byTimestamp;
         cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
             if (seekFuture != future) {
                 // Interrupted by a cluster switch
@@ -3481,8 +3499,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 future.complete(null);
             }
         }).exceptionally(e -> {
-            seekMessageId = originSeekMessageId;
-            hasSoughtByTimestamp = originalHasSoughtByTimestamp;
+            synchronized (this) {
+                // A cluster switch already cleared them
+                if (seekFuture == future) {
+                    seekMessageId = originSeekMessageId;
+                    hasSoughtByTimestamp = originHasSoughtByTimestamp;
+                }
+            }
             log.error().exceptionMessage(e.getCause())
                     .log("Failed to reset subscription");
 
