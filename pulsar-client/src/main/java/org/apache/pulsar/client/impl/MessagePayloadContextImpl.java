@@ -121,6 +121,10 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return ackSetInMessageId.cardinality();
     }
 
+    BitSet getAckSetInMessageId() {
+        return ackSetInMessageId;
+    }
+
     @Override
     public boolean isBatch() {
         return consumer.isBatch(messageMetadata);

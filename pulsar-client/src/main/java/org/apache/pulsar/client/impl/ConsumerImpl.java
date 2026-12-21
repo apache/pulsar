@@ -1657,24 +1657,48 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         MessagePayloadContextImpl entryContext = null;
         final AtomicInteger skippedMessages = new AtomicInteger(0);
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
+        final BitSet deliveredIndexes = new BitSet();
         int chargedPermits = 0;
+        boolean failed = false;
         try {
             entryContext = MessagePayloadContextImpl.get(
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
             chargedPermits = entryContext.getUnackedMessageCount();
+            final BitSet sharedAckSet = entryContext.getAckSetInMessageId();
             conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
                 if (message != null) {
-                    executeNotifyCallback((MessageImpl<T>) message);
+                    MessageImpl<T> msgImpl = (MessageImpl<T>) message;
+                    // Read before executeNotifyCallback because a pooled message can be released and recycled once
+                    // handed off to the pinned executor.
+                    MessageId deliveredMessageId = msgImpl.getMessageId();
+                    executeNotifyCallback(msgImpl);
+                    if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
+                            && MessageIdAdvUtils.isBatch(msgIdAdv)
+                            && msgIdAdv.getAckSet() == sharedAckSet) {
+                        deliveredIndexes.set(msgIdAdv.getBatchIndex());
+                    }
                     deliveredMessages.incrementAndGet();
                 } else {
                     skippedMessages.incrementAndGet();
                 }
             });
         } catch (Throwable throwable) {
-            log.warn().exception(throwable)
+            failed = true;
+            log.warn().attr("messageId", messageId).exception(throwable)
                     .log("unable to obtain message in batch");
-            int remainingPermits = Math.max(0, chargedPermits - deliveredMessages.get() - skippedMessages.get());
-            discardCorruptedMessage(messageId, cnx(), ValidationError.BatchDeSerializeError, remainingPermits);
+            int remainingPermits = Math.max(0, chargedPermits - deliveredMessages.get());
+            ClientCnx currentCnx = cnx();
+            if (entryContext != null && !deliveredIndexes.isEmpty()) {
+                discardCorruptedBatch(messageId, currentCnx, entryContext.getAckSetInMessageId(),
+                        deliveredIndexes, ValidationError.BatchDeSerializeError, remainingPermits);
+            } else if (deliveredMessages.get() == 0) {
+                discardCorruptedMessage(messageId, currentCnx, ValidationError.BatchDeSerializeError, remainingPermits);
+            } else {
+                if (remainingPermits > 0) {
+                    increaseAvailablePermits(currentCnx, remainingPermits);
+                }
+                stats.incrementNumReceiveFailed();
+            }
         } finally {
             if (entryContext != null) {
                 entryContext.recycle();
@@ -1682,7 +1706,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             payload.release(); // byteBuf.release() is called in this method
         }
 
-        if (skippedMessages.get() > 0) {
+        if (!failed && skippedMessages.get() > 0) {
             increaseAvailablePermits(cnx(), skippedMessages.get());
         }
 
@@ -2205,11 +2229,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         SingleMessageMetadata singleMessageMetadata = new SingleMessageMetadata();
         int skippedMessages = 0;
         int deliveredMessages = 0;
+        BitSet skippedPrefixIndexes = null;
+        boolean failed = false;
         try {
             for (int i = 0; i < batchSize; ++i) {
-                final MessageImpl<T> message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
-                        singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
-                        ackBitSet, ackSetInMessageId, redeliveryCount, consumerEpoch, isEncrypted);
+                final MessageImpl<T> message;
+                try {
+                    message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
+                            singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
+                            ackBitSet, ackSetInMessageId, redeliveryCount, consumerEpoch, isEncrypted);
+                } catch (IllegalStateException e) {
+                    failed = true;
+                    log.warn().attr("messageId", batchMessage).attr("failedIndex", i)
+                            .attr("batchSize", batchSize).exception(e)
+                            .log("unable to obtain message in batch");
+                    int remainingPermits = Math.max(0, chargedPermits - deliveredMessages);
+                    discardCorruptedBatchTail(batchMessage, cnx, ackSetInMessageId, i, batchSize,
+                            skippedPrefixIndexes, deliveredMessages > 0,
+                            ValidationError.BatchDeSerializeError, remainingPermits);
+                    break;
+                }
                 if (message == null) {
                     // If it is not in ackBitSet, it means Broker does not want to deliver it to the client, and
                     // did not decrease the permits in the broker-side.
@@ -2218,12 +2257,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // "newSingleMessage" to move "payload.readerIndex" to a correct value to get the correct data.
                     if (!isSingleMessageAcked(ackBitSet, i)) {
                         skippedMessages++;
+                        if (skippedPrefixIndexes == null) {
+                            skippedPrefixIndexes = new BitSet(batchSize);
+                        }
+                        skippedPrefixIndexes.set(i);
                     }
                     continue;
                 }
                 if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
                     message.release();
                     skippedMessages++;
+                    if (skippedPrefixIndexes == null) {
+                        skippedPrefixIndexes = new BitSet(batchSize);
+                    }
+                    skippedPrefixIndexes.set(i);
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2247,7 +2294,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     deliveredMessages++;
                 }
             }
-            if (possibleToDeadLetter != null) {
+            if (!failed && possibleToDeadLetter != null) {
                 // Publish the complete batch before an application callback can acknowledge it or close the consumer.
                 boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
                 if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
@@ -2261,15 +2308,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         }
                         executeNotifyCallback(pendingDeadLetterDeliveries.peekFirst());
                         pendingDeadLetterDeliveries.removeFirst();
-                        deliveredMessages++;
                     }
                 }
             }
-        } catch (IllegalStateException e) {
-            log.warn().exception(e)
-                    .log("unable to obtain message in batch");
-            int remainingPermits = Math.max(0, chargedPermits - deliveredMessages - skippedMessages);
-            discardCorruptedMessage(messageId, cnx, ValidationError.BatchDeSerializeError, remainingPermits);
         } finally {
             if (pendingDeadLetterDeliveries != null) {
                 pendingDeadLetterDeliveries.forEach(MessageImpl::release);
@@ -2283,7 +2324,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .attr("remainingCapacity", incomingMessages.remainingCapacity())
                 .log("enqueued messages in batch. queue size -, available queue size");
 
-        if (skippedMessages > 0) {
+        if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
         }
     }
@@ -2688,13 +2729,73 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return true;
     }
 
+    private void discardCorruptedBatch(MessageIdImpl messageId, ClientCnx currentCnx,
+                                       BitSet ackSetInMessageId, BitSet retainedIndexes,
+                                       ValidationError validationError, int permits) {
+        BitSetRecyclable pendingAckSet = null;
+        boolean emptyAfterClear;
+        synchronized (ackSetInMessageId) {
+            ackSetInMessageId.and(retainedIndexes);
+            emptyAfterClear = ackSetInMessageId.isEmpty();
+            if (!emptyAfterClear && conf.isBatchIndexAckEnabled()) {
+                pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+            }
+        }
+        sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
+    }
+
+    private void discardCorruptedBatchTail(MessageIdImpl messageId, ClientCnx currentCnx,
+                                           BitSet ackSetInMessageId, int failedIndex, int batchSize,
+                                           BitSet skippedPrefixIndexes, boolean anyDelivered,
+                                           ValidationError validationError, int permits) {
+        BitSetRecyclable pendingAckSet = null;
+        boolean emptyAfterClear;
+        synchronized (ackSetInMessageId) {
+            if (!anyDelivered) {
+                ackSetInMessageId.clear();
+            } else {
+                ackSetInMessageId.clear(failedIndex, batchSize);
+                if (skippedPrefixIndexes != null) {
+                    ackSetInMessageId.andNot(skippedPrefixIndexes);
+                }
+            }
+            emptyAfterClear = ackSetInMessageId.isEmpty();
+            if (!emptyAfterClear && conf.isBatchIndexAckEnabled()) {
+                pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+            }
+        }
+        sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
+    }
+
+    private void sendCorruptedBatchDiscardAck(MessageIdImpl messageId, ClientCnx currentCnx,
+                                              boolean emptyAfterClear, BitSetRecyclable pendingAckSet,
+                                              ValidationError validationError, int permits) {
+        try {
+            log.error().attr("messageId", messageId)
+                    .log("Discarding corrupted message");
+            if (emptyAfterClear) {
+                unAckedMessageTracker.remove(messageId);
+                sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
+            } else if (pendingAckSet != null) {
+                sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), pendingAckSet,
+                        currentCnx, validationError);
+            }
+        } finally {
+            if (pendingAckSet != null) {
+                pendingAckSet.recycle();
+            }
+        }
+        if (permits > 0) {
+            increaseAvailablePermits(currentCnx, permits);
+        }
+        stats.incrementNumReceiveFailed();
+    }
+
     private void discardCorruptedMessage(MessageIdImpl messageId, ClientCnx currentCnx,
                                          ValidationError validationError, int permits) {
         log.error().attr("messageId", messageId)
                 .log("Discarding corrupted message");
-        ByteBuf cmd = Commands.newAck(consumerId, messageId.getLedgerId(), messageId.getEntryId(), null,
-                AckType.Individual, validationError, Collections.emptyMap(), -1);
-        currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
+        sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
         if (permits > 0) {
             increaseAvailablePermits(currentCnx, permits);
         }
@@ -2715,13 +2816,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void discardMessage(MessageIdData messageId, ClientCnx currentCnx, ValidationError validationError,
             int batchMessages) {
-        ByteBuf cmd = Commands.newAck(consumerId, messageId.getLedgerId(), messageId.getEntryId(), null,
-                AckType.Individual, validationError, Collections.emptyMap(), -1);
-        currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
+        sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), null, currentCnx, validationError);
         if (batchMessages > 0) {
             increaseAvailablePermits(currentCnx, batchMessages);
         }
         stats.incrementNumReceiveFailed();
+    }
+
+    private void sendDiscardAck(long ledgerId, long entryId, BitSetRecyclable ackSet,
+                                ClientCnx currentCnx, ValidationError validationError) {
+        if (currentCnx != null && currentCnx.ctx() != null) {
+            ByteBuf cmd = Commands.newAck(consumerId, ledgerId, entryId, ackSet,
+                    AckType.Individual, validationError, Collections.emptyMap(), -1);
+            currentCnx.ctx().writeAndFlush(cmd, currentCnx.ctx().voidPromise());
+        }
     }
 
     @Override
