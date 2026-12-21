@@ -66,6 +66,7 @@ where command is one of:
     initialize-namespace     namespace initialization
     compact-topic       Run compaction against a topic
     zookeeper-shell     Open a ZK shell client
+    metadata            Read and modify the content of a metadata store
     broker-tool         CLI to operate a specific broker
     tokens              Utility to create authentication tokens
     version             Get the current version of pulsar
@@ -451,6 +452,8 @@ elif [ $COMMAND == "initialize-namespace" ]; then
     exec $JAVA $OPTS org.apache.pulsar.PulsarInitialNamespaceSetup "$@"
 elif [ $COMMAND == "zookeeper-shell" ]; then
     exec $JAVA $OPTS org.apache.zookeeper.ZooKeeperMain "$@"
+elif [ $COMMAND == "metadata" ]; then
+    exec $JAVA $OPTS org.apache.pulsar.broker.tools.MetadataTool "$@"
 elif [ $COMMAND == "broker-tool" ]; then
     exec $JAVA $OPTS org.apache.pulsar.broker.tools.BrokerTool "$@"
 elif [ $COMMAND == "compact-topic" ]; then
