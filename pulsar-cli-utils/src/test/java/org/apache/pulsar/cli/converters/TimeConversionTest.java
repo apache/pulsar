@@ -25,6 +25,7 @@ import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+import picocli.CommandLine.TypeConversionException;
 
 public class TimeConversionTest {
 
@@ -68,6 +69,24 @@ public class TimeConversionTest {
         TimeUnitToMillisConverter millisConverter = new TimeUnitToMillisConverter();
         // We multiply the expected by 1000 to convert the seconds into milliseconds
         assertEquals(millisConverter.convert(input), Long.valueOf(expected * 1000));
+    }
+
+    @DataProvider
+    public static Object[][] millisConversionBounds() {
+        long maxSeconds = Long.MAX_VALUE / 1_000;
+        long minSeconds = Long.MIN_VALUE / 1_000;
+        return new Object[][] {
+                {maxSeconds, maxSeconds + 1},
+                {minSeconds, minSeconds - 1}
+        };
+    }
+
+    @Test(dataProvider = "millisConversionBounds")
+    public void testTimeUnitToMillisConverterBounds(long limit, long beyondLimit) throws Exception {
+        TimeUnitToMillisConverter converter = new TimeUnitToMillisConverter();
+        assertEquals(converter.convert(limit + "s"), Long.valueOf(limit * 1_000));
+        assertEquals(new TimeUnitToSecondsConverter().convert(beyondLimit + "s"), Long.valueOf(beyondLimit));
+        assertThrows(TypeConversionException.class, () -> converter.convert(beyondLimit + "s"));
     }
 
     @Test
