@@ -684,6 +684,31 @@ public class InactiveTopicDeleteTest extends BrokerTestBase {
     }
 
     @Test
+    public void testDynamicConfigurationInactiveTopicModeAndDurationReachLoadedTopic() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsMode(InactiveTopicDeleteMode.delete_when_no_subscriptions);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(30);
+        super.baseSetup();
+
+        final String topic = "persistent://prop/ns-abc/"
+                + "testDynamicConfigurationInactiveTopicModeAndDurationReachLoadedTopic";
+        pulsarClient.newProducer().topic(topic).create().close();
+        AbstractTopic loadedTopic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+
+        // Wait for each update to reach the loaded topic before sending the next one. Otherwise the listener of the
+        // second key rebuilds the whole broker-level policy from the configuration and hides a missing listener of
+        // the first key.
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMode",
+                InactiveTopicDeleteMode.delete_when_subscriptions_caught_up.toString());
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(loadedTopic.getInactiveTopicPolicies().getInactiveTopicDeleteMode(),
+                        InactiveTopicDeleteMode.delete_when_subscriptions_caught_up));
+
+        admin.brokers().updateDynamicConfiguration("brokerDeleteInactiveTopicsMaxInactiveDurationSeconds", "600");
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(loadedTopic.getInactiveTopicPolicies().getMaxInactiveDurationSeconds(), 600));
+    }
+
+    @Test
     public void testDynamicConfigurationBrokerDeleteInactiveTopicsFrequencySeconds() throws Exception {
         conf.setBrokerDeleteInactiveTopicsFrequencySeconds(30);
         super.baseSetup();

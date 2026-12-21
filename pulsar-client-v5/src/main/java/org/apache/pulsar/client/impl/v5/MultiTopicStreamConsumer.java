@@ -331,21 +331,25 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
 
     @Override
     public void acknowledgeCumulative(MessageId messageId) {
-        fanOutCumulativeAck(messageId, (sc, vector) -> sc.ackUpToVector(vector));
+        fanOutCumulativeAck(messageId, false, (sc, vector) -> sc.ackUpToVector(vector));
     }
 
     @Override
     public void acknowledgeCumulative(MessageId messageId, Transaction txn) {
-        // Transactions on multi-topic are best-effort across per-topic consumers — each
-        // per-topic ack is independently transactional. See note in the design doc.
-        fanOutCumulativeAck(messageId, (sc, vector) -> sc.ackUpToVector(vector));
+        // Every per-topic slice is acked inside the same transaction, so no slice takes effect
+        // unless the transaction commits. The fan-out itself is not atomic across topics. A
+        // slice for a topic still in the matching set but not yet attached fails the call (see
+        // fanOutCumulativeAck), so the application can abort rather than silently commit a
+        // partial ack; a slice for a topic that has left the matching set is skipped, and its
+        // unacked messages redeliver if the topic re-attaches (at-least-once).
+        fanOutCumulativeAck(messageId, true, (sc, vector) -> sc.ackUpToVector(vector, txn));
     }
 
     /**
      * For a cumulative ack on a multi-topic message, look up its multi-topic vector
      * and invoke the per-topic ack on every parent topic.
      */
-    private void fanOutCumulativeAck(MessageId messageId,
+    private void fanOutCumulativeAck(MessageId messageId, boolean transactional,
                                      java.util.function.BiConsumer<ScalableStreamConsumer<T>,
                                              Map<Long, org.apache.pulsar.client.api.MessageId>> action) {
         if (!(messageId instanceof MessageIdV5 id)) {
@@ -360,8 +364,24 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
             PerTopic<T> state = perTopic.get(entry.getKey());
             ScalableStreamConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
             if (consumer == null) {
-                // Topic left the matching set since this message was enqueued: we've
-                // detached it and no longer ack removed topics, so skip its slice.
+                if (transactional && state != null) {
+                    // The topic is still in the matching set but its consumer has not
+                    // attached yet. Silently dropping this slice would let the
+                    // transaction commit a partial ack, so fail the call instead and
+                    // let the application abort; slices already fanned out in this
+                    // call roll back with the transaction.
+                    throw new IllegalStateException("Topic " + entry.getKey()
+                            + " is not attached, so its slice of the transactional cumulative ack"
+                            + " cannot be issued; abort the transaction instead of committing a"
+                            + " partial ack");
+                }
+                // Topic left the matching set since this message was enqueued
+                // (state == null): we've detached it and no longer ack removed
+                // topics, so skip its slice, as the plain ack does. Throwing here
+                // would make every message received before the topic left
+                // un-ackable in a transaction; if the topic is re-attached its
+                // unacked messages come back, which is the at-least-once
+                // behaviour this class already documents.
                 continue;
             }
             action.accept(consumer, entry.getValue());

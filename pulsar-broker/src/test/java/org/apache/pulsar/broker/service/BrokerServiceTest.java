@@ -94,6 +94,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.impl.NonAppendableLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.NullLedgerOffloader;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.http.HttpResponse;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.impl.client.CloseableHttpClient;
@@ -110,10 +111,14 @@ import org.apache.pulsar.broker.service.nonpersistent.NonPersistentReplicator;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.service.plugin.EntryFilterDefinition;
+import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.broker.service.plugin.EntryFilterTest;
 import org.apache.pulsar.broker.stats.BrokerOperabilityMetrics.TopicLoadFailureReason;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsServlet;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusRawMetricsProvider;
+import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
 import org.apache.pulsar.broker.testinterceptor.BrokerTestInterceptor;
 import org.apache.pulsar.client.admin.BrokerStats;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -2845,6 +2850,40 @@ public class BrokerServiceTest extends BrokerTestBase {
             }
         } finally {
             serviceConfiguration.setManagedLedgerAddEntryHandoverMaxBatchItems(originalBatchSize);
+        }
+    }
+
+    @Test
+    public void testEntryFilterNamesDynamicConfigRejectsUnknownFilter() throws Exception {
+        String setting = "entryFilterNames";
+        BrokerService brokerService = pulsar.getBrokerService();
+        assertThat(brokerService.isDynamicConfiguration(setting)).isTrue();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "")).isTrue();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "nonexistent")).isFalse();
+        assertThat(brokerService.validateDynamicConfiguration(setting, "nonexistent1,nonexistent2")).isFalse();
+        assertThatThrownBy(() -> admin.brokers().updateDynamicConfiguration(setting, "nonexistent"))
+                .isInstanceOf(PulsarAdminException.class);
+        assertThat(pulsar.getConfiguration().getEntryFilterNames()).doesNotContain("nonexistent");
+
+        @Cleanup
+        MockEntryFilterProvider entryFilterProvider = new MockEntryFilterProvider(conf);
+        entryFilterProvider.setMockEntryFilters(
+                new EntryFilterDefinition("test1", null, EntryFilterTest.class.getName()),
+                new EntryFilterDefinition("test2", null, EntryFilterTest.class.getName()));
+        EntryFilterProvider originalProvider = brokerService.getEntryFilterProvider();
+        FieldUtils.writeField(brokerService, "entryFilterProvider", entryFilterProvider, true);
+        try {
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1")).isTrue();
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1,test2")).isTrue();
+            // the broker configuration parser trims the names, so the validator has to accept them too
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1, test2")).isTrue();
+            assertThat(brokerService.validateDynamicConfiguration(setting, " test1")).isTrue();
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1 ")).isTrue();
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1,nonexistent")).isFalse();
+            assertThat(brokerService.validateDynamicConfiguration(setting, "test1, nonexistent")).isFalse();
+            assertThat(brokerService.validateDynamicConfiguration(setting, "nonexistent")).isFalse();
+        } finally {
+            FieldUtils.writeField(brokerService, "entryFilterProvider", originalProvider, true);
         }
     }
 
