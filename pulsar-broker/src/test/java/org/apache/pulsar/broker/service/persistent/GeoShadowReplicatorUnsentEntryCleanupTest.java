@@ -176,7 +176,7 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
                 CompletableFuture<SchemaInfo> schemaLookup = new CompletableFuture<>();
                 fixture.geoReplicator().schemaLookup = schemaLookup;
                 fixture.completeRead(entry(0));
-                assertThat(fixture.retries).isEmpty();
+                assertThat(fixture.retries).as("scheduled retries").isEmpty();
 
                 schemaLookup.completeExceptionally(new IllegalStateException("schema lookup failed"));
 
@@ -190,7 +190,7 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         try (RetryFixture fixture = new RetryFixture(shadow)) {
             fixture.completeReadWithFailingEntry(8);
             // Each acknowledgement resumes the reads before the retry, and the same entry fails again.
-            for (SendCallback acknowledgement : fixture.sentMessages()) {
+            for (SendCallback acknowledgement : fixture.sendCallbacks()) {
                 acknowledgement.sendComplete(null, null);
                 fixture.completeReadWithFailingEntry(0);
             }
@@ -411,7 +411,7 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
             completeRead(batch);
         }
 
-        private List<SendCallback> sentMessages() {
+        private List<SendCallback> sendCallbacks() {
             ArgumentCaptor<SendCallback> callbacks = ArgumentCaptor.forClass(SendCallback.class);
             verify(producer, atLeastOnce()).sendAsync(any(), callbacks.capture());
             return callbacks.getAllValues();
@@ -423,14 +423,14 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
                 return null;
             }).when(producer).sendAsync(any(), any());
             clearInvocations(producer);
-            // The entries are older than the TTL, so the replicator discards them.
+            // The entries are older than 1 second, so the replicator discards them with this TTL. 0 disables the TTL.
             replicator.updateMessageTTL(discarded ? 1 : 0);
             for (int i = 0; i < count; i++) {
                 completeRead(entry(i));
             }
             replicator.updateMessageTTL(0);
             verify(producer, times(discarded ? 0 : count)).sendAsync(any(), any());
-            assertThat(retries).isEmpty();
+            assertThat(retries).as("scheduled retries").isEmpty();
         }
 
         private void runRetryScheduledAfter(int expectedSeconds) {
