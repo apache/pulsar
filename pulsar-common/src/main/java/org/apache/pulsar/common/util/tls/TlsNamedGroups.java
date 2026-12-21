@@ -57,8 +57,9 @@ import lombok.CustomLog;
  * <p>Group names are matched case-insensitively, and the OpenSSL aliases of the NIST curves ({@code P-256},
  * {@code prime256v1}) are accepted on every engine: a configured name that an engine does not accept as written
  * is tried in its JSSE standard spelling ({@code secp256r1}, {@code X25519MLKEM768}) and in lower case, since
- * the engines differ in the spellings they know. The groups in force for a TLS context are logged when the
- * context is built: at INFO level, or as a warning when configured groups were skipped.
+ * the engines differ in the spellings they know. The groups in force for a TLS context are logged when
+ * a context is built: at INFO level, or as a warning when configured groups were skipped, the first time an
+ * engine, configured groups and used groups are seen together, and at DEBUG level after that.
  *
  * <p>Configured groups that a TLS engine does not support are skipped with a warning, matching how the JDK
  * treats unknown names in {@code jdk.tls.namedGroups}. When none of the configured groups is supported, the
@@ -112,6 +113,15 @@ public final class TlsNamedGroups {
     private static final Map<ProbeKey, Boolean> PROBED_SUPPORT = new ConcurrentHashMap<>();
 
     private record ProbeKey(String provider, String group) {
+    }
+
+    // The outcomes already logged at INFO or WARN. A context can be synthesized for every connection, which
+    // must not log a line each time. The cap is a safety net, as for the probes.
+    private static final int LOGGED_OUTCOMES_CAPACITY = 1024;
+    private static final Set<LoggedOutcome> LOGGED_OUTCOMES = ConcurrentHashMap.newKeySet();
+
+    // The engine is null for the outcome that the groups limit a context to TLS 1.3.
+    private record LoggedOutcome(String engine, List<String> configured, List<String> used) {
     }
 
     /**
@@ -273,7 +283,8 @@ public final class TlsNamedGroups {
             return configured ? List.copyOf(configuredProtocols) : defaultProtocols;
         }
         if (!configured) {
-            log.info().attr("namedGroups", namedGroups)
+            List<String> groups = List.copyOf(namedGroups);
+            (isFirstOutcome(null, groups, groups) ? log.info() : log.debug()).attr("namedGroups", namedGroups)
                     .log("The TLS named groups exist only in TLS 1.3; enabling TLS 1.3 only");
             return List.of(TLS13);
         }
@@ -568,16 +579,24 @@ public final class TlsNamedGroups {
             throw new IllegalArgumentException("None of the configured TLS named groups " + namedGroups
                     + " is supported by the " + engine + " TLS engine");
         }
-        // One line for each TLS context that is built with configured groups, so that the groups in force can
-        // be confirmed from the logs: a skipped group can leave a context with classical groups only.
+        // Log the groups in force so that they can be confirmed from the logs: a skipped group can leave a
+        // context with classical groups only. A repeated outcome is logged at DEBUG level, since some contexts
+        // are built for each connection.
+        boolean first = isFirstOutcome(engine, List.copyOf(namedGroups), List.copyOf(accepted));
         if (!skipped.isEmpty()) {
-            log.warn().attr("engine", engine).attr("configured", namedGroups).attr("skipped", skipped)
-                    .attr("used", accepted)
+            (first ? log.warn() : log.debug()).attr("engine", engine).attr("configured", namedGroups)
+                    .attr("skipped", skipped).attr("used", accepted)
                     .log("Skipping TLS named groups that the TLS engine does not support");
         } else {
-            log.info().attr("engine", engine).attr("configured", namedGroups).attr("used", accepted)
+            (first ? log.info() : log.debug()).attr("engine", engine).attr("configured", namedGroups)
+                    .attr("used", accepted)
                     .log("TLS named groups in force");
         }
         return List.copyOf(accepted);
+    }
+
+    private static boolean isFirstOutcome(String engine, List<String> configured, List<String> used) {
+        return LOGGED_OUTCOMES.size() < LOGGED_OUTCOMES_CAPACITY
+                && LOGGED_OUTCOMES.add(new LoggedOutcome(engine, configured, used));
     }
 }
