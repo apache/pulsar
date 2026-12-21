@@ -1936,6 +1936,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 unregisterTopicPolicyListener();
                 topicPolicyListenerUnregisteredOnDelete = true;
             }
+            closeEntryFilters();
             // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
             return brokerService.removeTopicFromCache(PersistentTopic.this);
         }).thenRun(() -> log.info("[{}] Topic deleted", topic));
@@ -2038,16 +2039,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        //close entry filters
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach((filter) -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn("Error shutting down entry filter {}", filter, e);
-                }
-            });
-        }
+        closeEntryFilters();
 
         if (topicCompactionService != null) {
             try {
