@@ -19,8 +19,13 @@
 package org.apache.pulsar.broker.admin.v3;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -48,7 +53,9 @@ import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
+import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -690,6 +697,60 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
             assertTrue(stats.segmentIndexInternalStats.managedLedgerName
                     .contains(SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT_INDEXES));
         });
+    }
+
+    @Test(timeOut = 30000)
+    public void testGetTransactionBufferInternalStatsPropagatesSnapshotTopicAdminErrorStatus() throws Exception {
+        // Initialize transaction
+        initTransaction(1);
+
+        final String topic = "persistent://public/default/testTxnBufferInternalStatsSnapshotTopicAdminError";
+        pulsar.getConfig().setTransactionBufferSegmentedSnapshotEnabled(false);
+        admin.topics().createNonPartitionedTopic(topic);
+
+        // Send a message with a transaction and abort it, so the transaction buffer becomes active and the
+        // snapshot topic is created.
+        Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES).topic(topic).create();
+        TransactionImpl transaction = (TransactionImpl) getTransaction();
+        producer.newMessage(transaction).send();
+        transaction.abort().get();
+        producer.close();
+
+        // Wait until the endpoint answers normally: the snapshot topic exists and its stats are returned.
+        Awaitility.await().untilAsserted(() -> {
+            TransactionBufferInternalStats stats = admin.transactions()
+                    .getTransactionBufferInternalStatsAsync(topic, true).get();
+            assertEquals(stats.snapshotType, AbortedTxnProcessor.SnapshotType.Single.toString());
+            assertNotNull(stats.singleSnapshotSystemTopicInternalStats);
+        });
+
+        // Simulate the broker's own admin call for the snapshot topic failing with a client error, for example a
+        // 404 when the snapshot topic does not exist.
+        PulsarAdmin failingAdmin = mock(PulsarAdmin.class);
+        Topics failingTopics = mock(Topics.class);
+        when(failingAdmin.topics()).thenReturn(failingTopics);
+        when(failingTopics.getInternalStatsAsync(anyString(), anyBoolean()))
+                .thenReturn(FutureUtil.failedFuture(new PulsarAdminException.NotFoundException(
+                        new RuntimeException("Snapshot topic not found"), "Snapshot topic not found", 404)));
+
+        doReturn(failingAdmin).when(pulsar).getAdminClient();
+        try {
+            // The endpoint must propagate the snapshot topic admin call's real status (404), not answer 500.
+            try {
+                admin.transactions().getTransactionBufferInternalStatsAsync(topic, true).get();
+                fail("Expected the call to fail with a PulsarAdminException");
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                assertTrue(cause instanceof PulsarAdminException,
+                        "Expected a PulsarAdminException, but got: " + cause);
+                int statusCode = ((PulsarAdminException) cause).getStatusCode();
+                assertEquals(statusCode, 404,
+                        "transactionBufferInternalStats should propagate the snapshot topic admin call's real "
+                                + "status (404), but the endpoint answered: " + statusCode);
+            }
+        } finally {
+            doCallRealMethod().when(pulsar).getAdminClient();
+        }
     }
 
 
