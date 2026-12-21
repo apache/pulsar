@@ -74,6 +74,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -103,6 +104,7 @@ import org.apache.pulsar.client.admin.Brokers;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
@@ -821,6 +823,50 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                     "inFlightStateWaitingTimeInMillis", 30 * 1000, true);
         }
 
+    }
+
+    @Test
+    public void testSplitFutureCompletesWhenExecutorIsShutDownBeforeRetry() throws Exception {
+        var channel = (ServiceUnitStateChannelImpl) channel1;
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var originalPulsar = FieldUtils.readDeclaredField(channel, "pulsar", true);
+        try {
+            var parent = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0xffffffff").when(parent).toString();
+            var child = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0x7fffffff").when(child).toString();
+            // The child is already owned, so the split goes straight to the bundle lookup, which fails with BadVersion.
+            overrideTableView(channel, child.toString(), new ServiceUnitStateData(Owned, brokerId1, 1));
+            // Swap the PulsarService only after the seeding, so that the channel does not handle the seeded event
+            // against the mock.
+            FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+            var bundleFactory = mock(NamespaceBundleFactory.class);
+            doReturn(FutureUtil.failedFuture(new MetadataStoreException.BadVersionException("bad version")))
+                    .when(bundleFactory).getBundlesAsync(any());
+            var completionFuture = new CompletableFuture<Void>();
+
+            channel.splitServiceUnitOnceAndRetry(mock(NamespaceService.class), bundleFactory, null, parent,
+                    List.of(child), null, new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new AtomicInteger(0), System.nanoTime(), completionFuture);
+
+            // The retry cannot be scheduled on the shut down executor, so the split must fail instead of hanging.
+            try {
+                completionFuture.get(5, TimeUnit.SECONDS);
+                fail("The split should not succeed");
+            } catch (TimeoutException e) {
+                fail("The split future was never completed after the executor rejected the retry");
+            } catch (ExecutionException e) {
+                assertTrue(e.getCause() instanceof RejectedExecutionException, String.valueOf(e.getCause()));
+            }
+        } finally {
+            FieldUtils.writeDeclaredField(channel, "pulsar", originalPulsar, true);
+            overrideTableView(channel, "tenant/ns/0x00000000_0x7fffffff", null);
+            // The channel is a spy shared with the other tests that verify its invocations.
+            clearInvocations(channel);
+        }
     }
 
     @Test(priority = 6)
@@ -3130,6 +3176,36 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         boolean isAwaitingInit() {
             beforeAwaitingInitCheck.run();
             return !serviceUnitsAwaitingInit.isEmpty();
+        }
+    }
+
+    @Test
+    public void testHealthCheckFailsFastWhenPulsarExecutorIsShutDown() throws Exception {
+        // A channel of its own that is never started, whose PulsarService has a shut-down executor, as in
+        // PulsarService.closeAsync before the load manager is stopped
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var channel = spy(new ServiceUnitStateChannelImpl(pulsar1));
+        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+        doReturn(pulsarAdmin).when(channel).getPulsarAdmin();
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        failBrokerHealthChecks.set(true);
+        try {
+            var future = channel.healthCheckBrokerAsync("broker-x");
+
+            // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
+            // caller's timeout.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(future.isDone(),
+                            "The health-check future is never completed when the executor rejects the retry"));
+            var e = expectThrows(ExecutionException.class, future::get);
+            assertTrue(e.getCause() instanceof RejectedExecutionException, "" + e.getCause());
+        } finally {
+            failBrokerHealthChecks.set(false);
         }
     }
 }

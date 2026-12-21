@@ -4244,6 +4244,12 @@ public class ManagedCursorImpl implements ManagedCursor {
                     } else {
                         failedMarkDeletes = new ArrayList<>(pendingMarkDeleteOps);
                         pendingMarkDeleteOps.clear();
+                        if (!failedMarkDeletes.isEmpty()) {
+                            // The dropped mark-deletes were never persisted. A queued flush() has already cleared
+                            // the dirty flag and its callback only logs, so arm it again like
+                            // internalMarkDelete does on failure, to let the next flush retry the position.
+                            isDirty = true;
+                        }
                     }
                     if (ledgerSwitchFuture == switchFuture) {
                         ledgerSwitchPhase = LedgerSwitchPhase.DRAINING_QUEUED_WRITES;
@@ -4954,7 +4960,20 @@ public class ManagedCursorImpl implements ManagedCursor {
         }, null);
     }
 
+    /**
+     * Fails the mark-deletes queued behind in-flight reads. {@link #readOperationCompleted()} flushes the queue only
+     * while the cursor is open, so after the cursor was moved to {@link State#Deleting} they would never complete.
+     */
+    void failPendingMarkDeletesOnDelete(String reason) {
+        List<MarkDeleteEntry> failedMarkDeletes;
+        synchronized (pendingMarkDeleteOps) {
+            failedMarkDeletes = drainPendingMarkDeletes();
+        }
+        failMarkDeletes(failedMarkDeletes, new ManagedLedgerException.CursorAlreadyClosedException(reason));
+    }
+
     void asyncDeleteCursorLedger() {
+        failPendingMarkDeletesOnDelete("Cursor was deleted");
         closeReadOnlyCursorLedger();
         // The cursor z-node has been removed, so it cannot reference a retained ledger anymore.
         deleteRetainedCursorLedgers();

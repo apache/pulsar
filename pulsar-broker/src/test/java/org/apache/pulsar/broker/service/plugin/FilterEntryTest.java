@@ -59,6 +59,7 @@ import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
@@ -763,5 +764,77 @@ public class FilterEntryTest extends BrokerTestBase {
         for (FilterContext context : analyzeContexts) {
             assertFalse(dispatchContexts.contains(context));
         }
+    }
+
+    @Test
+    public void testEntryFiltersClosedWhenTopicDeleted() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(mockFilter));
+
+        admin.topics().delete(topic);
+
+        Awaitility.await().untilAsserted(() ->
+                assertFalse(pulsar.getBrokerService().getTopicReference(topic).isPresent()));
+        // the entry filters loaded by the deleted topic are closed
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testEntryFiltersClosedWhenNonPersistentTopicDeleted() throws Exception {
+        String topic = "non-persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        // Creating a producer loads the non-persistent topic, which is dropped when it has no more clients.
+        pulsarClient.newProducer().topic(topic).create().close();
+        NonPersistentTopic topicRef = (NonPersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        FieldUtils.writeField(topicRef, "entryFilters", Pair.of(null, List.of(mockFilter)), true);
+
+        admin.topics().delete(topic);
+
+        Awaitility.await().untilAsserted(() ->
+                assertFalse(pulsar.getBrokerService().getTopicReference(topic).isPresent()));
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testEntryFiltersClosedOnceWhenTopicClosedThenDeleted() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter mockFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(mockFilter));
+
+        // The transferring close keeps the topic in the cache, the second close releases it
+        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
+        verify(mockFilter, times(1)).close();
+        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
+
+        verify(mockFilter, times(1)).close();
+    }
+
+    @Test
+    public void testReplacedEntryFiltersClosedWhenTopicClosedAgain() throws Exception {
+        String topic = "persistent://prop/ns-abc/topic" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic topicRef = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).get();
+        EntryFilter firstFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(firstFilter));
+
+        topicRef.close(false, false).get(10, TimeUnit.SECONDS);
+        verify(firstFilter, times(1)).close();
+
+        // The topic stays in the cache after the transferring close, so an update can replace the filters
+        EntryFilter secondFilter = mock(EntryFilter.class);
+        setMockFilterToTopic(topicRef, List.of(secondFilter));
+        topicRef.close(true, false).get(10, TimeUnit.SECONDS);
+
+        verify(firstFilter, times(1)).close();
+        verify(secondFilter, times(1)).close();
     }
 }

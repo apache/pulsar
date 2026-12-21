@@ -55,6 +55,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandleStats;
@@ -191,7 +192,21 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     // it will be helpful to make the exception handling clearer.
                     exceptionHandleFuture(t);
                     return null;
-                }, internalPinnedExecutor);
+                }, internalPinnedExecutor)
+                .exceptionally(this::failHandleFutureIfRejected);
+    }
+
+    /**
+     * The init stages above are handed to {@link #internalPinnedExecutor}, which is shut down when the broker closes.
+     * A rejected stage fails its future without running the handler, so no stage on that executor completes the
+     * handle future. This plain (non-async) fallback ends the chain on the calling thread so that the handle future
+     * is never left pending.
+     */
+    private Void failHandleFutureIfRejected(Throwable e) {
+        if (!pendingAckHandleCompletableFuture.isDone()) {
+            exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
+        }
+        return null;
     }
 
     private void initPendingAckStore() {
@@ -213,7 +228,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
             return null;
-        }, internalPinnedExecutor);
+        }, internalPinnedExecutor).exceptionally(this::failHandleFutureIfRejected);
         try {
             FutureUtil.completeAfter(storeFuture, pendingAckStoreProvider.newPendingAckStore(persistentSubscription));
         } catch (Exception e) {
@@ -239,7 +254,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendIndividualAck(txnID, positions).thenAcceptAsync(v -> {
                     synchronized (PendingAckHandleImpl.this) {
                         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
@@ -388,7 +403,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
                         log.debug()
                                 .attr("txnId", txnID)
@@ -639,8 +654,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                             .log("Transaction pending ack store abort individual success");
                                                                 individualAckAbortCommon(txnId,
                                                                         pendingAckMessageForCurrentTxn);
+                                List<Position> positionsToRedeliver =
+                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values());
+                                releaseConsumersPendingAcks(positionsToRedeliver);
                                 persistentSubscription.redeliverUnacknowledgedMessages(consumer,
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values()));
+                                        positionsToRedeliver);
                                 abortFuture.complete(null);
                                 handleLowWaterMark(txnId, lowWaterMark);
                             } else {
@@ -777,6 +795,24 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 if (pendingAckMessageForCurrentTxn != null) {
                     individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
                 }
+            }
+        }
+    }
+
+    /**
+     * The entries of an aborted transaction are redelivered by the dispatcher, possibly to another consumer. A
+     * consumer that received an entry and acknowledged part of it in the transaction still holds its pending ack
+     * and the unacked messages of it, which nothing else releases once the entry is acknowledged through the
+     * consumer that receives the redelivery.
+     */
+    private void releaseConsumersPendingAcks(List<Position> positions) {
+        if (!Subscription.isIndividualAckMode(persistentSubscription.getType())) {
+            return;
+        }
+        for (Consumer subscriptionConsumer : persistentSubscription.getConsumers()) {
+            for (Position position : positions) {
+                subscriptionConsumer.removePendingAckAndDecrementUnacked(position.getLedgerId(),
+                        position.getEntryId());
             }
         }
     }
