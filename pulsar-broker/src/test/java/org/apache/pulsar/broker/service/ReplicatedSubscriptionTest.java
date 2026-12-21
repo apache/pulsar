@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertM
 import static org.apache.pulsar.broker.stats.OpenTelemetryReplicatedSubscriptionStats.SNAPSHOT_DURATION_METRIC_NAME;
 import static org.apache.pulsar.broker.stats.OpenTelemetryReplicatedSubscriptionStats.SNAPSHOT_OPERATION_COUNT_METRIC_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -52,6 +53,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.ReplicatedSubscriptionsController;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBufferState;
@@ -60,6 +62,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -212,10 +215,10 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
 
     /**
      * A subscription update from the remote cluster moves the local mark-delete position without any ack from the
-     * local consumer, so the update must also release the local consumer's pending acks up to that position.
+     * local consumer. Only Shared can release pending acks based on that position alone.
      */
     @Test(dataProvider = "individualAckSubscriptionTypes", timeOut = 60_000)
-    public void testSubscriptionUpdateReleasesLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
+    public void testSubscriptionUpdateLocalPendingAcks(SubscriptionType subscriptionType) throws Exception {
         String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscriptionpendingacks");
         String topicName = "persistent://" + namespace + "/mytopic";
         String subscriptionName = "cluster-subscription";
@@ -241,7 +244,7 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .replicateSubscriptionState(true)
                 .messageListener((consumer, message) -> consumer.acknowledgeAsync(message))
                 .subscribe();
-        // r2 has the messages dispatched to its receiver queue and never acknowledges them
+        // r2 has the messages dispatched to its receiver queue before any local acknowledgement
         @Cleanup
         Consumer<byte[]> nonAckingConsumer = client2.newConsumer()
                 .topic(topicName)
@@ -274,10 +277,18 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             producer.send("message".getBytes(StandardCharsets.UTF_8));
             Position markDeletePosition = subscription2.getCursor().getMarkDeletedPosition();
             assertThat(markDeletePosition).isGreaterThanOrEqualTo(firstPendingPosition);
-            assertThat(pendingPositions(serviceConsumer2))
-                    .as("pending acks of r2's consumer at or before mark-delete position %s", markDeletePosition)
-                    .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            if (subscriptionType == SubscriptionType.Key_Shared) {
+                assertThat(pendingPositions(serviceConsumer2)).contains(firstPendingPosition);
+            } else {
+                assertThat(pendingPositions(serviceConsumer2))
+                        .noneMatch(position -> position.compareTo(markDeletePosition) <= 0);
+            }
         });
+        if (subscriptionType == SubscriptionType.Key_Shared) {
+            nonAckingConsumer.acknowledge(nonAckingConsumer.receive(5, TimeUnit.SECONDS));
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pendingPositions(serviceConsumer2)).doesNotContain(firstPendingPosition));
+        }
         // the stored messages are non-batched, so each pending ack holds exactly one unacked message
         Awaitility.await().untilAsserted(() -> assertThat(serviceConsumer2.getUnackedMessages())
                 .isEqualTo(serviceConsumer2.getPendingAcks().size()));
@@ -924,6 +935,82 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
         Assert.expectThrows(PulsarAdminException.class, () ->
                 admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, true));
         consumer4.close();
+    }
+
+    @Test(timeOut = 60000)
+    public void testReaderSubscriptionCannotBeReplicated() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscription");
+        String topicName = "persistent://" + namespace + "/reader";
+        String readerSubName = "my-reader";
+        String durableSubName = "my-consumer";
+        admin1.namespaces().createNamespace(namespace, Sets.newHashSet("r1", "r2"));
+
+        @Cleanup
+        PulsarClient client1 = PulsarClient.builder().serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS).build();
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(topicName).enableBatching(false).create();
+        @Cleanup
+        Reader<byte[]> reader = client1.newReader().topic(topicName).subscriptionName(readerSubName)
+                .startMessageId(MessageId.earliest).create();
+        PersistentTopic topic1 = (PersistentTopic) pulsar1.getBrokerService().getTopicReference(topicName).get();
+        PersistentSubscription readerSub = topic1.getSubscription(readerSubName);
+        sendAndAwaitReaderAcknowledgment(producer, reader, readerSub);
+
+        assertThatThrownBy(() -> admin1.topics().setReplicatedSubscriptionStatus(topicName, readerSubName, true))
+                .as("enabling the replicated status on a Reader's subscription")
+                .isInstanceOf(PulsarAdminException.NotAllowedException.class)
+                .hasMessageContaining("non-durable");
+        assertThat(readerSub.isReplicated())
+                .as("replicated status of the Reader's subscription after the rejected request").isFalse();
+
+        @Cleanup
+        Consumer<byte[]> consumer = client1.newConsumer().topic(topicName).subscriptionName(durableSubName)
+                .replicateSubscriptionState(true).subscribe();
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).ignoreExceptionsInstanceOf(PulsarAdminException.class)
+                .untilAsserted(() -> {
+                    sendAndAwaitReaderAcknowledgment(producer, reader, readerSub);
+                    consumer.acknowledge(consumer.receive(10, TimeUnit.SECONDS));
+                    assertThat(admin2.topics().getSubscriptions(topicName))
+                            .as("subscriptions on the remote cluster").contains(durableSubName);
+                });
+        assertThat(admin2.topics().getSubscriptions(topicName))
+                .as("subscriptions on the remote cluster, where an update from the Reader would arrive first")
+                .containsExactly(durableSubName);
+    }
+
+    private static void sendAndAwaitReaderAcknowledgment(Producer<byte[]> producer, Reader<byte[]> reader,
+                                                         PersistentSubscription readerSub) throws Exception {
+        MessageIdAdv messageId = (MessageIdAdv) producer.send(new byte[] {1});
+        Position position = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+        assertThat(reader.readNext(10, TimeUnit.SECONDS)).as("message of the Reader").isNotNull();
+        Awaitility.await().untilAsserted(() -> assertThat(readerSub.getCursor().getMarkDeletedPosition())
+                .as("mark-delete position of the Reader").isGreaterThanOrEqualTo(position));
+    }
+
+    @Test(timeOut = 30000)
+    public void testReaderSubscriptionOfPartitionedTopicCannotBeReplicated() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscription");
+        String topicName = "persistent://" + namespace + "/partitioned-reader";
+        String subName = "my-reader";
+        admin1.namespaces().createNamespace(namespace, Sets.newHashSet("r1", "r2"));
+        admin1.topics().createPartitionedTopic(topicName, 2);
+
+        @Cleanup
+        PulsarClient client1 = PulsarClient.builder().serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS).build();
+        @Cleanup
+        Reader<byte[]> reader = client1.newReader().topic(topicName).subscriptionName(subName)
+                .startMessageId(MessageId.earliest).create();
+
+        assertThatThrownBy(() -> admin1.topics().setReplicatedSubscriptionStatus(topicName, subName, true))
+                .as("enabling the replicated status on a Reader's subscription of a partitioned topic")
+                .isInstanceOf(PulsarAdminException.NotAllowedException.class)
+                .hasMessageContaining("non-durable");
+        assertThat(admin1.topics().getReplicatedSubscriptionStatus(topicName, subName))
+                .as("replicated status per partition after the rejected request")
+                .containsOnly(Map.entry(topicName + "-partition-0", false),
+                        Map.entry(topicName + "-partition-1", false));
     }
 
     /**
