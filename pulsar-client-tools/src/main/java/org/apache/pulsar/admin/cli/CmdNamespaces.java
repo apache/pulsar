@@ -750,7 +750,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             final int retentionTimeInMin = retentionTimeInSec !=  -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
