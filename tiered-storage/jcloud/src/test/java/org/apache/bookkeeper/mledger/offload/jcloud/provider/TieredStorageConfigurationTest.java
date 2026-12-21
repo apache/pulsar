@@ -337,6 +337,25 @@ public class TieredStorageConfigurationTest {
         assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(500));
     }
 
+    /**
+     * Confirm the block and read buffer sizes used when they are not configured.
+     */
+    @Test
+    public final void defaultBlockAndReadBufferSizeTest() {
+        Map<String, String> map = new HashMap<>();
+        map.put(TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY, JCloudBlobStoreProvider.AWS_S3.getDriver());
+        TieredStorageConfiguration config = new TieredStorageConfiguration(map);
+        assertEquals(config.getMaxBlockSizeInBytes(), Integer.valueOf(64 * 1024 * 1024));
+        assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(1024 * 1024));
+
+        map = new HashMap<>();
+        map.put(TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY,
+                JCloudBlobStoreProvider.GOOGLE_CLOUD_STORAGE.getDriver());
+        config = new TieredStorageConfiguration(map);
+        assertEquals(config.getMaxBlockSizeInBytes(), Integer.valueOf(128 * 1024 * 1024));
+        assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(1024 * 1024));
+    }
+
     @Test
     public void overridePropertiesTest() {
         Map<String, String> map = new HashMap<>();
