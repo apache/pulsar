@@ -1685,7 +1685,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 .log("Finished cleanup waiting for orphan broker: . Elapsed ms");
     }
 
-    private CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
+    @VisibleForTesting
+    CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         doHealthCheckBrokerAsyncWithRetries(brokerId, 0, future);
         return future;
@@ -1708,10 +1709,17 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         if (retry == MAX_BROKER_HEALTH_CHECK_RETRY) {
                             future.completeExceptionally(FutureUtil.unwrapCompletionException(e));
                         } else {
-                            pulsar.getExecutor()
-                                    .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1, future),
-                                            Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
-                                            MILLISECONDS);
+                            try {
+                                pulsar.getExecutor()
+                                        .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1,
+                                                        future),
+                                                Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
+                                                MILLISECONDS);
+                            } catch (RejectedExecutionException re) {
+                                // The executor is shut down (the broker is closing), so the retry can no longer be
+                                // scheduled. Nothing observes this callback, so fail the future here.
+                                future.completeExceptionally(re);
+                            }
                         }
                     });
         } catch (PulsarServerException e) {
