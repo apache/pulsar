@@ -3581,7 +3581,12 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     private void failMarkDeletes(List<MarkDeleteEntry> entries, ManagedLedgerException exception) {
         for (MarkDeleteEntry entry : entries) {
-            entry.callback.markDeleteFailed(exception, entry.ctx);
+            try {
+                entry.callback.markDeleteFailed(exception, entry.ctx);
+            } catch (Throwable t) {
+                // A failing callback must not skip the remaining ones or interrupt the caller's cleanup
+                log.warn("[{}-{}] Failed to complete a queued mark-delete callback", ledger.getName(), name, t);
+            }
         }
     }
 
@@ -4311,11 +4316,24 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    /**
+     * Fails the mark-deletes queued behind in-flight reads. {@link #readOperationCompleted()} flushes the queue only
+     * while the cursor is open, so after the cursor was moved to {@link State#Deleting} they would never complete.
+     */
+    void failPendingMarkDeletesOnDelete(String reason) {
+        List<MarkDeleteEntry> failedMarkDeletes;
+        synchronized (pendingMarkDeleteOps) {
+            failedMarkDeletes = drainPendingMarkDeletes();
+        }
+        failMarkDeletes(failedMarkDeletes, new ManagedLedgerException.CursorAlreadyClosedException(reason));
+    }
+
     void asyncDeleteCursorLedger() {
         synchronized (this) {
             cursorMetadataRemoved = true;
             discardPendingLedgerSwitch();
         }
+        failPendingMarkDeletesOnDelete("Cursor was deleted");
         closeReadOnlyCursorLedger();
         asyncDeleteCursorLedger(DEFAULT_LEDGER_DELETE_RETRIES);
     }
