@@ -55,6 +55,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandleStats;
@@ -639,8 +640,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                             .log("Transaction pending ack store abort individual success");
                                                                 individualAckAbortCommon(txnId,
                                                                         pendingAckMessageForCurrentTxn);
+                                List<Position> positionsToRedeliver =
+                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values());
+                                releaseConsumersPendingAcks(positionsToRedeliver);
                                 persistentSubscription.redeliverUnacknowledgedMessages(consumer,
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values()));
+                                        positionsToRedeliver);
                                 abortFuture.complete(null);
                                 handleLowWaterMark(txnId, lowWaterMark);
                             } else {
@@ -777,6 +781,24 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 if (pendingAckMessageForCurrentTxn != null) {
                     individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
                 }
+            }
+        }
+    }
+
+    /**
+     * The entries of an aborted transaction are redelivered by the dispatcher, possibly to another consumer. A
+     * consumer that received an entry and acknowledged part of it in the transaction still holds its pending ack
+     * and the unacked messages of it, which nothing else releases once the entry is acknowledged through the
+     * consumer that receives the redelivery.
+     */
+    private void releaseConsumersPendingAcks(List<Position> positions) {
+        if (!Subscription.isIndividualAckMode(persistentSubscription.getType())) {
+            return;
+        }
+        for (Consumer subscriptionConsumer : persistentSubscription.getConsumers()) {
+            for (Position position : positions) {
+                subscriptionConsumer.removePendingAckAndDecrementUnacked(position.getLedgerId(),
+                        position.getEntryId());
             }
         }
     }
