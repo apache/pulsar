@@ -91,6 +91,37 @@ public class GrowablePriorityLongPairQueueTest {
     }
 
     @Test
+    public void testRemoveAllOccurrencesPreservesHeapOrder() {
+        GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+        // The two 7s occupy the same slot in turn. The next replacement, 3, is smaller than its new parent, 4.
+        for (long value : new long[] {1, 4, 2, 7, 5, 6, 3, 7}) {
+            queue.add(1, value);
+        }
+
+        assertTrue(queue.remove(1, 7));
+        assertEquals(queue.size(), 6);
+        assertFalse(queue.remove(1, 7));
+        for (long value = 1; value <= 6; value++) {
+            assertEquals(queue.remove(), new LongPair(1, value));
+        }
+        assertTrue(queue.isEmpty());
+    }
+
+    @Test
+    public void testRemoveAllOccurrencesEmptiesQueue() {
+        GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+        queue.add(1, 1);
+        queue.add(1, 1);
+
+        assertTrue(queue.remove(1, 1));
+        assertTrue(queue.isEmpty());
+        assertFalse(queue.remove(1, 1));
+
+        queue.add(2, 2);
+        assertEquals(queue.remove(), new LongPair(2, 2));
+    }
+
+    @Test
     public void testExpandQueue() {
         int n = 16;
         GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue(n / 2);
@@ -300,6 +331,57 @@ public class GrowablePriorityLongPairQueueTest {
         values = new ArrayList<>(queue.items());
         values.sort(null);
         assertEquals(values, Lists.newArrayList(new LongPair(6, 6), new LongPair(7, 7)));
+    }
+
+    @Test
+    public void testRemoveIfKeepsHeapOrder() {
+        GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+        for (long v : new long[] {1, 4, 2, 7, 5, 6, 3}) {
+            queue.add(1, v);
+        }
+        assertEquals(queue.removeIf((a, b) -> b == 7), 1);
+
+        List<Long> drained = new ArrayList<>();
+        LongPair p;
+        while ((p = queue.remove()) != null) {
+            drained.add(p.second);
+        }
+        assertEquals(drained, Lists.newArrayList(1L, 2L, 3L, 4L, 5L, 6L));
+    }
+
+    @Test
+    public void testRemoveKeepsHeapOrder() {
+        Random random = new Random(0);
+        for (int trial = 0; trial < 2000; trial++) {
+            GrowablePriorityLongPairQueue queue = new GrowablePriorityLongPairQueue();
+            List<Long> expected = new ArrayList<>();
+            for (long v = 1; v <= 30; v++) {
+                expected.add(v);
+            }
+            Collections.shuffle(expected, random);
+            expected = expected.subList(0, 1 + random.nextInt(20));
+            for (long v : expected) {
+                queue.add(1, v);
+            }
+            expected = new ArrayList<>(expected);
+            if (random.nextBoolean()) {
+                long target = 1 + random.nextInt(30);
+                queue.remove(1, target);
+                expected.removeIf(v -> v == target);
+            } else {
+                long limit = 1 + random.nextInt(30);
+                queue.removeIf((a, b) -> b % 7 == limit % 7);
+                expected.removeIf(v -> v % 7 == limit % 7);
+            }
+            Collections.sort(expected);
+
+            List<Long> drained = new ArrayList<>();
+            LongPair p;
+            while ((p = queue.remove()) != null) {
+                drained.add(p.second);
+            }
+            assertEquals(drained, expected, "trial " + trial);
+        }
     }
 
     @Test

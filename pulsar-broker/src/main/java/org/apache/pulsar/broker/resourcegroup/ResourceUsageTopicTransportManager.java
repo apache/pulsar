@@ -50,7 +50,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 
 /**
- * Resource Usage Transport Manager
+ * Resource Usage Transport Manager.
  *
  * <P>Module to exchange usage information with other brokers. Implements a task to periodically.
  * <P>publish the usage as well as handlers to process the usage info from other brokers.
@@ -63,7 +63,8 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
     private class ResourceUsageWriterTask implements Runnable, AutoCloseable {
         private final Producer<ByteBuffer> producer;
-        private final ScheduledFuture<?> resourceUsagePublishTask;
+        private ScheduledFuture<?> resourceUsagePublishTask;
+        private long publishIntervalInSecs;
 
         private Producer<ByteBuffer> createProducer() throws PulsarClientException {
             final int publishDelayMilliSecs = 10;
@@ -80,10 +81,11 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
         public ResourceUsageWriterTask() throws PulsarClientException {
             producer = createProducer();
+            publishIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
             resourceUsagePublishTask = pulsarService.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this),
-                    pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs(),
-                    pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs(),
+                    publishIntervalInSecs,
+                    publishIntervalInSecs,
                     TimeUnit.SECONDS);
         }
 
@@ -92,6 +94,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             if (resourceUsagePublishTask.isCancelled()) {
                 return;
             }
+            reschedulePublishIfIntervalChanged();
             if (!publisherMap.isEmpty()) {
                 ResourceUsageInfo rUsageInfo = new ResourceUsageInfo();
                 rUsageInfo.setBroker(pulsarService.getBrokerServiceUrl());
@@ -111,6 +114,26 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
                     buf.release();
                 });
             }
+        }
+
+        // resourceUsageTransportPublishIntervalInSecs is a dynamic config: cancel and re-schedule the publish task
+        // if the interval has changed, in the same way as ResourceGroupService does for its periodic tasks.
+        private void reschedulePublishIfIntervalChanged() {
+            long newIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
+            // An invalid (non-positive) interval cannot be scheduled: keep publishing at the current one.
+            if (newIntervalInSecs == publishIntervalInSecs || newIntervalInSecs <= 0) {
+                return;
+            }
+            ScheduledFuture<?> newTask = pulsarService.getExecutor().scheduleAtFixedRate(
+                    catchingAndLoggingThrowables(this), newIntervalInSecs, newIntervalInSecs, TimeUnit.SECONDS);
+            // This method runs inside the task being replaced, so do not interrupt it.
+            resourceUsagePublishTask.cancel(false);
+            log.info()
+                    .attr("from", publishIntervalInSecs)
+                    .attr("to", newIntervalInSecs)
+                    .log("Resource usage publish interval changed, re-scheduled the publisher");
+            resourceUsagePublishTask = newTask;
+            publishIntervalInSecs = newIntervalInSecs;
         }
 
         @Override

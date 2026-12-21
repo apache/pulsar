@@ -89,13 +89,23 @@ public class ManagedLedgerFactoryConfig {
      * TLS handler or the frame decoder allocated, and it can be much larger than the entry.
      * The cache size limit counts only the entry's own size, so size-based eviction doesn't bound that memory, and
      * cacheEvictionExtendTTLOfEntriesWithRemainingExpectedReadsMaxTimes extends how long it stays allocated.
+     * Updates apply to subsequent cache insertions; existing entries retain their original buffers.
      */
-    private boolean copyEntriesInCache = false;
+    private volatile boolean copyEntriesInCache = false;
 
     /**
      * Maximum number of (estimated) data in-flight reading from storage and the cache.
      */
     private long managedLedgerMaxReadsInFlightSize = 0;
+
+    /**
+     * Maximum number of bytes per second to read from bookies for offloading on this broker.
+     * A non-positive value disables offload read throttling.
+     * When enabled, the read handles passed to the offloader throttle the range reads (confirmed,
+     * unconfirmed and batch) and charge the bytes actually read against this limit; all other
+     * operations, such as last-add-confirmed queries, are passed through unchanged.
+     */
+    private long managedLedgerOffloadFlowPermitsPerSecond = -1;
 
     /**
      * Maximum time to wait for acquiring permits for max reads in flight when managedLedgerMaxReadsInFlightSizeInMB is

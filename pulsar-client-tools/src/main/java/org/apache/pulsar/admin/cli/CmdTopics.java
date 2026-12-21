@@ -101,6 +101,7 @@ public class CmdTopics extends CmdBase {
         super("topics", admin);
         partitionedLookup = new PartitionedLookup();
         deleteCmd = new DeleteCmd();
+        addCommand("start-publish-trace", new StartPublishTrace());
         addCommand("list", new ListCmd());
         addCommand("list-partitioned-topics", new PartitionedTopicListCmd());
         addCommand("permissions", new Permissions());
@@ -1164,6 +1165,7 @@ public class CmdTopics extends CmdBase {
 
             System.out.println("Publish time: " + message.getPublishTime());
             System.out.println("Event time: " + message.getEventTime());
+            printCompressionType(message);
 
             if (message.getDeliverAtTime() != 0) {
                 System.out.println("Deliver at time: " + message.getDeliverAtTime());
@@ -1223,6 +1225,7 @@ public class CmdTopics extends CmdBase {
 
                 System.out.println("Publish time: " + message.getPublishTime());
                 System.out.println("Event time: " + message.getEventTime());
+                printCompressionType(message);
                 System.out.println("Redelivery count: " + message.getRedeliveryCount());
 
                 if (message.getDeliverAtTime() != 0) {
@@ -1346,6 +1349,17 @@ public class CmdTopics extends CmdBase {
         return null;
     }
 
+    /**
+     * Prints the compression type when the message was compressed. The admin client puts it into the message metadata
+     * from the broker's {@code X-Pulsar-compression} header, which is only sent for compressed messages.
+     */
+    private static void printCompressionType(MessageImpl<?> message) {
+        MessageMetadata metadata = message.getMessageBuilder();
+        if (metadata != null && metadata.hasCompression()) {
+            System.out.println("Compression type: " + metadata.getCompression());
+        }
+    }
+
     public static void printMessages(List<Message<byte[]>> messages, boolean showServerMarker, CliCommand cli) {
         if (messages == null) {
             return;
@@ -1367,6 +1381,7 @@ public class CmdTopics extends CmdBase {
 
             System.out.println("Publish time: " + message.getPublishTime());
             System.out.println("Event time: " + message.getEventTime());
+            printCompressionType(message);
 
             if (message.getDeliverAtTime() != 0) {
                 System.out.println("Deliver at time: " + message.getDeliverAtTime());
@@ -2051,19 +2066,19 @@ public class CmdTopics extends CmdBase {
 
         @Option(
                 names = {"-m", "--maxBlockSizeInBytes", "--maxBlockSize", "-mbs"},
-                description = "Max block size (eg: 32M, 64M), default is 64MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Max block size (eg: 32M, 64M), "
+                + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+        private Integer maxBlockSizeInBytes;
 
         @Option(
                 names = {"-rb", "--readBufferSizeInBytes", "--readBufferSize", "-rbs"},
-                description = "Read buffer size (eg: 1M, 5M), default is 1MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Read buffer size (eg: 1M, 5M), "
+                + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+        private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes", "--offloadAfterThreshold", "-oat"}
                 , description = "Offload after threshold size (eg: 1M, 5M)", required = false,
@@ -3107,6 +3122,29 @@ public class CmdTopics extends CmdBase {
         void run() throws Exception {
             String topic = validateTopicName(topicName);
             System.out.println(getAdmin().topics().getMessageIdByIndex(topic, index));
+        }
+    }
+
+    @Command(description = "Temporarily trace successful publish receipts. Tracing a whole partitioned or scalable"
+            + " topic requires authentication and a superuser broker client. With authentication disabled, specify"
+            + " a partition or segment.")
+    private class StartPublishTrace extends PublishTraceCommand {
+        @Parameters(index = "0", description = "Full persistent topic, partition or segment name")
+        String target;
+
+        @Override
+        void run() throws Exception {
+            TopicName name;
+            try {
+                name = TopicName.get(target);
+            } catch (IllegalArgumentException e) {
+                throw new ParameterException("Invalid topic name: " + target, e);
+            }
+            if (!name.isPersistent() || !name.toString().equals(target)) {
+                throw new ParameterException("Expected a full persistent://, topic:// or segment:// name");
+            }
+            var request = buildRequest(target);
+            display(sync(() -> getAdmin().topics().startPublishTraceAsync(request)), request, "topics");
         }
     }
 }

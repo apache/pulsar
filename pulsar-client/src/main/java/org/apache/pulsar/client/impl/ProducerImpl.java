@@ -97,6 +97,7 @@ import org.apache.pulsar.client.util.MathUtils;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.compression.CompressionCodec;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.TopicName;
@@ -167,10 +168,18 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private final MessageCrypto<?, ?> msgCrypto;
 
     private ScheduledFuture<?> keyGeneratorTask = null;
+    // Completed by the key task once the first key load has succeeded; null without encryption. The creation
+    // completes only after it, so a producer whose key cannot be loaded fails its creation whether the connection
+    // or the key load finishes first.
+    private final CompletableFuture<Void> firstKeyLoad;
+    // Guarded by the producer lock: a reconnection must not restart the wait for the first key load.
+    private boolean firstKeyLoadTimeoutScheduled;
 
     private final Map<String, String> metadata;
 
     private Optional<byte[]> schemaVersion = Optional.empty();
+
+    private volatile boolean registeredWithoutSchemaForAutoProduceBytes;
 
     private final ConnectionHandler connectionHandler;
 
@@ -276,24 +285,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         } else {
             this.msgCrypto = null;
         }
-
-        if (this.msgCrypto != null) {
-            // Regenerate data key cipher at fixed interval
-            keyGeneratorTask = client.eventLoopGroup().scheduleWithFixedDelay(catchingAndLoggingThrowables(() -> {
-                try {
-                    msgCrypto.addPublicKeyCipher(conf.getEncryptionKeys(), conf.getCryptoKeyReader());
-                } catch (CryptoException e) {
-                    if (!producerCreatedFuture.isDone()) {
-                        log.warn().log("Failed to add public key cipher");
-                        producerCreatedFuture.completeExceptionally(
-                                PulsarClientException.wrap(e,
-                                        String.format("The producer %s of the topic %s "
-                                                        + "adds the public key cipher was failed",
-                                                producerName, topic)));
-                    }
-                }
-            }), 0L, 4L, TimeUnit.HOURS);
-        }
+        this.firstKeyLoad = this.msgCrypto != null ? new CompletableFuture<>() : null;
 
         if (conf.getSendTimeoutMs() > 0) {
             sendTimeout = client.timer().newTimeout(this, conf.getSendTimeoutMs(), TimeUnit.MILLISECONDS);
@@ -345,6 +337,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
         this.connectionHandler = initConnectionHandler();
         setChunkMaxMessageSize();
+        if (this.msgCrypto != null) {
+            scheduleKeyGeneratorTask();
+        }
         grabCnx();
         producersOpenedCounter.increment();
     }
@@ -862,6 +857,18 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
 
         if (canAddToBatch(msg) && totalChunks <= 1) {
+            final State state = getState();
+            if (state == State.Terminated || state == State.Closed || state == State.ProducerFenced) {
+                // sendAsync checked the state before it took the producer lock, and the producer has reached a
+                // terminal state since. It fails the messages it holds as it ends and no longer schedules batch
+                // flushes: a message added now would sit in the batch, and its send would not complete. Fail it, as
+                // processOpSendMsg fails a message sent on its own.
+                payload.release();
+                PulsarClientException failure = getTerminalException(state);
+                failure.setSequenceId(sequenceId);
+                completeCallbackAndReleaseSemaphore(msg.getUncompressedSize(), callback, failure);
+                return;
+            }
             if (canAddToCurrentBatch(msg)) {
                 // should trigger complete the batch message, new message will add to a new batch and new batch
                 // sequence id use the new message, so that broker can handle the message duplication
@@ -879,7 +886,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     // Should flush the last potential duplicated since can't combine potential duplicated messages
                     // and non-duplicated messages into a batch.
                     if (isLastSequenceIdPotentialDuplicated) {
-                        doBatchSendAndAdd(msg, callback, payload);
+                        if (!doBatchSendAndAdd(msg, callback, payload)) {
+                            return;
+                        }
                     } else {
                         // handle boundary cases where message being added would exceed
                         // batch size and/or max message size
@@ -944,7 +953,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     @VisibleForTesting
     boolean populateMessageSchema(MessageImpl<?> msg, SendCallback callback) {
         MessageMetadata msgMetadataBuilder = msg.getMessageBuilder();
-        if (msg.getSchemaInternal() == schema) {
+        if (msg.getSchemaInternal() == schema && !registeredWithoutSchemaForAutoProduceBytes) {
             schemaVersion.ifPresent(v -> msgMetadataBuilder.setSchemaVersion(v));
             msg.setSchemaState(MessageImpl.SchemaState.Ready);
             return true;
@@ -1237,15 +1246,25 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
     }
 
-    private void doBatchSendAndAdd(MessageImpl<?> msg, SendCallback callback, ByteBuf payload) {
+    private boolean doBatchSendAndAdd(MessageImpl<?> msg, SendCallback callback, ByteBuf payload) {
             log.debug()
                     .attr("messageSize", msg.getUncompressedSize())
                     .log("Closing out batch to accommodate large message");
         try {
             batchMessageAndSend(false);
+            if (!batchMessageContainer.isEmpty()) {
+                // A failed build retains the old batch for retry. The incoming message required a new
+                // batch (transaction, schema, capacity or sequence boundary), so it cannot join that batch.
+                maybeScheduleBatchFlushTask();
+                completeCallbackAndReleaseSemaphore(msg.getUncompressedSize(), callback,
+                        new PulsarClientException("Failed to flush the previous batch before adding a new message",
+                                msg.getSequenceId()));
+                return false;
+            }
             boolean isBatchFull = batchMessageContainer.add(msg, callback);
             triggerSendIfFullOrScheduleFlush(isBatchFull);
             lastSendFuture = callback.getFuture();
+            return true;
         } finally {
             payload.release();
         }
@@ -1459,6 +1478,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         if (cnx == null || (currentState != State.Ready && currentState != State.RegisteringSchema)) {
             log.info("Closed Producer (not connected)");
             closeAndClearPendingMessages();
+            closeInterceptors();
             return CompletableFuture.completedFuture(null);
         }
 
@@ -1472,8 +1492,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 // connection did break in the meantime. In any case, the producer is gone.
                 log.info("Closed Producer");
                 closeAndClearPendingMessages();
+                closeInterceptors();
                 closeFuture.complete(null);
             } else {
+                closeInterceptors();
                 closeFuture.completeExceptionally(exception);
             }
 
@@ -1708,6 +1730,10 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             }
         }
         // as msg is not corrupted : let producer resend pending-messages again including checksum failed message
+        if (this instanceof GeoReplicationProducerImpl geo) {
+            // The checksum failed before the target could read the source entry's metadata.
+            geo.recordSendRetry(cnx, ServerError.ChecksumError.name(), null);
+        }
         resendMessages(cnx, this.connectionHandler.getEpoch());
     }
 
@@ -2202,8 +2228,13 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         PRODUCER_DEADLINE_UPDATER
                 .compareAndSet(this, 0, System.currentTimeMillis() + client.getConfiguration().getOperationTimeoutMs());
 
+        boolean shouldRegisterWithoutSchemaForAutoProduceBytes =
+                schema != null
+                && schema instanceof AutoProduceBytesSchema<?> autoProduceBytesSchema
+                && !autoProduceBytesSchema.hasUserProvidedSchema()
+                && cnx.isSupportsAutoProduceBytesWithoutSchema();
         SchemaInfo schemaInfo = null;
-        if (schema != null) {
+        if (schema != null && !shouldRegisterWithoutSchemaForAutoProduceBytes) {
             if (schema.getSchemaInfo() != null) {
                 if (schema.getSchemaInfo().getType() == SchemaType.JSON) {
                     // for backwards compatibility purposes
@@ -2234,12 +2265,18 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         cnx.sendRequestWithId(
                 Commands.newProducer(topic, producerId, requestId, producerName, conf.isEncryptionEnabled(), metadata,
                         schemaInfo, epoch, userProvidedProducerName,
-                        conf.getAccessMode(), topicEpoch, client.conf.isEnableTransaction(),
-                        conf.getInitialSubscriptionName()),
+                        conf.getAccessMode(), topicEpoch, client.getConfiguration().isEnableTransaction(),
+                        conf.getInitialSubscriptionName(), schema instanceof AutoProduceBytesSchema),
                 requestId).thenAccept(response -> {
+            if (connectionHandler.isSupersededAttempt(cnx, epoch)) {
+                log.debug().attr("connection", cnx.channel())
+                        .log("Ignoring the response to a superseded create producer attempt");
+                return;
+            }
             String producerName = response.getProducerName();
             long lastSequenceId = response.getLastSequenceId();
             schemaVersion = Optional.ofNullable(response.getSchemaVersion());
+            registeredWithoutSchemaForAutoProduceBytes = shouldRegisterWithoutSchemaForAutoProduceBytes;
             schemaVersion.ifPresent(v -> schemaCache.put(SchemaHash.of(schema), v));
 
             // We are now reconnected to broker and clear to send messages. Re-send all pending messages and
@@ -2285,14 +2322,37 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             future.complete(null);
         }).exceptionally((e) -> {
             Throwable cause = e.getCause();
-            cnx.removeProducer(producerId);
-            State state = getState();
-            if (state == State.Closing || state == State.Closed) {
-                // Producer was closed while reconnecting, close the connection to make sure the broker
-                // drops the producer on its side
-                cnx.channel().close();
-                future.complete(null);
-                return null;
+            // A timeout fails the attempt on another thread than the connection's. Holding the lock under which a
+            // newer attempt registers on a connection, end this attempt and clean it up before a newer attempt can
+            // register. Once ended, a disconnection no longer reconnects the producer: completing this attempt's
+            // future below does.
+            synchronized (ProducerImpl.this) {
+                if (!connectionHandler.endAttempt(cnx, epoch)) {
+                    // The producer was disconnected from cnx, or connected again, while this attempt was pending.
+                    // Its failure must neither unregister the producer from its current connection nor reconnect it,
+                    // so the attempt's future is left incomplete.
+                    log.debug().attr("connection", cnx.channel()).exceptionMessage(cause)
+                            .log("Ignoring the failure of a superseded create producer attempt");
+                    return null;
+                }
+                cnx.removeProducer(producerId);
+                State state = getState();
+                if (state == State.Closing || state == State.Closed) {
+                    // Producer was closed while reconnecting, close the connection to make sure the broker
+                    // drops the producer on its side
+                    cnx.channel().close();
+                    future.complete(null);
+                    return null;
+                }
+
+                if (cause instanceof TimeoutException) {
+                    // Creating the producer has timed out. We need to ensure the broker closes the producer
+                    // in case it was indeed created, otherwise it might prevent new create producer operation,
+                    // since we are not necessarily closing the connection.
+                    long closeRequestId = client.newRequestId();
+                    ByteBuf cmd = Commands.newCloseProducer(producerId, closeRequestId);
+                    cnx.sendRequestWithId(cmd, closeRequestId);
+                }
             }
 
             if (cause instanceof PulsarClientException.IncompatibleSchemaException
@@ -2303,15 +2363,6 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                         future.completeExceptionally(cause);
                     });
                 return null;
-            }
-
-            if (cause instanceof TimeoutException) {
-                // Creating the producer has timed out. We need to ensure the broker closes the producer
-                // in case it was indeed created, otherwise it might prevent new create producer operation,
-                // since we are not necessarily closing the connection.
-                long closeRequestId = client.newRequestId();
-                ByteBuf cmd = Commands.newCloseProducer(producerId, closeRequestId);
-                cnx.sendRequestWithId(cmd, closeRequestId);
             }
 
             // Close the producer since topic does not exist.
@@ -2331,7 +2382,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     PulsarClientException bqe = new PulsarClientException.ProducerBlockedQuotaExceededException(
                             format("The backlog quota of the topic %s that the producer %s produces to is exceeded",
                                     topic, producerName));
-                    failPendingMessages(cnx(), bqe);
+                    failPendingMessages(cnx, bqe);
                 }
             } else if (cause instanceof PulsarClientException.ProducerBlockedQuotaExceededError) {
                 log.warn("Producer is blocked on creation because backlog exceeded on topic.");
@@ -2348,7 +2399,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             if (cause instanceof PulsarClientException.TopicTerminatedException) {
                 setState(State.Terminated);
                 synchronized (this) {
-                    failPendingMessages(cnx(), (PulsarClientException) cause);
+                    failPendingMessages(cnx, (PulsarClientException) cause);
                 }
                 producerCreatedFuture.completeExceptionally(cause);
                 closeProducerTasks();
@@ -2356,7 +2407,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             } else if (cause instanceof PulsarClientException.ProducerFencedException) {
                 setState(State.ProducerFenced);
                 synchronized (this) {
-                    failPendingMessages(cnx(), (PulsarClientException) cause);
+                    failPendingMessages(cnx, (PulsarClientException) cause);
                 }
                 producerCreatedFuture.completeExceptionally(cause);
                 closeProducerTasks();
@@ -2402,11 +2453,12 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 .attr("retry", t.getClass().getName())
                 .exceptionMessage(t)
                 .log("Closed producer because get an error that does not support to retry");
+        // Fail the creation with the error before closing, so that the close does not fail it first with its own.
+        producerCreatedFuture.completeExceptionally(t);
         closeAsync().whenComplete((v, ex) -> {
             if (ex != null) {
                 log.error().exception(ex).log("Failed to close producer on TopicDoesNotExistException.");
             }
-            producerCreatedFuture.completeExceptionally(t);
         });
     }
 
@@ -2454,13 +2506,64 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         if (keyGeneratorTask != null && !keyGeneratorTask.isCancelled()) {
             keyGeneratorTask.cancel(false);
         }
+        if (firstKeyLoad != null) {
+            // The creation of a producer that encrypts can wait for the key, or for a reconnection after it, and
+            // nothing else completes it once the producer has closed: fail it here, whatever stage it has reached.
+            // A creation that has already completed, or already failed with its own cause, is not affected.
+            producerCreatedFuture.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                    String.format("The producer %s of the topic %s was closed before it was created",
+                            producerName, topic)));
+        }
 
         stats.cancelStatsTimeout();
+    }
+
+    /**
+     * Completes the creation, after the first key load when the producer encrypts: the key is loaded by a task
+     * that runs apart from the connection, and a producer whose key cannot be loaded must not be created even
+     * when the connection is ready first. The key task fails the creation itself in that case, and so does the
+     * timeout if the key does not load before the producer deadline. Called under the producer lock.
+     */
+    private void completeCreation() {
+        if (firstKeyLoad == null) {
+            producerCreatedFuture.complete(this);
+            return;
+        }
+        if (!firstKeyLoad.isDone() && !firstKeyLoadTimeoutScheduled) {
+            firstKeyLoadTimeoutScheduled = true;
+            // The creation has the same budget as when it retries a connection: the time left until the producer
+            // deadline set on the first connection. Waited for on the timer, not on the event loop running the key
+            // reader.
+            long remainingMs = Math.max(0, producerDeadline - System.currentTimeMillis());
+            Timeout timeout = client.timer().newTimeout(ignored -> {
+                if (!firstKeyLoad.isDone() && producerCreatedFuture.completeExceptionally(
+                        new PulsarClientException.TimeoutException(String.format(
+                                "The producer %s of the topic %s timed out waiting for its encryption key",
+                                producerName, topic)))) {
+                    closeAsync();
+                }
+            }, remainingMs, TimeUnit.MILLISECONDS);
+            firstKeyLoad.thenRun(timeout::cancel);
+            producerCreatedFuture.whenComplete((producer, error) -> timeout.cancel());
+        }
+        firstKeyLoad.thenRun(() -> {
+            if (getState() == State.Ready) {
+                producerCreatedFuture.complete(this);
+            }
+            // Otherwise the producer is reconnecting, and the next switch to Ready completes the creation, or it
+            // has ended, and closeProducerTasks() has failed the creation.
+        });
     }
 
     private void resendMessages(ClientCnx cnx, long expectedEpoch) {
         cnx.ctx().channel().eventLoop().execute(() -> {
             synchronized (ProducerImpl.this) {
+                // The attempt may have been superseded after its success response queued this task.
+                // Check before Closing/Closed too, so a broker-closed registration does not cause stale work
+                // to close the possibly shared channel.
+                if (connectionHandler.isSupersededAttempt(cnx, expectedEpoch)) {
+                    return;
+                }
                 if (getState() == State.Closing || getState() == State.Closed) {
                     // Producer was closed while reconnecting, close the connection to make sure the broker
                     // drops the producer on its side
@@ -2474,7 +2577,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                                 .attr("resend", messagesToResend)
                                 .log("No pending messages to resend");
                     if (changeToReadyState()) {
-                        producerCreatedFuture.complete(ProducerImpl.this);
+                        completeCreation();
                         scheduleBatchFlushTask(0);
                         return;
                     } else {
@@ -2622,15 +2725,23 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     @VisibleForTesting
     synchronized void failPendingMessages(ClientCnx cnx, PulsarClientException ex) {
         if (cnx == null) {
-            final AtomicInteger releaseCount = new AtomicInteger();
             final boolean batchMessagingEnabled = isBatchMessagingEnabled();
             // Track message count to fail so that newly added messages by synchronous retries
             // triggered by op.sendComplete(ex); don't get removed
             int pendingMessagesToFailCount = pendingMessages.size();
+            // Invalidate the failed queue's registration before callbacks can start one for a new message.
+            if (compareAndSetState(State.RegisteringSchema, State.Ready)) {
+                schemaRegistrationGeneration++;
+                cancelSchemaRegistrationRetry();
+                schemaRegistrationBackoff.reset();
+                schemaRegistrationFailed = false;
+            }
 
             for (int i = 0; i < pendingMessagesToFailCount; i++) {
                 OpSendMsg op = pendingMessages.remove();
-                releaseCount.addAndGet(batchMessagingEnabled ? op.numMessagesInBatch : 1);
+                // Give the op's permits and memory back before completing its callback, like the other completion
+                // paths: a caller woken by the failed send, or a retry from the callback, must find them released.
+                releaseSemaphoreForSendOp(op);
                 try {
                     // Need to protect ourselves from any exception being thrown in the future handler from the
                     // application
@@ -2648,11 +2759,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                             .log("Got exception while completing the callback");
                 }
 
-                client.getMemoryLimitController().releaseMemory(op.uncompressedSize);
                 releaseOpCmdAndRecycle(op);
             }
 
-            semaphoreRelease(releaseCount.get());
             if (batchMessagingEnabled) {
                 failPendingBatchMessages(ex);
             }
@@ -2891,10 +3000,9 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
      * a non-last chunk: its failure stops the builder, so no last-chunk operation will be created to
      * settle the message future, interceptor payload retain and pending-message metrics.
      *
-     * <p>Keep this separate from failPendingMessages: that method settles already-queued operations,
-     * invokes chunked-message callbacks only for the last chunk, and returns permits together after
-     * draining its snapshot of the queue. Here the failed op returns its own accounting, while the
-     * builder releases the claims for chunks that will never be created.
+     * <p>Keep this separate from failPendingMessages: that method settles already-queued operations
+     * and invokes chunked-message callbacks only for the last chunk. Here the failed op returns its
+     * own accounting, while the builder releases the claims for chunks that will never be created.
      */
     private void failSendOp(OpSendMsg op, PulsarClientException exception) {
         if (op.chunkedMessageCtx != null) {
@@ -3203,6 +3311,49 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     void setClientCnx(ClientCnx clientCnx) {
         this.connectionHandler.setClientCnx(clientCnx);
+    }
+
+    /**
+     * Loads the public key cipher now and refreshes it at a fixed interval. Called once the producer is initialized
+     * and before it connects: a key that cannot be loaded fails the creation and closes the producer, which uses the
+     * counters, the stats and the connection handler, and a connection failure that ends the creation
+     * ({@link #connectionFailed}) must find the handle of the task to cancel it. {@link #closeAsync()} is
+     * synchronized, so the task cannot close the producer before the handle is stored here and the close can cancel
+     * it; when the producer has reached a terminal state by then, from the scheduling thread for instance, the handle
+     * is cancelled here instead.
+     */
+    private synchronized void scheduleKeyGeneratorTask() {
+        keyGeneratorTask = client.eventLoopGroup().scheduleWithFixedDelay(
+                catchingAndLoggingThrowables(this::addPublicKeyCipher), 0L, 4L, TimeUnit.HOURS);
+        if (isTerminalState()) {
+            keyGeneratorTask.cancel(false);
+        }
+    }
+
+    private void addPublicKeyCipher() {
+        try {
+            msgCrypto.addPublicKeyCipher(conf.getEncryptionKeys(), conf.getCryptoKeyReader());
+            firstKeyLoad.complete(null);
+        } catch (Throwable e) {
+            // A key reader that throws, an exception or an error, cannot provide the key either: the creation must
+            // not wait for a key load that has ended.
+            if (!producerCreatedFuture.isDone()) {
+                log.warn().exception(e).log("Failed to add public key cipher");
+                String message = String.format("The producer %s of the topic %s adds the public key cipher was failed",
+                        producerName, topic);
+                producerCreatedFuture.completeExceptionally(e instanceof CryptoException
+                        ? PulsarClientException.wrap(e, message) : new PulsarClientException(message, e));
+                // The creation has failed, so close the producer as the other creation failures do. Otherwise it
+                // stays in the client and keeps the connection it is about to open, which registers it on the
+                // broker and then reconnects it as if it had been created.
+                closeAsync();
+            } else if (e instanceof RuntimeException) {
+                // A later refresh: leave it to the task wrapper to log, as before.
+                throw (RuntimeException) e;
+            } else if (e instanceof Error) {
+                throw (Error) e;
+            }
+        }
     }
 
     void grabCnx() {

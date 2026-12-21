@@ -157,6 +157,9 @@ public class SinkConfigUtils {
                 if (spec.getReceiverQueueSize() != null) {
                     bldr.setReceiverQueueSize().setValue(spec.getReceiverQueueSize());
                 }
+                if (spec.getSchemaProperties() != null) {
+                    spec.getSchemaProperties().forEach(bldr::putSchemaProperties);
+                }
                 if (spec.getCryptoConfig() != null) {
                     bldr.setCryptoSpec().copyFrom(CryptoUtils.convert(spec.getCryptoConfig()));
                 }
@@ -309,6 +312,9 @@ public class SinkConfigUtils {
                         input.getMessagePayloadProcessorSpec()));
             }
             consumerConfig.setRegexPattern(input.isIsRegexPattern());
+            Map<String, String> schemaProps = new HashMap<>();
+            input.forEachSchemaProperties(schemaProps::put);
+            consumerConfig.setSchemaProperties(schemaProps);
             Map<String, String> consumerProps = new HashMap<>();
             input.forEachConsumerProperties(consumerProps::put);
             consumerConfig.setConsumerProperties(consumerProps);
@@ -744,6 +750,15 @@ public class SinkConfigUtils {
         }
         if (newConfig.getSourceSubscriptionPosition() != null) {
             mergedConfig.setSourceSubscriptionPosition(newConfig.getSourceSubscriptionPosition());
+        }
+        if (newConfig.getMaxMessageRetries() != null) {
+            mergedConfig.setMaxMessageRetries(newConfig.getMaxMessageRetries());
+        }
+        if (!StringUtils.isEmpty(newConfig.getDeadLetterTopic())) {
+            mergedConfig.setDeadLetterTopic(newConfig.getDeadLetterTopic());
+        }
+        if (newConfig.getNegativeAckRedeliveryDelayMs() != null && newConfig.getNegativeAckRedeliveryDelayMs() > 0) {
+            mergedConfig.setNegativeAckRedeliveryDelayMs(newConfig.getNegativeAckRedeliveryDelayMs());
         }
         return mergedConfig;
     }

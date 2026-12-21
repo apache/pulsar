@@ -132,10 +132,15 @@ public class Commands {
     public static final int DEFAULT_MAX_MESSAGE_SIZE = 5 * 1024 * 1024;
     public static final int MESSAGE_SIZE_FRAME_PADDING = 10 * 1024;
     public static final int INVALID_MAX_MESSAGE_SIZE = -1;
+    // default limit for the uncompressed size of a message payload
+    public static final int DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE = 256 * 1024 * 1024;
 
     // this present broker version don't have consumerEpoch feature,
     // so client don't need to think about consumerEpoch feature
     public static final long DEFAULT_CONSUMER_EPOCH = -1L;
+
+    // Bound the optional CommandSubscribe consumer instance identity.
+    public static final int MAX_CONSUMER_INSTANCE_ID_LENGTH = 36;
 
     @SuppressWarnings("checkstyle:ConstantName")
     public static final short magicCrc32c = 0x0e01;
@@ -166,6 +171,13 @@ public class Commands {
         return LOCAL_BASE_COMMAND.get()
                 .clear()
                 .setType(type);
+    }
+
+    /**
+     * Returns whether the command is the reusable command of the current thread.
+     */
+    public static boolean isThreadLocalCommand(BaseCommand command) {
+        return command != null && command == LOCAL_BASE_COMMAND.getIfExists();
     }
 
     private static final FastThreadLocal<SingleMessageMetadata> LOCAL_SINGLE_MESSAGE_METADATA = //
@@ -330,6 +342,14 @@ public class Commands {
     public static BaseCommand newConnectedCommand(int clientProtocolVersion, int maxMessageSize,
                                                   boolean supportsTopicWatchers, boolean supportsScalableTopics,
                                                   boolean supportsTcMetadataDiscovery) {
+        return newConnectedCommand(clientProtocolVersion, maxMessageSize, supportsTopicWatchers,
+                supportsScalableTopics, supportsTcMetadataDiscovery, true);
+    }
+
+    public static BaseCommand newConnectedCommand(int clientProtocolVersion, int maxMessageSize,
+                                                  boolean supportsTopicWatchers, boolean supportsScalableTopics,
+                                                  boolean supportsTcMetadataDiscovery,
+                                                  boolean supportsAutoProduceBytesWithoutSchema) {
         BaseCommand cmd = localCmd(Type.CONNECTED);
         CommandConnected connected = cmd.setConnected()
                 .setServerVersion("Pulsar Server" + PulsarVersion.getVersion());
@@ -351,6 +371,7 @@ public class Commands {
         connected.setFeatureFlags().setSupportsTopicWatcherReconcile(supportsTopicWatchers);
         connected.setFeatureFlags().setSupportsScalableTopics(supportsScalableTopics);
         connected.setFeatureFlags().setSupportsTcMetadataDiscovery(supportsTcMetadataDiscovery);
+        connected.setFeatureFlags().setSupportsAutoProduceBytesWithoutSchema(supportsAutoProduceBytesWithoutSchema);
         return cmd;
     }
 
@@ -364,6 +385,13 @@ public class Commands {
                                        boolean supportsScalableTopics, boolean supportsTcMetadataDiscovery) {
         return serializeWithSize(newConnectedCommand(clientProtocolVersion, maxMessageSize, supportsTopicWatchers,
                 supportsScalableTopics, supportsTcMetadataDiscovery));
+    }
+
+    public static ByteBuf newConnected(int clientProtocolVersion, int maxMessageSize, boolean supportsTopicWatchers,
+                                       boolean supportsScalableTopics, boolean supportsTcMetadataDiscovery,
+                                       boolean supportsAutoProduceBytesWithoutSchema) {
+        return serializeWithSize(newConnectedCommand(clientProtocolVersion, maxMessageSize, supportsTopicWatchers,
+                supportsScalableTopics, supportsTcMetadataDiscovery, supportsAutoProduceBytesWithoutSchema));
     }
 
     public static ByteBuf newAuthChallenge(String authMethod, AuthData brokerData, int clientProtocolVersion) {
@@ -672,6 +700,19 @@ public class Commands {
                InitialPosition subscriptionInitialPosition, long startMessageRollbackDurationInSec,
                SchemaInfo schemaInfo, boolean createTopicIfDoesNotExist, KeySharedPolicy keySharedPolicy,
                Map<String, String> subscriptionProperties, long consumerEpoch, boolean entryBucketDispatch) {
+        return newSubscribe(topic, subscription, consumerId, requestId, subType, priorityLevel, consumerName,
+                isDurable, startMessageId, metadata, readCompacted, isReplicated, subscriptionInitialPosition,
+                startMessageRollbackDurationInSec, schemaInfo, createTopicIfDoesNotExist, keySharedPolicy,
+                subscriptionProperties, consumerEpoch, entryBucketDispatch, null);
+    }
+
+    public static ByteBuf newSubscribe(String topic, String subscription, long consumerId, long requestId,
+               SubType subType, int priorityLevel, String consumerName, boolean isDurable, MessageIdData startMessageId,
+               Map<String, String> metadata, boolean readCompacted, Boolean isReplicated,
+               InitialPosition subscriptionInitialPosition, long startMessageRollbackDurationInSec,
+               SchemaInfo schemaInfo, boolean createTopicIfDoesNotExist, KeySharedPolicy keySharedPolicy,
+               Map<String, String> subscriptionProperties, long consumerEpoch, boolean entryBucketDispatch,
+               String consumerInstanceId) {
         BaseCommand cmd = localCmd(Type.SUBSCRIBE);
         CommandSubscribe subscribe = cmd.setSubscribe()
                 .setTopic(topic)
@@ -686,6 +727,9 @@ public class Commands {
                 .setInitialPosition(subscriptionInitialPosition)
                 .setForceTopicCreation(createTopicIfDoesNotExist)
                 .setConsumerEpoch(consumerEpoch);
+        if (consumerInstanceId != null) {
+            subscribe.setConsumerInstanceId(consumerInstanceId);
+        }
         if (isReplicated != null) {
             subscribe.setReplicateSubscriptionState(isReplicated);
         }
@@ -955,6 +999,15 @@ public class Commands {
                                       long epoch, boolean userProvidedProducerName,
                                       ProducerAccessMode accessMode, Optional<Long> topicEpoch, boolean isTxnEnabled,
                                       String initialSubscriptionName) {
+        return newProducer(topic, producerId, requestId, producerName, encrypted, metadata, schemaInfo, epoch,
+                userProvidedProducerName, accessMode, topicEpoch, isTxnEnabled, initialSubscriptionName, false);
+    }
+
+    public static ByteBuf newProducer(String topic, long producerId, long requestId, String producerName,
+                                      boolean encrypted, Map<String, String> metadata, SchemaInfo schemaInfo,
+                                      long epoch, boolean userProvidedProducerName,
+                                      ProducerAccessMode accessMode, Optional<Long> topicEpoch, boolean isTxnEnabled,
+                                      String initialSubscriptionName, boolean isAutoProduceBytes) {
         BaseCommand cmd = localCmd(Type.PRODUCER);
         CommandProducer producer = cmd.setProducer()
                 .setTopic(topic)
@@ -964,6 +1017,7 @@ public class Commands {
                 .setUserProvidedProducerName(userProvidedProducerName)
                 .setEncrypted(encrypted)
                 .setTxnEnabled(isTxnEnabled)
+                .setAutoProduceBytes(isAutoProduceBytes)
                 .setProducerAccessMode(convertProducerAccessMode(accessMode));
         if (producerName != null) {
             producer.setProducerName(producerName);
@@ -1905,14 +1959,10 @@ public class Commands {
      *
      * @param watchId         client-assigned watch identifier
      * @param namespace       tenant/namespace to scope the watch to
-     * @param consumerName    optional caller identity (carried for a future namespace
-     *                        coordinator); pass {@code null} if not yet assigned
      * @param propertyFilters AND filters; empty / null = match all topics in the namespace
-     */
-    /**
-     * @param currentHash optional hash of the client's currently-known topic set.
-     *                    Pass on reconnect to let the broker skip the snapshot when
-     *                    state hasn't changed; pass {@code null} on first subscribe.
+     * @param currentHash     optional hash of the client's currently-known topic set.
+     *                        Pass on reconnect to let the broker skip the snapshot when
+     *                        state hasn't changed; pass {@code null} on first subscribe.
      */
     public static ByteBuf newWatchScalableTopics(long watchId, String namespace,
                                                   java.util.Map<String, String> propertyFilters,

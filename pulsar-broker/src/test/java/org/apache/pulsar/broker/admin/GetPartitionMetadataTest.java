@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.net.URL;
 import java.util.Collections;
 import java.util.List;
@@ -127,7 +129,7 @@ public class GetPartitionMetadataTest extends TestRetrySupport {
         // Start broker.
         pulsar1 = new PulsarService(conf);
         pulsar1.start();
-        url1 = new URL(pulsar1.getWebServiceAddress());
+        url1 = URI.create(pulsar1.getWebServiceAddress()).toURL();
         admin1 = PulsarAdmin.builder().serviceHttpUrl(url1.toString()).build();
         clientWithHttpLookup1 =
                 (PulsarClientImpl) PulsarClient.builder().serviceUrl(pulsar1.getWebServiceAddress()).build();
@@ -579,6 +581,7 @@ public class GetPartitionMetadataTest extends TestRetrySupport {
                 Throwable unwrapEx = FutureUtil.unwrapCompletionException(e);
                 assertTrue(unwrapEx instanceof PulsarClientException.TopicDoesNotExistException
                         || unwrapEx instanceof PulsarClientException.NotFoundException);
+                assertThat(unwrapEx).as("TopicNotFound error names the topic").hasMessageContaining(topicNameStr);
             }
             // Verify: the behavior of topic creation.
             List<String> partitionedTopics = admin1.topics().getPartitionedTopicList("public/default");

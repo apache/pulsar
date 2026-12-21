@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.service.schema.validator;
 import io.github.merlimat.slog.Logger;
 import org.apache.pulsar.broker.service.schema.KeyValueSchemaCompatibilityCheck;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
+import org.apache.pulsar.client.impl.schema.KeyValueSchemaInfo;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
 import org.apache.pulsar.common.schema.KeyValue;
 
@@ -91,8 +92,18 @@ public interface SchemaDataValidator {
                 throw new InvalidSchemaDataException(
                     "Schema " + schemaData.getType() + " is a client-side schema type");
             case KEY_VALUE:
-                KeyValue<SchemaData, SchemaData> kvSchema =
-                    KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                try {
+                    KeyValueSchemaInfo.decodeKeyValueEncodingType(schemaData.toSchemaInfo());
+                } catch (IllegalArgumentException e) {
+                    throw new InvalidSchemaDataException(
+                        "Invalid kv.encoding.type of KEY_VALUE schema: " + e.getMessage(), e);
+                }
+                KeyValue<SchemaData, SchemaData> kvSchema;
+                try {
+                    kvSchema = KeyValueSchemaCompatibilityCheck.decodeKeyValueSchemaData(schemaData);
+                } catch (RuntimeException e) {
+                    throw new InvalidSchemaDataException("Invalid KEY_VALUE schema data", e);
+                }
                 validateSchemaData(kvSchema.getKey(), allowLegacyJacksonFormat);
                 validateSchemaData(kvSchema.getValue(), allowLegacyJacksonFormat);
                 break;

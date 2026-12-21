@@ -104,10 +104,13 @@ public abstract class AbstractPulsarE2ETest {
     protected String workerId;
     protected PulsarFunctionTestTemporaryDirectory tempDirectory;
     protected FileServer fileServer;
+    private String previousJavaInstanceJar;
 
     /**
      * Creates a V5 client with the same service URL, authentication and TLS settings as the function worker.
      */
+    // Mirrors how PulsarService builds the worker client, which still honours the deprecated useTls flag.
+    @SuppressWarnings("deprecation")
     protected org.apache.pulsar.client.api.v5.PulsarClient newV5Client() throws Exception {
         AuthenticationConfig authConfig = AuthenticationConfig.builder()
                 .clientAuthenticationPlugin(workerConfig.getBrokerClientAuthenticationPlugin())
@@ -124,10 +127,15 @@ public abstract class AbstractPulsarE2ETest {
     public Object[][] validRoleName() {
         return new Object[][] { { Boolean.TRUE }, { Boolean.FALSE } };
     }
+
+    protected void configureBroker(ServiceConfiguration brokerConfig) {
+    }
+
     @SuppressWarnings("deprecation")
 
     @BeforeMethod(alwaysRun = true)
     public void setup(Method method) throws Exception {
+        previousJavaInstanceJar = System.getProperty(JAVA_INSTANCE_JAR_PROPERTY);
         log.info().attr("method", method.getName()).log("--- Setting up method ---");
 
         // Start local bookkeeper ensemble
@@ -148,6 +156,9 @@ public abstract class AbstractPulsarE2ETest {
         config.setLoadManagerClassName(SimpleLoadManagerImpl.class.getName());
         config.setTlsAllowInsecureConnection(true);
         config.setAdvertisedAddress("localhost");
+        // The function worker elects its leader through a Failover subscription: don't delay the election by the
+        // default 1 s
+        config.setActiveConsumerFailoverDelayTimeMillis(0);
 
         Set<String> providers = new HashSet<>();
         providers.add(AuthenticationProviderTls.class.getName());
@@ -167,6 +178,7 @@ public abstract class AbstractPulsarE2ETest {
         config.setBrokerClientTrustCertsFilePath(TLS_TRUST_CERT_FILE_PATH);
         config.setBrokerClientTlsEnabled(true);
         config.setAllowAutoTopicCreationType(TopicType.NON_PARTITIONED);
+        configureBroker(config);
 
         System.setProperty(JAVA_INSTANCE_JAR_PROPERTY,
                 FutureUtil.class.getProtectionDomain().getCodeSource().getLocation().getPath());
@@ -287,6 +299,11 @@ public abstract class AbstractPulsarE2ETest {
                 bkEnsemble = null;
             }
         } finally {
+            if (previousJavaInstanceJar == null) {
+                System.clearProperty(JAVA_INSTANCE_JAR_PROPERTY);
+            } else {
+                System.setProperty(JAVA_INSTANCE_JAR_PROPERTY, previousJavaInstanceJar);
+            }
             if (tempDirectory != null) {
                 tempDirectory.delete();
             }
@@ -296,9 +313,6 @@ public abstract class AbstractPulsarE2ETest {
 
     private PulsarWorkerService createPulsarFunctionWorker(ServiceConfiguration config)
             throws IOException, URISyntaxException {
-
-        System.setProperty(JAVA_INSTANCE_JAR_PROPERTY,
-                FutureUtil.class.getProtectionDomain().getCodeSource().getLocation().getPath());
 
         workerConfig = new WorkerConfig();
         tempDirectory = PulsarFunctionTestTemporaryDirectory.create(getClass().getSimpleName());

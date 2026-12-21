@@ -33,6 +33,17 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 
 @CustomLog
 public class TenantResources extends BaseResources<TenantInfo> {
+    /**
+     * Signals that a tenant cannot be deleted because it still has active namespaces. This is a client error that is
+     * mapped to HTTP 409, so callers can separate it from unrelated {@link IllegalStateException}s raised by the
+     * metadata store, such as a write rejected while a metadata migration is in progress.
+     */
+    public static class TenantHasActiveNamespacesException extends IllegalStateException {
+        public TenantHasActiveNamespacesException(String message) {
+            super(message);
+        }
+    }
+
     public TenantResources(MetadataStore store, int operationTimeoutSec) {
         super(store, TenantInfo.class, operationTimeoutSec);
     }
@@ -135,18 +146,19 @@ public class TenantResources extends BaseResources<TenantInfo> {
                 String namespace = NamespaceName.get(tenant, ns).toString();
                 getAsync(joinPath(BASE_POLICIES_PATH, namespace)).thenApply(data -> {
                     if (data.isPresent()) {
-                        checkNs.completeExceptionally(new IllegalStateException(
+                        checkNs.completeExceptionally(new TenantHasActiveNamespacesException(
                                 "The tenant still has active namespaces"));
                     } else {
                         checkNs.complete(null);
                     }
                     return null;
-                }).exceptionally(ex2 -> {
-                    if (ex2.getCause() instanceof MetadataStoreException.ContentDeserializationException) {
+                }).exceptionally(ex -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                    if (cause instanceof MetadataStoreException.ContentDeserializationException) {
                         // it's not a valid namespace-node
                         checkNs.complete(null);
                     } else {
-                        checkNs.completeExceptionally(ex2);
+                        checkNs.completeExceptionally(cause);
                     }
                     return null;
                 });
@@ -154,11 +166,11 @@ public class TenantResources extends BaseResources<TenantInfo> {
             FutureUtil.waitForAll(activeNamespaceListFuture).thenAccept(r -> {
                 activeNamespaceFuture.complete(null);
             }).exceptionally(ex -> {
-                activeNamespaceFuture.completeExceptionally(ex.getCause());
+                activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
                 return null;
             });
         }).exceptionally(ex -> {
-            activeNamespaceFuture.completeExceptionally(ex.getCause());
+            activeNamespaceFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
             return null;
         });
         return activeNamespaceFuture;

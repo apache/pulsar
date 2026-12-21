@@ -184,9 +184,10 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 .thenReturn(FutureUtil.failedFuture(new ManagedLedgerException
                         .NonRecoverableLedgerException("mock fail")))
                 .thenReturn(CompletableFuture.completedFuture(false));
+        // The broker fails every subscribe attempt the same way, and the client retries until its operation timeout
         PulsarClient pulsarClient = PulsarClient.builder()
                 .serviceUrl(pulsarServiceList.get(0).getBrokerServiceUrl())
-                .operationTimeout(3, TimeUnit.SECONDS)
+                .operationTimeout(1, TimeUnit.SECONDS)
                 .build();
         try {
             @Cleanup
@@ -211,6 +212,8 @@ public class PendingAckPersistentTest extends TransactionTestBase {
     public void individualPendingAckReplayTest() throws Exception {
         int messageCount = 1000;
         String subName = "individual-test";
+        // Each transactional ack is an add to the pending ack log: don't make every add sleep 1 ms
+        pulsarTestContexts.get(0).getMockBookKeeper().setDefaultAddEntryDelayMillis(0);
 
         @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer()
@@ -229,10 +232,14 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         Transaction abortTxn = pulsarClient.newTransaction()
                 .withTransactionTimeout(30, TimeUnit.SECONDS).build().get();
 
+        // Send every message on its own (one entry each), then receive them: receiving each one right after sending
+        // it waits for the broker's new entries check delay (10 ms) every time
+        for (int i = 0; i < messageCount; i++) {
+            producer.send("Hello Pulsar!".getBytes());
+        }
         List<MessageId> pendingAckMessageIds = new ArrayList<>();
         List<MessageId> normalAckMessageIds = new ArrayList<>();
         for (int i = 0; i < messageCount; i++) {
-            producer.send("Hello Pulsar!".getBytes());
             Message<byte[]> message = consumer.receive();
             if (i % 2 == 0) {
                 consumer.acknowledgeAsync(message.getMessageId(), abortTxn).get();
@@ -378,18 +385,20 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         }
         Assert.assertTrue(count > 0);
 
-        for (Metric metric : abortedCount) {
-            if (metric.tags.get("subscription").equals(subName) && metric.tags.get("status").equals("succeed")) {
-                assertTrue(metric.tags.get("topic").endsWith(PENDING_ACK_REPLAY_TOPIC));
-                assertTrue(metric.value > 0);
-            }
-        }
-        for (Metric metric : committedCount) {
-            if (metric.tags.get("subscription").equals(subName) && metric.tags.get("status").equals("succeed")) {
-                assertTrue(metric.tags.get("topic").endsWith(PENDING_ACK_REPLAY_TOPIC));
-                assertTrue(metric.value > 0);
-            }
-        }
+        // Half of the transactions were aborted and half committed; each outcome must show up as exactly one
+        // succeeded series for this subscription with that count.
+        List<Metric> aborted = abortedCount.stream()
+                .filter(m -> subName.equals(m.tags.get("subscription")) && "succeed".equals(m.tags.get("status")))
+                .toList();
+        Assert.assertEquals(aborted.size(), 1);
+        assertTrue(aborted.get(0).tags.get("topic").endsWith(PENDING_ACK_REPLAY_TOPIC));
+        Assert.assertEquals(aborted.get(0).value, messageCount / 2.0);
+        List<Metric> committed = committedCount.stream()
+                .filter(m -> subName.equals(m.tags.get("subscription")) && "succeed".equals(m.tags.get("status")))
+                .toList();
+        Assert.assertEquals(committed.size(), 1);
+        assertTrue(committed.get(0).tags.get("topic").endsWith(PENDING_ACK_REPLAY_TOPIC));
+        Assert.assertEquals(committed.get(0).value, messageCount / 2.0);
 
         var otelMetrics = pulsarTestContexts.get(0).getOpenTelemetryMetricReader().collectAllMetrics();
         var commonAttributes = Attributes.builder()
@@ -429,11 +438,65 @@ public class PendingAckPersistentTest extends TransactionTestBase {
     }
 
     @Test
+    public void testPendingAckMetricsRemovedWhenSubscriptionDeleted() throws Exception {
+        String subName = "testMetricRemoved" + UUID.randomUUID();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .create();
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .subscribe();
+
+        for (int i = 0; i < 2; i++) {
+            producer.send(UUID.randomUUID().toString());
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message);
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(10, TimeUnit.SECONDS).build().get();
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+            if (i == 0) {
+                txn.abort().get();
+            } else {
+                txn.commit().get();
+            }
+        }
+
+        List<String> seriesNames = List.of("pulsar_txn_tp_committed_count_total", "pulsar_txn_tp_aborted_count_total",
+                "pulsar_txn_tp_commit_latency_count");
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 1, name);
+        }
+
+        consumer.close();
+        admin.topics().deleteSubscription(PENDING_ACK_REPLAY_TOPIC, subName);
+
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 0,
+                    name + " must not be exported for a deleted subscription");
+        }
+    }
+
+    private List<Metric> pendingAckSeriesOf(String metricName, String subName) throws Exception {
+        @Cleanup
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsarServiceList.get(0), true, false, false, out);
+        return parseMetrics(out.toString()).get(metricName).stream()
+                .filter(m -> subName.equals(m.tags.get("subscription")))
+                .toList();
+    }
+
+    @Test
     public void cumulativePendingAckReplayTest() throws Exception {
         int messageCount = 1000;
         getPulsarServiceList().get(0).getConfig().setTransactionPendingAckLogIndexMinLag(4 * messageCount + 2);
         getPulsarServiceList().get(0).getConfiguration().setManagedLedgerDefaultMarkDeleteRateLimit(10);
         String subName = "cumulative-test";
+        // Each transactional ack is an add to the pending ack log: don't make every add sleep 1 ms
+        pulsarTestContexts.get(0).getMockBookKeeper().setDefaultAddEntryDelayMillis(0);
 
         @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer()

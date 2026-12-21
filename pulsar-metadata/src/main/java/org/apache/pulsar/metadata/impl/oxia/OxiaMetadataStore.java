@@ -27,6 +27,7 @@ import io.oxia.client.api.OxiaClientBuilder;
 import io.oxia.client.api.PutResult;
 import io.oxia.client.api.RangeScanConsumer;
 import io.oxia.client.api.Version;
+import io.oxia.client.api.exceptions.AlreadyClosedException;
 import io.oxia.client.api.exceptions.KeyAlreadyExistsException;
 import io.oxia.client.api.exceptions.UnexpectedVersionIdException;
 import io.oxia.client.api.options.DeleteOption;
@@ -440,7 +441,7 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
         if (actEx instanceof UnexpectedVersionIdException || actEx instanceof KeyAlreadyExistsException) {
             return CompletableFuture.failedFuture(
                     new MetadataStoreException.BadVersionException(actEx));
-        } else if (actEx instanceof IllegalStateException) {
+        } else if (actEx instanceof AlreadyClosedException || actEx instanceof IllegalStateException) {
             return CompletableFuture.failedFuture(new MetadataStoreException.AlreadyClosedException(actEx));
         } else if (actEx instanceof MetadataStoreException) {
             return CompletableFuture.failedFuture(actEx);
@@ -518,11 +519,15 @@ public class OxiaMetadataStore extends AbstractMetadataStore {
 
         IndexScan(ScanConsumer consumer) {
             this.consumer = consumer;
-            // Handled off the timer thread, which the JDK shares among all the orTimeout calls
+            // Handled off the timer thread, which the JDK shares among all the orTimeout calls, on the store's
+            // callback executor rather than the common pool, which can have a single worker. When the store is
+            // closing and the executor rejects the task, fail the scan on the timer thread.
             deadline.orTimeout(requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                    .exceptionallyAsync(__ -> {
-                        fail(new TimeoutException("The index scan did not end within the request timeout of "
-                                + requestTimeout.toMillis() + " ms"));
+                    .exceptionally(__ -> {
+                        Runnable failScan = () -> fail(new TimeoutException(
+                                "The index scan did not end within the request timeout of "
+                                        + requestTimeout.toMillis() + " ms"));
+                        safeExecuteCallback(failScan, rejection -> failScan.run());
                         return null;
                     });
         }

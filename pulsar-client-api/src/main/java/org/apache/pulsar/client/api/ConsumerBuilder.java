@@ -481,6 +481,14 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * <p>Consumer names are informative, and can be used to identify a particular consumer
      * instance from the topic stats.
      *
+     * <p>For a partitioned topic with a Failover subscription, the broker uses consumer names to order and assign
+     * consumers to partitions. The Java client sends an internal instance id shared across partitions. Supporting
+     * brokers use it to keep same-name consumers ordered after a partition reconnects in both modulo and
+     * consistent-hashing modes. IDs sort by client creation time, so later-created consumers normally follow
+     * earlier ones; clock differences between clients can affect this order.
+     * When using clients or brokers without this support, use a distinct name for each logical consumer in the
+     * subscription and the same name across its partitions to ensure balanced assignment.
+     *
      * @param consumerName
      * @return the consumer builder instance
      */
@@ -637,6 +645,8 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *
      * @param interceptors the list of interceptors to intercept the consumer created by this builder.
      */
+    // @SafeVarargs cannot be applied to an abstract method; implementations declare it on their final override.
+    @SuppressWarnings("unchecked")
     ConsumerBuilder<T> intercept(ConsumerInterceptor<T> ...interceptors);
 
     /**

@@ -54,6 +54,16 @@ public class RawBatchConverter {
 
     public static List<MessageCompactionData> extractMessageCompactionData(RawMessage msg, MessageMetadata metadata)
         throws IOException {
+        return extractMessageCompactionData(msg, metadata, Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
+    }
+
+    /**
+     * @param maxUncompressedSize the largest accepted uncompressed size of the batch payload; a value less than or
+     *                            equal to 0 disables the limit
+     */
+    public static List<MessageCompactionData> extractMessageCompactionData(RawMessage msg, MessageMetadata metadata,
+                                                                           long maxUncompressedSize)
+        throws IOException {
         checkArgument(msg.getMessageIdData().getBatchIndex() == -1);
 
         ByteBuf payload = msg.getHeadersAndPayload();
@@ -67,7 +77,7 @@ public class RawBatchConverter {
         CompressionType compressionType = metadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
         int uncompressedSize = metadata.getUncompressedSize();
-        ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+        ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
 
         List<MessageCompactionData> messageCompactionDataList = new ArrayList<>();
 
@@ -103,8 +113,17 @@ public class RawBatchConverter {
 
     public static List<ImmutableTriple<MessageId, String, Integer>> extractIdsAndKeysAndSize(
             RawMessage msg, MessageMetadata metadata) throws IOException {
+        return extractIdsAndKeysAndSize(msg, metadata, Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
+    }
+
+    /**
+     * @param maxUncompressedSize the largest accepted uncompressed size of the batch payload; a value less than or
+     *                            equal to 0 disables the limit
+     */
+    public static List<ImmutableTriple<MessageId, String, Integer>> extractIdsAndKeysAndSize(
+            RawMessage msg, MessageMetadata metadata, long maxUncompressedSize) throws IOException {
         List<ImmutableTriple<MessageId, String, Integer>> idsAndKeysAndSize = new ArrayList<>();
-        for (MessageCompactionData mcd : extractMessageCompactionData(msg, metadata)) {
+        for (MessageCompactionData mcd : extractMessageCompactionData(msg, metadata, maxUncompressedSize)) {
             idsAndKeysAndSize.add(ImmutableTriple.of(mcd.messageId(), mcd.key(), mcd.payloadSize()));
         }
         return idsAndKeysAndSize;
@@ -115,16 +134,28 @@ public class RawBatchConverter {
         return rebatchMessage(msg, null, filter, true);
     }
 
+    public static Optional<RawMessage> rebatchMessage(RawMessage msg,
+                                                      MessageMetadata metadata,
+                                                      BiPredicate<String, MessageId> filter,
+                                                      boolean retainNullKey)
+            throws IOException {
+        return rebatchMessage(msg, metadata, filter, retainNullKey, Commands.DEFAULT_MAX_MESSAGE_UNCOMPRESSED_SIZE);
+    }
+
     /**
      * Take a batched message and a filter, and returns a message with the only the sub-messages
      * which match the filter. Returns an empty optional if no messages match.
      *
      *  NOTE: this message does not alter the reference count of the RawMessage argument.
+     *
+     * @param maxUncompressedSize the largest accepted uncompressed size of the batch payload; a value less than or
+     *                            equal to 0 disables the limit
      */
     public static Optional<RawMessage> rebatchMessage(RawMessage msg,
                                                       MessageMetadata metadata,
                                                       BiPredicate<String, MessageId> filter,
-                                                      boolean retainNullKey)
+                                                      boolean retainNullKey,
+                                                      long maxUncompressedSize)
             throws IOException {
         checkArgument(msg.getMessageIdData().getBatchIndex() == -1);
 
@@ -142,14 +173,14 @@ public class RawBatchConverter {
         } else {
             Commands.skipMessageMetadata(payload);
         }
-        ByteBuf batchBuffer = PulsarByteBufAllocator.DEFAULT.buffer(payload.capacity());
-
         CompressionType compressionType = metadata.getCompression();
         CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(compressionType);
 
         int uncompressedSize = metadata.getUncompressedSize();
-        ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize);
+        ByteBuf uncompressedPayload = codec.decode(payload, uncompressedSize, maxUncompressedSize);
+        ByteBuf batchBuffer = null;
         try {
+            batchBuffer = PulsarByteBufAllocator.DEFAULT.buffer(payload.capacity());
             int batchSize = metadata.getNumMessagesInBatch();
             final var retainedBatchIndexes = new ArrayList<Integer>();
 
@@ -218,7 +249,9 @@ public class RawBatchConverter {
             }
         } finally {
             uncompressedPayload.release();
-            batchBuffer.release();
+            if (batchBuffer != null) {
+                batchBuffer.release();
+            }
         }
     }
 }

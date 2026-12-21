@@ -30,29 +30,37 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.github.tomakehurst.wiremock.WireMockServer;
-import com.github.tomakehurst.wiremock.common.FileSource;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
-import com.github.tomakehurst.wiremock.extension.Parameters;
-import com.github.tomakehurst.wiremock.extension.ResponseTransformer;
+import com.github.tomakehurst.wiremock.extension.ResponseTransformerV2;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.Cleanup;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.tls.impl.TlsContextAcquisition;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.tls.PulsarTlsFactory;
+import org.apache.pulsar.tls.TlsFactoryInitContext;
+import org.apache.pulsar.tls.TlsHandle;
+import org.apache.pulsar.tls.TlsPurpose;
 import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.Response;
+import org.asynchttpclient.config.AsyncHttpClientConfigHelper;
 import org.glassfish.jersey.client.ClientConfig;
 import org.glassfish.jersey.client.ClientRequest;
 import org.glassfish.jersey.client.ClientResponse;
@@ -63,19 +71,19 @@ import org.glassfish.jersey.internal.MapPropertiesDelegate;
 import org.glassfish.jersey.internal.PropertiesDelegate;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AsyncHttpConnectorTest {
     WireMockServer server;
     ConcurrencyTestTransformer concurrencyTestTransformer = new ConcurrencyTestTransformer();
 
-    private static class CopyRequestBodyToResponseBodyTransformer extends ResponseTransformer {
+    private static class CopyRequestBodyToResponseBodyTransformer implements ResponseTransformerV2 {
         @Override
         public com.github.tomakehurst.wiremock.http.Response transform(
-                com.github.tomakehurst.wiremock.http.Request request,
-                com.github.tomakehurst.wiremock.http.Response response, FileSource fileSource, Parameters parameters) {
+                com.github.tomakehurst.wiremock.http.Response response, ServeEvent serveEvent) {
             return com.github.tomakehurst.wiremock.http.Response.Builder.like(response)
-                    .body(request.getBodyAsString())
+                    .body(serveEvent.getRequest().getBodyAsString())
                     .build();
         }
 
@@ -90,15 +98,14 @@ public class AsyncHttpConnectorTest {
         }
     }
 
-    private static class ConcurrencyTestTransformer extends ResponseTransformer {
+    private static class ConcurrencyTestTransformer implements ResponseTransformerV2 {
         private static final long DELAY_MS = 100;
         private final AtomicInteger concurrencyCounter = new AtomicInteger(0);
         private final AtomicInteger maxConcurrency = new AtomicInteger(0);
 
         @Override
         public com.github.tomakehurst.wiremock.http.Response transform(
-                com.github.tomakehurst.wiremock.http.Request request,
-                com.github.tomakehurst.wiremock.http.Response response, FileSource fileSource, Parameters parameters) {
+                com.github.tomakehurst.wiremock.http.Response response, ServeEvent serveEvent) {
             int currentCounter = concurrencyCounter.incrementAndGet();
             maxConcurrency.updateAndGet(v -> Math.max(v, currentCounter));
             try {
@@ -261,6 +268,75 @@ public class AsyncHttpConnectorTest {
                 .cause()
                 .isInstanceOf(TimeoutException.class)
                 .hasMessage("Request timeout");
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithDotSegments() {
+        return new Object[][]{
+                {"/."}, {"/.."}, {"/admin/v2/./clusters"}, {"/admin/v2/../clusters"}, {"/admin/v2/clusters/."},
+                {"/admin/v2/clusters/.."}, {"/admin/v2/clusters/./"}, {"/admin/v2/clusters/../"},
+                {"/admin/v2/a//../b"},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithDotSegments")
+    public void testRequestPathWithDotSegmentIsRejected(String path) {
+        assertThatThrownBy(() -> AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(path);
+    }
+
+    @DataProvider
+    public static Object[][] pathsWithoutDotSegments() {
+        return new Object[][]{
+                {""}, {"/"}, {"/admin/v2/clusters"}, {"/admin/v2/clusters/"}, {"/admin/v2/a.b/c"}, {"/admin/v2/.a/b."},
+                {"/admin/v2/.../b"}, {"/admin/v2/..a/a.."}, {"/admin/v2/%2e/%2E%2E"}, {"/admin/v2//clusters"},
+                {"/admin/v2/clusters?path=../a"}, {"/admin/v2/clusters?."},
+        };
+    }
+
+    @Test(dataProvider = "pathsWithoutDotSegments")
+    public void testRequestPathWithoutDotSegmentIsAccepted(String path) {
+        AsyncHttpConnector.validateRequestPath(URI.create("http://localhost:8080" + path));
+    }
+
+    @Test
+    public void testRequestWithDotSegmentIsNotSent() throws IOException {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("http://localhost:" + server.port());
+
+        AtomicInteger attempts = new AtomicInteger();
+        @Cleanup
+        AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000, 5000, 0, conf, false, null) {
+            @Override
+            protected CompletableFuture<Response> oneShot(InetSocketAddress host, ClientRequest request) {
+                attempts.incrementAndGet();
+                return super.oneShot(host, request);
+            }
+        };
+
+        @Cleanup
+        JerseyClient jerseyClient = JerseyClientBuilder.createClient();
+        URI requestUri = URI.create("http://localhost:" + server.port() + "/admin/v2/clusters/a/../b");
+        ClientRequest request = new TestClientRequest(requestUri, jerseyClient.getConfiguration(),
+                new MapPropertiesDelegate());
+        request.setMethod("GET");
+        CompletableFuture<ClientResponse> future = new CompletableFuture<>();
+        connector.apply(request, new AsyncConnectorCallback() {
+            @Override
+            public void response(ClientResponse response) {
+                future.complete(response);
+            }
+
+            @Override
+            public void failure(Throwable failure) {
+                future.completeExceptionally(failure);
+            }
+        });
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(attempts.get()).as("attempts sent for the request").isZero();
     }
 
     @Test
@@ -467,5 +543,124 @@ public class AsyncHttpConnectorTest {
         int maxConcurrency = concurrencyTestTransformer.getMaxConcurrency();
         assertTrue(maxConcurrency > maxConnections / 2 && maxConcurrency <= maxConnections,
                 "concurrency didn't get limited as expected (max: " + maxConcurrency + ")");
+    }
+
+    @Test(timeOut = 60_000)
+    void testNoDeadlockWhenIdleConnectionIsClosedWhileEventLoopIsBusy() {
+        server.stubFor(get(urlEqualTo("/idle-close")).willReturn(aResponse().withStatus(200)));
+
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("http://localhost:" + server.port());
+        conf.setConnectionsPerBroker(1);
+        conf.setNumIoThreads(1);
+        conf.setConnectionMaxIdleSeconds(1);
+
+        @Cleanup
+        AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000, 5000, 0, conf, false, null);
+
+        // The first request returns its connection to the pool. Its completion callback runs on the event loop and
+        // keeps it busy until the pool has closed the idle connection, then chains another request, like a caller
+        // that does some work before its next call. The close of the idle connection is waiting for the busy event
+        // loop, so the chained request needs a new connection while the only connection is still open.
+        CompletableFuture<Response> chained = connector.executeRequest(request("/idle-close"))
+                .thenCompose(response -> {
+                    try {
+                        Thread.sleep(2_500);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return connector.executeRequest(request("/idle-close"));
+                });
+
+        assertThat(chained).as("the chained request completes").succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void testConnectionsPerBrokerNotLimitedByAsyncHttpClientDefaults() {
+        server.stubFor(get(urlEqualTo("/overlapping")).willReturn(aResponse().withFixedDelay(200)));
+
+        String property = "org.asynchttpclient.maxConnectionsPerHost";
+        String previous = System.getProperty(property);
+        // a JVM-wide AsyncHttpClient default that is smaller than the connections per broker
+        System.setProperty(property, "1");
+        AsyncHttpClientConfigHelper.reloadProperties();
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setServiceUrl("http://localhost:" + server.port());
+            conf.setConnectionsPerBroker(2);
+
+            @Cleanup
+            AsyncHttpConnector connector = new AsyncHttpConnector(5000, 5000, 5000, 0, conf, false, null);
+
+            CompletableFuture<Response> first = connector.executeRequest(request("/overlapping"));
+            CompletableFuture<Response> second = connector.executeRequest(request("/overlapping"));
+
+            assertThat(CompletableFuture.allOf(first, second))
+                    .as("both requests, which the connections per broker allow, succeed")
+                    .succeedsWithin(10, TimeUnit.SECONDS);
+        } finally {
+            if (previous == null) {
+                System.clearProperty(property);
+            } else {
+                System.setProperty(property, previous);
+            }
+            AsyncHttpClientConfigHelper.reloadProperties();
+        }
+    }
+
+    @Test
+    void testResolveNewTlsFactoryShutdownExecutorOnFailure() throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("https://localhost:" + server.port());
+
+        AtomicReference<Thread> executorThread = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        PulsarTlsFactory failingFactory = new PulsarTlsFactory() {
+            @Override
+            public CompletableFuture<Void> initialize(TlsFactoryInitContext context) {
+                context.scheduler().execute(() -> {
+                    executorThread.set(Thread.currentThread());
+                    latch.countDown();
+                });
+                try {
+                    latch.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.failedFuture(new RuntimeException("Simulated TLS factory failure"));
+            }
+
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(
+                    TlsPurpose purpose, Class<T> instanceClass) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(
+                    TlsPurpose purpose, Class<T> instanceClass, Consumer<T> onLoadOrReload) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        conf.setTlsFactory(failingFactory);
+
+        assertThatThrownBy(() -> new AsyncHttpConnector(conf, 0, false))
+                .hasMessageContaining("Simulated TLS factory failure");
+
+        Thread thread = executorThread.get();
+        assertThat(thread).isNotNull();
+        assertThat(thread.getName()).startsWith("pulsar-admin-tls-factory");
+        thread.join(1000);
+        assertThat(thread.isAlive())
+                .as("Thread %s should be terminated after resolution failure", thread.getName())
+                .isFalse();
+    }
+
+    private Request request(String path) {
+        return new RequestBuilder("GET").setUrl("http://localhost:" + server.port() + path).build();
     }
 }

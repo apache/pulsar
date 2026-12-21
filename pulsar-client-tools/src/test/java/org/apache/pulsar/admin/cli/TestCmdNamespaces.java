@@ -76,4 +76,34 @@ public class TestCmdNamespaces {
                 .split("\\s+"));
         verify(namespaces, times(1)).setIsAllowAutoUpdateSchema("public/default", true, Boolean.TRUE);
     }
+
+    @Test
+    public void testSubscriptionPatternEvaluationCmds() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("get-broker-side-subscription-pattern-evaluation public/default".split("\\s+"));
+        verify(namespaces, times(1)).getBrokerSideSubscriptionPatternEvaluation("public/default");
+
+        cmd.run("set-broker-side-subscription-pattern-evaluation public/default --enable".split("\\s+"));
+        verify(namespaces, times(1)).setBrokerSideSubscriptionPatternEvaluation("public/default", true);
+
+        cmd.run("set-broker-side-subscription-pattern-evaluation public/default --disable".split("\\s+"));
+        verify(namespaces, times(1)).setBrokerSideSubscriptionPatternEvaluation("public/default", false);
+
+        cmd.run("remove-broker-side-subscription-pattern-evaluation public/default".split("\\s+"));
+        verify(namespaces, times(1)).removeBrokerSideSubscriptionPatternEvaluation("public/default");
+
+        cmd.run("get-subscription-pattern-max-length public/default".split("\\s+"));
+        verify(namespaces, times(1)).getSubscriptionPatternMaxLength("public/default");
+
+        cmd.run("set-subscription-pattern-max-length public/default --max-length 128".split("\\s+"));
+        verify(namespaces, times(1)).setSubscriptionPatternMaxLength("public/default", 128);
+
+        cmd.run("remove-subscription-pattern-max-length public/default".split("\\s+"));
+        verify(namespaces, times(1)).removeSubscriptionPatternMaxLength("public/default");
+    }
 }

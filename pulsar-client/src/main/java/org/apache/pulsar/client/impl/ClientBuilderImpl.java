@@ -97,8 +97,12 @@ public class ClientBuilderImpl implements ClientBuilder {
     public ClientBuilder loadConf(Map<String, Object> config) {
         // PIP-478: reject a stale, removed PIP-337 sslFactoryPlugin key with an actionable message.
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
-        conf = ConfigurationDataUtils.loadData(config, conf, ClientConfigurationData.class);
-        setAuthenticationFromPropsIfAvailable(conf);
+        conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        // The authentication set on the builder is kept, unless the map changes the properties it is created from
+        if (ConfigurationDataUtils.containsAuthenticationKeys(config)) {
+            conf.setAuthentication(null);
+            setAuthenticationFromPropsIfAvailable(conf);
+        }
         return this;
     }
 
@@ -420,6 +424,12 @@ public class ClientBuilderImpl implements ClientBuilder {
     @Override
     public ClientBuilder memoryLimit(long memoryLimit, SizeUnit unit) {
         conf.setMemoryLimitBytes(unit.toBytes(memoryLimit));
+        return this;
+    }
+
+    @Override
+    public ClientBuilder maxMessageUncompressedSize(long maxMessageUncompressedSize, SizeUnit unit) {
+        conf.setMaxMessageUncompressedSize(unit.toBytes(maxMessageUncompressedSize));
         return this;
     }
 

@@ -27,7 +27,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.google.common.io.Resources;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import io.opentelemetry.api.OpenTelemetry;
@@ -45,6 +46,7 @@ import java.util.LinkedHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.client.impl.auth.v5.FrameworkHttpClientFactory;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.tls.ClientTlsFactorySupport;
@@ -87,12 +89,12 @@ public class OAuth2IdpTlsFrameworkClientTest {
     @BeforeMethod
     public void setUp() throws Exception {
         serverKeystore = buildServerKeystore();
-        idp = new WireMockServer(wireMockConfig().dynamicHttpsPort()
+        idp = new WireMockServer(wireMockConfig().dynamicPort().dynamicHttpsPort()
                 .keystorePath(serverKeystore.toString()).keystoreType("JKS")
                 .keyManagerPassword(STORE_PW).keystorePassword(STORE_PW));
         idp.start();
         idp.stubFor(get(urlEqualTo("/probe")).willReturn(aResponse().withStatus(200).withBody("ok")));
-        eventLoopGroup = new NioEventLoopGroup(1);
+        eventLoopGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         timer = new HashedWheelTimer();
         scheduler = Executors.newSingleThreadScheduledExecutor();
     }
@@ -138,6 +140,7 @@ public class OAuth2IdpTlsFrameworkClientTest {
     public void pluginTrustCertsReachIdpViaFrameworkClient() throws Exception {
         ClientConfigurationData conf = newTlsClientConf();
         // The OAuth2 plugin carries its own IdP trust CA (the WireMock server's signer).
+        @Cleanup
         AuthenticationOAuth2 auth = new AuthenticationOAuth2();
         auth.configure("{\"type\":\"client_credentials\",\"issuerUrl\":\"" + idp.baseUrl()
                 + "\",\"privateKey\":\"data:application/json;base64,e30=\",\"trustCertsFilePath\":\"" + CA_CERT

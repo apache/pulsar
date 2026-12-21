@@ -68,6 +68,7 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfo;
@@ -293,6 +294,57 @@ public class TopicAuthZTest extends AuthZTest {
                         () -> subAdmin.topics().getPartitionedInternalStats(topic));
             }
             superUserAdmin.topics().revokePermissions(topic, subject);
+        }
+        superUserAdmin.topics().deletePartitionedTopic(topic, true);
+    }
+
+    @Test
+    @SneakyThrows
+    public void testGetNonPersistentPartitionedStats() {
+        final String random = UUID.randomUUID().toString();
+        final String topic = "non-persistent://public/default/" + random;
+        final String subject =  UUID.randomUUID().toString();
+        final String token = Jwts.builder()
+                .claim("sub", subject).signWith(SECRET_KEY).compact();
+        superUserAdmin.topics().createPartitionedTopic(topic, 2);
+
+        @Cleanup
+        final PulsarAdmin subAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(token))
+                .build();
+        // test superuser
+        superUserAdmin.topics().getPartitionedStats(topic, false);
+
+        // test tenant manager
+        tenantManagerAdmin.topics().getPartitionedStats(topic, false);
+
+        // test nobody
+        Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> subAdmin.topics().getPartitionedStats(topic, false));
+
+        for (AuthAction action : AuthAction.values()) {
+            superUserAdmin.topics().grantPermission(topic, subject, Set.of(action));
+            if (action == AuthAction.produce || action == AuthAction.consume) {
+                subAdmin.topics().getPartitionedStats(topic, false);
+            } else {
+                Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                        () -> subAdmin.topics().getPartitionedStats(topic, false));
+            }
+            superUserAdmin.topics().revokePermissions(topic, subject);
+        }
+
+        // GET_STATS is checked on the partitioned topic itself, not only LOOKUP
+        superUserAdmin.topics().grantPermission(topic, subject, Set.of(AuthAction.consume));
+        denyTopicOperation(topic, subject, TopicOperation.GET_STATS);
+        try {
+            subAdmin.lookups().lookupPartitionedTopic(topic);
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> subAdmin.topics().getPartitionedStats(topic, false));
+            superUserAdmin.topics().getPartitionedStats(topic, false);
+            tenantManagerAdmin.topics().getPartitionedStats(topic, false);
+        } finally {
+            clearTopicOperationDenial();
         }
         superUserAdmin.topics().deletePartitionedTopic(topic, true);
     }
@@ -1454,6 +1506,75 @@ public class TopicAuthZTest extends AuthZTest {
         } else {
             caller.topics().createPartitionedTopic(topic, partitions, properties);
         }
+    }
+
+    @Test
+    public void shadowIsUnsupportedAndItsSourceCanBeTraced() throws Exception {
+        String source = "persistent://public/default/" + UUID.randomUUID();
+        String shadow = source + "-shadow";
+        superUserAdmin.topics().createNonPartitionedTopic(source);
+        superUserAdmin.topics().createShadowTopic(shadow, source);
+        getPulsarService().getBrokerService().getOrCreateTopic(shadow).get();
+        var failed = superUserAdmin.topics().startPublishTraceAsync(
+                new PublishTraceRequest(shadow, 1, 0, 60)).get();
+        assertThat(failed.results()).singleElement().satisfies(row -> {
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.reason()).contains("Shadow");
+            assertThat(row.retryable()).isFalse();
+        });
+        getPulsarService().getBrokerService().getOrCreateTopic(source).get();
+        assertThat(superUserAdmin.topics().startPublishTraceAsync(new PublishTraceRequest(source, 1, 0, 60)).get()
+                .results().get(0).status()).isEqualTo("started");
+    }
+
+    @Test(dataProvider = "shadowTopicPartitionCounts")
+    public void unloadedShadowTraceIsNotRetryable(int partitions) throws Exception {
+        // Keep the policy system topic in a separate bundle so its reader can reconnect independently.
+        String ns = "public/trace-shadow-" + partitions;
+        superUserAdmin.namespaces().createNamespace(ns, 16);
+        String source = "persistent://" + ns + "/source";
+        String shadow = source + "-shadow";
+        var topics = superUserAdmin.topics();
+        var broker = getPulsarService().getBrokerService();
+        createTopic(source, partitions > 0);
+        topics.createShadowTopic(shadow, source);
+        String physical = partitions == 0 ? shadow : TopicName.get(shadow).getPartition(0).toString();
+        superUserAdmin.lookups().lookupTopic(physical);
+        assertThat(broker.getTopicIfExists(physical).get()).isPresent();
+        // Clear the bundle owner as well as the loaded instances.
+        superUserAdmin.namespaces().unload(ns);
+        assertThat(broker.getTopics()).doesNotContainKey(physical);
+        var exact = topics.startPublishTraceAsync(new PublishTraceRequest(physical, 1, 0, 60)).get();
+        assertThat(exact.results()).singleElement().satisfies(row -> {
+            assertThat(row.target()).isEqualTo(physical);
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.reason()).contains("Shadow");
+            assertThat(row.retryable()).isFalse();
+        });
+        assertThat(broker.getTopics()).doesNotContainKey(physical);
+        if (partitions > 0) {
+            var logical = topics.startPublishTraceAsync(new PublishTraceRequest(shadow, 1, 0, 60)).get();
+            assertThat(logical.results()).hasSize(partitions).allSatisfy(row -> {
+                assertThat(row.status()).isEqualTo("failed");
+                assertThat(row.reason()).contains("Shadow");
+                assertThat(row.retryable()).isFalse();
+                assertThat(broker.getTopics()).doesNotContainKey(row.target());
+            });
+            String missing = TopicName.get(shadow).getPartition(partitions).toString();
+            var absent = topics.startPublishTraceAsync(new PublishTraceRequest(missing, 1, 0, 60)).get();
+            assertThat(absent.results()).singleElement().satisfies(row -> {
+                assertThat(row.status()).isEqualTo("failed");
+                assertThat(row.retryable()).isTrue();
+            });
+            assertThat(broker.getTopics()).doesNotContainKey(missing);
+        }
+        String regular = partitions == 0 ? source : TopicName.get(source).getPartition(0).toString();
+        var unloaded = topics.startPublishTraceAsync(new PublishTraceRequest(regular, 1, 0, 60)).get();
+        assertThat(unloaded.results()).singleElement().satisfies(row -> {
+            assertThat(row.status()).isEqualTo("failed");
+            assertThat(row.retryable()).isTrue();
+        });
+        assertThat(broker.getTopics()).doesNotContainKey(regular);
     }
 
     @Test
