@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
@@ -39,6 +40,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
@@ -72,6 +74,20 @@ public class ProducerBuilderImplTest {
         when(client.createProducerAsync(
                 any(ProducerConfigurationData.class), any(Schema.class), eq(null)))
                 .thenReturn(CompletableFuture.completedFuture(producer));
+    }
+
+    @Test
+    public void testClonePreservesInterceptorsIndependently() {
+        ProducerBuilderImpl<byte[]> template = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        ProducerInterceptor shared = mock(ProducerInterceptor.class);
+        ProducerInterceptor additional = mock(ProducerInterceptor.class);
+        template.intercept(shared);
+
+        ProducerBuilderImpl<byte[]> copy = (ProducerBuilderImpl<byte[]>) template.clone();
+        copy.intercept(additional);
+
+        assertThat(copy.getInterceptorList()).containsExactly(shared, additional);
+        assertThat(template.getInterceptorList()).containsExactly(shared);
     }
 
     @Test
