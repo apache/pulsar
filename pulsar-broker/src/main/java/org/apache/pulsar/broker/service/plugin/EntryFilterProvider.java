@@ -54,7 +54,7 @@ public class EntryFilterProvider implements AutoCloseable {
     @VisibleForTesting
     protected Map<String, NarClassLoader> cachedClassLoaders;
     @VisibleForTesting
-    protected List<EntryFilter> brokerEntryFilters;
+    protected volatile List<EntryFilter> brokerEntryFilters;
 
     public EntryFilterProvider(ServiceConfiguration conf) throws IOException {
         this.serviceConfiguration = conf;
@@ -68,6 +68,35 @@ public class EntryFilterProvider implements AutoCloseable {
         } else {
             brokerEntryFilters = Collections.emptyList();
         }
+    }
+
+    /**
+     * Reload the broker entry filters from the current {@code entryFilterNames} of the configuration, which is
+     * dynamic. The previous broker entry filters stay in place when the new ones cannot be loaded.
+     *
+     * <p>Reloads are serialized and each one reads the configuration when it runs, so the last reload to run always
+     * leaves the filters of the latest configuration, whatever the order in which the updates arrived.
+     *
+     * @return the replaced broker entry filters. They are not closed here because dispatchers that are filtering
+     *         entries can still be using them; the caller closes them with {@link #closeEntryFilters(List)} later.
+     */
+    public synchronized List<EntryFilter> reloadBrokerEntryFilters() throws IOException {
+        final List<EntryFilter> replaced = brokerEntryFilters;
+        initializeBrokerEntryFilters();
+        return replaced;
+    }
+
+    /**
+     * Close entry filters that are no longer used, logging the failure of any of them.
+     */
+    public static void closeEntryFilters(List<EntryFilter> filters) {
+        filters.forEach(filter -> {
+            try {
+                filter.close();
+            } catch (Throwable e) {
+                log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
+            }
+        });
     }
 
     public void validateEntryFilters(String entryFilterNames) throws InvalidEntryFilterException {
@@ -245,13 +274,7 @@ public class EntryFilterProvider implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        brokerEntryFilters.forEach((filter) -> {
-            try {
-                filter.close();
-            } catch (Throwable e) {
-                log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-            }
-        });
+        closeEntryFilters(brokerEntryFilters);
         cachedClassLoaders.forEach((name, ncl) -> {
             try {
                 ncl.close();
