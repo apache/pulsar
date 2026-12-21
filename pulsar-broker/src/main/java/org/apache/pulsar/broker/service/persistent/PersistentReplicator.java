@@ -147,6 +147,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private boolean cancelReadRequested;
     private boolean rewindRequested;
     private boolean readRetryScheduled;
+    private long readRetryDelayMillis;
 
     public PersistentReplicator(String localCluster, PersistentTopic localTopic, ManagedCursor cursor,
                                 String remoteCluster, String remoteTopic,
@@ -561,6 +562,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 return;
             }
             readRetryScheduled = true;
+            readRetryDelayMillis = delayMillis;
         }
         try {
             brokerService.executor().schedule(() -> {
@@ -835,7 +837,9 @@ public abstract class PersistentReplicator extends AbstractReplicator
     protected long delayReadRetry() {
         long waitTimeMillis;
         synchronized (inFlightTasks) {
-            waitTimeMillis = readFailureBackoff.next().toMillis();
+            // Acknowledgements can cause many failing reads before the pending retry. Only a new retry
+            // grows the backoff, otherwise these reads would raise it to the maximum at once.
+            waitTimeMillis = readRetryScheduled ? readRetryDelayMillis : readFailureBackoff.next().toMillis();
         }
         try {
             scheduleReadRetry(waitTimeMillis);
