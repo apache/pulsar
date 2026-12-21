@@ -491,6 +491,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                             brokerService.executor().execute(() -> {
                                 brokerService.removeTopicFromCache(NonPersistentTopic.this);
                                 unregisterTopicPolicyListener();
+                                closeEntryFilters();
                                 log.info("Topic deleted");
                                 deleteFuture.complete(null);
                             });

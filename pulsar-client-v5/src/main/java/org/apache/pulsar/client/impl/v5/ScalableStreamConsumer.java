@@ -35,6 +35,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -836,10 +837,10 @@ final class ScalableStreamConsumer<T>
                             latestDelivered.remove(seg.segmentId());
                             pendingTransactionalAcks.remove(seg.segmentId());
                         });
-                futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(), id ->
+                futures.add(registerSegmentConsumer(seg.segmentId(), id ->
                         drained.thenCompose(__ -> createSegmentConsumerAsync(seg))));
             } else {
-                futures.add(segmentConsumers.computeIfAbsent(seg.segmentId(),
+                futures.add(registerSegmentConsumer(seg.segmentId(),
                         id -> createSegmentConsumerAsync(seg)));
             }
         }
@@ -939,6 +940,22 @@ final class ScalableStreamConsumer<T>
         }
         org.apache.pulsar.client.api.MessageId acked = lastCumulativeAcked.get(segmentId);
         return acked != null && acked.compareTo(delivered) >= 0;
+    }
+
+    /**
+     * Register the segment's consumer future in {@link #segmentConsumers} (creating it if absent).
+     * {@link #closeAsync()} sets {@code closed} before it snapshots the map, so a future put after
+     * that snapshot is never closed by it; re-checking {@code closed} after the put closes such a
+     * consumer here instead. Closing twice is harmless.
+     */
+    private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> registerSegmentConsumer(
+            long segmentId,
+            Function<Long, CompletableFuture<org.apache.pulsar.client.api.Consumer<T>>> creator) {
+        var future = segmentConsumers.computeIfAbsent(segmentId, creator);
+        if (closed) {
+            future.thenAccept(consumer -> consumer.closeAsync());
+        }
+        return future;
     }
 
     private CompletableFuture<org.apache.pulsar.client.api.Consumer<T>> createSegmentConsumerAsync(

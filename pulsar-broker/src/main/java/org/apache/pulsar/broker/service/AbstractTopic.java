@@ -75,6 +75,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.TopicTerminatedEx
 import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.plugin.EntryFilter;
+import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
 import org.apache.pulsar.broker.service.scalable.SegmentTopicPolicies;
 import org.apache.pulsar.broker.service.schema.SchemaRegistryService;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
@@ -210,7 +211,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
     private final Object entryFiltersUpdateLock = new Object();
     // guarded by entryFiltersUpdateLock
-    private boolean entryFiltersClosed;
+    private List<EntryFilter> closedEntryFilters;
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1499,7 +1500,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
      */
     private List<EntryFilter> reloadEntryFilters() {
         synchronized (entryFiltersUpdateLock) {
-            if (entryFiltersClosed) {
+            if (closedEntryFilters != null) {
                 // The topic is closed, so a list loaded now would never be closed.
                 return Collections.emptyList();
             }
@@ -1535,16 +1536,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected void closeEntryFilters() {
         final List<EntryFilter> filters;
         synchronized (entryFiltersUpdateLock) {
-            entryFiltersClosed = true;
             filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
-        }
-        filters.forEach(filter -> {
-            try {
-                filter.close();
-            } catch (Throwable e) {
-                log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
+            // Close and delete can both reach this method. A transferring topic can have a different list later.
+            if (closedEntryFilters == filters) {
+                return;
             }
-        });
+            closedEntryFilters = filters;
+        }
+        EntryFilterProvider.closeEntryFilters(filters);
     }
 
     public long getMsgInCounter() {

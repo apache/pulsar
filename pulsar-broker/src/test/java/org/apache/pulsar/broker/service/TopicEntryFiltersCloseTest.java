@@ -240,10 +240,10 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
                 Awaitility.await().untilAsserted(() -> assertEquals(provider.loaded.getOrDefault("filterB",
                         List.of()).size(), 1));
                 final EntryFilter filterB = provider.loaded.get("filterB").get(0);
-                verify(failing, atLeastOnce()).getDispatcher();
 
                 Awaitility.await().atMost(120, TimeUnit.SECONDS).untilAsserted(() -> verify(filterA, times(1))
                         .close());
+                verify(failing, atLeastOnce()).getDispatcher();
                 clearInvocations(filterA, filterB);
                 producer.send("after");
                 assertNotNull(consumer.receive(10, TimeUnit.SECONDS));

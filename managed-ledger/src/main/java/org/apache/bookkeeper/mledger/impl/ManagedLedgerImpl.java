@@ -1523,6 +1523,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationFailed(MetaStoreException e) {
                 cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
+                cursor.failPendingMarkDeletesOnDelete("Cursor deletion failed");
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
@@ -5722,10 +5723,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    @VisibleForTesting
     @SuppressWarnings({"checkstyle:fallthrough", "fallthrough"})
-    private void deleteAllLedgers(DeleteLedgerCallback callback, Object ctx) {
+    void deleteAllLedgers(DeleteLedgerCallback callback, Object ctx) {
         List<LedgerInfo> ledgers = Lists.newArrayList(ManagedLedgerImpl.this.ledgers.values());
         AtomicInteger ledgersToDelete = new AtomicInteger(ledgers.size());
+        AtomicBoolean failureReported = new AtomicBoolean();
         if (ledgers.isEmpty()) {
             // No ledgers to delete, proceed with deleting metadata
             deleteMetadata(callback, ctx);
@@ -5752,9 +5755,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     // Handle error
                     log.warn().attr("ledgerId", ls.getLedgerId())
                             .attr("rc", BKException.getMessage(rc) + " code " + rc).log("Failed to delete ledger");
-                    int toDelete = ledgersToDelete.get();
-                    if (toDelete != -1 && ledgersToDelete.compareAndSet(toDelete, -1)) {
-                        // Trigger callback only once
+                    // The failed ledger never decrements ledgersToDelete, so the counter can't reach 0 and the
+                    // metadata is not deleted after a failure. Trigger the callback only once.
+                    if (failureReported.compareAndSet(false, true)) {
                         callback.deleteLedgerFailed(createManagedLedgerException(rc), ctx);
                     }
                 }
