@@ -95,7 +95,11 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> clone() {
-        return new ConsumerBuilderImpl<>(client, conf.clone(), schema);
+        ConsumerBuilderImpl<T> copy = new ConsumerBuilderImpl<>(client, conf.clone(), schema);
+        if (interceptorList != null) {
+            copy.interceptorList = new ArrayList<>(interceptorList);
+        }
+        return copy;
     }
 
     @Override
