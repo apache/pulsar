@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -47,22 +48,32 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
 
     @Override
     public void replayComplete() {
-        pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
-            log.info("Topic name : [{}], SubName : [{}] pending ack state reply success!",
-                    pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
-
-            if (pendingAckHandle.changeToReadyState()) {
-                pendingAckHandle.completeHandleFuture();
-                log.info("Topic name : [{}], SubName : [{}] pending ack handle cache request success!",
+        try {
+            pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
+                log.info("Topic name : [{}], SubName : [{}] pending ack state reply success!",
                         pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
-            } else {
-                log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail! current state: {}",
-                        pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), pendingAckHandle.state);
-                replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
-                        + " to change PendingAckHandle state to Ready, current state is : " + pendingAckHandle.state));
-            }
-            pendingAckHandle.handleCacheRequest();
-        });
+
+                if (pendingAckHandle.changeToReadyState()) {
+                    pendingAckHandle.completeHandleFuture();
+                    log.info("Topic name : [{}], SubName : [{}] pending ack handle cache request success!",
+                            pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
+                } else {
+                    log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail! current state: {}",
+                            pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), pendingAckHandle.state);
+                    replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
+                            + " to change PendingAckHandle state to Ready, current state is : "
+                            + pendingAckHandle.state));
+                }
+                pendingAckHandle.handleCacheRequest();
+            });
+        } catch (RejectedExecutionException e) {
+            // The transaction executor was shut down (the broker is closing) after the replay finished but
+            // before the hand-off. Report the failure here, otherwise the handle future and the requests
+            // queued while the handle was initializing would stay pending.
+            log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail, the executor rejected"
+                    + " the hand-off", pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), e);
+            replayFailed(e);
+        }
     }
 
     @Override
