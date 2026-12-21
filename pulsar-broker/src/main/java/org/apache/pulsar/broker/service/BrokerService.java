@@ -1801,8 +1801,15 @@ public class BrokerService implements Closeable {
         }
     }
 
-    private void failTopicFuture(String topic, CompletableFuture<Optional<Topic>> topicFuture, Throwable throwable) {
-        pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+    @VisibleForTesting
+    void failTopicFuture(String topic, CompletableFuture<Optional<Topic>> topicFuture, Throwable throwable) {
+        try {
+            pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+        } catch (RejectedExecutionException e) {
+            // The executor is shut down while the broker is closing. Remove the entry here and go on, otherwise
+            // topicFuture is never completed and the callers waiting for the topic hang.
+            topics.remove(topic, topicFuture);
+        }
         final Throwable rc = FutureUtil.unwrapCompletionException(throwable);
         // It will trigger the logging for exception and traced latencies in topicFuture's exceptionally callback, so
         // we don't need to add an extra log before it.
