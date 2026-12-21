@@ -231,7 +231,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendIndividualAck(txnID, positions).thenAcceptAsync(v -> {
                     synchronized (PendingAckHandleImpl.this) {
                         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
@@ -382,7 +382,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] cumulativeAcknowledgeMessage position: [{}], "
