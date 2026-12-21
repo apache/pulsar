@@ -19,6 +19,8 @@
 package org.apache.pulsar.common.policies.data.stats;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import org.testng.annotations.Test;
 
 public class SubscriptionStatsImplTest {
@@ -28,10 +30,26 @@ public class SubscriptionStatsImplTest {
         SubscriptionStatsImpl stats = new SubscriptionStatsImpl();
         stats.earliestMsgPublishTimeInBacklog = 1L;
         stats.oldestBacklogMessageAgeSeconds = 10L;
+        stats.blockedSubscriptionOnUnackedMsgs = true;
         stats.reset();
         assertEquals(stats.earliestMsgPublishTimeInBacklog, 0L);
         assertEquals(stats.oldestBacklogMessageAgeSeconds, -1L);
+        assertFalse(stats.isBlockedSubscriptionOnUnackedMsgs());
+    }
 
+    @Test
+    public void testAddReportsBlockedSubscriptionIfAnyPartitionIsBlocked() {
+        SubscriptionStatsImpl aggregate = new SubscriptionStatsImpl();
+        SubscriptionStatsImpl unblocked = new SubscriptionStatsImpl();
+        SubscriptionStatsImpl blocked = new SubscriptionStatsImpl();
+        blocked.blockedSubscriptionOnUnackedMsgs = true;
+
+        aggregate.add(unblocked);
+        assertFalse(aggregate.isBlockedSubscriptionOnUnackedMsgs());
+        aggregate.add(blocked);
+        assertTrue(aggregate.isBlockedSubscriptionOnUnackedMsgs());
+        aggregate.add(unblocked);
+        assertTrue(aggregate.isBlockedSubscriptionOnUnackedMsgs());
     }
 
     @Test
