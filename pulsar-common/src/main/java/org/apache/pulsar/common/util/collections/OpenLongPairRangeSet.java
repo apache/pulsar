@@ -275,6 +275,8 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
             bitset.or(valueOf(ranges));
             rangeBitSetMap.put(id, bitset);
         });
+        updatedAfterCachedForSize = true;
+        updatedAfterCachedForToString = true;
     }
 
 

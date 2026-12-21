@@ -243,6 +243,27 @@ public class TripleLongPriorityQueueTest {
         pq.close();
     }
 
+    @Test
+    public void testShrinkKeepsRemainingTuples() {
+        try (TripleLongPriorityQueue pq = new TripleLongPriorityQueue(2, 0.8f)) {
+            // The first drain updates the shrink threshold used during the second drain.
+            for (int round = 0; round < 2; round++) {
+                for (int i = 0; i < 9; i++) {
+                    pq.add(i, i * 2L, i * 3L);
+                }
+                long expandedCapacity = pq.bytesCapacity();
+                for (int i = 0; i < 9; i++) {
+                    assertEquals(pq.peekN1(), i);
+                    assertEquals(pq.peekN2(), i * 2L);
+                    assertEquals(pq.peekN3(), i * 3L);
+                    pq.pop();
+                }
+                assertTrue(pq.isEmpty());
+                assertTrue(pq.bytesCapacity() < expandedCapacity);
+            }
+        }
+    }
+
     private void triggerScaleOut(int initialCapacity, TripleLongPriorityQueue pq) {
         for (long i = 0; i < initialCapacity + 1; i++) {
             pq.add(i, i, i);
