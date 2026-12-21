@@ -244,7 +244,8 @@ public class TieredStorageConfiguration {
                 return Integer.valueOf(configProperties.get(key));
             }
         }
-        return 64 * MB;
+        // JClouds uploads at most 32 parts per object, so GCS defaults to 128MiB blocks to allow 4GiB ledgers
+        return getProvider() == GOOGLE_CLOUD_STORAGE ? 128 * MB : 64 * MB;
     }
 
     public Integer getMinBlockSizeInBytes() {

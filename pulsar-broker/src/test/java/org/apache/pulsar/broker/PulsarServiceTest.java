@@ -19,11 +19,14 @@
 package org.apache.pulsar.broker;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -46,6 +49,9 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.bookkeeper.mledger.offload.Offloaders;
+import org.apache.bookkeeper.mledger.offload.OffloadersCache;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -57,6 +63,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -530,6 +537,47 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         conf.setWebSocketServiceEnabled(true);
         setup();
         assertThat(pulsar.getWebSocketService()).as("embedded WebSocket service").isNotNull();
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderUsesBrokerOffloadersDirectoryWhenPolicyHasNone() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory("/probe/broker-offloaders");
+        config.setNarExtractionDirectory("/probe/nar");
+        @Cleanup final var pulsar = new PulsarService(config);
+        final var offloadersCache = mock(OffloadersCache.class);
+        when(offloadersCache.getOrLoadOffloaders(any(), any())).thenReturn(new Offloaders());
+        FieldUtils.writeField(pulsar, "offloadersCache", offloadersCache, true);
+
+        // The loaded offloaders hold no driver, so the creation fails after the directory has been resolved.
+        final var withoutDirectory = new OffloadPoliciesImpl();
+        withoutDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withoutDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/broker-offloaders"), eq("/probe/nar"));
+
+        final var withDirectory = new OffloadPoliciesImpl();
+        withDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        withDirectory.setOffloadersDirectory("/probe/policy-offloaders");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/policy-offloaders"), eq("/probe/nar"));
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderFailsWithoutAnyOffloadersDirectory() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory(null);
+        @Cleanup final var pulsar = new PulsarService(config);
+
+        final var offloadPolicies = new OffloadPoliciesImpl();
+        offloadPolicies.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(offloadPolicies))
+                .isInstanceOf(PulsarServerException.class)
+                .hasRootCauseMessage("Offloader driver is configured to be 'probe-driver'"
+                        + " but no offloaders directory is configured.");
     }
 
     @Test
