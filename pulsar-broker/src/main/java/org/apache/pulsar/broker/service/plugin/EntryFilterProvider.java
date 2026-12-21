@@ -28,12 +28,15 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -131,18 +134,31 @@ public class EntryFilterProvider implements AutoCloseable {
 
     private List<EntryFilter> loadEntryFilters(Collection<String> entryFilterNames)
             throws IOException {
-        ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
-        for (String filterName : entryFilterNames) {
-            EntryFilterMetaData metaData = definitions.get(filterName);
-            if (null == metaData) {
-                throw new RuntimeException("No entry filter is found for name `" + filterName
-                        + "`. Available entry filters are : " + definitions.keySet());
+        final List<EntryFilter> loadedFilters = new ArrayList<>();
+        try {
+            ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
+            Set<String> loadedFilterNames = new HashSet<>();
+            for (String filterName : entryFilterNames) {
+                if (!loadedFilterNames.add(filterName)) {
+                    log.warn().attr("filterName", filterName).log("Ignoring duplicate entry filter name");
+                    continue;
+                }
+                EntryFilterMetaData metaData = definitions.get(filterName);
+                if (null == metaData) {
+                    throw new RuntimeException("No entry filter is found for name `" + filterName
+                            + "`. Available entry filters are : " + definitions.keySet());
+                }
+                final EntryFilter entryFilter = load(metaData);
+                loadedFilters.add(entryFilter);
+                builder.put(filterName, entryFilter);
+                log.info().attr("filterName", filterName).log("Successfully loaded entry filter");
             }
-            final EntryFilter entryFilter = load(metaData);
-            builder.put(filterName, entryFilter);
-            log.info().attr("filterName", filterName).log("Successfully loaded entry filter");
+            return builder.build().values().asList();
+        } catch (Throwable t) {
+            // The filters loaded so far are not returned to the caller, so nobody else can close them.
+            closeEntryFilters(loadedFilters);
+            throw t;
         }
-        return builder.build().values().asList();
     }
 
     public List<EntryFilter> getBrokerEntryFilters() {

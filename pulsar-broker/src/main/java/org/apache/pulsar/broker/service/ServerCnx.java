@@ -71,6 +71,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
@@ -2781,7 +2782,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
-            closeProducer(producer);
+            // closeProducer(producer) waits for the create response, and this producer gets none
+            closeProducer(producer, Optional.empty());
         } else {
             if (clusterURL.isPresent()) {
                 log.info()
@@ -3964,6 +3966,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .map(p -> p.subscriptionPatternMaxLength)
                     .orElseGet(conf::getSubscriptionPatternMaxLength);
 
+            // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+            // fetched from the cache again when the topics are filtered.
+            final boolean filterByPattern = effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength;
+            if (filterByPattern) {
+                try {
+                    service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .attr("requestId", requestId)
+                            .attr("topicsPattern", topicsPattern.get())
+                            .exception(e)
+                            .log("Error GetTopicsOfNamespace: invalid pattern");
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            }
+
             BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
             TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
                     .getTopicListSize(namespaceName.toString(), mode, properties);
@@ -3982,7 +4008,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     List<String> filteredTopics = topics;
 
                                                     if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                        if (filterByPattern) {
                                                             filterTopics = true;
                                                             TopicsPattern.RegexImplementation regexImpl =
                                                                     conf.getTopicsPatternRegexImplementation();
@@ -4034,11 +4060,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                     }).whenComplete((__, ___) -> {
                                         lookupSemaphore.release();
                                     }).exceptionally(ex -> {
+                                        listSizeHolder.resetIfInitializing();
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PatternSyntaxException
+                                                || cause instanceof com.google.re2j.PatternSyntaxException) {
+                                            commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                                                    "Invalid topics pattern: " + cause.getMessage());
+                                            return null;
+                                        }
                                         log.warn()
                                                 .attr("namespace", namespace)
                                                 .attr("requestId", requestId)
                                                 .log("Error GetTopicsOfNamespace for namespace [// by");
-                                        listSizeHolder.resetIfInitializing();
                                         commandSender.sendErrorResponse(requestId,
                                                 BrokerServiceException.getClientErrorCode(
                                                         new ServerMetadataException(ex)),
@@ -5040,6 +5073,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void closeProducer(Producer producer) {
+        CompletableFuture<Producer> producerFuture = producers.get(producer.getProducerId());
+        if (producerFuture != null && !producerFuture.isDone()) {
+            // The create request has no answer yet. A client that receives the close command first ignores that
+            // answer, and reconnects without the topic epoch of the answer.
+            producerFuture.whenCompleteAsync((created, ex) -> {
+                if (created == producer) {
+                    closeProducer(producer);
+                }
+            }, ctx.executor());
+            return;
+        }
         // removes producer-connection from map and send close command to producer
         safelyRemoveProducer(producer);
         closeProducer(producer.getProducerId(), producer.getEpoch(), Optional.empty());

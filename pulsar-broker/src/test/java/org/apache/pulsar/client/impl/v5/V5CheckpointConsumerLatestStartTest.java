@@ -39,8 +39,8 @@ import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 /**
- * An ungrouped {@link CheckpointConsumer} started at {@link Checkpoint#latest()} delivers every message
- * published after it started. A segment that a split or merge creates after that holds only such
+ * A {@link CheckpointConsumer} started at {@link Checkpoint#latest()}, grouped or not, delivers every
+ * message published after it started. A segment that a split or merge creates after that holds only such
  * messages, so it is read from its beginning, while the segments present at the start are read from
  * their end.
  */
@@ -62,6 +62,31 @@ public class V5CheckpointConsumerLatestStartTest extends V5ClientBaseTest {
 
         // The consumer learns of the children from a layout update, which its IO thread delivers, and
         // the producer can write to them before their readers attach. Make it write first every time.
+        List<String> sent;
+        try (AutoCloseable stall = stallIoThreads(consumerClient)) {
+            split(topic, activeSegmentIds(topic).get(0), 2);
+            sent = publish(producer, "post-split");
+        }
+
+        assertThat(receive(consumer, sent.size())).containsExactlyInAnyOrderElementsOf(sent);
+    }
+
+    @Test
+    public void testGroupedConsumerReadsSplitChildrenFromTheirBeginning() throws Exception {
+        String topic = newTopic(1);
+        @Cleanup
+        Producer<String> producer = newProducer(topic);
+        // A client of its own, so that stalling its IO thread leaves the producer running.
+        PulsarClient consumerClient = newV5Client();
+        @Cleanup
+        CheckpointConsumer<String> consumer = newGroupedLatestConsumer(consumerClient, topic);
+        producer.newMessage().key("k").value("before").send();
+        assertThat(receive(consumer, 1)).containsExactly("before");
+
+        // Same race as the ungrouped case: the controller pushes the post-split assignment over the
+        // member's session connection, which its IO thread delivers. Stalling them makes the producer
+        // write to the children first every time, so the member attaches with the children holding
+        // every post-split message.
         List<String> sent;
         try (AutoCloseable stall = stallIoThreads(consumerClient)) {
             split(topic, activeSegmentIds(topic).get(0), 2);
@@ -130,6 +155,15 @@ public class V5CheckpointConsumerLatestStartTest extends V5ClientBaseTest {
             throws Exception {
         return client.newCheckpointConsumer(Schema.string())
                 .topic(topic)
+                .startPosition(Checkpoint.latest())
+                .create();
+    }
+
+    private static CheckpointConsumer<String> newGroupedLatestConsumer(PulsarClient client, String topic)
+            throws Exception {
+        return client.newCheckpointConsumer(Schema.string())
+                .topic(topic)
+                .consumerGroup("group-latest-split")
                 .startPosition(Checkpoint.latest())
                 .create();
     }

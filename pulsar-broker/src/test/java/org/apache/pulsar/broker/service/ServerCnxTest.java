@@ -4805,6 +4805,22 @@ public class ServerCnxTest {
     }
 
     @Test
+    public void testGetTopicsOfNamespaceInvalidPattern() throws Exception {
+        resetChannel();
+        setChannelConnected();
+        for (var implementation : TopicsPattern.RegexImplementation.values()) {
+            svcConfig.setTopicsPatternRegexImplementation(implementation);
+            channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                    "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, "use/ns-abc/[", null, null));
+            CommandError error = (CommandError) getResponse();
+            assertThat(error.getError()).as("Invalid pattern with %s", implementation)
+                    .isEqualTo(ServerError.InvalidTopicName);
+            assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        }
+        channel.finish();
+    }
+
+    @Test
     public void testGetTopicsOfNamespaceFiltering() throws Exception {
         svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
         resetChannel();
@@ -4839,6 +4855,50 @@ public class ServerCnxTest {
         assertFalse(response.isChanged());
         assertTrue(response.isFiltered());
 
+        channel.finish();
+    }
+
+    @DataProvider(name = "unsupportedTopicDomainPatterns")
+    public Object[][] unsupportedTopicDomainPatterns() {
+        return new Object[][]{{"foo://public/default/.*"}, {"://public/default/.*"}, {"persistent://"}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testGetTopicsOfNamespaceWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The pattern is invalid. It must be rejected with the non-retriable InvalidTopicName error, like a pattern
+        // with a regex syntax error, and not with the retriable MetadataError of the generic failure branch: a
+        // client that retries retriable errors would retry this request that can never succeed.
+        channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
+                "use/ns-abc", 1, CommandGetTopicsOfNamespace.Mode.ALL, pattern, null, null));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsupportedTopicDomainPatterns")
+    public void testWatchTopicListWithUnsupportedTopicDomainPatternReturnsInvalidTopicName(String pattern)
+            throws Exception {
+        svcConfig.setEnableBrokerSideSubscriptionPatternEvaluation(true);
+        resetChannel();
+        setChannelConnected();
+        // The error must be InvalidTopicName, like for a pattern with a regex syntax error, and not the
+        // AuthorizationError of the generic failure branch.
+        channel.writeInbound(Commands.serializeWithSize(
+                Commands.newWatchTopicList(1, 2, "use/ns-abc", pattern, null)));
+        Object response = getResponse();
+        assertTrue(response instanceof CommandError, "expected a CommandError but got " + response);
+        CommandError error = (CommandError) response;
+        assertEquals(error.getRequestId(), 1);
+        assertEquals(error.getError(), ServerError.InvalidTopicName);
+        assertThat(error.getMessage()).startsWith("Invalid topics pattern: ");
         channel.finish();
     }
 
@@ -4977,7 +5037,11 @@ public class ServerCnxTest {
 
         channel.writeInbound(Commands.newGetTopicsOfNamespaceRequest(
                 "use/ns-abc", 14, CommandGetTopicsOfNamespace.Mode.ALL, jdkOnlyPattern, null, null));
-        assertThat(getResponse()).isInstanceOf(CommandError.class);
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class, err -> {
+            assertThat(err.getRequestId()).isEqualTo(14);
+            assertThat(err.getError()).isEqualTo(ServerError.InvalidTopicName);
+            assertThat(err.getMessage()).startsWith("Invalid topics pattern: ");
+        });
 
         svcConfig.setTopicsPatternRegexImplementation(TopicsPattern.RegexImplementation.JDK);
         channel.writeInbound(Commands.serializeWithSize(

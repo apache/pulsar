@@ -907,7 +907,9 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
     @Override
     public void markDeletePositionMoveForward() {
-        super.markDeletePositionMoveForward();
+        // Expiry or a backlog skip can advance mark-delete while deliveries are still in flight.
+        // Keep their pending acks so ack or disconnect can release each draining reference exactly once.
+        super.markDeletePositionMoveForward(!drainingHashesRequired);
         // reschedule a read with a backoff after moving the mark-delete position forward since there might have
         // been consumers that were blocked by hash and couldn't make progress
         reScheduleReadWithKeySharedUnblockingInterval();

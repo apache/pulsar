@@ -9801,19 +9801,19 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
             ManagedCursorImpl.MarkDeleteEntry queuedReset = cursor.pendingMarkDeleteOps.getFirst();
             assertTrue(queuedReset.resetsCursor);
-            assertEquals(queuedReset.properties, Map.of());
+            assertEquals(queuedReset.properties, Map.of("a", 1L));
         }
 
         cursor.readOperationCompleted();
         resetDone.get(10, TimeUnit.SECONDS);
 
-        // The reset replaces the properties, and the entry it persisted must match the state it installed.
-        assertEquals(cursor.getProperties(), Map.of());
+        // Reset retains the properties at admission, without the later putProperty change.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
 
         ledger.close();
         ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
-        assertEquals(reopenedCursor.getProperties(), Map.of());
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
         reopenedLedger.close();
     }
 
@@ -9849,6 +9849,27 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 }
             };
         }
+    }
+
+    @Test(timeOut = 20000)
+    void testResetCursorKeepsCursorProperties() throws Exception {
+        ManagedLedger ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        ManagedCursor c1 = ledger.openCursor("c1");
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        Map<String, Long> properties = Map.of("a", 1L, "rs", 1L);
+        c1.markDelete(positions.get(1), properties);
+        assertEquals(c1.getProperties(), properties);
+
+        c1.resetCursor(positions.get(3));
+        assertEquals(c1.getProperties(), properties, "cursor properties must survive resetCursor");
+
+        ledger.close();
+        ledger = factory.open("reset_cursor_keeps_properties", defaultConfig());
+        c1 = ledger.openCursor("c1");
+        assertEquals(c1.getProperties(), properties, "persisted cursor properties must survive resetCursor");
     }
 
 }
