@@ -1091,7 +1091,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private void resetForClusterSwitch(long generation) {
         log.info().attr("clusterGeneration", generation).log("Resetting the consumer state for the new cluster");
         seekCount.incrementAndGet();
-        unAckedMessageTracker.clear();
+        unAckedMessageTracker.reset();
         negativeAcksTracker.clear();
         // Sends nothing: the consumer stays Connecting until the new cluster confirms the subscription
         acknowledgmentsGroupingTracker.flushAndClean();

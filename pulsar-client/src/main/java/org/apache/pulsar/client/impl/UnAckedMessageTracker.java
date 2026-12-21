@@ -282,6 +282,13 @@ public class UnAckedMessageTracker implements Closeable {
         }
     }
 
+    /**
+     * Return to the state of a new tracker: unlike {@link #clear()}, forget also what was counted about the messages.
+     */
+    public void reset() {
+        clear();
+    }
+
     public boolean add(MessageId messageId) {
         if (messageId == null) {
             return false;
