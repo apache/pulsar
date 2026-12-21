@@ -604,7 +604,8 @@ public class WebService implements AutoCloseable {
         try {
             TlsFactoryInitContext initContext = TlsFactorySupport.initContext(
                     TlsFactorySupport.parseFactoryConfig(config.getTlsFactoryConfig()),
-                    pulsar.getExecutor(), pulsar.getExecutor(), pulsar.getOpenTelemetry().getOpenTelemetry());
+                    pulsar.getExecutor(), pulsar.getExecutor(),
+                    pulsar.getOpenTelemetry().getTelemetryWithBrokerMetrics());
             TlsFactorySupport.initializeBlocking(this.tlsFactory, initContext);
             this.reloadableServerTls = JettyTlsFactory.createReloadingServerFactory(this.tlsFactory, TlsPurpose.WEB,
                     pulsar.getExecutor(),

@@ -30,6 +30,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -66,6 +67,7 @@ import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
 import org.apache.pulsar.client.impl.schema.JSONSchema;
 import org.apache.pulsar.client.impl.schema.KeyValueSchemaImpl;
+import org.apache.pulsar.client.impl.schema.SchemaInfoImpl;
 import org.apache.pulsar.client.impl.schema.StringSchema;
 import org.apache.pulsar.client.impl.schema.generic.GenericAvroRecord;
 import org.apache.pulsar.client.impl.schema.generic.GenericAvroSchema;
@@ -78,6 +80,7 @@ import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.apache.pulsar.common.schema.SchemaInfoWithVersion;
+import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ProducerAck;
 import org.apache.pulsar.websocket.data.ProducerAcks;
@@ -165,6 +168,70 @@ public class TopicsTest extends SharedPulsarBaseTest {
         }
     }
 
+    @DataProvider(name = "invalidPayloads")
+    public Object[][] invalidPayloads() throws JsonProcessingException {
+        String int32Schema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo());
+        String booleanSchema = ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo());
+        return new Object[][] {
+                // no value schema: the default STRING schema
+                {null, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {null, "[{\"key\":\"my-key\",\"payload\":null}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\"}]", "Message payload is missing."},
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
+                // one invalid message rejects the whole request
+                {int32Schema, "[{\"key\":\"my-key\",\"payload\":\"1\"},"
+                        + "{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for INT32 schema."},
+                // the response does not echo the invalid input
+                {booleanSchema, "[{\"key\":\"my-key\",\"payload\":\"abc\"}]",
+                        "Invalid message payload for BOOLEAN schema."},
+        };
+    }
+
+    @Test(dataProvider = "invalidPayloads")
+    public void testProduceWithInvalidPayload(String valueSchema, String messages, String expectedMessage)
+            throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(valueSchema);
+        producerMessages.setMessages(createMessages(messages));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode(), responseCaptor.getValue().getMessage());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), expectedMessage);
+        PersistentTopic topic = (PersistentTopic) getTopicIfExists(topicName).get().orElseThrow();
+        Assert.assertEquals(topic.getNumberOfEntries(), 0);
+    }
+
+    @Test
+    public void testProduceWithInvalidKeyOfKeyValueSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.INT32.getSchemaInfo()));
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.STRING.getSchemaInfo()));
+        // the key is invalid, the payload is valid
+        producerMessages.setMessages(createMessages("[{\"key\":\"abc\",\"payload\":\"RestProducer:1\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Invalid message key for INT32 schema.");
+    }
+
     @Test
     public void testProduceWithNonNumericEventTime() throws Exception {
         admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
@@ -231,6 +298,38 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 Response.Status.BAD_REQUEST.getStatusCode(),
                 "A request body without messages must be rejected with 400, but got "
                         + response.getResponse().getStatus() + ": " + response.getMessage());
+    }
+
+    @Test
+    public void testProduceToTopicWithNullMessageIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createNonPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setMessages(Arrays.asList((ProducerMessage) null));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Messages list contains a null message.");
+    }
+
+    @Test
+    public void testProduceToTopicPartitionWithNullMessageIsRejectedWithBadRequest() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setMessages(Arrays.asList((ProducerMessage) null));
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        Assert.assertEquals(responseCaptor.getValue().getMessage(), "Messages list contains a null message.");
     }
 
     private static ProducerMessages createMessagesWithNonNumericEventTime() throws JsonProcessingException {
@@ -549,6 +648,36 @@ public class TopicsTest extends SharedPulsarBaseTest {
             msg = consumer.receive(2, TimeUnit.SECONDS);
             Assert.assertEquals(expectedMsg.get(i), Schema.INT64.decode(msg.getData()));
             Assert.assertEquals("my-key", msg.getKey());
+        }
+    }
+
+    @Test
+    public void testProduceWithBooleanSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        @Cleanup
+        Consumer<Boolean> consumer = pulsarClient.newConsumer(Schema.BOOL)
+                .topic(topicName)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(Schema.BOOL.getSchemaInfo()));
+        producerMessages.setMessages(createMessages("["
+                + "{\"key\":\"my-key\",\"payload\":\"true\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"FALSE\"},"
+                + "{\"key\":\"my-key\",\"payload\":\"True\"}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.OK.getStatusCode());
+        for (boolean expected : new boolean[] {true, false, true}) {
+            Message<Boolean> msg = consumer.receive(2, TimeUnit.SECONDS);
+            Assert.assertNotNull(msg);
+            Assert.assertEquals(msg.getValue(), Boolean.valueOf(expected));
         }
     }
 
@@ -945,15 +1074,162 @@ public class TopicsTest extends SharedPulsarBaseTest {
                 false, producerMessages);
         ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
         verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
-        Assert.assertTrue(responseCaptor.getValue().getMessage().startsWith("Fail to publish message:"
-                + "java.util.concurrent.ExecutionException: org.apache.pulsar.broker.service.schema.exceptions."
-                + "SchemaException: Unable to add schema SchemaData(type=KEY_VALUE, isDeleted=false, "
-                + "timestamp="));
-        Assert.assertTrue(responseCaptor.getValue().getMessage().endsWith(
-                "user=Rest Producer, data=[0, 0, 0, 0, 0, 0, 0, 0], "
-                + "props={key.schema.properties={\"__charset\":\"UTF-8\"}, value.schema.properties={\"__charset\":"
-                + "\"UTF-8\"}, value.schema.type=STRING, key.schema.name=String, value.schema.name=String, "
-                + "kv.encoding.type=SEPARATED, key.schema.type=STRING}) to topic " + topicName));
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.CONFLICT.getStatusCode());
+    }
+
+    @Test
+    public void testProduceWithInvalidSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, createMessagesWithInvalidAvroSchema());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        // 422 Unprocessable Entity, as the admin schema endpoint answers for invalid schema data
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
+    }
+
+    @Test
+    public void testProduceToPartitionWithInvalidSchema() throws Exception {
+        admin.topics().createPartitionedTopic("persistent://" + testTenant + "/"
+                + testNamespace + "/" + testTopicName, 2);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopicPartition(asyncResponse, testTenant, testNamespace, testTopicName,
+                1, false, createMessagesWithInvalidAvroSchema());
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
+    }
+
+    @Test
+    public void testProduceWithUnparsableSchema() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema("this is not a schema");
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
+    public void testProduceWithSchemaWithoutType() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Value schema without a name and a type
+        ProducerMessages valueSchemaRequest = new ProducerMessages();
+        valueSchemaRequest.setValueSchema("{}");
+        valueSchemaRequest.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, valueSchemaRequest);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+        // Key schema with a name but without a type
+        ProducerMessages keySchemaRequest = new ProducerMessages();
+        keySchemaRequest.setKeySchema("{\"name\":\"no-type\"}");
+        keySchemaRequest.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        keySchemaRequest.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, keySchemaRequest);
+        responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(),
+                Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
+    public void testProduceWithSchemaWithoutData() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Value schema with a type but without a schema definition
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema("{\"type\":\"AVRO\"}");
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
+    }
+
+    @Test
+    public void testProduceWithPrimitiveSchemaWithoutData() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Primitive value schema without a schema definition, like Schema.STRING whose data is empty
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema("{\"type\":\"STRING\"}");
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getStatus(), Response.Status.OK.getStatusCode());
+        ProducerAcks response = (ProducerAcks) responseCaptor.getValue().getEntity();
+        Assert.assertEquals(response.getMessagePublishResults().size(), 1);
+        Assert.assertEquals(response.getMessagePublishResults().get(0).getErrorCode(), 0);
+    }
+
+    @Test
+    public void testProduceWithKeySchemaWithoutData() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // Key schema with a type but without a schema definition
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema("{\"type\":\"AVRO\"}");
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertEquals(responseCaptor.getValue().getResponse().getStatus(), 422);
+    }
+
+    @Test(timeOut = 30000)
+    public void testProduceWithNestedKeyValueKeySchemaWithoutDataDoesNotHang() throws Exception {
+        String topicName = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createNonPartitionedTopic(topicName);
+        // A nested KEY_VALUE key schema without schema data makes the schema validator throw a runtime
+        // exception synchronously; the request must still be answered with an error instead of hanging.
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setKeySchema("{\"type\":\"KEY_VALUE\"}");
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(StringSchema.utf8().getSchemaInfo()));
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        AsyncResponse asyncResponse = mock(AsyncResponse.class);
+        topics.produceOnPersistentTopic(asyncResponse, testTenant, testNamespace, testTopicName,
+                false, producerMessages);
+        ArgumentCaptor<RestException> responseCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(asyncResponse, timeout(5000).times(1)).resume(responseCaptor.capture());
+        Assert.assertTrue(responseCaptor.getValue().getResponse().getStatus() >= 400);
+    }
+
+    private static ProducerMessages createMessagesWithInvalidAvroSchema() throws JsonProcessingException {
+        SchemaInfoImpl valueSchema = new SchemaInfoImpl();
+        valueSchema.setType(SchemaType.AVRO);
+        valueSchema.setSchema("this is not an avro schema".getBytes(StandardCharsets.UTF_8));
+        ProducerMessages producerMessages = new ProducerMessages();
+        producerMessages.setValueSchema(ObjectMapperFactory.getMapper().getObjectMapper()
+                .writeValueAsString(valueSchema));
+        producerMessages.setMessages(createMessages("[{\"key\":\"my-key\",\"payload\":\"value\",\"sequenceId\":1}]"));
+        return producerMessages;
     }
 
     @Test
