@@ -1374,7 +1374,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             category = CATEGORY_POLICIES,
             doc = "Apply dispatch rate limiting on batch message instead individual "
                     + "messages with in batch message. (Default is disabled)")
-        private boolean dispatchThrottlingOnBatchMessageEnabled = false;
+        private volatile boolean dispatchThrottlingOnBatchMessageEnabled = false;
 
     @FieldContext(
         dynamic = true,
@@ -1810,7 +1810,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
             dynamic = true,
             doc = "Whether allow topic level entry filters policies overrides broker configuration."
     )
-    private boolean allowOverrideEntryFilters = false;
+    private volatile boolean allowOverrideEntryFilters = false;
 
     @FieldContext(
         dynamic = true,

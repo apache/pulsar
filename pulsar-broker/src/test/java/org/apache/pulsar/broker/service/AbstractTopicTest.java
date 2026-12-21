@@ -23,6 +23,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertEquals;
@@ -30,6 +32,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
+import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -78,6 +81,24 @@ public class AbstractTopicTest {
         final var subscriptions = new ConcurrentHashMap<String, Subscription>();
         subscriptions.put("subscription", subscription);
         when(topic.getSubscriptions()).thenAnswer(invocation -> subscriptions);
+    }
+
+    @Test
+    public void testRefreshSubscriptionEntryFiltersContinuesAfterFailure() {
+        final AbstractSubscription failing = mock(AbstractSubscription.class);
+        when(failing.getDispatcher()).thenThrow(new RuntimeException("expected"));
+        final AbstractBaseDispatcher dispatcher = mock(AbstractBaseDispatcher.class);
+        final AbstractSubscription healthy = mock(AbstractSubscription.class);
+        when(healthy.getDispatcher()).thenReturn(dispatcher);
+
+        final var subscriptions = new LinkedHashMap<String, Subscription>();
+        subscriptions.put("failing", failing);
+        subscriptions.put("healthy", healthy);
+        when(topic.getSubscriptions()).thenAnswer(invocation -> subscriptions);
+
+        topic.refreshSubscriptionEntryFilters();
+
+        verify(dispatcher, times(1)).refreshEntryFilters();
     }
 
     @Test

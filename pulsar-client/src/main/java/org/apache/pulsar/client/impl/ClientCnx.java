@@ -1701,8 +1701,10 @@ public class ClientCnx extends PulsarHandler {
     private TransactionMetaStoreHandler checkAndGetTransactionMetaStoreHandler(long tcId) {
         TransactionMetaStoreHandler handler = transactionMetaStoreHandlers.get(tcId);
         if (handler == null) {
-            channel().close();
-            log.warn("Close the channel since can't get the transaction meta store handler, will reconnect later.");
+            // The connection is shared with producers and consumers, and a handler that moved to another leader has
+            // already deregistered from it, so a late response is dropped; the request is retried by its handler.
+            log.warn().attr("tcId", tcId)
+                    .log("Dropping a transaction coordinator response, no handler is registered");
         }
         return handler;
     }
@@ -2049,6 +2051,11 @@ public class ClientCnx extends PulsarHandler {
         transactionMetaStoreHandlers.put(transactionMetaStoreId, handler);
     }
 
+    void removeTransactionMetaStoreHandler(final long transactionMetaStoreId,
+                                           final TransactionMetaStoreHandler handler) {
+        transactionMetaStoreHandlers.remove(transactionMetaStoreId, handler);
+    }
+
     void registerTopicListWatcher(final long watcherId, final TopicListWatcher watcher) {
         topicListWatchers.put(watcherId, watcher);
 
@@ -2111,6 +2118,8 @@ public class ClientCnx extends PulsarHandler {
             return new PulsarClientException.ProducerBusyException(errorMsg);
         case ConsumerBusy:
             return new PulsarClientException.ConsumerBusyException(errorMsg);
+        case InvalidTopicName:
+            return new PulsarClientException.InvalidTopicNameException(errorMsg);
         case MetadataError:
             return new PulsarClientException.BrokerMetadataException(errorMsg);
         case PersistenceError:
@@ -2154,6 +2163,8 @@ public class ClientCnx extends PulsarHandler {
             return ServerError.ProducerBusy;
         } else if (ex instanceof PulsarClientException.ConsumerBusyException) {
             return ServerError.ConsumerBusy;
+        } else if (ex instanceof PulsarClientException.InvalidTopicNameException) {
+            return ServerError.InvalidTopicName;
         } else if (ex instanceof PulsarClientException.BrokerMetadataException) {
             return ServerError.MetadataError;
         } else if (ex instanceof PulsarClientException.BrokerPersistenceException) {

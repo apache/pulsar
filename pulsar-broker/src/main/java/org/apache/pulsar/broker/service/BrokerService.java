@@ -255,7 +255,7 @@ public class BrokerService implements Closeable {
     public static final GetStatsOptions SCALAR_STATS_OPTIONS = GetStatsOptions.builder()
             .excludePublishers(true)
             .excludeConsumers(true)
-            .skipDrainingHashStats(true)
+            .skipKeySharedConsumerDetails(true)
             .build();
     private static final double GRACEFUL_SHUTDOWN_QUIET_PERIOD_RATIO_OF_TOTAL_TIMEOUT = 0.25d;
     private static final double GRACEFUL_SHUTDOWN_TIMEOUT_RATIO_OF_TOTAL_TIMEOUT = 0.5d;
@@ -1801,8 +1801,15 @@ public class BrokerService implements Closeable {
         }
     }
 
-    private void failTopicFuture(String topic, CompletableFuture<Optional<Topic>> topicFuture, Throwable throwable) {
-        pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+    @VisibleForTesting
+    void failTopicFuture(String topic, CompletableFuture<Optional<Topic>> topicFuture, Throwable throwable) {
+        try {
+            pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+        } catch (RejectedExecutionException e) {
+            // The executor is shut down while the broker is closing. Remove the entry here and go on, otherwise
+            // topicFuture is never completed and the callers waiting for the topic hang.
+            topics.remove(topic, topicFuture);
+        }
         final Throwable rc = FutureUtil.unwrapCompletionException(throwable);
         // It will trigger the logging for exception and traced latencies in topicFuture's exceptionally callback, so
         // we don't need to add an extra log before it.
@@ -2902,7 +2909,13 @@ public class BrokerService implements Closeable {
                                 if (!createIfMissing && exception instanceof ManagedLedgerNotFoundException) {
                                     context.finishTrace(openMlTracePoint, null);
                                     // We were just trying to load a topic and the topic doesn't exist
-                                    pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+                                    try {
+                                        pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+                                    } catch (RejectedExecutionException e) {
+                                        // The Pulsar executor is shut down while the broker is closing. Remove the
+                                        // entry inline so that the futures below are always completed.
+                                        topics.remove(topic, topicFuture);
+                                    }
                                     loadFuture.completeExceptionally(exception);
                                     topicFuture.complete(Optional.empty());
                                 } else {
@@ -4448,6 +4461,10 @@ public class BrokerService implements Closeable {
         registerConfigurationListener("dispatchThrottlingRatePerSubscriptionInByte", (dispatchRatePerTopicInByte) -> {
             updateSubscriptionMessageDispatchRate();
         });
+        // add listener to apply "allowOverrideEntryFilters" to the existing subscriptions
+        registerConfigurationListener("allowOverrideEntryFilters", allowOverrideEntryFilters -> {
+            updateSubscriptionEntryFilters();
+        });
         // add listener to update "dispatcherPauseOnAckStatePersistentEnabled" in byte for subscription
         registerConfigurationListener("dispatcherPauseOnAckStatePersistentEnabled", (dispatchRatePerTopicInByte) -> {
             updateDispatchPauseOnAckStatePersistentEnabled();
@@ -4601,6 +4618,16 @@ public class BrokerService implements Closeable {
                 if (topic instanceof AbstractTopic) {
                     ((AbstractTopic) topic).updateBrokerDispatchRate();
                     ((AbstractTopic) topic).updateDispatchRateLimiter();
+                }
+            });
+        });
+    }
+
+    private void updateSubscriptionEntryFilters() {
+        this.pulsar().getExecutor().execute(() -> {
+            forEachTopic(topic -> {
+                if (topic instanceof AbstractTopic) {
+                    ((AbstractTopic) topic).refreshSubscriptionEntryFilters();
                 }
             });
         });
