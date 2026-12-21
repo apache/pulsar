@@ -56,6 +56,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.FunctionStatus;
 import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.request.body.multipart.ByteArrayPart;
 import org.asynchttpclient.request.body.multipart.FilePart;
@@ -531,6 +532,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             String url = requestUrl(target);
+            // build the request before opening the file: adding the auth headers can fail
+            Request request = addAuthHeaders(functions, get(url)).build();
             File file = new File(destinationPath);
             if (!file.exists()) {
                 if (file.getParentFile() != null && !file.getParentFile().exists()) {
@@ -540,11 +543,10 @@ public class FunctionsImpl extends ComponentResource implements Functions {
             }
             FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
 
-            RequestBuilder builder = get(url);
-
-            CompletableFuture<org.asynchttpclient.Response> responseFuture =
-                    asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build(),
-                            () -> new AsyncCompletionHandlerBase() {
+            CompletableFuture<org.asynchttpclient.Response> responseFuture;
+            try {
+                responseFuture = asyncHttpRequestExecutor.executeRequest(request,
+                        () -> new AsyncCompletionHandlerBase() {
 
                             @Override
                             public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
@@ -552,6 +554,15 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                                 return State.CONTINUE;
                             }
                         });
+            } catch (Exception e) {
+                // the response future, which closes the file, does not exist: close it here
+                try {
+                    os.close();
+                } catch (IOException closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
 
             responseFuture
                     .whenComplete((response, throwable) -> {
