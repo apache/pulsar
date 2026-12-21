@@ -9849,19 +9849,19 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
             assertEquals(cursor.pendingMarkDeleteOps.size(), 1);
             ManagedCursorImpl.MarkDeleteEntry queuedReset = cursor.pendingMarkDeleteOps.getFirst();
             assertTrue(queuedReset.resetsCursor);
-            assertEquals(queuedReset.properties, Map.of());
+            assertEquals(queuedReset.properties, Map.of("a", 1L));
         }
 
         cursor.readOperationCompleted();
         resetDone.get(10, TimeUnit.SECONDS);
 
-        // The reset replaces the properties, and the entry it persisted must match the state it installed.
-        assertEquals(cursor.getProperties(), Map.of());
+        // Reset retains the properties at admission, without the later putProperty change.
+        assertEquals(cursor.getProperties(), Map.of("a", 1L));
 
         ledger.close();
         ManagedLedger reopenedLedger = factory.open(ledgerName, defaultConfig());
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
-        assertEquals(reopenedCursor.getProperties(), Map.of());
+        assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
         reopenedLedger.close();
     }
 
