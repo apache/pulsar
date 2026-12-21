@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -339,8 +340,8 @@ public class TemporaryReadHandleLifecycleTest extends MockedBookKeeperTestCase {
             assertThat(deletion).isNotDone();
             Futures.CloseFuture closing = new Futures.CloseFuture();
             reopened.asyncClose(closing, null);
-            // Unload waits for the in-flight cursor metadata delete, including a failed delete.
-            assertThat(closing).isNotDone();
+            // Even a close that skips the pending metadata delete can still be incomplete when asyncClose returns.
+            assertThatThrownBy(() -> closing.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
             releaseDelete.complete(null);
             closing.get(5, TimeUnit.SECONDS);
             assertThatThrownBy(() -> deletion.get(5, TimeUnit.SECONDS))
