@@ -3178,4 +3178,34 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             return !serviceUnitsAwaitingInit.isEmpty();
         }
     }
+
+    @Test
+    public void testHealthCheckFailsFastWhenPulsarExecutorIsShutDown() throws Exception {
+        // A channel of its own that is never started, whose PulsarService has a shut-down executor, as in
+        // PulsarService.closeAsync before the load manager is stopped
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var channel = spy(new ServiceUnitStateChannelImpl(pulsar1));
+        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+        doReturn(pulsarAdmin).when(channel).getPulsarAdmin();
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        failBrokerHealthChecks.set(true);
+        try {
+            var future = channel.healthCheckBrokerAsync("broker-x");
+
+            // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
+            // caller's timeout.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(future.isDone(),
+                            "The health-check future is never completed when the executor rejects the retry"));
+            var e = expectThrows(ExecutionException.class, future::get);
+            assertTrue(e.getCause() instanceof RejectedExecutionException, "" + e.getCause());
+        } finally {
+            failBrokerHealthChecks.set(false);
+        }
+    }
 }
