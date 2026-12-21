@@ -103,8 +103,8 @@ public class ShadowReplicator extends PersistentReplicator {
                                 replicatorId, entry.getPosition());
                     }
                     skipRemainingMessages = true;
-                    if (producer == null && !inFlightTask.isSkipReadResultDueToCursorRewind()) {
-                        // A disconnect cleared the producer during this batch. Nothing else rewinds the cursor.
+                    if (!inFlightTask.isSkipReadResultDueToCursorRewind()) {
+                        // The producer was disconnected during this batch. Nothing else rewinds the cursor.
                         beforeTerminateOrCursorRewinding(ReasonOfWaitForCursorRewinding.Disconnecting);
                         doRewindCursorAndDelayReadRetry();
                     }

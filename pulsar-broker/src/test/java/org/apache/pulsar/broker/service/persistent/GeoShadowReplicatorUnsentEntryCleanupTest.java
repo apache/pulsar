@@ -187,7 +187,9 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         for (Entry entry : entries) {
             verify(entry).release();
         }
-        assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isZero();
+        // The batch gave back its permits. The next read uses one permit while there is no producer.
+        assertThat(replicator.hasPendingRead()).as("the entries are read again").isTrue();
+        assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isEqualTo(1);
         verify(fixture.cursor).rewind();
         if (shadow) {
             // ShadowReplicator retains a sent entry once more than it releases it. #25732 fixed this on master.

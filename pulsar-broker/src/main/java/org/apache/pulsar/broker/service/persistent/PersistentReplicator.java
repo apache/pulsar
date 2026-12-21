@@ -322,7 +322,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 log.debug("Skip the reading because there is a pending read task");
             } else if (waitForCursorRewindingRefCnf > 0) {
                 log.debug("Skip the reading due to new detected schema");
-            } else if (state != Started) {
+            } else if (state != Started && state != Disconnected) {
+                // A disconnected replicator does read, because readEntriesComplete starts the producer again.
                 log.debug("Skip the reading because producer has not started");
             } else {
                 int permits = getPermitsIfNoPendingRead();
@@ -482,7 +483,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         boolean atLeastOneMessageSentForReplication = replicateEntries(entries, inFlightTask);
 
-        if (atLeastOneMessageSentForReplication && !isWritable()) {
+        if (atLeastOneMessageSentForReplication && !isWritable() && getInflightMessagesCount() > 0) {
             // Don't read any more entries until the current pending entries are persisted
             if (log.isDebugEnabled()) {
                 log.debug("[{}] Pausing replication traffic. at-least-one: {} is-writable: {}", replicatorId,
@@ -631,8 +632,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
     }
 
     private void handleReadFailure(ManagedLedgerException exception, Object ctx) {
-        if (state != Started) {
-            log.info("[{}] Replicator was disconnected while reading entries."
+        if (state == Terminating || state == Terminated) {
+            log.info("[{}] Replicator was terminated while reading entries."
                             + " Stop reading. Replicator state: {}",
                     replicatorId, STATE_UPDATER.get(this));
             return;
