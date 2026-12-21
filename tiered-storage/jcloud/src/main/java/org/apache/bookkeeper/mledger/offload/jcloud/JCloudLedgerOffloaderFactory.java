@@ -27,7 +27,6 @@ import org.apache.bookkeeper.mledger.LedgerOffloaderStatsDisable;
 import org.apache.bookkeeper.mledger.offload.jcloud.impl.BlobStoreManagedLedgerOffloader;
 import org.apache.bookkeeper.mledger.offload.jcloud.impl.OffsetsCache;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.JCloudBlobStoreProvider;
-import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 
 /**
@@ -52,10 +51,7 @@ public class JCloudLedgerOffloaderFactory implements LedgerOffloaderFactory<Blob
                                                   OrderedScheduler scheduler,
                                                   LedgerOffloaderStats offloaderStats) throws IOException {
 
-        TieredStorageConfiguration config =
-                TieredStorageConfiguration.create(offloadPolicies.toProperties());
-        return BlobStoreManagedLedgerOffloader.create(config, userMetadata, scheduler, scheduler, offloaderStats,
-                entryOffsetsCache);
+        return create(offloadPolicies, userMetadata, scheduler, scheduler, offloaderStats);
     }
 
     @Override
@@ -64,10 +60,8 @@ public class JCloudLedgerOffloaderFactory implements LedgerOffloaderFactory<Blob
                                                   OrderedScheduler readExecutor,
                                                   LedgerOffloaderStats offloaderStats) throws IOException {
 
-        TieredStorageConfiguration config =
-                TieredStorageConfiguration.create(offloadPolicies.toProperties());
-        return BlobStoreManagedLedgerOffloader.create(config, userMetadata, scheduler, readExecutor, offloaderStats,
-                entryOffsetsCache);
+        return BlobStoreManagedLedgerOffloader.createFromPolicies(offloadPolicies, userMetadata, scheduler,
+                readExecutor, offloaderStats, entryOffsetsCache);
     }
 
     @Override

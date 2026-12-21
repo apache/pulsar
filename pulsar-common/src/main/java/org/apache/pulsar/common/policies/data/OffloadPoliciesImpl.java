@@ -20,6 +20,7 @@ package org.apache.pulsar.common.policies.data;
 
 import static org.apache.pulsar.common.util.FieldParser.value;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.base.Strings;
 import java.io.Serializable;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -37,6 +38,7 @@ import java.util.stream.Collectors;
 import lombok.CustomLog;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.SneakyThrows;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -45,7 +47,7 @@ import org.apache.commons.lang3.StringUtils;
 @CustomLog
 @Data
 @NoArgsConstructor
-public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
+public class OffloadPoliciesImpl implements Serializable, OffloadPolicies, Cloneable {
 
     private static final long serialVersionUID = 0L;
 
@@ -206,6 +208,16 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
     @Configuration
     @JsonProperty(access = JsonProperty.Access.READ_WRITE)
     private Integer managedLedgerOffloadReadBufferSizeInBytes;
+
+    @Override
+    @SneakyThrows(CloneNotSupportedException.class)
+    public OffloadPoliciesImpl clone() {
+        OffloadPoliciesImpl copy = (OffloadPoliciesImpl) super.clone();
+        if (managedLedgerExtraConfigurations != null) {
+            copy.managedLedgerExtraConfigurations = new HashMap<>(managedLedgerExtraConfigurations);
+        }
+        return copy;
+    }
 
     public static OffloadPoliciesImpl create(String driver, String region, String bucket, String endpoint,
                                              String role, String roleSessionName,
@@ -456,9 +468,17 @@ public class OffloadPoliciesImpl implements Serializable, OffloadPolicies {
             }
             if (allConfigValuesAreNull) {
                 return null;
-            } else {
-                return offloadPolicies;
             }
+            // An explicitly empty namespace credential can clear a broker credential. Normalize only after merging.
+            if (offloadPolicies.isS3Driver()) {
+                offloadPolicies.s3ManagedLedgerOffloadRole =
+                        Strings.emptyToNull(offloadPolicies.s3ManagedLedgerOffloadRole);
+                offloadPolicies.s3ManagedLedgerOffloadCredentialId =
+                        Strings.emptyToNull(offloadPolicies.s3ManagedLedgerOffloadCredentialId);
+                offloadPolicies.s3ManagedLedgerOffloadCredentialSecret =
+                        Strings.emptyToNull(offloadPolicies.s3ManagedLedgerOffloadCredentialSecret);
+            }
+            return offloadPolicies;
         } catch (Exception e) {
             log.error().exception(e).log("Failed to merge configuration.");
             return null;

@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -283,6 +284,34 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
         assertTrue(context.getPulsarService().isRunning());
         verify(offloader, never()).checkStorageAsync(any());
+    }
+
+    @Test
+    public void testReuseNamespaceOffloaderWithEmptyS3Role() throws Exception {
+        @Cleanup PulsarTestContext context = PulsarTestContext.builderForNonStartableContext()
+                .spyConfigCustomizer(spies -> spies.pulsarService(SpyConfig.SpyType.SPY))
+                .build();
+        PulsarService service = context.getPulsarService();
+        doAnswer(call -> {
+            LedgerOffloader offloader = mock(LedgerOffloader.class);
+            doReturn(call.getArgument(0)).when(offloader).getOffloadPolicies();
+            return offloader;
+        }).when(service).createManagedLedgerOffloader(any());
+
+        NamespaceName namespace = NamespaceName.get("tenant/ns");
+        Properties broker = new Properties();
+        OffloadPoliciesImpl policies = OffloadPoliciesImpl.builder().managedLedgerOffloadDriver("aws-s3").build();
+        LedgerOffloader first = service.getManagedLedgerOffloader(namespace,
+                OffloadPoliciesImpl.mergeConfiguration(null, policies, broker));
+        policies.setS3ManagedLedgerOffloadRole("");
+        assertSame(first, service.getManagedLedgerOffloader(namespace,
+                OffloadPoliciesImpl.mergeConfiguration(null, policies, broker)));
+        verify(first, never()).close();
+
+        policies.setS3ManagedLedgerOffloadRole("new-role");
+        assertThat(service.getManagedLedgerOffloader(namespace,
+                OffloadPoliciesImpl.mergeConfiguration(null, policies, broker))).isNotSameAs(first);
+        verify(first).close();
     }
 
     private PulsarTestContext newContextWithOffloader(LedgerOffloader offloader, int timeoutSeconds) {
