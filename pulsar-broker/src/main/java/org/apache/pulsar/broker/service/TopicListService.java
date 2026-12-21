@@ -595,7 +595,20 @@ public class TopicListService {
                              TopicsPattern.RegexImplementation topicsPatternRegexImplementation,
                              String topicsHash, Semaphore lookupSemaphore, WatchTopicListRequest request) {
         // remove the domain scheme from the topic pattern
-        final String strippedPattern = TopicList.removeTopicDomainScheme(topicsPatternString);
+        final String strippedPattern;
+        try {
+            strippedPattern = TopicList.removeTopicDomainScheme(topicsPatternString);
+        } catch (Exception e) {
+            log.warn("[{}] Unable to create topic list watcher: Invalid pattern: {} on namespace {}",
+                    connection.toString(), topicsPatternString, namespaceName);
+            failWatchTopicListRequest(request, e);
+            if (connection.isActive()) {
+                connection.getCommandSender().sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                        "Invalid topics pattern: " + e.getMessage());
+            }
+            lookupSemaphore.release();
+            return;
+        }
 
         WatcherFuture existingFuture = request != null ? request.watcherFuture() : watchers.get(watcherId);
         WatcherFuture.Registration matchingRegistration = getMatchingExistingWatcherRegistration(
