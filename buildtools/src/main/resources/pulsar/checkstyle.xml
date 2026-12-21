@@ -220,6 +220,8 @@ page at http://checkstyle.sourceforge.net/config.html -->
         <!-- Replaces JavadocStyle, which Checkstyle 13.9.0 removed in favor of SummaryJavadoc. -->
         <module name="SummaryJavadoc">
             <property name="severity" value="error"/>
+            <!-- Keep the message matched by suppressions.xml independent of the JVM locale. -->
+            <message key="summary.javaDoc.missing" value="Summary javadoc is missing."/>
         </module>
 
         <!--

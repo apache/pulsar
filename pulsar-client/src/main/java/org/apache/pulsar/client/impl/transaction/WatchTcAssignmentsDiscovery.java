@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.transaction;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -53,7 +54,7 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     private final long watchId = WATCH_ID_GENERATOR.incrementAndGet();
     private final Backoff reconnectBackoff;
 
-    private final Map<Long, TransactionMetaStoreHandler> handlers = new ConcurrentHashMap<>();
+    private final Map<Long, TransactionMetaStoreHandler> handlers;
     private final AtomicLong epoch = new AtomicLong(0);
     private volatile int parallelism;
 
@@ -67,7 +68,14 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
     private volatile boolean useProxy;
 
     WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient) {
+        this(pulsarClient, new ConcurrentHashMap<>());
+    }
+
+    @VisibleForTesting
+    WatchTcAssignmentsDiscovery(PulsarClientImpl pulsarClient,
+                                Map<Long, TransactionMetaStoreHandler> handlers) {
         this.pulsarClient = pulsarClient;
+        this.handlers = handlers;
         this.reconnectBackoff = Backoff.builder()
                 .initialDelay(Duration.ofMillis(100))
                 .maxBackoff(Duration.ofSeconds(30))
@@ -184,6 +192,12 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
                         .log("Skipping TC assignment with unusable leader URL");
             }
         }
+        if (closed) {
+            // close() may have swept the handlers before this snapshot inserted its own, which nobody
+            // else would close. close() sets closed before it sweeps, and a sweep closes every handler
+            // it removes, so either close() sees a handler inserted above or this check sees closed.
+            closeHandlers();
+        }
         if (!initialSnapshotFuture.isDone()) {
             initialSnapshotFuture.complete(null);
         }
@@ -278,13 +292,22 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
                 c.ctx().writeAndFlush(Commands.newWatchTcAssignmentsClose(watchId));
             }
         }
-        handlers.values().forEach(handler -> {
+        closeHandlers();
+    }
+
+    private void closeHandlers() {
+        // Whoever removes a handler from the map closes it. A handler inserted by a concurrent
+        // snapshot is therefore never dropped unclosed, which clear() would do.
+        for (Long tcId : handlers.keySet()) {
+            TransactionMetaStoreHandler handler = handlers.remove(tcId);
+            if (handler == null) {
+                continue;
+            }
             try {
                 handler.close();
             } catch (Exception e) {
                 log.warn().exception(e).log("Close transaction meta store handler error");
             }
-        });
-        handlers.clear();
+        }
     }
 }

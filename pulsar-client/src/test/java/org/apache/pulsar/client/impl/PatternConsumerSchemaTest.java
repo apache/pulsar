@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerDeregistered;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.mockClientCnx;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,18 +103,23 @@ public class PatternConsumerSchemaTest {
             CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(PARTITIONS);
             Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).hasSize(2));
             ConsumerImpl<byte[]> healthy = consumer.consumers.get(PARTITIONS.get(0));
+            ConsumerImpl<byte[]> failed = consumer.consumers.get(PARTITIONS.get(1));
+            assertConsumerRegistered(cnx, failed);
             ResourceSchema shared = (ResourceSchema) healthy.schema;
-            assertThat(consumer.consumers.get(PARTITIONS.get(1)).schema).isSameAs(shared);
+            assertThat(failed.schema).isSameAs(shared);
             failSubscribe(failedSubscribe);
 
             assertThat(adding).failsWithin(Duration.ofSeconds(5));
             assertThat(consumer.getConsumers()).containsExactly(healthy);
+            assertConsumerRegistered(cnx, healthy);
+            assertConsumerDeregistered(cnx, failed);
             assertThat(shared.closeCount.get()).as("failed sibling must not close a shared schema").isZero();
             assertDecodes(healthy);
 
             client.getConfiguration().setOperationTimeoutMs(30000);
             consumer.topicsChangeListener.onTopicsAdded(List.of(PARTITIONS.get(1))).get(5, TimeUnit.SECONDS);
             assertThat(consumer.consumers.get(PARTITIONS.get(0))).isSameAs(healthy);
+            consumer.getConsumers().forEach(child -> assertConsumerRegistered(cnx, child));
             assertDecodes(healthy);
             assertDecodes(consumer.consumers.get(PARTITIONS.get(1)));
         } finally {
@@ -134,11 +141,7 @@ public class PatternConsumerSchemaTest {
             Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).hasSize(2));
             ResourceSchema attemptSchema = (ResourceSchema) consumer.consumers.get(PARTITIONS.get(0)).schema;
             assertThat(attemptSchema).isNotSameAs(template);
-            failSubscribe(firstSubscribe);
-            failSubscribe(secondSubscribe);
-
-            assertThat(adding).failsWithin(Duration.ofSeconds(5));
-            assertThat(consumer.getConsumers()).isEmpty();
+            failBothSubscriptions(consumer, adding, firstSubscribe, secondSubscribe);
             assertThat(attemptSchema.closeCount.get()).as("last failed child releases the topic schema once")
                     .isEqualTo(1);
 
@@ -163,10 +166,7 @@ public class PatternConsumerSchemaTest {
         try {
             CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(PARTITIONS);
             Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).hasSize(2));
-            failSubscribe(firstSubscribe);
-            failSubscribe(secondSubscribe);
-            assertThat(adding).failsWithin(Duration.ofSeconds(5));
-            assertThat(consumer.getConsumers()).isEmpty();
+            failBothSubscriptions(consumer, adding, firstSubscribe, secondSubscribe);
             assertThat(template.closeCount.get()).as("template remains available to the next subscription").isZero();
 
             client.getConfiguration().setOperationTimeoutMs(30000);
@@ -191,10 +191,7 @@ public class PatternConsumerSchemaTest {
         try {
             CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(PARTITIONS);
             Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).hasSize(2));
-            failSubscribe(firstSubscribe);
-            failSubscribe(secondSubscribe);
-            assertThat(adding).failsWithin(Duration.ofSeconds(5));
-            assertThat(consumer.getConsumers()).isEmpty();
+            failBothSubscriptions(consumer, adding, firstSubscribe, secondSubscribe);
             assertThat(template.closeCount.get()).isZero();
 
             template.closeResult = schemaClose;
@@ -234,6 +231,18 @@ public class PatternConsumerSchemaTest {
             return request < responses.size() ? responses.get(request)
                     : CompletableFuture.completedFuture(mock(ProducerResponse.class));
         }).when(cnx).sendRequestWithId(any(), anyLong());
+    }
+
+    private void failBothSubscriptions(PatternMultiTopicsConsumerImpl<byte[]> consumer, CompletableFuture<Void> adding,
+                                       CompletableFuture<ProducerResponse> first,
+                                       CompletableFuture<ProducerResponse> second) {
+        List<ConsumerImpl<byte[]>> children = consumer.getConsumers();
+        children.forEach(child -> assertConsumerRegistered(cnx, child));
+        failSubscribe(first);
+        failSubscribe(second);
+        assertThat(adding).failsWithin(Duration.ofSeconds(5));
+        assertThat(consumer.getConsumers()).isEmpty();
+        children.forEach(child -> assertConsumerDeregistered(cnx, child));
     }
 
     private static void failSubscribe(CompletableFuture<ProducerResponse> subscribe) {

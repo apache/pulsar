@@ -68,8 +68,11 @@ public class ExecutorProvider {
      * executor has terminated, so never concurrently with the executor's other tasks. For cleanup that must happen
      * even if the executor is busy when it is shut down. A {@link ScheduledExecutorProvider} doesn't support it:
      * its executors wrap the tasks they queue.
+     *
+     * <p>This is the same contract as {@link org.apache.pulsar.common.util.CleanupTask}, which modules that don't
+     * depend on pulsar-client can implement; both are honored by {@link #shutdownNow()}.
      */
-    public interface CleanupTask extends Runnable {
+    public interface CleanupTask extends org.apache.pulsar.common.util.CleanupTask {
     }
 
     public ExecutorProvider(int numThreads, String poolName) {
@@ -144,7 +147,7 @@ public class ExecutorProvider {
     // Only called once the executor that discarded the tasks has terminated.
     private void runCleanupTasks(List<Runnable> discardedTasks) {
         for (Runnable task : discardedTasks) {
-            if (task instanceof CleanupTask) {
+            if (task instanceof org.apache.pulsar.common.util.CleanupTask) {
                 try {
                     task.run();
                 } catch (Throwable t) {

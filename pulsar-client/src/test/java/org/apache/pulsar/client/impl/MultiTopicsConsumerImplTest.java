@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerDeregistered;
+import static org.apache.pulsar.client.impl.ClientTestFixtures.assertConsumerRegistered;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createDelayedCompletedFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createExceptionFuture;
 import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClientMockWithMockedClientCnx;
@@ -347,6 +349,8 @@ public class MultiTopicsConsumerImplTest {
         MultiTopicsConsumerImpl<byte[]> parent = MultiTopicsConsumerImpl.createPartitionedConsumer(
                 client, conf, executorProvider, subscribed, 1, Schema.BYTES, null);
         subscribed.get(10, TimeUnit.SECONDS);
+        ConsumerImpl<byte[]> firstChild = parent.consumers.get(first);
+        assertConsumerRegistered(connection, firstChild);
 
         PartitionsChangedListener updates = parent.topicsPartitionChangedListener;
         updates.onTopicsExtended(List.of(topic)).get(10, TimeUnit.SECONDS);
@@ -375,6 +379,8 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(parent.getState(), HandlerState.State.Closed);
         try {
             assertFalse(replacement.isConnected(), "Replacement still connected after parent.closeAsync() completed");
+            assertConsumerDeregistered(connection, firstChild);
+            assertConsumerDeregistered(connection, replacement);
         } finally {
             replacement.closeAsync().get(10, TimeUnit.SECONDS);
         }
@@ -914,6 +920,39 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(impl.incomingMessages.poll().getMessageId(), new MessageIdImpl(2, 2, 1));
         assertEquals(impl.getUnAckedMessageTracker().size(), 1);
         assertTrue(impl.getUnAckedMessageTracker().remove(skippedUnacked));
+    }
+
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testSeekRemovesChunkMappingsOfDiscardedMessages() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer();
+        ConsumerImpl<byte[]> consumer = addPartitionConsumer(impl, topic, null, 10);
+        CompletableFuture<Void> consumerSeek = new CompletableFuture<>();
+        when(consumer.seekAsyncAtPosition(any(MessageId.class))).thenReturn(consumerSeek);
+        CompletableFuture<Messages<byte[]>> handedOver = new CompletableFuture<>();
+        when(consumer.batchReceiveAsync()).thenReturn(handedOver, new CompletableFuture<>());
+        // The sub consumer registers the chunk message IDs of a reassembled message when it receives it. One message
+        // is queued in the parent, one is on its way to it during the seek, one was delivered to the application.
+        MessageIdImpl queuedId = new MessageIdImpl(1, 0, 0);
+        MessageIdImpl inFlightId = new MessageIdImpl(1, 1, 0);
+        MessageIdImpl deliveredId = new MessageIdImpl(1, 2, 0);
+        for (MessageIdImpl id : new MessageIdImpl[] {queuedId, inFlightId, deliveredId}) {
+            consumer.unAckedChunkedMessageIdSequenceMap.put(id, new MessageIdImpl[] {new MessageIdImpl(0, 0, 0)});
+        }
+        impl.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(topic, newMessage(topic, 1, 0, 0), consumer));
+
+        impl.receiveMessageFromConsumer(consumer, true);
+        CompletableFuture<Void> seek = impl.seekAsync(new TopicMessageIdImpl(topic, new MessageIdImpl(5, 0, 0)));
+        MessagesImpl<byte[]> messages = new MessagesImpl<>(-1, -1);
+        messages.add(newMessage(topic, 1, 1, 0));
+        handedOver.complete(messages);
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        consumerSeek.complete(null);
+        seek.get();
+
+        assertEquals(impl.getTotalIncomingMessages(), 0);
+        assertEquals(consumer.unAckedChunkedMessageIdSequenceMap.keySet(), Set.of(deliveredId));
     }
 
     @DataProvider

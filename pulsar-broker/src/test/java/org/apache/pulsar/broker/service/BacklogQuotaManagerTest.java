@@ -60,6 +60,7 @@ import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
@@ -82,6 +83,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -2684,7 +2686,7 @@ public class BacklogQuotaManagerTest {
     }
 
     @Test
-    public void testConsumerBacklogEvictionSizeQuotaCleansPendingAcks() throws Exception {
+    public void testConsumerBacklogEvictionSizeQuotaPreservesKeySharedPendingAcks() throws Exception {
         final int msgSize = 1024;
         final int quotaSizeLimit = 10 * 1024;
         final int numMsgs = 20;
@@ -2719,9 +2721,9 @@ public class BacklogQuotaManagerTest {
             producer.send(content);
         }
 
-        // Receive all messages but don't ack — pending acks accumulate.
+        List<MessageId> pending = new ArrayList<>();
         for (int i = 0; i < numMsgs; i++) {
-            consumer.receive();
+            pending.add(consumer.receive().getMessageId());
         }
 
         PersistentTopic topicRef =
@@ -2740,11 +2742,15 @@ public class BacklogQuotaManagerTest {
         admin.brokers().backlogQuotaCheck();
         Awaitility.await()
                 .pollInterval(100, MILLISECONDS)
-                .untilAsserted(() -> assertPendingAcks(brokerConsumer, expectedRemaining));
+                .untilAsserted(() -> assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true))
+                        .isEqualTo(expectedRemaining));
+        assertPendingAcks(brokerConsumer, numMsgs);
+        consumer.acknowledge(pending);
+        Awaitility.await().untilAsserted(() -> assertPendingAcks(brokerConsumer, 0));
     }
 
     @Test
-    public void testConsumerBacklogEvictionTimeQuotaNotPreciseCleansPendingAcks()
+    public void testConsumerBacklogEvictionTimeQuotaNotPrecisePreservesKeySharedPendingAcks()
             throws Exception {
         admin.namespaces().setBacklogQuota("prop/ns-quota",
                 BacklogQuota.builder()
@@ -2777,9 +2783,9 @@ public class BacklogQuotaManagerTest {
             producer.send(content);
         }
 
-        // Receive all messages but don't ack — pending acks accumulate.
+        List<MessageId> pending = new ArrayList<>();
         for (int i = 0; i < numMsgs; i++) {
-            consumer.receive();
+            pending.add(consumer.receive().getMessageId());
         }
 
         PersistentTopic topicRef =
@@ -2801,11 +2807,79 @@ public class BacklogQuotaManagerTest {
                 .pollInterval(100, MILLISECONDS)
                 .untilAsserted(() -> {
                     admin.brokers().backlogQuotaCheck();
-                    assertPendingAcks(brokerConsumer, expectedRemaining);
+                    assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isEqualTo(expectedRemaining);
                 });
         // and a later check leaves the open ledger alone
         admin.brokers().backlogQuotaCheck();
-        assertPendingAcks(brokerConsumer, expectedRemaining);
+        assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isEqualTo(expectedRemaining);
+        assertPendingAcks(brokerConsumer, numMsgs);
+        consumer.acknowledge(pending);
+        Awaitility.await().untilAsserted(() -> assertPendingAcks(brokerConsumer, 0));
+    }
+
+    @Test
+    public void testTimeBacklogEvictionNotPreciseKeepsCursorProperties() throws Exception {
+        verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(false);
+    }
+
+    @Test
+    public void testTimeBacklogEvictionNotPreciseKeepsCursorPropertiesWhenLedgerIsGone() throws Exception {
+        verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(true);
+    }
+
+    private void verifyTimeBacklogEvictionNotPreciseKeepsCursorProperties(boolean removeMarkDeleteLedgerInfo)
+            throws Exception {
+        admin.namespaces().setBacklogQuota("prop/ns-quota",
+                BacklogQuota.builder()
+                        .limitTime(TIME_TO_CHECK_BACKLOG_QUOTA)
+                        .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction)
+                        .build(), message_age);
+
+        @Cleanup
+        PulsarClient client = PulsarClient.builder()
+                .serviceUrl(adminUrl.toString())
+                .build();
+        final String topic =
+                BrokerTestUtil.newUniqueName("persistent://prop/ns-quota/topic-keep-properties-time");
+        final String subName = "keep-properties-sub";
+        final int numMsgs = 14;
+
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer()
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Shared)
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = createProducer(client, topic);
+        byte[] content = new byte[1024];
+        for (int i = 0; i < numMsgs; i++) {
+            producer.send(content);
+        }
+        MessageIdAdv firstId = (MessageIdAdv) consumer.receive().getMessageId();
+
+        PersistentTopic topicRef =
+                (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
+        ManagedCursor cursor = topicRef.getSubscription(subName).getCursor();
+        Map<String, Long> properties = Map.of("a", 1L, "rs", 1L);
+        cursor.markDelete(PositionFactory.create(firstId.getLedgerId(), firstId.getEntryId()), properties);
+        assertEquals(cursor.getProperties(), properties);
+        Position markDeleteBeforeEviction = cursor.getMarkDeletedPosition();
+        if (removeMarkDeleteLedgerInfo) {
+            // Make the ledger of the mark-delete position unknown to the managed ledger, so the eviction takes the
+            // branch that moves the cursor to the next existing ledger.
+            assertNotNull(topicRef.getManagedLedger().getLedgersInfo().remove(firstId.getLedgerId()));
+        }
+
+        // Non-precise eviction skips whole closed ledgers older than the limit.
+        Awaitility.await()
+                .pollInterval(100, MILLISECONDS)
+                .untilAsserted(() -> {
+                    admin.brokers().backlogQuotaCheck();
+                    assertTrue(cursor.getMarkDeletedPosition().compareTo(markDeleteBeforeEviction) > 0);
+                });
+        // The eviction only moves the mark-delete position, the properties must be kept.
+        assertEquals(cursor.getProperties(), properties);
     }
 
     /**
