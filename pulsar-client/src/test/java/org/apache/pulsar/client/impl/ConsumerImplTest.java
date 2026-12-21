@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
@@ -89,9 +90,11 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.TopicConsumerConfigurationData;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
+import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CompressionType;
@@ -1393,6 +1396,36 @@ public class ConsumerImplTest {
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
+    @Test
+    public void testSeekRemovesChunkMappingsOfQueuedMessages() {
+        // A reassembled chunked message registers its chunk message IDs in
+        // unAckedChunkedMessageIdSequenceMap when it is received (ConsumerImpl#messageReceived). A successful
+        // seek discards the messages still queued; they are never acknowledged, so their mappings must go too.
+        // A message already delivered to the application can still be acknowledged after the seek and keeps it.
+        MessageIdImpl queuedId = new MessageIdImpl(5, -1, -1);
+        MessageIdImpl deliveredId = new MessageIdImpl(8, -1, -1);
+        MessageIdImpl[] chunkMessageIds = {new MessageIdImpl(3, -1, -1), new MessageIdImpl(4, -1, -1)};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(queuedId, chunkMessageIds);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(deliveredId, chunkMessageIds);
+
+        @SuppressWarnings("unchecked")
+        MessageImpl<byte[]> queuedMessage = mock(MessageImpl.class);
+        when(queuedMessage.getMessageId()).thenReturn(queuedId);
+        consumer.incomingMessages.offer(queuedMessage);
+
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        assertThat(consumer.seekAsync(1L)).isCompleted();
+
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testAutoGenerateConsumerName() {
         Pattern consumerNamePattern = Pattern.compile("[a-zA-Z0-9]{5}");
@@ -1710,6 +1743,90 @@ public class ConsumerImplTest {
             assertThat(assembled.refCnt()).as("assembled buffer released after decompression").isZero();
             assertNoPendingChunkedMessages(consumer);
             assertThat(interceptor.acked).as("a successful completion acks nothing").isEmpty();
+        } finally {
+            message.release();
+        }
+    }
+
+    /**
+     * Regression test for apache/pulsar#28221: acknowledging a chunked message through the list API with a
+     * transaction ({@code Consumer#acknowledgeAsync(List, Transaction)}) must acknowledge every chunk of the
+     * message, not only its last chunk.
+     *
+     * <p>The list overload of {@code doTransactionAcknowledgeForResponse} built one {@code MessageIdData} per passed
+     * id from the assembled {@code ChunkMessageIdImpl}, whose ledger and entry are the position of its last chunk,
+     * and never expanded {@code unAckedChunkedMessageIdSequenceMap}. The single-id overload already expands the
+     * chunks (#21268), so the earlier chunks stayed unacknowledged on the subscription and were redelivered.
+     */
+    @Test(timeOut = 30000)
+    public void testTransactionalListAckAcknowledgesAllChunksOfChunkedMessage() throws Exception {
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+
+        byte[] original = new byte[4096];
+        new Random(28221).nextBytes(original);
+        byte[] compressed = zlibCompress(original);
+        int split = compressed.length / 2;
+        byte[] chunk0 = Arrays.copyOfRange(compressed, 0, split);
+        byte[] chunk1 = Arrays.copyOfRange(compressed, split, compressed.length);
+
+        // Two chunks on ledger 1 (entries 0 and 1), delivered through the real messageReceived entry point.
+        deliverChunk(cnx, "uuid-txn-list-ack", 0, 2, compressed.length, CompressionType.ZLIB, original.length, chunk0);
+        deliverChunk(cnx, "uuid-txn-list-ack", 1, 2, compressed.length, CompressionType.ZLIB, original.length, chunk1);
+
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.numMessagesInQueue()).isEqualTo(1));
+        Message<byte[]> message = consumer.incomingMessages.poll();
+        assertThat(message).isNotNull();
+        try {
+            MessageId chunkedId = message.getMessageId();
+            assertThat(chunkedId).isInstanceOf(ChunkMessageIdImpl.class);
+            MessageIdImpl[] chunkIds = consumer.unAckedChunkedMessageIdSequenceMap.get(chunkedId);
+            assertThat(chunkIds).as("the assembled chunked message is tracked for acknowledgment").isNotNull();
+            Set<String> chunkPositions = new HashSet<>();
+            for (MessageIdImpl chunkId : chunkIds) {
+                chunkPositions.add(chunkId.getLedgerId() + ":" + chunkId.getEntryId());
+            }
+            assertThat(chunkPositions).as("the message has two chunks").hasSize(2);
+
+            // Capture every ACK frame the transactional list acknowledgment sends to the broker.
+            List<BaseCommand> ackFrames = Collections.synchronizedList(new ArrayList<>());
+            doAnswer(invocation -> {
+                ByteBuf frame = invocation.getArgument(0);
+                try {
+                    frame.skipBytes(Integer.BYTES);
+                    int size = frame.readInt();
+                    BaseCommand command = new BaseCommand();
+                    command.parseFrom(frame, size);
+                    ackFrames.add(command);
+                } finally {
+                    frame.release();
+                }
+                return CompletableFuture.completedFuture(null);
+            }).when(cnx).newAckForReceipt(any(ByteBuf.class), anyLong());
+
+            consumer.setClientCnx(cnx);
+            consumer.setState(HandlerState.State.Ready);
+
+            TransactionImpl txn = mock(TransactionImpl.class);
+            doReturn(CompletableFuture.completedFuture(null)).when(txn).registerAckedTopic(any(), any());
+
+            // The list acknowledgment of the whole chunked message inside a transaction.
+            consumer.acknowledgeAsync(List.of(chunkedId), txn).get(10, TimeUnit.SECONDS);
+
+            Set<String> ackedPositions = new HashSet<>();
+            assertThat(ackFrames).as("the transactional list acknowledgment sends an ACK").isNotEmpty();
+            for (BaseCommand frame : ackFrames) {
+                CommandAck ack = frame.getAck();
+                for (int i = 0; i < ack.getMessageIdsCount(); i++) {
+                    MessageIdData messageId = ack.getMessageIdAt(i);
+                    ackedPositions.add(messageId.getLedgerId() + ":" + messageId.getEntryId());
+                }
+            }
+            assertThat(ackedPositions)
+                    .as("the transactional list acknowledgment must cover every chunk of the chunked message, "
+                            + "acked %s but the message has chunks %s", ackedPositions, chunkPositions)
+                    .containsAll(chunkPositions);
         } finally {
             message.release();
         }

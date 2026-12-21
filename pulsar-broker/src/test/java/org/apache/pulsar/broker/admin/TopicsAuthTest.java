@@ -29,6 +29,8 @@ import jakarta.ws.rs.client.Invocation;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.net.ConnectException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.EnumSet;
@@ -36,6 +38,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import javax.crypto.SecretKey;
 import org.apache.logging.log4j.Level;
@@ -45,11 +50,13 @@ import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminBuilder;
+import org.apache.pulsar.client.admin.internal.TopicsImpl;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.auth.AuthenticationToken;
 import org.apache.pulsar.client.impl.schema.StringSchema;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.utils.TestLogAppender;
@@ -123,6 +130,104 @@ public class TopicsAuthTest extends MockedPulsarServiceBaseTest {
     @AfterMethod
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test
+    public void publishTraceFanoutRequiresSuperuserAndPreservesExactRules() throws Exception {
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createPartitionedTopic(topic, 2);
+        String first = topic + "-partition-0";
+        String second = topic + "-partition-1";
+        admin.lookups().lookupTopic(first);
+        pulsar.getBrokerService().getOrCreateTopic(first).get(10, TimeUnit.SECONDS);
+        admin.topics().unload(second);
+        var request = new PublishTraceRequest(topic, 0.2, 30, 60);
+        try (var tenant = PulsarAdmin.builder().serviceHttpUrl(brokerUrl.toString())
+                .authentication(AuthenticationToken.class.getName(), PRODUCE_TOKEN).build()) {
+            Assert.expectThrows(Exception.class, () -> tenant.topics().startPublishTraceAsync(request).get());
+        }
+        var result = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(result.results().get(0).target(), first);
+        Assert.assertEquals(result.results().get(0).status(), "started");
+        Assert.assertEquals(result.results().get(1).status(), "failed");
+        Assert.assertEquals(result.results().get(1).retryable(), Boolean.TRUE);
+        var exact = new PublishTraceRequest(first, 1, 0, 60);
+        var started = admin.topics().startPublishTraceAsync(exact).get().results().get(0);
+        Assert.assertEquals(started.status(), "started");
+        var retained = admin.topics().startPublishTraceAsync(exact).get().results().get(0);
+        Assert.assertEquals(retained.expiresAt(), started.expiresAt());
+        Assert.assertEquals(admin.topics().startPublishTraceAsync(new PublishTraceRequest(first, 0.2, 30, 60))
+                .get().results().get(0).status(), "failed");
+        admin.lookups().lookupTopic(second);
+        pulsar.getBrokerService().getOrCreateTopic(second).get(10, TimeUnit.SECONDS);
+        var retry = admin.topics().startPublishTraceAsync(request).get().results();
+        Assert.assertEquals(retry.get(0).status(), "retained");
+        Assert.assertEquals(retry.get(0).sampleRate(), Double.valueOf(1));
+        Assert.assertEquals(retry.get(1).status(), "started");
+    }
+
+    @Test
+    public void retryAfterLostFanoutReplyRetainsTheInstalledDeadline() throws Exception {
+        String topic = "persistent://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.topics().createPartitionedTopic(topic, 3);
+        String first = topic + "-partition-0";
+        String second = topic + "-partition-1";
+        String third = topic + "-partition-2";
+        for (String partition : List.of(first, second, third)) {
+            admin.lookups().lookupTopic(partition);
+            pulsar.getBrokerService().getOrCreateTopic(partition).get(10, TimeUnit.SECONDS);
+        }
+        var original = pulsar.getAdminClient();
+        var real = (TopicsImpl) original.topics();
+        var client = Mockito.spy(real);
+        var internal = Mockito.spy(original);
+        Mockito.doReturn(client).when(internal).topics();
+        Mockito.doReturn(internal).when(pulsar).getAdminClient();
+        var request = new PublishTraceRequest(topic, 1, 0, 60);
+        var applied = new CompletableFuture<String>();
+        Mockito.doAnswer(call -> {
+            var sent = real.startLogicalPublishTraceAsync(call.getArgument(0), call.getArgument(1));
+            return sent.thenCompose(response -> {
+                applied.complete(response.results().get(0).expiresAt());
+                return CompletableFuture.failedFuture(new TimeoutException("reply lost after apply"));
+            });
+        }).doCallRealMethod().when(client).startLogicalPublishTraceAsync(
+                Mockito.argThat(r -> r.target().equals(second)), Mockito.anyLong());
+        Mockito.doReturn(CompletableFuture.failedFuture(new ConnectException("owner unavailable")))
+                .doCallRealMethod().when(client).startLogicalPublishTraceAsync(
+                        Mockito.argThat(r -> r.target().equals(third)), Mockito.anyLong());
+        try {
+            var rows = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS).results();
+            Assert.assertEquals(rows.size(), 3);
+            Assert.assertEquals(rows.get(0).status(), "started");
+            Assert.assertEquals(rows.get(1).status(), "retained");
+            Assert.assertEquals(rows.get(2).status(), "started");
+            String originalDeadline = applied.get(10, TimeUnit.SECONDS);
+            Assert.assertEquals(rows.get(0).expiresAt(), originalDeadline);
+            Assert.assertEquals(rows.get(1).expiresAt(), originalDeadline);
+            Assert.assertTrue(Instant.parse(rows.get(2).expiresAt()).isAfter(Instant.parse(originalDeadline)));
+            Mockito.verify(client, Mockito.times(2)).checkPublishTraceFanoutAsync();
+        } finally {
+            Mockito.doReturn(original).when(pulsar).getAdminClient();
+        }
+    }
+
+    @Test
+    public void scalableStartEnumeratesOnlyCurrentWriteSegments() throws Exception {
+        String topic = "topic://" + testTenant + "/" + testNamespace + "/" + testTopicName;
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        var segment = admin.scalableTopics().getMetadata(topic).getSegments().values().iterator().next();
+        String parent = topic.replace("topic://", "segment://") + "/0000-ffff-" + segment.getSegmentId();
+        pulsar.getBrokerService().getOrCreateTopic(parent).get(10, TimeUnit.SECONDS);
+        var request = new PublishTraceRequest(topic, 1, 0, 60);
+        var before = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS).results();
+        Assert.assertEquals(before.size(), 1);
+        Assert.assertEquals(before.get(0).target(), parent);
+        Assert.assertEquals(before.get(0).status(), "started");
+        admin.scalableTopics().splitSegment(topic, segment.getSegmentId());
+        var after = admin.topics().startPublishTraceAsync(request).get(10, TimeUnit.SECONDS).results();
+        Assert.assertEquals(after.size(), 2);
+        Assert.assertTrue(after.stream().noneMatch(r -> r.target().equals(parent) || r.status().equals("retained")));
     }
 
     @DataProvider(name = "variations")

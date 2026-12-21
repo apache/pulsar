@@ -278,7 +278,7 @@ public class BacklogQuotaManager {
                         if (shouldStopEvictionOnTopicClose(persistentTopic)) {
                             return cursorAdvanced;
                         }
-                        slowestConsumer.markDelete(nextPosition);
+                        slowestConsumer.markDelete(nextPosition, null);
                         cursorAdvanced = true;
                         markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                         continue;
@@ -294,7 +294,7 @@ public class BacklogQuotaManager {
                             if (shouldStopEvictionOnTopicClose(persistentTopic)) {
                                 return cursorAdvanced;
                             }
-                            slowestConsumer.markDelete(nextPosition);
+                            slowestConsumer.markDelete(nextPosition, null);
                             cursorAdvanced = true;
                             markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                             continue;

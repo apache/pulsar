@@ -53,10 +53,12 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.SegmentWatermark;
@@ -614,8 +616,16 @@ public class MetadataTransactionBufferTest {
         MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, store);
         tb.checkIfTBRecoverCompletely().get();
 
-        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, payload("a"));
-        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        var firstTrace = new PublishTrace(0);
+        var secondTrace = new PublishTrace(0);
+        var firstContext = mock(PublishContext.class);
+        var secondContext = mock(PublishContext.class);
+        when(firstContext.getPublishTrace()).thenReturn(firstTrace);
+        when(secondContext.getPublishTrace()).thenReturn(secondTrace);
+        ByteBuf firstBytes = payload("a");
+        ByteBuf secondBytes = payload("b");
+        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, firstBytes, firstContext);
+        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, secondBytes, secondContext);
 
         // The in-memory store has written the second op record, while the first one is held back.
         verify(store, times(2)).appendOp(any(), any());
@@ -624,6 +634,16 @@ public class MetadataTransactionBufferTest {
 
         firstOpRecordHeld.complete(null);
         assertThat(first.get()).isLessThan(second.get());
+        verify(ledger).asyncAddEntry(eq(firstBytes), any(), eq(firstContext));
+        verify(ledger).asyncAddEntry(eq(secondBytes), any(), eq(secondContext));
+        for (var trace : List.of(firstTrace, secondTrace)) {
+            long now = System.nanoTime();
+            assertThat(trace.receipt(SEGMENT, now, now)).contains("topic_v5_txn", "transaction_buffer_write_op_record",
+                    "transaction_buffer_publish_queue", "transaction_buffer_handoff_lock_wait",
+                    "transaction_buffer_track_position");
+        }
+        firstBytes.release();
+        secondBytes.release();
     }
 
     @Test

@@ -32,6 +32,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -272,6 +273,60 @@ public class ScalableTopicServiceTest {
         } finally {
             checker.close();
         }
+    }
+
+    @Test
+    public void testCoalesceControllerStatsPerParent() {
+        TopicName parent = scalableTopic("owner-check");
+        TopicName other = scalableTopic("other");
+        var pending = new CompletableFuture<ScalableTopicStats>();
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString())).thenReturn(pending);
+        when(scalableTopicsAdmin.getStatsAsync(other.toString()))
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+
+        // All four segments see an absent lock before the first stats request finishes.
+        runOwnerChecks(parent, 4);
+        verify(scalableTopicsAdmin).getStatsAsync(parent.toString());
+        runOwnerChecks(other, 1);
+        verify(scalableTopicsAdmin).getStatsAsync(other.toString());
+
+        pending.complete(new ScalableTopicStats());
+        runOwnerChecks(parent, 1);
+        verify(scalableTopicsAdmin, times(2)).getStatsAsync(parent.toString());
+    }
+
+    @Test
+    public void testControllerStatsFailureAllowsLaterLoads() {
+        TopicName parent = scalableTopic("owner-check");
+        var pending = new CompletableFuture<ScalableTopicStats>();
+        when(scalableTopicsAdmin.getStatsAsync(parent.toString()))
+                .thenThrow(new IllegalStateException("failed to start request"))
+                .thenReturn(pending)
+                .thenReturn(CompletableFuture.completedFuture(new ScalableTopicStats()));
+
+        // The first call throws, the second starts a request and the remaining two checks skip it.
+        runOwnerChecks(parent, 4);
+        verify(scalableTopicsAdmin, times(2)).getStatsAsync(parent.toString());
+
+        pending.completeExceptionally(new IllegalStateException("request failed"));
+        runOwnerChecks(parent, 1);
+        verify(scalableTopicsAdmin, times(3)).getStatsAsync(parent.toString());
+    }
+
+    private void runOwnerChecks(TopicName parent, int segmentCount) {
+        var timer = mock(ScheduledExecutorService.class);
+        when(pulsar.getExecutor()).thenReturn(timer);
+        when(pulsar.isRunning()).thenReturn(true);
+        var layout = ScalableTopicController.createInitialMetadata(segmentCount, segmentCount, Map.of());
+        for (var info : layout.getSegments().values()) {
+            TopicName segment = SegmentTopicName.fromParent(parent, info.hashRange(), info.segmentId());
+            var loaded = mock(PersistentTopic.class);
+            when(brokerService.getTopicReference(segment.toString())).thenReturn(Optional.of(loaded));
+            service.scheduleControllerOwnerCheck(segment, loaded);
+        }
+        var tasks = ArgumentCaptor.forClass(Runnable.class);
+        verify(timer, times(segmentCount)).schedule(tasks.capture(), eq(5L), eq(TimeUnit.MINUTES));
+        tasks.getAllValues().forEach(Runnable::run);
     }
 
     @Test
