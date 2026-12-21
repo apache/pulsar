@@ -511,6 +511,29 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         return isOwner(serviceUnit, brokerId);
     }
 
+    @Override
+    public boolean isOwnedInLocalView(String serviceUnit) {
+        // The state is volatile, and start() sets it to Started only after the view and the registry are set
+        if (channelState != Started) {
+            return false;
+        }
+        var view = this.tableview;
+        var registry = this.brokerRegistry;
+        if (view == null || registry == null || !registry.isRegistered()) {
+            return false;
+        }
+        try {
+            var data = view.get(serviceUnit);
+            return state(data) == Owned && isTargetBroker(data.dstBroker());
+        } catch (RuntimeException e) {
+            if (channelState != Started) {
+                // close() changes the state before it closes the view, and a view can fail while it is being closed
+                return false;
+            }
+            throw e;
+        }
+    }
+
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
             String serviceUnit,
             ServiceUnitState state,

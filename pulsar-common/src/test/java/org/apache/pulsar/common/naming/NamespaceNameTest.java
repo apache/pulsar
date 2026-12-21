@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import java.util.List;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class NamespaceNameTest {
@@ -61,6 +62,29 @@ public class NamespaceNameTest {
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void namespace_null() {
         NamespaceName.get(null);
+    }
+
+    @DataProvider
+    public Object[][] invalidNamespaceNames() {
+        return new Object[][] {
+                {null},
+                {""},
+                {"tenant"},
+                {"/ns"},
+                {"tenant/"},
+                {"tenant/bad name"},
+                {"tenant/cluster/ns"}
+        };
+    }
+
+    @Test(dataProvider = "invalidNamespaceNames")
+    public void testGetIfValidReturnsEmptyForInvalidNames(String namespace) {
+        assertThat(NamespaceName.getIfValid(namespace)).isEmpty();
+    }
+
+    @Test
+    public void testGetIfValidReturnsValidNamespace() {
+        assertThat(NamespaceName.getIfValid("tenant/ns")).contains(NamespaceName.get("tenant/ns"));
     }
 
     @Test
