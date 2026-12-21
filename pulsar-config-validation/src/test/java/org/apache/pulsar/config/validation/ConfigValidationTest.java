@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.config.validation;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.util.Arrays;
@@ -100,7 +101,7 @@ public class ConfigValidationTest {
         TestConfig testConfig = createGoodConfig();
         testConfig.integerList = testStringList;
         Exception e = expectThrows(IllegalArgumentException.class, () -> ConfigValidation.validateConfig(testConfig));
-        assertTrue(e.getMessage().contains("integerList"));
+        assertThat(e).hasMessageStartingWith("Each element of the list integerList ");
     }
 
     @Test
@@ -116,7 +117,7 @@ public class ConfigValidationTest {
         TestConfig testConfig = createGoodConfig();
         testConfig.stringList = testIntegerList;
         Exception e = expectThrows(IllegalArgumentException.class, () -> ConfigValidation.validateConfig(testConfig));
-        assertTrue(e.getMessage().contains("stringList"));
+        assertThat(e).hasMessageStartingWith("Each element of the list stringList ");
     }
 
     @Test
