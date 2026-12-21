@@ -737,6 +737,8 @@ public class Consumer {
                 }
                 AckSetStateUtil.getAckSetState(position).setAckSet(ackSets);
                 ackedCount = getAckedCountForTransactionAck(batchSize, ackSets);
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);
@@ -1390,6 +1392,22 @@ public class Consumer {
         int totalUnacked = mutableTotalUnacked.intValue();
         if (totalUnacked > 0) {
             decrementUnackedMessagesAndReconcileBlockedState(totalUnacked);
+        }
+    }
+
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        IntIntPair removed = removePendingAckAndGet(ledgerId, entryId);
+        if (removed != null) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed.leftInt());
         }
     }
 
