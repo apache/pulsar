@@ -2536,7 +2536,8 @@ public class ConsumerImplTest {
         try {
             consumer.messageReceived(cmd, frame, cnx);
             assertThat(frame.refCnt())
-                    .as("consumer must release frame reference after discarding corrupted batch (%s)", description)
+                    .as("consumer must leave only the caller's frame reference after discarding corrupted batch (%s)",
+                            description)
                     .isEqualTo(1);
         } finally {
             frame.release();
