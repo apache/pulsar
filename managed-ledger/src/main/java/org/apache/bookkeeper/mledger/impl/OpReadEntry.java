@@ -207,6 +207,11 @@ class OpReadEntry implements ReadEntriesCallback {
         readEntriesFailedGuarded(Collections.emptyList(), exception, ctx);
     }
 
+    // A claimed wait that was never dispatched has no pending read to complete.
+    void failWaitingRead(ManagedLedgerException exception) {
+        fail(exception, ctx);
+    }
+
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {
         if (CollectionUtils.isNotEmpty(ret)) {
             entries.addAll(ret);

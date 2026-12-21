@@ -395,33 +395,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 .attr("txnId", txnID)
                                 .attr("position", position)
                                 .log("cumulativeAcknowledgeMessage");
-                                        if (position.compareTo(persistentSubscription.getCursor()
-                            .getMarkDeletedPosition()) <= 0) {
-                        String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
-                                + " try to cumulative ack position: " + position + " within range of cursor's "
-                                + "markDeletePosition: "
-                                + persistentSubscription.getCursor().getMarkDeletedPosition();
-                        log.error(errorMsg);
-                        rejectConflictingAck(pendingAckStore, txnID,
-                                Collections.singletonList(MutablePair.of(position, 1)), true, errorMsg,
-                                completableFuture);
-                        return;
-                    }
-
-                    if (cumulativeAckOfTransaction != null && (!cumulativeAckOfTransaction.getKey().equals(txnID)
-                            || compareToWithAckSet(position, cumulativeAckOfTransaction.getValue()) <= 0)) {
-                        String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
-                                + " try to cumulative batch ack position: " + position + " within range of current "
-                                + "currentPosition: " + cumulativeAckOfTransaction.getValue();
-                        log.error(errorMsg);
-                        rejectConflictingAck(pendingAckStore, txnID,
-                                Collections.singletonList(MutablePair.of(position, 1)), true, errorMsg,
-                                completableFuture);
-                        return;
-                    }
-
-                    handleCumulativeAck(txnID, position);
-                    completableFuture.complete(null);
+                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, true);
                 }, internalPinnedExecutor).exceptionallyAsync(e -> {
                     //we also modify the in memory state when append fail, because we don't know the persistent
                     // state, when wereplay it, it will produce the wrong operation. so we append fail, we should
@@ -434,6 +408,54 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             completableFuture.completeExceptionally(e);
             return null;
         });
+    }
+
+    private void applyAppendedCumulativeAck(PendingAckStore pendingAckStore, TxnID txnID, Position position,
+                                            CompletableFuture<Void> completableFuture,
+                                            boolean applyOtherTxnIfTerminal) {
+        if (position.compareTo(persistentSubscription.getCursor().getMarkDeletedPosition()) <= 0) {
+            String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
+                    + " try to cumulative ack position: " + position + " within range of cursor's "
+                    + "markDeletePosition: "
+                    + persistentSubscription.getCursor().getMarkDeletedPosition();
+            log.error(errorMsg);
+            rejectConflictingAck(pendingAckStore, txnID, Collections.singletonList(MutablePair.of(position, 1)),
+                    true, errorMsg, completableFuture);
+            return;
+        }
+
+        if (cumulativeAckOfTransaction != null && (!cumulativeAckOfTransaction.getKey().equals(txnID)
+                || compareToWithAckSet(position, cumulativeAckOfTransaction.getValue()) <= 0)) {
+            TxnID otherTxnID = cumulativeAckOfTransaction.getKey();
+            if (applyOtherTxnIfTerminal && !otherTxnID.equals(txnID)) {
+                // The other transaction may already be committed or aborted, with the outcome not applied here
+                // yet: apply it first, then check again.
+                pendingAckStore.applyIfTerminal(otherTxnID).whenCompleteAsync((__, e) -> {
+                    if (e != null) {
+                        log.warn()
+                                .attr("txnId", otherTxnID)
+                                .exception(e)
+                                .log("Failed to apply the outcome of the transaction holding the cumulative ack");
+                    }
+                    try {
+                        applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, false);
+                    } catch (Throwable t) {
+                        completableFuture.completeExceptionally(t);
+                    }
+                }, internalPinnedExecutor);
+                return;
+            }
+            String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
+                    + " try to cumulative batch ack position: " + position + " within range of current "
+                    + "currentPosition: " + cumulativeAckOfTransaction.getValue();
+            log.error(errorMsg);
+            rejectConflictingAck(pendingAckStore, txnID, Collections.singletonList(MutablePair.of(position, 1)),
+                    true, errorMsg, completableFuture);
+            return;
+        }
+
+        handleCumulativeAck(txnID, position);
+        completableFuture.complete(null);
     }
 
     @Override
@@ -1126,6 +1148,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     @Override
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
+        handleStats.close();
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
                 CompletableFuture<Void> closeFuture = new CompletableFuture<>();
@@ -1184,7 +1207,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             if (batchIndex == null) {
                 return new PositionInPendingAckStats(PositionInPendingAckStats.State.PendingAck);
             } else {
-                if (batchIndex >= positionIntegerMutablePair.right) {
+                if (batchIndex < 0 || batchIndex >= positionIntegerMutablePair.right) {
                     return new PositionInPendingAckStats(PositionInPendingAckStats.State.InvalidPosition);
                 }
                 BitSetRecyclable bitSetRecyclable = BitSetRecyclable

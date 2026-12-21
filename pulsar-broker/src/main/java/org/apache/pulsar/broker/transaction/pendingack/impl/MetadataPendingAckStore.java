@@ -105,6 +105,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private final Object lock = new Object();
     /** Transactions awaiting a decision, or whose decision is still to be applied — drained by reconcile. */
     private final Set<String> openTxns = new HashSet<>();
+    /** The txns taken out of {@link #openTxns} whose terminal state is being applied to the handle. */
+    private final Map<String, CompletableFuture<Void>> applyingTxns = new HashMap<>();
     /**
      * Committed transactions whose outcome is applied, and whose ACK records are kept until the durable whole-entry
      * prefix covers them, indexed by the highest position among those records. Reconcile only compares them with the
@@ -113,8 +115,6 @@ public class MetadataPendingAckStore implements PendingAckStore {
      */
     private final TreeMap<Position, Set<String>> retainedCommits = new TreeMap<>();
     private final Map<String, Position> retainedCommitPositions = new HashMap<>();
-    /** The terminal outcomes being applied, by transaction, which a reset waits for. Guarded by {@link #lock}. */
-    private final Map<String, CompletableFuture<Void>> applying = new HashMap<>();
     /**
      * The ack appends in progress, which {@link #closeAsync()} waits for: the ack records of a deleted subscription
      * are deleted once it is closed, and none must land after that. Guarded by {@link #lock}, like the
@@ -526,12 +526,38 @@ public class MetadataPendingAckStore implements PendingAckStore {
     }
 
     /**
-     * Apply a terminal state for {@code txnIdKey} — call the handle to advance / clear its state,
-     * delete the matching op records, drop from {@link #openTxns}. Idempotent: if the handle
-     * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
+     * The TC sends the end-txn response once the header is terminal, before the event reaches this store. Until the
+     * reconcile has applied it, the handle still holds the txn's acks, which conflict with the acks of the next txn:
+     * the handle calls this to apply the txn first when the header is already terminal.
      */
-    private void applyTerminal(String txnIdKey, TxnState state) {
-        applyTerminal(txnIdKey, state, false);
+    @Override
+    public CompletableFuture<Void> applyIfTerminal(TxnID txnID) {
+        String txnIdKey = TxnIds.toKey(txnID);
+        synchronized (lock) {
+            CompletableFuture<Void> applying = applyingTxns.get(txnIdKey);
+            if (applying != null) {
+                return applying;
+            }
+            if (!openTxns.contains(txnIdKey)) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+        return txnStore.getHeader(txnIdKey).thenCompose(opt -> {
+            TxnState state = opt.map(v -> v.value().getState()).orElse(TxnState.ABORTED);
+            return state.isTerminal() ? applyTerminal(txnIdKey, state) : CompletableFuture.completedFuture(null);
+        });
+    }
+
+    /**
+     * Apply a terminal state for {@code txnIdKey} — call the handle to advance / clear its state,
+     * retain committed records until durable, drop from {@link #openTxns}. Idempotent: if the handle
+     * doesn't know the txn (already applied / was never on this sub), the calls are inexpensive.
+     *
+     * @return a future that completes once the handle has applied the state, the one of the apply in progress if
+     *         another caller is already applying it
+     */
+    private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state) {
+        return applyTerminal(txnIdKey, state, false);
     }
 
     /**
@@ -546,11 +572,11 @@ public class MetadataPendingAckStore implements PendingAckStore {
     private CompletableFuture<Void> applyTerminal(String txnIdKey, TxnState state, boolean forReset) {
         CompletableFuture<Void> applied;
         synchronized (lock) {
-            // One critical section, so that a reset either holds this apply or finds it in applying.
+            // One critical section, so that a reset either holds this apply or finds it in applyingTxns.
             if (resetInProgress && !forReset) {
                 return CompletableFuture.completedFuture(null);
             }
-            CompletableFuture<Void> inProgress = applying.get(txnIdKey);
+            CompletableFuture<Void> inProgress = applyingTxns.get(txnIdKey);
             if (inProgress != null) {
                 return inProgress;
             }
@@ -558,7 +584,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
                 return CompletableFuture.completedFuture(null);
             }
             applied = new CompletableFuture<>();
-            applying.put(txnIdKey, applied);
+            applyingTxns.put(txnIdKey, applied);
         }
         TxnID txnID = TxnIds.fromKey(txnIdKey);
         PendingAckHandleImpl h = handle;
@@ -570,7 +596,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
         });
         handleCall.whenComplete((__, err) -> {
             synchronized (lock) {
-                applying.remove(txnIdKey, applied);
+                applyingTxns.remove(txnIdKey, applied);
                 if (err != null) {
                     // Tracked again in the same critical section, so that a reset sees either the apply or the retry.
                     openTxns.add(txnIdKey);
@@ -789,7 +815,7 @@ public class MetadataPendingAckStore implements PendingAckStore {
         List<CompletableFuture<Void>> applies = new ArrayList<>();
         terminal.forEach((txnIdKey, state) -> applies.add(applyTerminal(txnIdKey, state, true)));
         synchronized (lock) {
-            applies.addAll(applying.values());
+            applies.addAll(applyingTxns.values());
         }
         return FutureUtil.waitForAll(applies);
     }

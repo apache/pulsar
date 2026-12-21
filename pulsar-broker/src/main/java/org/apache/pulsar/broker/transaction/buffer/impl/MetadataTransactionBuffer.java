@@ -42,7 +42,10 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
@@ -113,6 +116,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
     private final String segmentName;
     private final TopicTransactionBuffer.MaxReadPositionCallBack maxReadPositionCallBack;
 
+    private volatile long recoveryEndNs;
     private final CompletableFuture<Void> recoveryFuture = new CompletableFuture<>();
     private volatile AutoCloseable subscription;
     private volatile boolean closed;
@@ -122,6 +126,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      */
     private volatile boolean deleted;
 
+    private final boolean legacyAppend = TransactionBufferTrace.usesLegacyAppend(getClass(),
+            MetadataTransactionBuffer.class);
     /** Guards mutable state below. */
     private final Object lock = new Object();
 
@@ -336,6 +342,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                 recoveryComplete = true;
                 recomputeMaxReadPositionLocked();
             }
+            recoveryEndNs = System.nanoTime();
             recoveryFuture.complete(null);
             // Drain any events that fired between subscribe and now.
             triggerReconcile();
@@ -408,17 +415,50 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
 
     @Override
     public CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer) {
+        return append(txnId, sequenceId, buffer, null);
+    }
+
+    @Override
+    public String publishTracePath() {
+        return legacyAppend ? "custom_txn" : "topic_v5_txn";
+    }
+
+    @Override
+    public CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                                         PublishContext context) {
+        if (legacyAppend) {
+            return TransactionBuffer.super.appendBufferToTxn(txnId, sequenceId, buffer, context);
+        }
+        return append(txnId, sequenceId, buffer, context);
+    }
+
+    private CompletableFuture<Position> append(TxnID txnId, long sequenceId, ByteBuf buffer, PublishContext context) {
+        PublishTrace trace = PublishTrace.from(context);
+        if (trace != null) {
+            trace.path(publishTracePath());
+        }
         buffer.retain();
         String txnIdKey = TxnIds.toKey(txnId);
-        TxnAppend append = new TxnAppend(txnId, txnIdKey, buffer);
+        TxnAppend append = new TxnAppend(txnId, txnIdKey, buffer, context);
+        long lockStart = PublishTrace.now(trace);
         synchronized (lock) {
+            PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_LOCK_WAIT, lockStart);
+            append.enqueued = PublishTrace.now(trace);
             pendingPublishes.add(append);
         }
         // Queue the append before invoking metadata code, which may complete or reenter inline.
-        recoveryFuture.thenCompose(__ -> writeOpRecord(txnId, txnIdKey))
+        long recoveryWait = PublishTrace.now(trace);
+        recoveryFuture.thenCompose(__ -> {
+            if (trace != null && recoveryEndNs > recoveryWait) {
+                trace.interval(Stage.TRANSACTION_BUFFER_RECOVERY_WAIT, recoveryWait, recoveryEndNs);
+            }
+            return writeOpRecord(txnId, txnIdKey, trace);
+        })
                 .whenComplete((__, opWriteFailure) -> append.opWriteCompleted(opWriteFailure));
         return append.result.thenApply(position -> {
+                    long start = PublishTrace.now(trace);
                     trackPosition(txnIdKey, position);
+                    PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_TRACK_POSITION, start);
                     return position;
                 })
                 .whenComplete((p, ex) -> buffer.release());
@@ -448,6 +488,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
                     return;
                 }
                 pendingPublishes.poll();
+                next.dequeued();
             }
             try {
                 next.handOver(failure);
@@ -464,6 +505,8 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         /** Whether it can go once the publishes before it went. Called under {@link #lock}. */
         boolean isReady();
 
+        void dequeued();
+
         /** Hand it to the ledger, or fail it with {@code failure} when set. Called outside {@link #lock}. */
         void handOver(Throwable failure);
     }
@@ -478,7 +521,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         private boolean opWriteDone;
         private Throwable opWriteFailure;
 
-        TxnAppend(TxnID txnId, String txnIdKey, ByteBuf buffer) {
+        private final PublishContext context;
+        private final PublishTrace trace;
+        private long enqueued;
+
+        @Override
+        public void dequeued() {
+            PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_PUBLISH_QUEUE, enqueued);
+        }
+
+        TxnAppend(TxnID txnId, String txnIdKey, ByteBuf buffer, PublishContext context) {
+            this.context = context;
+            this.trace = PublishTrace.from(context);
             this.txnId = txnId;
             this.txnIdKey = txnIdKey;
             this.buffer = buffer;
@@ -513,7 +567,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             } else {
                 // A failed earlier append must not leave a sequence hole below a later
                 // dedup high watermark, even when this op record was already written.
-                appendToLedgerIfOpen(txnId, txnIdKey, buffer, result);
+                appendToLedgerIfOpen(txnId, txnIdKey, buffer, result, context);
             }
         }
     }
@@ -526,8 +580,18 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         private final AsyncCallbacks.AddEntryCallback callback;
         private final Object ctx;
 
+        private final PublishTrace trace;
+        private final long enqueued;
+
+        @Override
+        public void dequeued() {
+            PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_PUBLISH_QUEUE, enqueued);
+        }
+
         PlainPublish(ManagedLedger ledger, ByteBuf headersAndPayload, int numberOfMessages,
                      AsyncCallbacks.AddEntryCallback callback, Object ctx) {
+            trace = PublishTrace.from(ctx);
+            enqueued = PublishTrace.now(trace);
             this.ledger = ledger;
             this.headersAndPayload = headersAndPayload;
             this.numberOfMessages = numberOfMessages;
@@ -587,21 +651,29 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         });
     }
 
-    private CompletableFuture<Stat> writeOpRecord(TxnID txnId, String txnIdKey) {
+    private CompletableFuture<Stat> writeOpRecord(TxnID txnId, String txnIdKey, PublishTrace trace) {
         if (closed) {
             return FutureUtil.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
                     "Transaction buffer is closed"));
         }
+        long check = PublishTrace.now(trace);
         return readStateCacheFirst(txnIdKey)
                 .thenCompose(state -> {
-                    if (state.isTerminal()) {
+                    boolean terminal = state.isTerminal();
+                    PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_TXN_STATE_CHECK, check);
+                    if (terminal) {
                         return FutureUtil.failedFuture(new BrokerServiceException.NotAllowedException(
                                 "Transaction " + txnId + " is already " + state + " — TxnConflict"));
                     }
                     // 1. Write /txn/op first. Positions are unknown at this point; the WRITE-kind
                     // record uses sentinel 0/0 (positions live in the TB's in-memory tracking).
                     TxnOp op = new TxnOp(TxnOpKind.WRITE, segmentName, null, 0L, 0L, null);
-                    return txnStore.appendOp(txnIdKey, op);
+                    long write = PublishTrace.now(trace);
+                    var result = txnStore.appendOp(txnIdKey, op);
+                    return trace == null ? result : result.thenApply(stat -> {
+                        PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_WRITE_OP_RECORD, write);
+                        return stat;
+                    });
                 });
     }
 
@@ -630,9 +702,12 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
      * under, so no outcome is applied in between.
      */
     private void appendToLedgerIfOpen(TxnID txnId, String txnIdKey, ByteBuf buffer,
-                                      CompletableFuture<Position> result) {
+                                      CompletableFuture<Position> result, PublishContext context) {
         Throwable failure = null;
+        PublishTrace trace = PublishTrace.from(context);
+        long start = PublishTrace.now(trace);
         synchronized (lock) {
+            PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_HANDOFF_LOCK_WAIT, start);
             TxnEntry entry = txns.get(txnIdKey);
             if (publishFailure != null) {
                 failure = publishFailure;
@@ -644,7 +719,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             } else {
                 try {
                     // Only queues the add: it completes on the ledger's thread.
-                    appendToLedger(buffer, result);
+                    appendToLedger(buffer, result, context);
                 } catch (RuntimeException e) {
                     failure = e;
                 }
@@ -656,7 +731,7 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
         }
     }
 
-    private void appendToLedger(ByteBuf buffer, CompletableFuture<Position> result) {
+    private void appendToLedger(ByteBuf buffer, CompletableFuture<Position> result, PublishContext context) {
         ledger.asyncAddEntry(buffer, new AsyncCallbacks.AddEntryCallback() {
             @Override
             public void addComplete(Position position, ByteBuf entryData, Object ctx) {
@@ -667,13 +742,16 @@ public class MetadataTransactionBuffer implements TransactionBuffer {
             public void addFailed(ManagedLedgerException exception, Object ctx) {
                 result.completeExceptionally(exception);
             }
-        }, null);
+        }, context);
     }
 
     @Override
     public void addEntryInPublishOrder(ManagedLedger ledger, ByteBuf headersAndPayload, int numberOfMessages,
                                        AsyncCallbacks.AddEntryCallback callback, Object ctx) {
+        PublishTrace trace = PublishTrace.from(ctx);
+        long lockStart = PublishTrace.now(trace);
         synchronized (lock) {
+            PublishTrace.finish(trace, Stage.TRANSACTION_BUFFER_LOCK_WAIT, lockStart);
             // A publish being handed over outside the lock has already left the queue.
             if (pendingPublishes.isEmpty() && !handingOver && publishFailure == null && !closed) {
                 // Keep the healthy path allocation-free. Hand it over under the same lock the

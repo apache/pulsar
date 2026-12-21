@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -230,7 +231,16 @@ public class PersistentSubscription extends AbstractSubscription {
         return replicatedSubscriptionSnapshotCache != null;
     }
 
+    /**
+     * A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for it,
+     * which stays after this one is gone.
+     *
+     * @return true if the replicated property of the cursor was updated
+     */
     public boolean setReplicated(boolean replicated) {
+        if (replicated && cursor != null && !cursor.isDurable()) {
+            return false;
+        }
         replicatedControlled = replicated;
 
         if (!replicated || !config.isEnableReplicatedSubscriptions()) {
@@ -1144,7 +1154,8 @@ public class PersistentSubscription extends AbstractSubscription {
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
             if (dispatcher != null && dispatcher.isConsumerConnected()) {
-                disconnectFuture = dispatcher.disconnectActiveConsumers(true);
+                // Removing a shared consumer can schedule redelivery for the remaining consumers.
+                disconnectFuture = FutureUtil.supplySafely(() -> dispatcher.disconnectActiveConsumers(true));
             } else {
                 disconnectFuture = CompletableFuture.completedFuture(null);
             }
@@ -1207,11 +1218,17 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug()
                                     .attr("finalPosition", finalPosition)
                                     .log("Successfully reset subscription to position");
+                            pendingAckHandle.afterCursorReset(true);
                             if (dispatcher != null) {
                                 dispatcher.cursorIsReset();
-                                dispatcher.afterAckMessages(null, finalPosition);
+                                // Resuming a paused dispatcher may reject the read after persistence has completed.
+                                try {
+                                    dispatcher.afterAckMessages(null, finalPosition);
+                                } catch (RejectedExecutionException e) {
+                                    failCursorReset(future, e);
+                                    return;
+                                }
                             }
-                            pendingAckHandle.afterCursorReset(true);
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
                             future.complete(null);
@@ -1240,19 +1257,20 @@ public class PersistentSubscription extends AbstractSubscription {
                         }
                     });
                 }).exceptionally((e) -> {
-                    log.error()
-                            .exception(e)
-                            .log("Error while resetting cursor");
-                    pendingAckHandle.afterCursorReset(false).whenComplete((ignored, restoreError) -> {
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        Throwable cause = FutureUtil.unwrapCompletionException(e);
-                        future.completeExceptionally(cause instanceof BrokerServiceException exception
-                                ? exception : new BrokerServiceException(cause));
-                    });
+                    pendingAckHandle.afterCursorReset(false)
+                            .whenComplete((ignored, restoreError) -> failCursorReset(future, e));
                     return null;
                 });
         return future;
+    }
+
+    private void failCursorReset(CompletableFuture<Void> future, Throwable error) {
+        log.error().exception(error).log("Error while resetting cursor");
+        IS_FENCED_UPDATER.set(this, FALSE);
+        inProgressResetCursorFuture = null;
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        future.completeExceptionally(cause instanceof BrokerServiceException exception
+                ? exception : new BrokerServiceException(cause));
     }
 
     /**
@@ -1733,6 +1751,7 @@ public class PersistentSubscription extends AbstractSubscription {
             // Only the consumers' stats show the key hash ranges, which take a pass over the selector's hash ring
             Map<Consumer, List<Range>> consumerKeyHashRanges =
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
+                            && !getStatsOptions.isSkipKeySharedConsumerDetails()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
                 ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
@@ -1846,7 +1865,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
                                                          GetStatsOptions options, SubscriptionStatsImpl subStats) {
-        if (options.isSkipDrainingHashStats()) {
+        if (options.isSkipKeySharedConsumerDetails()) {
             return consumer.getStatsWithoutDrainingHashes();
         }
         if (options.isExcludeConsumers()) {

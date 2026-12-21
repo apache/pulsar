@@ -109,7 +109,8 @@ public class PulsarAdminImplTest {
         String topic = "topic://public/default/test";
 
         // requests sent through the Jersey client
-        assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, "a/../b",
+        // a whole name of "." or ".." is a dot segment even when encoded as a single path segment
+        assertRejected(admin.scalableTopics().createSubscriptionAsync(topic, ".",
                 ScalableSubscriptionType.STREAM));
         assertRejected(admin.scalableTopics().deleteSubscriptionAsync(topic, ".."));
         assertRejected(admin.transactions().getPendingAckStatsAsync("persistent://public/default/test",
