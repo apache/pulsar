@@ -609,14 +609,13 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 return;
             }
             readBatchSize = Math.min(readBatchSize * 2, getMaxReadBatchSize());
-            synchronized (inFlightTasks) {
-                readFailureBackoff.reduceToHalf();
-            }
             boolean sent = replicateEntries(task.entries, task);
             synchronized (inFlightTasks) {
                 // Recovery decides when to resume. In particular, an immediately failed schema
                 // lookup must not turn this callback into another attempt in the same drain.
                 if (!task.skipReadResultDueToCursorRewind) {
+                    // A batch that has to be read again must not shorten the delay of its own retry.
+                    readFailureBackoff.reduceToHalf();
                     readRequested |= !sent || isWritable();
                 }
             }
