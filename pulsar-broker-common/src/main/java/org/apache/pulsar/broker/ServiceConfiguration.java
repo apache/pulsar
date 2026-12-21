@@ -2344,7 +2344,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " Set false for TLS client-certificate authentication through a proxy, since the broker"
             + " receives the proxy certificate rather than the client certificate."
             + " Also set false for SASL authentication through a proxy, since the client-proxy handshake"
-            + " cannot be replayed as a separate client-broker handshake.")
+            + " cannot be replayed as a separate client-broker handshake."
+            + "\n\nWhen this is false, `forwardAuthorizationCredentials` in the proxy decides who checks whether a"
+            + " connected client's credentials have expired. This applies to credentials that the broker can validate"
+            + " on its own, such as tokens, and not to TLS client certificates or SASL."
+            + "\n\nWith `forwardAuthorizationCredentials=true`, the broker checks it. This requires that one of the"
+            + " broker's authentication providers accepts the client's credentials, for example a token provider"
+            + " configured with the key that verifies the client's token. Otherwise the expiration isn't checked,"
+            + " and the broker logs a warning."
+            + "\n\nWith `forwardAuthorizationCredentials=false`, the proxy checks it. Use this when the broker has no"
+            + " such provider.")
     private boolean authenticateOriginalAuthData = true;
 
     @FieldContext(

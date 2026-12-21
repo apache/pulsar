@@ -35,6 +35,7 @@ import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.apache.pulsar.common.protocol.Commands.newLookupErrorResponse;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.util.concurrent.RateLimiter;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -211,6 +212,7 @@ import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
+import org.apache.pulsar.common.sasl.SaslConstants;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
@@ -241,6 +243,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private static final Logger LOG = Logger.get(ServerCnx.class);
     private Logger log = LOG;
 
+    // Shared by all connections, since the same warning applies to every connection of a proxy
+    @SuppressWarnings("UnstableApiUsage")
+    private static final RateLimiter FORWARDED_AUTH_DATA_WARN_LIMITER = RateLimiter.create(1.0 / 60);
+
     private static final Logger PAUSE_RECEIVING_LOG = Logger.get(ServerCnx.class.getName() + ".pauseReceiving");
     private final BrokerService service;
     private final ServiceConfiguration conf;
@@ -269,6 +275,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private volatile AuthenticationDataSource originalAuthData;
     // Keep temporarily in order to verify after verifying proxy's authData
     private AuthData originalAuthDataCopy;
+    // When authenticateOriginalAuthData is disabled, holds the state of the auth data that the proxy forwarded, if the
+    // broker was able to validate it. It is only used to track and refresh the client's credentials: the role and the
+    // auth data used for authorization don't come from it.
+    private AuthenticationState forwardedAuthState;
+    private String forwardedAuthMethod;
+    private String forwardedAuthRole;
+    private boolean forwardedAuthRefreshInProgress = false;
     private boolean pendingAuthChallengeResponse = false;
     private ScheduledFuture<?> authRefreshTask;
     private final DefaultAuthenticationRoleLoggingAnonymizer authenticationRoleLoggingAnonymizer;
@@ -2070,6 +2083,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         authenticateOriginalData(clientProtocolVersion, clientVersion);
                     } else {
                         completeConnect(clientProtocolVersion, clientVersion);
+                        maybeTrackForwardedAuthData();
                     }
                 } else {
                     // Refresh the auth data
@@ -2133,6 +2147,95 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 }, ctx.executor());
     }
 
+    /**
+     * Start tracking the expiration of the auth data that the proxy forwarded when the broker takes the original
+     * principal from the proxy. The connection is kept when the broker isn't able to validate the auth data, since
+     * disabling authenticateOriginalAuthData is supported for that purpose.
+     */
+    private void maybeTrackForwardedAuthData() {
+        assert ctx.executor().inEventLoop();
+        AuthData forwardedAuthData = originalAuthDataCopy;
+        originalAuthDataCopy = null;
+        if (state != State.Connected || forwardedAuthData == null) {
+            return;
+        }
+        try {
+            AuthenticationProvider provider = getBrokerService().getAuthenticationService()
+                    .getAuthenticationProvider(forwardedAuthMethod);
+            if (provider == null) {
+                throw new AuthenticationException("No authentication provider for the auth method");
+            }
+            AuthenticationState newAuthState =
+                    provider.newAuthState(forwardedAuthData, remoteAddress, getSslSession());
+            newAuthState.authenticateAsync(forwardedAuthData).whenCompleteAsync((authChallenge, throwable) -> {
+                if (throwable != null) {
+                    logForwardedAuthDataNotTracked(throwable);
+                } else if (authChallenge != null) {
+                    logForwardedAuthDataNotTracked(new AuthenticationException("Unsupported authChallenge"));
+                } else {
+                    try {
+                        forwardedAuthRole = newAuthState.getAuthRole();
+                        forwardedAuthState = newAuthState;
+                    } catch (Exception e) {
+                        logForwardedAuthDataNotTracked(e);
+                    }
+                }
+            }, ctx.executor());
+        } catch (Exception e) {
+            logForwardedAuthDataNotTracked(e);
+        }
+    }
+
+    private void logForwardedAuthDataNotTracked(Throwable t) {
+        if (FORWARDED_AUTH_DATA_WARN_LIMITER.tryAcquire()) {
+            log.warn()
+                    .attr("forwardedAuthMethod", forwardedAuthMethod)
+                    .exceptionMessage(FutureUtil.unwrapCompletionException(t))
+                    .log("Unable to track the expiration of the auth data forwarded by the proxy. Check the broker's"
+                            + " authentication providers and the proxy's forwardAuthorizationCredentials setting");
+        }
+    }
+
+    private void refreshForwardedAuthData(AuthData clientData) {
+        if (!pendingAuthChallengeResponse || forwardedAuthRefreshInProgress) {
+            log.debug("Ignoring auth response that doesn't match a pending auth challenge");
+            return;
+        }
+        // The challenge stays pending until the validation completes, so that refreshes don't overlap and a validation
+        // that takes longer than the refresh check interval is handled like a missing response
+        forwardedAuthRefreshInProgress = true;
+        forwardedAuthState.authenticateAsync(clientData).whenCompleteAsync((authChallenge, throwable) -> {
+            forwardedAuthRefreshInProgress = false;
+            pendingAuthChallengeResponse = false;
+            if (throwable != null) {
+                authenticationFailed(throwable);
+                return;
+            }
+            if (authChallenge != null) {
+                authenticationFailed(new AuthenticationException("Failed to refresh forwarded auth data "
+                        + "due to unsupported authChallenge."));
+                return;
+            }
+            try {
+                if (!Objects.equals(forwardedAuthRole, forwardedAuthState.getAuthRole())) {
+                    log.warn("Principal cannot change during an authentication refresh");
+                    ctx.close();
+                } else {
+                    log.info()
+                            .attr("originalPrincipal", authenticationRoleLoggingAnonymizer.anonymize(originalPrincipal))
+                            .log("Refreshed forwarded authentication credentials");
+                }
+            } catch (Exception e) {
+                authenticationFailed(e);
+            }
+        }, ctx.executor());
+    }
+
+    private SSLSession getSslSession() {
+        ChannelHandler sslHandler = ctx.channel().pipeline().get(PulsarChannelInitializer.TLS_HANDLER);
+        return sslHandler != null ? ((SslHandler) sslHandler).engine().getSession() : null;
+    }
+
     // Handle authentication and authentication refresh failures. Must be called from event loop.
     private void authenticationFailed(Throwable t) {
         String operation;
@@ -2171,8 +2274,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             // Happens when an exception is thrown that causes this connection to close.
             return;
         } else if (!authState.isExpired()) {
-            // Credentials are still valid. Nothing to do at this point
-            return;
+            if (forwardedAuthState == null || !forwardedAuthState.isExpired()) {
+                // Credentials are still valid. Nothing to do at this point
+                return;
+            }
+            // The proxy's credentials are still valid, but the client's credentials have to be refreshed
+            authState = forwardedAuthState;
         } else if (originalPrincipal != null && originalAuthState == null) {
             // This case is only checked when the authState is expired because we've reached a point where
             // authentication needs to be refreshed, but the protocol does not support it unless the proxy forwards
@@ -2202,10 +2309,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         try {
             AuthData brokerData = authState.refreshAuthentication();
 
-            writeAndFlush(Commands.newAuthChallenge(authMethod, brokerData,
+            String challengeAuthMethod = authState == forwardedAuthState ? forwardedAuthMethod : authMethod;
+            writeAndFlush(Commands.newAuthChallenge(challengeAuthMethod, brokerData,
                     getRemoteEndpointProtocolVersion()));
             log.debug()
-                    .attr("authMethod", authMethod)
+                    .attr("authMethod", challengeAuthMethod)
                     .log("Sent auth challenge to client to refresh credentials");
 
             pendingAuthChallengeResponse = true;
@@ -2290,11 +2398,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 return;
             }
             // init authState and other var
-            ChannelHandler sslHandler = ctx.channel().pipeline().get(PulsarChannelInitializer.TLS_HANDLER);
-            SSLSession sslSession = null;
-            if (sslHandler != null) {
-                sslSession = ((SslHandler) sslHandler).engine().getSession();
-            }
+            SSLSession sslSession = getSslSession();
 
             authState = authenticationProvider.newAuthState(clientData, remoteAddress, sslSession);
 
@@ -2344,6 +2448,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 originalPrincipal = connect.getOriginalPrincipal();
                 if (!WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE.equals(originalPrincipal)) {
                     originalAuthData = AuthenticationDataForwarded.INSTANCE;
+                    forwardedAuthMethod = connect.hasOriginalAuthMethod() ? connect.getOriginalAuthMethod() : "none";
+                    // There's nothing to track for TLS, where the auth data is empty, and for SASL, where the auth
+                    // data is a part of the handshake with the proxy
+                    if (connect.hasOriginalAuthData() && !connect.getOriginalAuthData().isEmpty()
+                            && !SaslConstants.AUTH_METHOD_NAME.equals(forwardedAuthMethod)) {
+                        originalAuthDataCopy = AuthData.of(connect.getOriginalAuthData().getBytes());
+                    }
                 }
 
                 log.debug()
@@ -2362,14 +2473,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         checkArgument(authResponse.hasResponse());
         checkArgument(authResponse.getResponse().hasAuthData() && authResponse.getResponse().hasAuthMethodName());
 
-        pendingAuthChallengeResponse = false;
-
         log.debug()
                 .attr("authMethodName", authResponse.getResponse().getAuthMethodName())
                 .log("Received AuthResponse from, auth method");
 
         try {
             AuthData clientData = AuthData.of(authResponse.getResponse().getAuthData());
+            if (forwardedAuthState != null) {
+                refreshForwardedAuthData(clientData);
+                return;
+            }
+            pendingAuthChallengeResponse = false;
             doAuthentication(clientData, originalAuthState != null, authResponse.getProtocolVersion(),
                     authResponse.hasClientVersion() ? authResponse.getClientVersion() : EMPTY);
         } catch (Exception e) {

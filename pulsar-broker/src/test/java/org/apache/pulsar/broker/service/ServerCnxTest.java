@@ -203,6 +203,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandSuccess;
 import org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsUpdate;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
+import org.apache.pulsar.common.api.proto.FeatureFlags;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
@@ -1029,6 +1030,174 @@ public class ServerCnxTest {
         // Expect the connection to disconnect
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !channel.isActive());
 
+        channel.finish();
+    }
+
+    private void connectWithForwardedAuthData(AuthenticationProvider clientAuthenticationProvider, String authData)
+            throws Exception {
+        connectWithForwardedAuthData(clientAuthenticationProvider, "client-method", authData,
+                new FeatureFlags().setSupportsAuthRefresh(true));
+    }
+
+    private void connectWithForwardedAuthData(AuthenticationProvider clientAuthenticationProvider,
+                                              String clientAuthMethod, String authData, FeatureFlags featureFlags)
+            throws Exception {
+        AuthenticationService authenticationService = mock(AuthenticationService.class);
+        AuthenticationProvider proxyAuthenticationProvider = new MockAuthenticationProvider();
+        String proxyAuthMethodName = proxyAuthenticationProvider.getAuthMethodName();
+
+        when(brokerService.getAuthenticationService()).thenReturn(authenticationService);
+        when(authenticationService.getAuthenticationProvider(proxyAuthMethodName))
+                .thenReturn(proxyAuthenticationProvider);
+        when(authenticationService.getAuthenticationProvider(clientAuthMethod))
+                .thenReturn(clientAuthenticationProvider);
+        svcConfig.setAuthenticationEnabled(true);
+        svcConfig.setAuthenticateOriginalAuthData(false);
+        svcConfig.setProxyRoles(Collections.singleton("pass.proxy"));
+        svcConfig.setAuthenticationRefreshCheckSeconds(30);
+
+        resetChannel();
+        // Don't want the keep alive task affecting which messages are handled
+        serverCnx.cancelKeepAliveTask();
+
+        channel.writeInbound(Commands.newConnect(proxyAuthMethodName, AuthData.of("pass.proxy".getBytes()), 1, null,
+                null, "client", AuthData.of(authData.getBytes()), clientAuthMethod, null, featureFlags));
+
+        assertTrue(getResponse() instanceof CommandConnected);
+        channel.runPendingTasks();
+        assertForwardedAuthDataIsNotUsedForRole();
+    }
+
+    private void assertForwardedAuthDataIsNotUsedForRole() {
+        assertEquals(serverCnx.getState(), State.Connected);
+        assertEquals(serverCnx.getAuthRole(), "pass.proxy");
+        assertEquals(serverCnx.getOriginalPrincipal(), "client");
+        assertThat(serverCnx.getOriginalAuthData()).isSameAs(AuthenticationDataForwarded.INSTANCE);
+        assertNull(serverCnx.getOriginalAuthState());
+    }
+
+    private void advanceToAuthenticationRefreshCheck() {
+        channel.advanceTimeBy(30, TimeUnit.SECONDS);
+        channel.runPendingTasks();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedAuthDataIsRefreshedWithoutAuthenticateOriginalAuthData() throws Exception {
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider(), "pass.client");
+
+        advanceToAuthenticationRefreshCheck();
+        Object challenge = getResponse();
+        assertTrue(challenge instanceof CommandAuthChallenge);
+        assertEquals(((CommandAuthChallenge) challenge).getChallenge().getAuthMethodName(), "client-method");
+        channel.writeInbound(Commands.newAuthResponse("client-method", AuthData.of("pass.client".getBytes()), 1, ""));
+        channel.runPendingTasks();
+        assertTrue(channel.isActive());
+        assertForwardedAuthDataIsNotUsedForRole();
+
+        // The role of the refreshed auth data must stay the same
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(getResponse() instanceof CommandAuthChallenge);
+        channel.writeInbound(Commands.newAuthResponse("client-method", AuthData.of("pass.client2".getBytes()), 1, ""));
+        channel.runPendingTasks();
+        assertFalse(channel.isActive());
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedAuthDataRefreshRequiresValidAuthData() throws Exception {
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider(), "pass.client");
+
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(getResponse() instanceof CommandAuthChallenge);
+        channel.writeInbound(Commands.newAuthResponse("client-method", AuthData.of("fail.client".getBytes()), 1, ""));
+        channel.runPendingTasks();
+        assertTrue(getResponse() instanceof CommandError);
+        assertFalse(channel.isActive());
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedAuthDataRefreshRequiresResponse() throws Exception {
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider(), "pass.client");
+
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(getResponse() instanceof CommandAuthChallenge);
+        assertTrue(channel.isActive());
+        advanceToAuthenticationRefreshCheck();
+        assertFalse(channel.isActive());
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedAuthDataRefreshRequiresClientSupport() throws Exception {
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider(), "client-method", "pass.client",
+                new FeatureFlags().setSupportsAuthRefresh(false));
+
+        advanceToAuthenticationRefreshCheck();
+        assertFalse(channel.isActive());
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedSaslAuthDataIsNotTracked() throws Exception {
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider(), "sasl", "pass.client",
+                new FeatureFlags().setSupportsAuthRefresh(true));
+
+        advanceToAuthenticationRefreshCheck();
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(channel.isActive());
+        assertThat(channel.outboundMessages()).isEmpty();
+        channel.finish();
+    }
+
+    @Test(timeOut = 30000)
+    public void testForwardedAuthDataRefreshesDoNotOverlap() throws Exception {
+        CompletableFuture<String> validation = new CompletableFuture<>();
+        AtomicInteger validations = new AtomicInteger();
+        connectWithForwardedAuthData(new MockAlwaysExpiredAuthenticationProvider() {
+            @Override
+            public CompletableFuture<String> authenticateAsync(AuthenticationDataSource authData) {
+                return validations.incrementAndGet() == 1
+                        ? CompletableFuture.completedFuture("pass.client") : validation;
+            }
+        }, "pass.client");
+
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(getResponse() instanceof CommandAuthChallenge);
+        for (int i = 0; i < 2; i++) {
+            channel.writeInbound(
+                    Commands.newAuthResponse("client-method", AuthData.of("pass.client".getBytes()), 1, ""));
+        }
+        assertEquals(validations.get(), 2);
+        assertTrue(channel.isActive());
+
+        // The validation didn't complete before the next check
+        advanceToAuthenticationRefreshCheck();
+        assertFalse(channel.isActive());
+        channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] forwardedAuthDataNotValidatedByBroker() {
+        return new Object[][]{
+                {new MockAlwaysExpiredAuthenticationProvider(), "fail.client"},
+                {new MockAlwaysExpiredAuthenticationProvider(), "error.client"},
+                {new MockAlwaysExpiredAuthenticationProvider(), ""},
+                {new MockMultiStageAuthenticationProvider(), "challenge.client"},
+                {null, "pass.client"},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "forwardedAuthDataNotValidatedByBroker")
+    public void testConnectionIsKeptWhenForwardedAuthDataIsNotValidated(AuthenticationProvider provider,
+                                                                       String authData) throws Exception {
+        connectWithForwardedAuthData(provider, authData);
+
+        advanceToAuthenticationRefreshCheck();
+        advanceToAuthenticationRefreshCheck();
+        assertTrue(channel.isActive());
+        assertThat(channel.outboundMessages()).isEmpty();
+        assertForwardedAuthDataIsNotUsedForRole();
         channel.finish();
     }
 
