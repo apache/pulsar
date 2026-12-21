@@ -28,6 +28,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -70,6 +71,19 @@ public class EntryFilterProvider implements AutoCloseable {
         }
     }
 
+    /**
+     * Close entry filters that are no longer used, logging the failure of any of them.
+     */
+    public static void closeEntryFilters(List<EntryFilter> filters) {
+        filters.forEach(filter -> {
+            try {
+                filter.close();
+            } catch (Throwable e) {
+                log.warn("Error shutting down entry filter {}", filter, e);
+            }
+        });
+    }
+
     public void validateEntryFilters(String entryFilterNames) throws InvalidEntryFilterException {
         if (StringUtils.isBlank(entryFilterNames)) {
             return;
@@ -102,18 +116,26 @@ public class EntryFilterProvider implements AutoCloseable {
 
     private List<EntryFilter> loadEntryFilters(Collection<String> entryFilterNames)
             throws IOException {
-        ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
-        for (String filterName : entryFilterNames) {
-            EntryFilterMetaData metaData = definitions.get(filterName);
-            if (null == metaData) {
-                throw new RuntimeException("No entry filter is found for name `" + filterName
-                        + "`. Available entry filters are : " + definitions.keySet());
+        final List<EntryFilter> loadedFilters = new ArrayList<>();
+        try {
+            ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
+            for (String filterName : entryFilterNames) {
+                EntryFilterMetaData metaData = definitions.get(filterName);
+                if (null == metaData) {
+                    throw new RuntimeException("No entry filter is found for name `" + filterName
+                            + "`. Available entry filters are : " + definitions.keySet());
+                }
+                final EntryFilter entryFilter = load(metaData);
+                loadedFilters.add(entryFilter);
+                builder.put(filterName, entryFilter);
+                log.info("Successfully loaded entry filter `{}`", filterName);
             }
-            final EntryFilter entryFilter = load(metaData);
-            builder.put(filterName, entryFilter);
-            log.info("Successfully loaded entry filter `{}`", filterName);
+            return builder.build().values().asList();
+        } catch (Throwable t) {
+            // The filters loaded so far are not returned to the caller, so nobody else can close them.
+            closeEntryFilters(loadedFilters);
+            throw t;
         }
-        return builder.build().values().asList();
     }
 
     public List<EntryFilter> getBrokerEntryFilters() {
@@ -235,13 +257,7 @@ public class EntryFilterProvider implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        brokerEntryFilters.forEach((filter) -> {
-            try {
-                filter.close();
-            } catch (Throwable e) {
-                log.warn("Error shutting down entry filter {}", filter, e);
-            }
-        });
+        closeEntryFilters(brokerEntryFilters);
         cachedClassLoaders.forEach((name, ncl) -> {
             try {
                 ncl.close();
