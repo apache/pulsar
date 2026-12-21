@@ -27,6 +27,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.TreeRangeSet;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
@@ -426,6 +427,29 @@ public class OpenLongPairRangeSetTest {
         set.add(Range.openClosed(new LongPair(0, 3), new LongPair(0, 4)));
         assertEquals(set.toString(), "[(0:1..0:2],(0:3..0:4]]");
         assertEquals(set.size(), 2);
+    }
+
+    @Test
+    public void testBuildInvalidatesCaches() {
+        assertBuildInvalidatesCaches(new OpenLongPairRangeSet<>(CONSUMER));
+    }
+
+    @Test
+    public void testBuildInvalidatesCachesInConcurrentSet() {
+        assertBuildInvalidatesCaches(new ConcurrentOpenLongPairRangeSet<>(CONSUMER));
+    }
+
+    private static void assertBuildInvalidatesCaches(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(7, 1, 7, 4);
+        Map<Long, long[]> snapshot = set.toRanges(Integer.MAX_VALUE);
+        set.clear();
+        assertEquals(set.size(), 0);
+        assertEquals(set.toString(), "[]");
+
+        set.build(snapshot);
+        assertTrue(set.contains(7, 2));
+        assertEquals(set.size(), 1);
+        assertEquals(set.toString(), "[(7:1..7:4]]");
     }
 
     private List<Range<LongPair>> getConnectedRange(Set<Range<LongPair>> gRanges) {
