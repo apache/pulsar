@@ -88,6 +88,7 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.ConsistentHashingStickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Consumer;
@@ -99,6 +100,7 @@ import org.apache.pulsar.broker.service.RedeliveryTracker;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.plugin.EntryFilterProvider;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.KeySharedMeta;
 import org.apache.pulsar.common.api.proto.KeySharedMode;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
@@ -374,12 +376,50 @@ public class PersistentStickyKeyDispatcherMultipleConsumersTest {
         }
     }
 
+    @Test(timeOut = 10000)
+    public void testMarkDeletePreservesDrainingHashUntilAckAndClose() throws Exception {
+        AtomicReference<Position> markDelete = new AtomicReference<>();
+        doAnswer(invocation -> markDelete.get()).when(cursorMock).getMarkDeletedPosition();
+        doReturn(pulsarMock).when(brokerMock).getPulsar();
+        Consumer owner = new Consumer(subscriptionMock, SubType.Key_Shared, topicName, 1, 0, "owner", false,
+                consumerMock.cnx(), "role", null, false,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT), null, 0);
+        persistentDispatcher.addConsumer(owner).join();
+        PendingAcksMap pending = owner.getPendingAcks();
+        int hash = 123;
+        assertThat(pending.addPendingAckIfAllowed(1, 1, 1, hash)).isTrue();
+        assertThat(pending.addPendingAckIfAllowed(1, 2, 1, hash)).isTrue();
+
+        // Reassignment registers one draining reference per pending entry on the old owner.
+        var tracker = persistentDispatcher.getDrainingHashesTracker();
+        tracker.addEntry(owner, hash);
+        tracker.addEntry(owner, hash);
+        Consumer next = createMockConsumer();
+        assertThat(persistentDispatcher.addMessageToReplay(1, 0, hash)).isTrue();
+        markDelete.set(PositionFactory.create(1, 2));
+        persistentDispatcher.markDeletePositionMoveForward();
+        assertThat(persistentDispatcher.redeliveryMessages.isEmpty()).isTrue();
+        assertThat(pending.size()).isEqualTo(2);
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isTrue();
+
+        assertThat(pending.remove(1, 1)).isTrue();
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isTrue();
+        pending.forEachAndClose((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> { });
+        assertThat(tracker.getEntry(hash)).isNull();
+        assertThat(tracker.shouldBlockStickyKeyHash(next, hash)).isFalse();
+    }
+
     /**
      * Removing the last consumer debits its unacked messages but leaves its pending acks in place. A concurrent
      * mark-delete cleanup that releases those pending acks must not debit the same messages again.
      */
     @Test(timeOut = 30_000)
     public void testMarkDeleteCleanupDoesNotDebitConsumerRemovedConcurrently() throws Exception {
+        // Pending-ack cleanup on mark-delete only runs when draining is disabled.
+        persistentDispatcher.close().join();
+        persistentDispatcher = new PersistentStickyKeyDispatcherMultipleConsumers(
+                topicMock, cursorMock, subscriptionMock, configMock,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT).setAllowOutOfOrderDelivery(true));
         Consumer consumer = createMockConsumer();
         persistentDispatcher.addConsumer(consumer).join();
         // the consumer holds one pending ack, counted in both the consumer's and the dispatcher's unacked messages
@@ -1480,6 +1520,101 @@ public class PersistentStickyKeyDispatcherMultipleConsumersTest {
         // the record of the replay additions doesn't outlive the reads
         Awaitility.await().untilAsserted(() -> assertThat(persistentDispatcher.getReplayAdditionsHashCount())
                 .isZero());
+        allEntries.forEach(Entry::release);
+    }
+
+    /**
+     * When filtering the entries of one consumer throws (a failing {@code BrokerInterceptor} or {@code EntryFilter}),
+     * the entries of that consumer are replayed, the consumers of the other groups of the same read are still served
+     * by it, and the replay read delivers the replayed entries exactly once and in order.
+     */
+    @Test(timeOut = 30000)
+    public void testFilterFailureReplaysOnlyTheFailingConsumersEntries() throws Exception {
+        doReturn(PositionFactory.create(1, 0)).when(cursorMock).getMarkDeletedPosition();
+        doReturn(false).when(cursorMock).hasMoreEntries();
+        doAnswer(invocationOnMock -> null)
+                .when(cursorMock).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(), any());
+
+        // the interceptor fails on the first entry it sees, whichever consumer's group is filtered first
+        BrokerInterceptor interceptor = mock(BrokerInterceptor.class);
+        AtomicBoolean failed = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (failed.compareAndSet(false, true)) {
+                throw new IllegalStateException("interceptor failure");
+            }
+            return null;
+        }).when(interceptor).beforeSendMessage(any(), any(Entry.class), any(), any());
+        doReturn(interceptor).when(subscriptionMock).interceptor();
+
+        List<Consumer> consumers = new ArrayList<>();
+        List<List<Position>> received = new ArrayList<>();
+        for (String name : List.of("a", "b", "c")) {
+            Consumer consumer = createMockConsumer();
+            doReturn(name).when(consumer).consumerName();
+            doReturn(true).when(consumer).isWritable();
+            doReturn(1000).when(consumer).getAvailablePermits();
+            List<Position> receivedByConsumer = new CopyOnWriteArrayList<>();
+            mockSendMessages(consumer,
+                    entries -> entries.forEach(entry -> receivedByConsumer.add(entry.getPosition())));
+            persistentDispatcher.addConsumer(consumer).join();
+            consumers.add(consumer);
+            received.add(receivedByConsumer);
+        }
+        persistentDispatcher.totalAvailablePermits = 3000;
+
+        // two entries for the key of each consumer
+        List<Entry> allEntries = new ArrayList<>();
+        List<List<Position>> expected = new ArrayList<>();
+        long entryId = 1;
+        for (Consumer consumer : consumers) {
+            String key = generateKeyForConsumer(persistentDispatcher.getSelector(), consumer);
+            List<Position> positions = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                allEntries.add(createEntry(1, entryId, "message" + entryId, entryId, key));
+                positions.add(PositionFactory.create(1, entryId));
+                entryId++;
+            }
+            expected.add(positions);
+        }
+
+        // the replay read stays in flight until the test completes it
+        CompletableFuture<Runnable> replayRead = new CompletableFuture<>();
+        doAnswer(invocationOnMock -> {
+            Set<Position> positions = new TreeSet<>(invocationOnMock.<Set<Position>>getArgument(0));
+            List<Entry> entries = allEntries.stream().filter(entry -> positions.contains(entry.getPosition()))
+                    .toList();
+            AsyncCallbacks.ReadEntriesCallback callback = invocationOnMock.getArgument(1);
+            Object ctx = invocationOnMock.getArgument(2);
+            replayRead.complete(() -> callback.readEntriesComplete(copyEntries(entries), ctx));
+            return Collections.emptySet();
+        }).when(cursorMock).asyncReplayEntries(anySet(), any(), any(), anyBoolean());
+
+        persistentDispatcher.readEntriesComplete(copyEntries(allEntries),
+                PersistentDispatcherMultipleConsumers.ReadType.Normal);
+
+        // the read served the two consumers whose filtering did not fail, and replays the entries of the failing one
+        int failingConsumer = -1;
+        for (int i = 0; i < consumers.size(); i++) {
+            if (received.get(i).isEmpty()) {
+                assertThat(failingConsumer).as("only one consumer fails").isEqualTo(-1);
+                failingConsumer = i;
+            } else {
+                assertThat(received.get(i)).containsExactlyElementsOf(expected.get(i));
+            }
+        }
+        assertThat(failingConsumer).as("the consumer whose filtering failed").isNotEqualTo(-1);
+        assertThat(persistentDispatcher.getMessagesToReplayNow(10, Long.MAX_VALUE))
+                .containsExactlyInAnyOrderElementsOf(expected.get(failingConsumer));
+
+        // the next read is the replay of the failed entries
+        replayRead.get(5, TimeUnit.SECONDS).run();
+        int failedConsumerIndex = failingConsumer;
+        Awaitility.await().untilAsserted(() -> assertThat(received.get(failedConsumerIndex))
+                .containsExactlyElementsOf(expected.get(failedConsumerIndex)));
+        for (int i = 0; i < consumers.size(); i++) {
+            assertThat(received.get(i)).containsExactlyElementsOf(expected.get(i));
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(persistentDispatcher.redeliveryMessages.isEmpty()).isTrue());
         allEntries.forEach(Entry::release);
     }
 

@@ -28,6 +28,7 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import org.apache.pulsar.common.stats.BrokerMetrics;
 import org.apache.pulsar.tls.TlsPurpose;
 
 /**
@@ -63,6 +64,7 @@ final class TlsReloadMetrics implements AutoCloseable {
     private static final String RESULT_SUCCESS = "success";
     private static final String RESULT_FAILURE = "failure";
 
+    private final BrokerMetrics brokerMetrics;
     private final Clock clock;
     private final LongCounter reloadCounter;
     private final ObservableLongGauge lastReloadSuccessGauge;
@@ -71,6 +73,7 @@ final class TlsReloadMetrics implements AutoCloseable {
 
     private TlsReloadMetrics(OpenTelemetry openTelemetry, Clock clock) {
         this.clock = clock == null ? Clock.systemUTC() : clock;
+        this.brokerMetrics = BrokerMetrics.from(openTelemetry);
         Meter meter = openTelemetry.getMeter(INSTRUMENTATION_SCOPE_NAME);
         this.reloadCounter = meter.counterBuilder(RELOAD_COUNTER)
                 // Events, not attempts: only a first build, an observed change and a retry are counted, so a
@@ -102,11 +105,13 @@ final class TlsReloadMetrics implements AutoCloseable {
      */
     void recordLoad(TlsPurpose purpose, boolean success) {
         String purposeName = Objects.requireNonNull(purpose, "purpose").name();
-        reloadCounter.add(1, Attributes.of(PURPOSE_KEY, purposeName,
-                RESULT_KEY, success ? RESULT_SUCCESS : RESULT_FAILURE));
+        String result = success ? RESULT_SUCCESS : RESULT_FAILURE;
+        reloadCounter.add(1, Attributes.of(PURPOSE_KEY, purposeName, RESULT_KEY, result));
+        long seconds = success ? clock.instant().getEpochSecond() : 0;
         if (success) {
-            lastSuccessEpochSeconds.put(purposeName, clock.instant().getEpochSecond());
+            lastSuccessEpochSeconds.put(purposeName, seconds);
         }
+        brokerMetrics.tlsLoaded(purposeName, result, seconds);
     }
 
     @Override

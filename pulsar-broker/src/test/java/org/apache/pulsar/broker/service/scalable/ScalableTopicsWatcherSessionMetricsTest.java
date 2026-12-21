@@ -45,8 +45,11 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.ServerCnx;
@@ -124,8 +127,11 @@ public class ScalableTopicsWatcherSessionMetricsTest {
         assertThat(started).as("initial listing is still in flight").isNotDone();
         verify(metrics, never()).sessionClosed(any());
 
-        CompletableFuture.allOf(CompletableFuture.runAsync(session::close),
-                CompletableFuture.runAsync(session::close)).get(10, TimeUnit.SECONDS);
+        // A thread for each close, so that they race even when the common pool has a single worker
+        @Cleanup("shutdownNow")
+        ExecutorService closers = Executors.newFixedThreadPool(2);
+        CompletableFuture.allOf(CompletableFuture.runAsync(session::close, closers),
+                CompletableFuture.runAsync(session::close, closers)).get(10, TimeUnit.SECONDS);
         initialListing.complete(List.of());
         started.get(10, TimeUnit.SECONDS);
         verify(metrics).sessionClosed(ScalableTopicMetrics.WatchType.NAMESPACE);

@@ -180,6 +180,8 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                 throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
             }
 
+            throwRestExceptionIfNotAllowedToConsumeInputs(functionDetails, authParams);
+
             try {
                 worker().getFunctionRuntimeManager().getRuntimeFactory().doAdmissionChecks(functionDetails);
             } catch (Exception e) {
