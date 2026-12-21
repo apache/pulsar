@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_INITIAL_SECONDS;
+import static org.apache.pulsar.broker.ServiceConfiguration.DEFAULT_DRAIN_POLL_MAX_SECONDS;
 import io.github.merlimat.slog.Logger;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -37,6 +39,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.Getter;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.TransportCnx;
@@ -86,6 +89,7 @@ public class SubscriptionCoordinator {
     }
 
     private Consumer<RebalanceReason> rebalanceListener = __ -> { };
+    private Consumer<Supplier<CompletableFuture<Void>>> evictionScheduler = Supplier::get;
     // Updated under this coordinator's monitor; exporters only read the immutable volatile snapshot.
     private volatile ConsumerStats consumerStatsSnapshot = ConsumerStats.EMPTY;
     private Set<String> assignedConsumerNames = Set.of();
@@ -102,7 +106,7 @@ public class SubscriptionCoordinator {
      * enough that a freshly subscribed EARLIEST consumer doesn't wait for backlog
      * unblocking on a small topic.
      */
-    static final Duration DEFAULT_DRAIN_INITIAL_DELAY = Duration.ofSeconds(2);
+    private static final Duration DEFAULT_DRAIN_INITIAL_DELAY = Duration.ofSeconds(DEFAULT_DRAIN_POLL_INITIAL_SECONDS);
 
     /**
      * Upper bound on the drain-poll interval. Reached by exponential backoff while a
@@ -110,7 +114,7 @@ public class SubscriptionCoordinator {
      * shouldn't have us hammering the segment owner every couple seconds. Reset on every
      * progress event (drain detected / layout changed / new consumer).
      */
-    static final Duration DEFAULT_DRAIN_MAX_DELAY = Duration.ofMinutes(15);
+    private static final Duration DEFAULT_DRAIN_MAX_DELAY = Duration.ofSeconds(DEFAULT_DRAIN_POLL_MAX_SECONDS);
 
     @Getter
     private final String subscriptionName;
@@ -339,10 +343,20 @@ public class SubscriptionCoordinator {
      * Marks the session disconnected and schedules an eviction task after the grace period.
      * If the consumer reconnects with the same name before the timer fires, the timer is
      * cancelled and no rebalance happens.
+     *
+     * <p>{@code cnx} is the connection that dropped. The report is ignored when the session is
+     * attached to another connection: a consumer that has registered again on a new connection
+     * before the broker noticed its previous one closing (a half-open connection) is still
+     * connected, and the late close of the previous connection must not start its grace period.
      */
-    public synchronized void onConsumerDisconnect(String consumerName) {
+    public synchronized void onConsumerDisconnect(String consumerName, TransportCnx cnx) {
         ConsumerSession session = sessions.get(consumerName);
         if (closed || session == null || !session.isConnected()) {
+            return;
+        }
+        if (session.getCnx() != cnx) {
+            log.debug().attr("consumerName", consumerName)
+                    .log("Ignoring the close of a connection the consumer is no longer attached to");
             return;
         }
         session.markDisconnected();
@@ -663,6 +677,11 @@ public class SubscriptionCoordinator {
         rebalanceListener = listener;
     }
 
+    /** Installed before publication. The scheduler runs outside this coordinator's monitor. */
+    void setEvictionScheduler(Consumer<Supplier<CompletableFuture<Void>>> scheduler) {
+        evictionScheduler = scheduler;
+    }
+
     /** Collection never acquires coordination locks, computes assignments, or performs IO. */
     ConsumerStats consumerStats() {
         return consumerStatsSnapshot;
@@ -720,14 +739,23 @@ public class SubscriptionCoordinator {
      * Evict a consumer whose grace-period timer has fired. Runs on the scheduler thread.
      */
     private void evictExpiredConsumer(String consumerName) {
+        ScheduledFuture<?> timer;
         synchronized (this) {
             ConsumerSession session = sessions.get(consumerName);
-            if (closed || session == null) {
+            if (closed || session == null || session.isConnected()) {
                 return;
             }
-            if (session.isConnected()) {
-                // Raced with a reconnect — abort the eviction.
-                return;
+            timer = session.getGraceTimer();
+        }
+        // A queued expiry must not evict a rejoined member, even if it has disconnected again.
+        evictionScheduler.accept(() -> evictExpiredConsumer(consumerName, timer));
+    }
+
+    private CompletableFuture<Void> evictExpiredConsumer(String consumerName, ScheduledFuture<?> timer) {
+        synchronized (this) {
+            ConsumerSession session = sessions.get(consumerName);
+            if (closed || session == null || session.isConnected() || session.getGraceTimer() != timer) {
+                return CompletableFuture.completedFuture(null);
             }
             sessions.remove(consumerName);
             publishConsumerStats();
@@ -735,7 +763,7 @@ public class SubscriptionCoordinator {
                     .log("Consumer evicted after grace period");
         }
         // Delete persisted registration outside the lock (async) and then rebalance.
-        resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
+        return resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
                 .exceptionally(ex -> {
                     log.warn().attr("consumer", consumerName).exception(ex)
                             .log("Failed to delete persisted registration");

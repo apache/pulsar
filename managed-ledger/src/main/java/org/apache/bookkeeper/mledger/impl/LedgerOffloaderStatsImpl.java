@@ -19,12 +19,17 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import com.google.common.annotations.VisibleForTesting;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Counter;
-import io.prometheus.client.Gauge;
-import io.prometheus.client.Summary;
+import io.prometheus.metrics.core.datapoints.DistributionDataPoint;
+import io.prometheus.metrics.core.metrics.Counter;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.core.metrics.Summary;
+import io.prometheus.metrics.model.registry.Collector;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +49,8 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     private static final String STATUS = "status";
     private static final String SUCCEED = "succeed";
     private static final String FAILED = "failed";
+    /** simpleclient's default sliding window for summary quantiles; the 1.x default is 5 minutes. */
+    private static final long QUANTILE_WINDOW_SECONDS = TimeUnit.MINUTES.toSeconds(10);
 
     private final boolean exposeTopicLevelMetrics;
     private final int interval;
@@ -58,6 +65,8 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     private final Gauge readOffloadRate;
     private final Summary readOffloadIndexLatency;
     private final Summary readOffloadDataLatency;
+    /** Every collector registered by this instance, unregistered together in {@link #close()}. */
+    private final List<Collector> collectors = new ArrayList<>();
 
     private final Map<String, Long> topicAccess;
     private final Map<String, Pair<LongAdder, LongAdder>> offloadAndReadOffloadBytesMap;
@@ -78,44 +87,47 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         String[] labels = exposeTopicLevelMetrics
                 ? new String[]{NAMESPACE_LABEL, TOPIC_LABEL} : new String[]{NAMESPACE_LABEL};
 
-        this.offloadError = Counter.build("brk_ledgeroffloader_offload_error", "-")
-                .labelNames(labels).create().register();
-        this.offloadRate = Gauge.build("brk_ledgeroffloader_offload_rate", "-")
-                .labelNames(labels).create().register();
+        // Nothing exports exemplars, so the metrics skip the sampling that 1.x metrics do by default.
+        this.offloadError = owned(Counter.builder().name("brk_ledgeroffloader_offload_error").help("-")
+                .labelNames(labels).withoutExemplars().register());
+        this.offloadRate = owned(Gauge.builder().name("brk_ledgeroffloader_offload_rate").help("-")
+                .labelNames(labels).withoutExemplars().register());
 
-        this.readOffloadError = Counter.build("brk_ledgeroffloader_read_offload_error", "-")
-                .labelNames(labels).create().register();
-        this.readOffloadRate = Gauge.build("brk_ledgeroffloader_read_offload_rate", "-")
-                .labelNames(labels).create().register();
-         this.readOffloadBytes = Counter.build("brk_ledgeroffloader_read_bytes", "-")
-                 .labelNames(labels).create().register();
-        this.writeStorageError = Counter.build("brk_ledgeroffloader_write_storage_error", "-")
-                .labelNames(labels).create().register();
+        this.readOffloadError = owned(Counter.builder().name("brk_ledgeroffloader_read_offload_error").help("-")
+                .labelNames(labels).withoutExemplars().register());
+        this.readOffloadRate = owned(Gauge.builder().name("brk_ledgeroffloader_read_offload_rate").help("-")
+                .labelNames(labels).withoutExemplars().register());
+        this.readOffloadBytes = owned(Counter.builder().name("brk_ledgeroffloader_read_bytes").help("-")
+                .labelNames(labels).withoutExemplars().register());
+        this.writeStorageError = owned(Counter.builder().name("brk_ledgeroffloader_write_storage_error").help("-")
+                .labelNames(labels).withoutExemplars().register());
 
-        this.readOffloadIndexLatency = Summary.build("brk_ledgeroffloader_read_offload_index_latency", "-")
-                .labelNames(labels).quantile(0.50, 0.01)
-                .quantile(0.95, 0.01)
-                .quantile(0.99, 0.01)
-                .quantile(1, 0.01)
-                .create().register();
-        this.readOffloadDataLatency = Summary.build("brk_ledgeroffloader_read_offload_data_latency", "-")
+        this.readOffloadIndexLatency = latencySummary("brk_ledgeroffloader_read_offload_index_latency", labels);
+        this.readOffloadDataLatency = latencySummary("brk_ledgeroffloader_read_offload_data_latency", labels);
+        this.readLedgerLatency = latencySummary("brk_ledgeroffloader_read_ledger_latency", labels);
+
+        String[] deleteOpsLabels = exposeTopicLevelMetrics
+                ? new String[]{NAMESPACE_LABEL, TOPIC_LABEL, STATUS} : new String[]{NAMESPACE_LABEL, STATUS};
+        this.deleteOffloadOps = owned(Counter.builder().name("brk_ledgeroffloader_delete_offload_ops").help("-")
+                .labelNames(deleteOpsLabels).withoutExemplars().register());
+    }
+
+    private Summary latencySummary(String name, String[] labels) {
+        return owned(Summary.builder().name(name).help("-")
                 .labelNames(labels)
                 .quantile(0.50, 0.01)
                 .quantile(0.95, 0.01)
                 .quantile(0.99, 0.01)
                 .quantile(1, 0.01)
-                .create().register();
-        this.readLedgerLatency = Summary.build("brk_ledgeroffloader_read_ledger_latency", "-")
-                .labelNames(labels).quantile(0.50, 0.01)
-                .quantile(0.95, 0.01)
-                .quantile(0.99, 0.01)
-                .quantile(1, 0.01)
-                .create().register();
+                .maxAgeSeconds(QUANTILE_WINDOW_SECONDS)
+                .withoutExemplars()
+                .register());
+    }
 
-        String[] deleteOpsLabels = exposeTopicLevelMetrics
-                ? new String[]{NAMESPACE_LABEL, TOPIC_LABEL, STATUS} : new String[]{NAMESPACE_LABEL, STATUS};
-        this.deleteOffloadOps = Counter.build("brk_ledgeroffloader_delete_offload_ops", "-")
-                .labelNames(deleteOpsLabels).create().register();
+    /** Remembers an already registered collector so that {@link #close()} unregisters it. */
+    private <T extends Collector> T owned(T collector) {
+        collectors.add(collector);
+        return collector;
     }
 
 
@@ -132,7 +144,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     @Override
     public void recordOffloadError(String topic) {
         String[] labelValues = this.labelValues(topic);
-        this.offloadError.labels(labelValues).inc();
+        this.offloadError.labelValues(labelValues).inc();
         this.addOrUpdateTopicAccess(topic);
     }
 
@@ -148,21 +160,21 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     @Override
     public void recordReadLedgerLatency(String topic, long latency, TimeUnit unit) {
         String[] labelValues = this.labelValues(topic);
-        this.readLedgerLatency.labels(labelValues).observe(unit.toMicros(latency));
+        this.readLedgerLatency.labelValues(labelValues).observe(unit.toMicros(latency));
         this.addOrUpdateTopicAccess(topic);
     }
 
     @Override
     public void recordWriteToStorageError(String topic) {
         String[] labelValues = this.labelValues(topic);
-        this.writeStorageError.labels(labelValues).inc();
+        this.writeStorageError.labelValues(labelValues).inc();
         this.addOrUpdateTopicAccess(topic);
     }
 
     @Override
     public void recordReadOffloadError(String topic) {
         String[] labelValues = this.labelValues(topic);
-        this.readOffloadError.labels(labelValues).inc();
+        this.readOffloadError.labelValues(labelValues).inc();
         this.addOrUpdateTopicAccess(topic);
     }
 
@@ -173,21 +185,21 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 .computeIfAbsent(topic, __ -> new ImmutablePair<>(new LongAdder(), new LongAdder()));
         pair.getRight().add(size);
         String[] labelValues = this.labelValues(topic);
-        this.readOffloadBytes.labels(labelValues).inc(size);
+        this.readOffloadBytes.labelValues(labelValues).inc(size);
         this.addOrUpdateTopicAccess(topic);
     }
 
     @Override
     public void recordReadOffloadIndexLatency(String topic, long latency, TimeUnit unit) {
         String[] labelValues = this.labelValues(topic);
-        this.readOffloadIndexLatency.labels(labelValues).observe(unit.toMicros(latency));
+        this.readOffloadIndexLatency.labelValues(labelValues).observe(unit.toMicros(latency));
         this.addOrUpdateTopicAccess(topic);
     }
 
     @Override
     public void recordReadOffloadDataLatency(String topic, long latency, TimeUnit unit) {
         String[] labelValues = this.labelValues(topic);
-        this.readOffloadDataLatency.labels(labelValues).observe(unit.toMicros(latency));
+        this.readOffloadDataLatency.labelValues(labelValues).observe(unit.toMicros(latency));
         this.addOrUpdateTopicAccess(topic);
     }
 
@@ -195,7 +207,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     public void recordDeleteOffloadOps(String topic, boolean succeed) {
         String status = succeed ? SUCCEED : FAILED;
         String[] labelValues = this.labelValues(topic, status);
-        this.deleteOffloadOps.labels(labelValues).inc();
+        this.deleteOffloadOps.labelValues(labelValues).inc();
         this.addOrUpdateTopicAccess(topic);
     }
 
@@ -232,12 +244,26 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         long now = System.currentTimeMillis();
         long timeout = TimeUnit.MINUTES.toMillis(2);
 
+        // With namespace-only labels all topics of a namespace share the same children, so they can only be
+        // removed once no topic of that namespace is still active.
+        Set<String> activeNamespaces = new HashSet<>();
+        if (!exposeTopicLevelMetrics) {
+            topicAccess.forEach((topic, access) -> {
+                if (now - access < timeout) {
+                    activeNamespaces.add(this.labelValues(topic)[0]);
+                }
+            });
+        }
+
         topicAccess.entrySet().removeIf(entry -> {
             String topic = entry.getKey();
             long access = entry.getValue();
 
             if (now - access >= timeout) {
                 this.offloadAndReadOffloadBytesMap.remove(topic);
+                if (!exposeTopicLevelMetrics && activeNamespaces.contains(this.labelValues(topic)[0])) {
+                    return true;
+                }
                 String[] labelValues = this.labelValues(topic);
                 this.offloadError.remove(labelValues);
                 this.offloadRate.remove(labelValues);
@@ -245,6 +271,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 this.writeStorageError.remove(labelValues);
                 this.readOffloadError.remove(labelValues);
                 this.readOffloadRate.remove(labelValues);
+                this.readOffloadBytes.remove(labelValues);
                 this.readOffloadIndexLatency.remove(labelValues);
                 this.readOffloadDataLatency.remove(labelValues);
 
@@ -270,26 +297,22 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
             long offloadBytes = pair.getLeft().sumThenReset();
             long readOffloadBytes = pair.getRight().sumThenReset();
 
-            this.offloadRate.labels(labelValues).set(offloadBytes / interval);
-            this.readOffloadRate.labels(labelValues).set(readOffloadBytes / interval);
+            this.offloadRate.labelValues(labelValues).set(offloadBytes / interval);
+            this.readOffloadRate.labelValues(labelValues).set(readOffloadBytes / interval);
         });
     }
 
     @Override
     public synchronized void close() throws Exception {
         if (instance == this && this.closed.compareAndSet(false, true)) {
-            CollectorRegistry.defaultRegistry.unregister(this.offloadError);
-            CollectorRegistry.defaultRegistry.unregister(this.offloadRate);
-            CollectorRegistry.defaultRegistry.unregister(this.readLedgerLatency);
-            CollectorRegistry.defaultRegistry.unregister(this.writeStorageError);
-            CollectorRegistry.defaultRegistry.unregister(this.readOffloadError);
-            CollectorRegistry.defaultRegistry.unregister(this.readOffloadBytes);
-            CollectorRegistry.defaultRegistry.unregister(this.readOffloadRate);
-            CollectorRegistry.defaultRegistry.unregister(this.readOffloadIndexLatency);
-            CollectorRegistry.defaultRegistry.unregister(this.readOffloadDataLatency);
-            CollectorRegistry.defaultRegistry.unregister(this.deleteOffloadOps);
+            collectors.forEach(PrometheusRegistry.defaultRegistry::unregister);
             instance = null;
         }
+    }
+
+    @VisibleForTesting
+    void setLastAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 
     @VisibleForTesting
@@ -313,19 +336,19 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     @VisibleForTesting
     public long getOffloadError(String topic) {
         String[] labels = this.labelValues(topic);
-        return (long) this.offloadError.labels(labels).get();
+        return this.offloadError.labelValues(labels).getLongValue();
     }
 
     @VisibleForTesting
     public long getWriteStorageError(String topic) {
         String[] labels = this.labelValues(topic);
-        return (long) this.writeStorageError.labels(labels).get();
+        return this.writeStorageError.labelValues(labels).getLongValue();
     }
 
     @VisibleForTesting
     public long getReadOffloadError(String topic) {
         String[] labels = this.labelValues(topic);
-        return (long) this.readOffloadError.labels(labels).get();
+        return this.readOffloadError.labelValues(labels).getLongValue();
     }
 
     @VisibleForTesting
@@ -347,20 +370,25 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     }
 
     @VisibleForTesting
-    public Summary.Child.Value getReadLedgerLatency(String topic) {
+    public DistributionDataPoint getReadLedgerLatency(String topic) {
         String[] labels = this.labelValues(topic);
-        return this.readLedgerLatency.labels(labels).get();
+        return this.readLedgerLatency.labelValues(labels);
     }
 
     @VisibleForTesting
-    public Summary.Child.Value getReadOffloadIndexLatency(String topic) {
+    public DistributionDataPoint getReadOffloadIndexLatency(String topic) {
         String[] labels = this.labelValues(topic);
-        return this.readOffloadIndexLatency.labels(labels).get();
+        return this.readOffloadIndexLatency.labelValues(labels);
     }
 
     @VisibleForTesting
-    public Summary.Child.Value getReadOffloadDataLatency(String topic) {
+    public DistributionDataPoint getReadOffloadDataLatency(String topic) {
         String[] labels = this.labelValues(topic);
-        return this.readOffloadDataLatency.labels(labels).get();
+        return this.readOffloadDataLatency.labelValues(labels);
+    }
+
+    @VisibleForTesting
+    void setTopicAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 }

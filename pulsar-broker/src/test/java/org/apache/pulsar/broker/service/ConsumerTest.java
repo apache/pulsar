@@ -33,11 +33,13 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.KeySharedMeta;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
@@ -75,6 +77,16 @@ public class ConsumerTest {
         consumer =
                 new Consumer(subscription, Exclusive, "topic", 1, 0, "Cons1", true, cnx, "myrole-1", emptyMap(), false,
                         new KeySharedMeta().setKeySharedMode(AUTO_SPLIT), latest, DEFAULT_CONSUMER_EPOCH);
+    }
+
+    @Test
+    public void testUpdateAvgMessagesPerEntry() {
+        assertEquals(consumer.getAvgMessagesPerEntry(), 0);
+        consumer.updateAvgMessagesPerEntry(10, 1);
+        assertEquals(consumer.getAvgMessagesPerEntry(), 10);
+        consumer.updateAvgMessagesPerEntry(20, 1);
+        // Exponential moving average: 10 * 0.9 + 20 * 0.1 = 11
+        assertEquals(consumer.getAvgMessagesPerEntry(), 11);
     }
 
     @Test
@@ -132,7 +144,7 @@ public class ConsumerTest {
         CompletableFuture<Void> firstPersistence = new CompletableFuture<>();
         CompletableFuture<Void> secondPersistence = new CompletableFuture<>();
         when(subscription.acknowledgeMessageAsync(any(), eq(CommandAck.AckType.Individual), any()))
-                .thenReturn(firstPersistence, secondPersistence);
+                .thenReturn(firstPersistence).thenReturn(secondPersistence);
         CommandAck ack = new CommandAck().setConsumerId(2).setAckType(CommandAck.AckType.Individual);
         ack.addMessageId().setLedgerId(7).setEntryId(1);
         try {
@@ -220,6 +232,25 @@ public class ConsumerTest {
         } finally {
             receiver.getPendingAcks().forEachAndClose((ledgerId, entryId, remaining, stickyKeyHash) -> { });
             other.getPendingAcks().forEachAndClose((ledgerId, entryId, remaining, stickyKeyHash) -> { });
+        }
+    }
+
+    @Test
+    public void testConsumerInstanceIdDoesNotChangeApplicationMetadata() {
+        Map<String, String> metadata = Map.of("application", "value",
+                "__pulsar_consumer_instance_id", "an application property longer than an internal identity");
+        for (SubType type : SubType.values()) {
+            for (boolean includeInstanceId : new boolean[]{false, true}) {
+                Consumer receiver = includeInstanceId
+                        ? new Consumer(subscription, type, "topic", 2, 0, "worker", true, cnx,
+                                "role", metadata, false, null, latest, DEFAULT_CONSUMER_EPOCH, null, "instance")
+                        : new Consumer(subscription, type, "topic", 2, 0, "worker", true, cnx,
+                                "role", metadata, false, null, latest, DEFAULT_CONSUMER_EPOCH);
+                assertThat(receiver.consumerInstanceId())
+                        .isEqualTo(type == SubType.Failover && includeInstanceId ? "instance" : null);
+                assertThat(receiver.getMetadata()).isEqualTo(metadata);
+                assertThat(receiver.getStats().getMetadata()).isEqualTo(metadata);
+            }
         }
     }
 

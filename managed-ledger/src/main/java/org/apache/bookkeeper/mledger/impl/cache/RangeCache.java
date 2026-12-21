@@ -31,7 +31,9 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ReferenceCountedEntry;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
@@ -251,9 +253,20 @@ class RangeCache {
         return key != null ? getWrapper(key) != null : true;
     }
 
+    /**
+     * Same as {@link #exists(Position)}, without a {@link Position} instance.
+     */
+    public boolean exists(long ledgerId, long entryId) {
+        return getWrapper(ledgerId, entryId) != null;
+    }
+
     private RangeCacheEntryWrapper getWrapper(Position key) {
-        Page page = findPage(key.getLedgerId(), key.getEntryId());
-        return page != null ? page.slots.get((int) (key.getEntryId() & SLOT_MASK)) : null;
+        return getWrapper(key.getLedgerId(), key.getEntryId());
+    }
+
+    private RangeCacheEntryWrapper getWrapper(long ledgerId, long entryId) {
+        Page page = findPage(ledgerId, entryId);
+        return page != null ? page.slots.get((int) (entryId & SLOT_MASK)) : null;
     }
 
     /**
@@ -396,11 +409,41 @@ class RangeCache {
         return handleRemovalResult(counters);
     }
 
+    Pair<Integer, Long> removeSharedPublishEntries() {
+        RangeCacheRemovalCounters counters = RangeCacheRemovalCounters.create();
+        // Capture the last occupied slot once. Appends within the last page must not extend this pass.
+        Position end = null;
+        for (Page page : pages.descendingMap().values()) {
+            for (int slot = PAGE_SIZE - 1; slot >= 0; slot--) {
+                if (page.slots.get(slot) != null) {
+                    end = PositionFactory.create(page.key.ledgerId(), (page.key.pageIndex() << PAGE_SHIFT) + slot);
+                    break;
+                }
+            }
+            if (end != null) {
+                break;
+            }
+        }
+        if (end != null) {
+            forEachWrapperInRange(PositionFactory.EARLIEST, end, true, (wrapper, ledgerId, entryId) ->
+                    removeEntryWithWriteLock(wrapper, ledgerId, entryId, counters, true));
+        }
+        return handleRemovalResult(counters);
+    }
+
     private boolean removeEntryWithWriteLock(RangeCacheEntryWrapper entryWrapper, long ledgerId, long entryId,
                                              RangeCacheRemovalCounters counters) {
+        return removeEntryWithWriteLock(entryWrapper, ledgerId, entryId, counters, false);
+    }
+
+    private boolean removeEntryWithWriteLock(RangeCacheEntryWrapper entryWrapper, long ledgerId, long entryId,
+                                            RangeCacheRemovalCounters counters, boolean sharedPublishOnly) {
         return entryWrapper.withWriteLock(e -> {
             if (e.key == null || e.rangeCache != this || e.key.compareTo(ledgerId, entryId) != 0) {
                 // entry has already been removed, and the wrapper may have been reused for another entry
+                return false;
+            }
+            if (sharedPublishOnly && !(e.value instanceof EntryImpl entry && entry.isSharedPublishCacheEntry())) {
                 return false;
             }
             return removeEntry(e.key, e.value, e, counters, false);

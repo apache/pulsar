@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.apache.pulsar.broker.BrokerTestUtil.createMockConsumer;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -31,9 +32,29 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import org.apache.pulsar.broker.service.DrainingHashesTracker.UnblockingHandler;
+import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.testng.annotations.Test;
 
 public class DrainingHashesTrackerTest {
+    @Test
+    public void subscriptionStatsAccumulateDrainingHashesAcrossConsumers() {
+        Consumer first = createMockConsumer("first");
+        Consumer second = createMockConsumer("second");
+        DrainingHashesTracker tracker = new DrainingHashesTracker("dispatcher", mock(UnblockingHandler.class));
+        tracker.addEntry(first, 1);
+        tracker.addEntry(first, 1);
+        tracker.addEntry(first, 2);
+        tracker.reduceRefCount(first, 2, false);
+        tracker.addEntry(second, 3);
+
+        SubscriptionStatsImpl stats = new SubscriptionStatsImpl();
+        tracker.addToSubscriptionStats(first, stats);
+        tracker.addToSubscriptionStats(second, stats);
+        assertThat(stats.drainingHashesCount).isEqualTo(2);
+        assertThat(stats.drainingHashesUnackedMessages).isEqualTo(3);
+        assertThat(stats.drainingHashesClearedTotal).isEqualTo(1);
+    }
+
     @Test
     public void addEntry_AddsNewEntry() {
         Consumer consumer = createMockConsumer("consumer1");

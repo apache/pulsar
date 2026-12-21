@@ -32,12 +32,22 @@ import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.policies.data.BrokerInfo;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 
 public class BrokersImpl extends BaseResource implements Brokers {
+    private final WebTarget publishTrace;
+
+    @Override
+    public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return PublishTraceStart.execute(this, publishTrace.path("brokers"), request);
+    }
+
     private final WebTarget adminBrokers;
 
     public BrokersImpl(WebTarget web, Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
+        publishTrace = web.path("/admin/v2/publish-trace");
         adminBrokers = web.path("admin/v2/brokers");
     }
 
@@ -200,7 +210,7 @@ public class BrokersImpl extends BaseResource implements Brokers {
 
                     @Override
                     public void failed(Throwable throwable) {
-                        future.completeExceptionally(getApiException(throwable.getCause()));
+                        future.completeExceptionally(mapInvocationFailure(throwable));
                     }
                 });
         return future;

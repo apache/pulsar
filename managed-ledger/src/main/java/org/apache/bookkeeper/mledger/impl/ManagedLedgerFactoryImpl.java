@@ -29,29 +29,34 @@ import com.google.common.collect.Range;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
@@ -100,11 +105,14 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.proto.MessageRange;
 import org.apache.bookkeeper.mledger.proto.OffloadContext;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
+import org.apache.bookkeeper.mledger.proto.StringProperty;
 import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.apache.bookkeeper.stats.StatsLogger;
+import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.qos.AsyncTokenBucket;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 import org.apache.pulsar.common.policies.data.PersistentOfflineTopicStats;
@@ -123,6 +131,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     private final BookkeeperFactoryForCustomEnsemblePlacementPolicy bookkeeperFactory;
     private final boolean isBookkeeperManaged;
     private final ManagedLedgerFactoryConfig config;
+    @Getter
+    private final AsyncTokenBucket offloadTokenBucket;
     @Getter
     protected final OrderedScheduler scheduledExecutor;
     @Getter
@@ -152,6 +162,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
 
     //indicate whether shutdown() is called.
     private volatile boolean closed;
+    // Only guards open registration and the transition to closed, never initialization or callbacks.
+    private final Object ledgerRegistrationLock = new Object();
     // How long shutdown waits for each managed ledger to close
     private long shutdownLedgerCloseTimeoutMillis =
             TimeUnit.SECONDS.toMillis(ManagedLedgerImpl.AsyncOperationTimeoutSeconds);
@@ -167,10 +179,16 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     private static class PendingInitializeManagedLedger {
 
         private final ManagedLedgerImpl ledger;
+        private final CompletableFuture<ManagedLedgerImpl> future;
         private final long createTimeMs;
+        private volatile boolean ledgerInitialized;
+        // State.Closed is set before cleanup finishes, so all factory paths must share one close completion.
+        private final AtomicBoolean closeStarted = new AtomicBoolean();
+        private final Futures.CloseFuture closeFuture = new Futures.CloseFuture();
 
-        PendingInitializeManagedLedger(ManagedLedgerImpl ledger) {
+        PendingInitializeManagedLedger(ManagedLedgerImpl ledger, CompletableFuture<ManagedLedgerImpl> future) {
             this.ledger = ledger;
+            this.future = future;
             this.createTimeMs = System.currentTimeMillis();
         }
 
@@ -254,6 +272,17 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 compressionConfigForManagedLedgerInfo,
                 compressionConfigForManagedCursorInfo);
         this.config = config;
+        long offloadFlowPermitsPerSecond = config.getManagedLedgerOffloadFlowPermitsPerSecond();
+        long offloadTokenBucketCapacity = offloadFlowPermitsPerSecond > Long.MAX_VALUE / 2
+                ? Long.MAX_VALUE
+                : 2 * offloadFlowPermitsPerSecond;
+        this.offloadTokenBucket = offloadFlowPermitsPerSecond > 0
+                ? AsyncTokenBucket.builder()
+                        .initialTokens(0)
+                        .capacity(offloadTokenBucketCapacity)
+                        .rate(offloadFlowPermitsPerSecond)
+                        .build()
+                : null;
         this.mbean = new ManagedLedgerFactoryMBeanImpl(this);
         this.entryCacheManager = new RangeEntryCacheManagerImpl(this, scheduledExecutor, openTelemetry);
         this.readEntryTimeoutTracker = new ReadEntryTimeoutTracker(scheduledExecutor);
@@ -490,56 +519,105 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                                 .log("Attempted to open ledger in unusable"
                                         + " state. Removing from the map to"
                                         + " recreate it");
-                        ledgers.remove(name, existingFuture);
+                        removeLedgerFuture(name, existingFuture);
                     }
                 } catch (Exception e) {
-                    // Unable to get the future
+                    // Unable to get the future. Remove it, so that a failed open is retried.
                     log.warn().attr("managedLedger", name).exception(e)
                             .log("Got exception while trying to"
                                     + " retrieve ledger");
+                    removeLedgerFuture(name, existingFuture);
                 }
             } else {
                 PendingInitializeManagedLedger pendingLedger = pendingInitializeLedgers.get(name);
                 if (null != pendingLedger) {
                     long pendingMs = System.currentTimeMillis() - pendingLedger.createTimeMs;
-                    if (pendingMs > TimeUnit.SECONDS.toMillis(config.getMetadataOperationsTimeoutSeconds())) {
+                    // Removing the pending entry claims the initialization, so that it can't complete or be timed
+                    // out concurrently. The pending entry could belong to a newer open than the future read above,
+                    // if the future was already replaced.
+                    if (pendingMs > TimeUnit.SECONDS.toMillis(config.getMetadataOperationsTimeoutSeconds())
+                            && pendingLedger.future == existingFuture
+                            && pendingInitializeLedgers.remove(name, pendingLedger)) {
                         log.warn().attr("managedLedger", name)
                             .attr("pendingMs", pendingMs)
                             .log("Managed ledger has been pending in"
                                     + " initialize state too long,"
                                     + " remove it from cache to retry");
-                        ledgers.remove(name, existingFuture);
-                        pendingInitializeLedgers.remove(name, pendingLedger);
+                        pendingLedger.ledger.abandonInitialization();
+                        removeLedgerFuture(name, existingFuture);
+                        // Fail the opens waiting for the timed out initialization. The managed ledger instance is
+                        // closed once its initialization completes or fails.
+                        existingFuture.completeExceptionally(new ManagedLedgerException(
+                                "Managed ledger initialization timed out after " + pendingMs + " ms"));
                     }
                 }
-
             }
         }
 
-        // Ensure only one managed ledger is created and initialized
+        // Publish the open before starting initialization, so shutdown cannot miss an in-progress mapping function.
+        CompletableFuture<ManagedLedgerImpl> newFuture = new CompletableFuture<>();
+        CompletableFuture<ManagedLedgerImpl> ledgerFuture;
+        synchronized (ledgerRegistrationLock) {
+            ledgerFuture = closed ? null : ledgers.computeIfAbsent(name, __ -> newFuture);
+        }
+        if (ledgerFuture == null) {
+            callback.openLedgerFailed(new ManagedLedgerException.ManagedLedgerFactoryClosedException(), ctx);
+            return;
+        }
+
+        // Ensure only one managed ledger is created and initialized. Do not run initialization under the map lock.
         long startTimeOfCreation = System.currentTimeMillis();
-        ledgers.computeIfAbsent(name, (mlName) -> {
-            // Create the managed ledger
-            CompletableFuture<ManagedLedgerImpl> future = new CompletableFuture<>();
-            bookkeeperFactory.get(
+        if (ledgerFuture == newFuture) {
+            CompletableFuture<ManagedLedgerImpl> future = newFuture;
+            FutureUtil.supplySafely(() -> bookkeeperFactory.get(
                             new EnsemblePlacementPolicyConfig(config.getBookKeeperEnsemblePlacementPolicyClassName(),
-                                    config.getBookKeeperEnsemblePlacementPolicyProperties()))
+                                    config.getBookKeeperEnsemblePlacementPolicyProperties())))
                     .thenAccept(bk -> {
+                        if (closed || future.isDone()) {
+                            future.completeExceptionally(
+                                    new ManagedLedgerException.ManagedLedgerFactoryClosedException());
+                            return;
+                        }
                         final ManagedLedgerImpl newledger =
                                 createManagedLedger(bk, store, name, config, mlOwnershipChecker);
-                        PendingInitializeManagedLedger pendingLedger = new PendingInitializeManagedLedger(newledger);
+                        PendingInitializeManagedLedger pendingLedger =
+                                new PendingInitializeManagedLedger(newledger, future);
                         pendingInitializeLedgers.put(name, pendingLedger);
                         newledger.initialize(new ManagedLedgerInitializeLedgerCallback() {
                             @Override
                             public void initializeComplete() {
+                                pendingLedger.ledgerInitialized = true;
+                                // The future is already done also if the factory shutdown timed out waiting for
+                                // an open whose initialization hadn't started yet, so it couldn't be claimed
+                                if (pendingInitializeLedgers.get(name) != pendingLedger || future.isDone()) {
+                                    // The initialization timed out or the factory was shut down while it was in
+                                    // progress, and the future was failed and removed from the map. Close the
+                                    // instance so that it doesn't keep running next to the one of a retried open.
+                                    log.warn().attr("managedLedger", name)
+                                        .attr("cost", System.currentTimeMillis() - startTimeOfCreation)
+                                        .log("Managed ledger initialization completed after it was abandoned,"
+                                                + " closing it");
+                                    pendingInitializeLedgers.remove(name, pendingLedger);
+                                    closePendingInitializeLedger(name, pendingLedger);
+                                    future.completeExceptionally(new ManagedLedgerException(
+                                            "Managed ledger initialization was abandoned"));
+                                    return;
+                                }
                                 log.info().attr("managedLedger", name)
                                     .attr("cost", System.currentTimeMillis() - startTimeOfCreation)
                                     .log("Successfully initialize managed ledger");
-                                pendingInitializeLedgers.remove(name, pendingLedger);
                                 // May need to update the cursor position and wait them finished
                                 newledger.maybeUpdateCursorBeforeTrimmingConsumedLedger().whenComplete((__, ex) -> {
                                     // ignore ex since it is handled in maybeUpdateCursorBeforeTrimmingConsumedLedger
-                                    future.complete(newledger);
+                                    // Keep the initialization claim until the cursor updates finish, so that an open
+                                    // still waiting for them can be abandoned by a timeout or factory shutdown.
+                                    if (!pendingInitializeLedgers.remove(name, pendingLedger)
+                                            || !future.complete(newledger)) {
+                                        closePendingInitializeLedger(name, pendingLedger);
+                                        future.completeExceptionally(new ManagedLedgerException(
+                                                "Managed ledger initialization was abandoned"));
+                                        return;
+                                    }
                                     // May need to trigger offloading
                                     if (config.isTriggerOffloadOnTopicLoad()) {
                                         newledger.maybeOffloadInBackground(AUTOMATIC_OFFLOAD_TRIGGER);
@@ -555,24 +633,14 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                                         .log("Failed to initialize managed ledger");
                                 }
 
-                                // Clean the map if initialization fails
-                                ledgers.remove(name, future);
-                                entryCacheManager.removeEntryCache(name);
-
-                                if (pendingInitializeLedgers.remove(name, pendingLedger)) {
-                                    pendingLedger.ledger.asyncClose(new CloseCallback() {
-                                        @Override
-                                        public void closeComplete(Object ctx) {
-                                            // no-op
-                                        }
-
-                                        @Override
-                                        public void closeFailed(ManagedLedgerException exception, Object ctx) {
-                                            log.warn().attr("managedLedger", name).exception(exception)
-                                                    .log("Failed to close a pending initialization managed ledger");
-                                        }
-                                    }, null);
-                                }
+                                // Clean the map if initialization fails. The future is no longer in the map if the
+                                // initialization timed out, and then the entry cache could already belong to the
+                                // managed ledger of a retried open.
+                                removeLedgerFuture(name, future);
+                                // Close the instance also when the initialization timed out or the factory was shut
+                                // down, since the instance is no longer closed elsewhere
+                                pendingInitializeLedgers.remove(name, pendingLedger);
+                                closePendingInitializeLedger(name, pendingLedger);
 
                                 future.completeExceptionally(e);
                             }
@@ -581,8 +649,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                         future.completeExceptionally(ex);
                         return null;
                     });
-            return future;
-        }).thenAccept(ml -> callback.openLedgerComplete(ml, ctx)).exceptionally(exception -> {
+        }
+        ledgerFuture.thenAccept(ml -> callback.openLedgerComplete(ml, ctx)).exceptionally(exception -> {
             callback.openLedgerFailed(ManagedLedgerException
                     .getManagedLedgerException(FutureUtil.unwrapCompletionException(exception)), ctx);
             return null;
@@ -604,6 +672,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         if (closed) {
             callback.openReadOnlyManagedLedgerFailed(
                     new ManagedLedgerException.ManagedLedgerFactoryClosedException(), ctx);
+            return;
         }
 
         bookkeeperFactory
@@ -672,8 +741,13 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 new AsyncCallbacks.OpenReadOnlyManagedLedgerCallback() {
             @Override
             public void openReadOnlyManagedLedgerComplete(ReadOnlyManagedLedger readOnlyManagedLedger, Object ctx) {
-                callback.openReadOnlyCursorComplete(readOnlyManagedLedger.
-                        createReadOnlyCursor(startPosition), ctx);
+                // The factory-created wrapper can hand out a cursor that owns the ledger. A factory subclass that
+                // returns another implementation keeps the previous cursor-only behavior.
+                ReadOnlyCursor cursor =
+                        readOnlyManagedLedger instanceof ReadOnlyManagedLedgerImplWrapper wrapper
+                                ? wrapper.createOwnedReadOnlyCursor(startPosition)
+                                : readOnlyManagedLedger.createReadOnlyCursor(startPosition);
+                callback.openReadOnlyCursorComplete(cursor, ctx);
             }
 
             @Override
@@ -695,29 +769,77 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             return;
         }
         // Remove the ledger from the internal factory cache.
-        if (ledgers.remove(ledger.getName(), ledgerFuture)) {
-            entryCacheManager.removeEntryCache(ledger.getName());
+        removeLedgerFuture(ledger.getName(), ledgerFuture);
+    }
+
+    /**
+     * Removes the future of a managed ledger from the map, and its entry cache with it, if the future is still mapped.
+     *
+     * <p>The entry cache is keyed by the managed ledger name, so it's removed atomically with the future. Otherwise a
+     * concurrent open could create a new managed ledger instance between the two removals, and the new instance would
+     * either get the entry cache of the old instance or have its own entry cache removed.
+     *
+     * @return true if the future was removed
+     */
+    private boolean removeLedgerFuture(String name, CompletableFuture<ManagedLedgerImpl> future) {
+        MutableBoolean removed = new MutableBoolean();
+        ledgers.computeIfPresent(name, (__, currentFuture) -> {
+            if (currentFuture != future) {
+                return currentFuture;
+            }
+            entryCacheManager.removeEntryCache(name);
+            removed.setTrue();
+            return null;
+        });
+        return removed.booleanValue();
+    }
+
+    private CompletableFuture<Void> closePendingInitializeLedger(String name,
+                                                                 PendingInitializeManagedLedger pendingLedger) {
+        if (pendingLedger.closeStarted.compareAndSet(false, true)) {
+            pendingLedger.closeFuture.whenComplete((__, exception) -> {
+                if (exception != null) {
+                    log.warn().attr("managedLedger", name).exception(exception)
+                            .log("Failed to close a pending initialization managed ledger");
+                }
+            });
+            try {
+                pendingLedger.ledger.asyncClose(pendingLedger.closeFuture, null);
+            } catch (Exception e) {
+                pendingLedger.closeFuture.completeExceptionally(e);
+            }
         }
+        return pendingLedger.closeFuture;
     }
 
     public CompletableFuture<Void> shutdownAsync() throws ManagedLedgerException {
-        if (closed) {
-            throw new ManagedLedgerException.ManagedLedgerFactoryClosedException();
+        synchronized (ledgerRegistrationLock) {
+            if (closed) {
+                throw new ManagedLedgerException.ManagedLedgerFactoryClosedException();
+            }
+            closed = true;
         }
-        closed = true;
 
         statsTask.cancel(true);
         flushCursorsTask.cancel(true);
         readEntryTimeoutTracker.close();
         cacheEvictionExecutor.shutdownNow();
 
-        CompletableFuture<Void> closeLedgersFuture = closeLedgersOnShutdown();
+        // Runs the shutdown steps that must not run on the threads of the components being closed: the handling
+        // of the ledger close timeouts and the final step, which closes the metadata store, shuts down the
+        // scheduler and closes the BookKeeper client, all blocking. Not the common pool, which can have a single
+        // worker that a blocking task elsewhere holds up. Its thread is started on demand, is a daemon thread and
+        // is stopped by the final step, which runs after all the ledger close timeouts were handled.
+        ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor(
+                new DefaultThreadFactory("bookkeeper-ml-factory-shutdown", true));
+        CompletableFuture<Void> closeLedgersFuture = closeLedgersOnShutdown(shutdownExecutor);
         CompletableFuture<BookKeeper> bookkeeperFuture = isBookkeeperManaged
                 ? bookkeeperFactory.get()
                 : CompletableFuture.completedFuture(null);
         return bookkeeperFuture
                 .thenCompose(__ -> closeLedgersFuture)
                 .whenCompleteAsync((__, ___) -> {
+                    shutdownExecutor.shutdown();
                     //wait for tasks in scheduledExecutor executed.
                     cancelSessionListener.run();
                     store.close();
@@ -733,14 +855,14 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                             log.warn().exception(e).log("Failed to close bookkeeper client");
                         }
                     }
-                });
+                }, shutdownExecutor);
     }
 
     /**
      * Closes all the managed ledgers of the factory, then the ones that opens racing with the shutdown added in the
      * meantime, until none is left.
      */
-    private CompletableFuture<Void> closeLedgersOnShutdown() {
+    private CompletableFuture<Void> closeLedgersOnShutdown(Executor shutdownExecutor) {
         List<String> ledgerNames = new ArrayList<>(ledgers.keySet());
         if (ledgerNames.isEmpty()) {
             return CompletableFuture.completedFuture(null);
@@ -750,21 +872,35 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         for (String ledgerName : ledgerNames) {
             CompletableFuture<ManagedLedgerImpl> ledgerFuture = ledgers.remove(ledgerName);
             if (ledgerFuture != null) {
-                futures.add(closeLedgerOnShutdown(ledgerName, ledgerFuture));
+                futures.add(closeLedgerOnShutdown(ledgerName, ledgerFuture, shutdownExecutor));
             }
         }
-        return Futures.waitForAll(futures).thenCompose(__ -> closeLedgersOnShutdown());
+        return Futures.waitForAll(futures).thenCompose(__ -> closeLedgersOnShutdown(shutdownExecutor));
     }
 
     private CompletableFuture<Void> closeLedgerOnShutdown(String ledgerName,
-                                                          CompletableFuture<ManagedLedgerImpl> ledgerFuture) {
+                                                          CompletableFuture<ManagedLedgerImpl> ledgerFuture,
+                                                          Executor shutdownExecutor) {
+        PendingInitializeManagedLedger pendingLedger = pendingInitializeLedgers.get(ledgerName);
         CompletableFuture<Void> future = new CompletableFuture<>();
         ledgerFuture.whenCompleteAsync((managedLedger, throwable) -> {
             if (throwable != null || managedLedger == null) {
-                future.complete(null);
+                if (pendingLedger == null || pendingLedger.future != ledgerFuture || !pendingLedger.ledgerInitialized) {
+                    future.complete(null);
+                    return;
+                }
+            }
+            // Cursor position updates can still be pending after the ledger itself initialized. Close that
+            // instance while the scheduler is alive, even though shutdown has already failed its open future.
+            ManagedLedgerImpl ledgerToClose = managedLedger != null ? managedLedger : pendingLedger.ledger;
+            if (pendingLedger != null && pendingLedger.future == ledgerFuture) {
+                // An abandonment callback may already be closing this instance. Wait for that close rather than
+                // calling asyncClose again, which reports success as soon as the instance's state is Closed.
+                closePendingInitializeLedger(ledgerName, pendingLedger)
+                        .whenComplete((__, exception) -> future.complete(null));
                 return;
             }
-            managedLedger.asyncClose(new AsyncCallbacks.CloseCallback() {
+            ledgerToClose.asyncClose(new CloseCallback() {
                 @Override
                 public void closeComplete(Object ctx) {
                     future.complete(null);
@@ -772,30 +908,32 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
 
                 @Override
                 public void closeFailed(ManagedLedgerException exception, Object ctx) {
-                    log.warn().attr("managedLedger", managedLedger.getName()).exception(exception)
+                    log.warn().attr("managedLedger", ledgerToClose.getName()).exception(exception)
                             .log("Got exception when closing managed ledger");
                     future.complete(null);
                 }
             }, null);
 
         }, scheduledExecutor.chooseThread());
-        //close pendingInitializeManagedLedger directly to make sure all callbacks is called.
-        PendingInitializeManagedLedger pendingLedger = pendingInitializeLedgers.get(ledgerName);
-        if (pendingLedger != null && !ledgerFuture.isDone()) {
+        // Fail an open whose initialization is in progress directly to make sure all callbacks are called. Removing
+        // the pending entry claims the initialization, so that the managed ledger instance is closed once its
+        // initialization completes.
+        if (pendingLedger != null && pendingLedger.future == ledgerFuture
+                && pendingInitializeLedgers.remove(ledgerName, pendingLedger)) {
+            pendingLedger.ledger.abandonInitialization();
             ledgerFuture.completeExceptionally(new ManagedLedgerException.ManagedLedgerFactoryClosedException());
         }
         // Bound the wait, so that a ledger that never finishes opening or closing cannot hang the shutdown
-        return FutureUtil.addTimeoutHandling(future, Duration.ofMillis(shutdownLedgerCloseTimeoutMillis),
-                        scheduledExecutor, () -> FutureUtil.createTimeoutException("Timed out closing managed ledger",
-                                ManagedLedgerFactoryImpl.class, "closeLedgerOnShutdown"))
-                .exceptionally(ex -> {
+        // The scheduler may itself be stalled. Use the JDK timer and keep user callbacks off its timer thread.
+        return future.orTimeout(shutdownLedgerCloseTimeoutMillis, TimeUnit.MILLISECONDS)
+                .exceptionallyAsync(ex -> {
                     log.warn().attr("managedLedger", ledgerName).attr("timeoutMs", shutdownLedgerCloseTimeoutMillis)
                             .log("Timed out closing managed ledger on shutdown");
                     // Make sure that the callbacks of an open that is still in progress are called
                     ledgerFuture.completeExceptionally(
                             new ManagedLedgerException.ManagedLedgerFactoryClosedException());
                     return null;
-                });
+                }, shutdownExecutor);
     }
 
     @VisibleForTesting
@@ -883,7 +1021,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                     ledgerInfo.entries = pbLedgerInfo.hasEntries() ? pbLedgerInfo.getEntries() : null;
                     ledgerInfo.size = pbLedgerInfo.hasSize() ? pbLedgerInfo.getSize() : null;
                     ledgerInfo.timestamp = pbLedgerInfo.hasTimestamp() ? pbLedgerInfo.getTimestamp() : null;
-                    ledgerInfo.isOffloaded = pbLedgerInfo.hasOffloadContext();
+                    ledgerInfo.isOffloaded = pbLedgerInfo.hasOffloadContext()
+                            && pbLedgerInfo.getOffloadContext().isComplete();
                     if (pbLedgerInfo.hasOffloadContext()) {
                         OffloadContext offloadContext = pbLedgerInfo.getOffloadContext();
                         UUID uuid = new UUID(offloadContext.getUidMsb(), offloadContext.getUidLsb());
@@ -1130,7 +1269,8 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         Futures.waitForAll(info.ledgers.stream()
                 .map(li -> {
                     final CompletableFuture<Void> res;
-                    if (li.isOffloaded) {
+                    // a running or failed offload attempt is not offloaded, but its objects must be deleted too
+                    if (li.offloadedContextUuid != null) {
                         res = mlConfigFuture
                                 .thenCombine(ledgerInfosFuture, Pair::of)
                                 .thenCompose(pair -> {
@@ -1253,6 +1393,32 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         return store.getManagedLedgerPropertiesAsync(name);
     }
 
+    @Override
+    public CompletableFuture<Map<String, String>> getCursorPropertiesAsync(String ledgerName, String cursorName) {
+        CompletableFuture<Map<String, String>> future = new CompletableFuture<>();
+        store.asyncGetCursorInfo(ledgerName, cursorName, new MetaStoreCallback<ManagedCursorInfo>() {
+            @Override
+            public void operationComplete(ManagedCursorInfo info, Stat stat) {
+                Map<String, String> properties = new TreeMap<>();
+                for (int i = 0; i < info.getCursorPropertiesCount(); i++) {
+                    StringProperty property = info.getCursorPropertyAt(i);
+                    properties.put(property.getName(), property.getValue());
+                }
+                future.complete(properties);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                if (e instanceof MetadataNotFoundException) {
+                    future.complete(Map.of());
+                } else {
+                    future.completeExceptionally(e);
+                }
+            }
+        });
+        return future;
+    }
+
     public MetaStore getMetaStore() {
         return store;
     }
@@ -1298,10 +1464,54 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         return bookkeeperFactory.get();
     }
 
-    private record CursorBacklog(String cursorName, long ledgerId, long backlog, boolean requiresRecovery) {
+    private static final long UNKNOWN_CURSOR_BACKLOG = -1;
+
+    @VisibleForTesting
+    record CursorBacklog(String cursorName, long ledgerId, long backlog, boolean requiresRecovery) {
+        // The cursor ledger was opened but its position could not be read: report it, excluded from the total.
+        static CursorBacklog unreadable(String cursorName, long ledgerId) {
+            return new CursorBacklog(cursorName, ledgerId, UNKNOWN_CURSOR_BACKLOG, false);
+        }
     }
 
     private record OfflineTopicBacklog(NavigableMap<Long, LedgerInfo> ledgers, List<CursorBacklog> cursors) {
+    }
+
+    /**
+     * What a non-accurate estimate has collected so far, so a timeout can publish a partial result like the
+     * blocking implementation did instead of failing the whole estimate.
+     */
+    @VisibleForTesting
+    static final class OfflineBacklogProgress {
+        private final String managedLedgerName;
+        private volatile NavigableMap<Long, LedgerInfo> ledgers;
+        private final Queue<CursorBacklog> cursors = new ConcurrentLinkedQueue<>();
+
+        OfflineBacklogProgress(String managedLedgerName) {
+            this.managedLedgerName = managedLedgerName;
+        }
+
+        void cursorCompleted(CursorBacklog cursor) {
+            if (cursor != null) {
+                cursors.add(cursor);
+            }
+        }
+
+        <T> T resultOrPartialOnTimeout(T result, Throwable error,
+                                       Function<OfflineTopicBacklog, T> partialResult) {
+            if (error == null) {
+                return result;
+            }
+            NavigableMap<Long, LedgerInfo> knownLedgers = ledgers;
+            if (FutureUtil.unwrapCompletionException(error) instanceof TimeoutException && knownLedgers != null) {
+                List<CursorBacklog> completedCursors = List.copyOf(cursors);
+                log.warn().attr("managedLedger", managedLedgerName)
+                        .attr("completedCursors", completedCursors.size())
+                        .log("Timed out estimating offline backlog, returning the cursors read so far");
+                return partialResult.apply(new OfflineTopicBacklog(knownLedgers, completedCursors));
+            }
+            throw FutureUtil.wrapToCompletionException(error);
+        }
     }
 
     @Override
@@ -1314,9 +1524,11 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         if (!accurate) {
             computation.orTimeout(META_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
+        OfflineBacklogProgress progress = new OfflineBacklogProgress(topicName.getPersistenceNamingEncoding());
         FutureUtil.completeAfter(computation,
-                readOfflineTopicBacklogAsync(topicName, digestType, password, computation));
-        OfflineTopicBacklog result = computation.get();
+                readOfflineTopicBacklogAsync(topicName, digestType, password, computation, progress));
+        OfflineTopicBacklog result = computation.handle((backlog, error) ->
+                progress.resultOrPartialOnTimeout(backlog, error, Function.identity())).get();
         // A synchronous caller can perform the rare unconfirmed cursor reads on its own thread.
         List<CursorBacklog> cursors = accurate
                 ? recoverCursorBacklogs(result.cursors(), result.ledgers(), digestType, password) : result.cursors();
@@ -1345,8 +1557,9 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             if (!accurate) {
                 computation.orTimeout(timeout, timeoutUnit);
             }
-            FutureUtil.completeAfter(computation,
-                    readOfflineTopicBacklogAsync(topicName, digestType, password, computation).thenCompose(result -> {
+            OfflineBacklogProgress progress = new OfflineBacklogProgress(topicName.getPersistenceNamingEncoding());
+            FutureUtil.completeAfter(computation, readOfflineTopicBacklogAsync(topicName, digestType, password,
+                    computation, progress).thenCompose(result -> {
                         checkOfflineBacklogRequest(computation);
                         if (!accurate || result.cursors().stream().noneMatch(CursorBacklog::requiresRecovery)) {
                             return CompletableFuture.completedFuture(result);
@@ -1358,9 +1571,12 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                                     bk, result.cursors(), result.ledgers(), digestType, password));
                         }, blockingExecutor));
                     }));
-            // Only publish after timeout has been resolved. Late callbacks still release their resources.
-            CompletableFuture<Void> published = computation.thenAccept(result -> publishOfflineTopicBacklog(
-                    offlineTopicStats, result.ledgers(), result.cursors(), accurate));
+            // Only publish after timeout has been resolved: a timeout publishes the cursors completed by then,
+            // as the blocking implementation did. Late callbacks still release their resources.
+            CompletableFuture<Void> published = computation.handle((result, error) ->
+                            progress.resultOrPartialOnTimeout(result, error, Function.identity()))
+                    .thenAccept(result -> publishOfflineTopicBacklog(
+                            offlineTopicStats, result.ledgers(), result.cursors(), accurate));
             published.whenComplete((ignored, error) -> {
                 if (published.isCancelled()) {
                     computation.cancel(false);
@@ -1378,11 +1594,25 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         }
     }
 
+    /**
+     * Rethrows the cancellation of a completed (timed out or cancelled) request so that a best-effort fallback
+     * doesn't record it as a cursor failure.
+     */
+    private static void rethrowIfCancelled(Throwable error) {
+        if (FutureUtil.unwrapCompletionException(error) instanceof CancellationException) {
+            throw FutureUtil.wrapToCompletionException(error);
+        }
+    }
+
     private CompletableFuture<OfflineTopicBacklog> readOfflineTopicBacklogAsync(TopicName topicName,
-            BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request) {
+            BookKeeper.DigestType digestType, byte[] password, CompletableFuture<?> request,
+            OfflineBacklogProgress progress) {
         return getManagedLedgersInfoAsync(topicName, digestType, password, request)
-                .thenCompose(ledgers -> readCursorBacklogsAsync(topicName, ledgers, digestType, password, request)
-                        .thenApply(cursors -> new OfflineTopicBacklog(ledgers, cursors)));
+                .thenCompose(ledgers -> {
+                    progress.ledgers = ledgers;
+                    return readCursorBacklogsAsync(topicName, ledgers, digestType, password, request, progress)
+                            .thenApply(cursors -> new OfflineTopicBacklog(ledgers, cursors));
+                });
     }
 
     private CompletableFuture<NavigableMap<Long, LedgerInfo>> getManagedLedgersInfoAsync(
@@ -1449,7 +1679,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                 } catch (Exception e) {
                     result = CompletableFuture.failedFuture(e);
                 }
-                return closeLedgerAfter(result, handle);
+                return closeLedgerAfter(result, handle, true);
             }).thenCompose(result -> result);
         });
     }
@@ -1465,9 +1695,12 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         if (!accurate) {
             computation.orTimeout(META_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
+        OfflineBacklogProgress progress = new OfflineBacklogProgress(topicName.getPersistenceNamingEncoding());
+        progress.ledgers = ledgerSnapshot;
         FutureUtil.completeAfter(computation,
-                readCursorBacklogsAsync(topicName, ledgerSnapshot, digestType, password, computation));
-        List<CursorBacklog> cursors = computation.get();
+                readCursorBacklogsAsync(topicName, ledgerSnapshot, digestType, password, computation, progress));
+        List<CursorBacklog> cursors = computation.handle((result, error) ->
+                progress.resultOrPartialOnTimeout(result, error, OfflineTopicBacklog::cursors)).get();
         if (accurate) {
             cursors = recoverCursorBacklogs(cursors, ledgerSnapshot, digestType, password);
         }
@@ -1476,7 +1709,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
 
     private CompletableFuture<List<CursorBacklog>> readCursorBacklogsAsync(TopicName topicName,
             NavigableMap<Long, LedgerInfo> ledgers, BookKeeper.DigestType digestType, byte[] password,
-            CompletableFuture<?> request) {
+            CompletableFuture<?> request, OfflineBacklogProgress progress) {
         if (ledgers.isEmpty()) {
             return CompletableFuture.completedFuture(List.of());
         }
@@ -1498,7 +1731,13 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         } catch (Exception e) {
             cursorNames.completeExceptionally(e);
         }
-        return cursorNames.thenCompose(names -> {
+        return cursorNames.exceptionally(e -> {
+            rethrowIfCancelled(e);
+            // As before the async rewrite, a failure to list the cursors still reports the topic's ledgers.
+            log.warn().attr("managedLedger", topicName.getPersistenceNamingEncoding()).exception(e)
+                    .log("Failed to get the cursors list");
+            return List.of();
+        }).thenCompose(names -> {
             checkOfflineBacklogRequest(request);
             if (names.isEmpty()) {
                 return CompletableFuture.completedFuture(List.of());
@@ -1511,10 +1750,15 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                         break;
                     }
                     cursors.add(readCursorBacklogAsync(topicName.getPersistenceNamingEncoding(), cursor,
-                            ledgers, bk, digestType, password, request));
+                            ledgers, bk, digestType, password, request).thenApply(backlog -> {
+                                offlineCursorBacklogCompleted(progress, backlog);
+                                return backlog;
+                            }));
                 }
+                // A cursor whose metadata or ledger could not be read completes with null and is left out.
                 return CompletableFuture.allOf(cursors.toArray(CompletableFuture[]::new))
-                        .thenApply(__ -> cursors.stream().map(cursor -> cursor.getNow(null)).toList());
+                        .thenApply(__ -> cursors.stream().map(cursor -> cursor.getNow(null))
+                                .filter(Objects::nonNull).toList());
             });
         });
     }
@@ -1540,7 +1784,14 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
         } catch (Exception e) {
             metadata.completeExceptionally(e);
         }
-        return metadata.thenCompose(info -> {
+        return metadata.handle((info, error) -> {
+            if (error != null) {
+                rethrowIfCancelled(error);
+                // Skip the cursor, as the blocking implementation did: it may have been deleted after listing.
+                log.warn().attr("managedLedger", managedLedgerName).attr("cursor", cursorName).exception(error)
+                        .log("Unable to obtain cursor ledger for cursor");
+                return CompletableFuture.<CursorBacklog>completedFuture(null);
+            }
             checkOfflineBacklogRequest(request);
             long ledgerId = info.getCursorsLedgerId();
             if (ledgerId == -1) {
@@ -1553,35 +1804,61 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
                     .withDigestType(digestType.toApiDigestType())
                     .withPassword(password)
                     .withLoggerContext(log.with().attr("managedLedger", managedLedgerName).build())
-                    .execute().thenCompose(handle -> {
-                        CompletableFuture<CursorBacklog> result;
-                        try {
-                            checkOfflineBacklogRequest(request);
-                            long entryId = handle.getLastAddConfirmed();
-                            if (entryId == LedgerHandle.INVALID_ENTRY_ID) {
-                                result = CompletableFuture.completedFuture(
-                                        new CursorBacklog(cursorName, ledgerId, -1, true));
-                            } else {
-                                result = handle.readAsync(entryId, entryId).thenApply(entries -> {
-                                    try (LedgerEntries ledgerEntries = entries) {
-                                        checkOfflineBacklogRequest(request);
-                                        PositionInfo positionInfo = new PositionInfo();
-                                        positionInfo.parseFrom(ledgerEntries.getEntry(entryId).getEntryBytes());
-                                        Position position = PositionFactory.create(
-                                                positionInfo.getLedgerId(), positionInfo.getEntryId());
-                                        return cursorBacklog(cursorName, ledgerId, position, ledgers);
-                                    }
-                                });
-                            }
-                        } catch (Exception e) {
-                            result = CompletableFuture.failedFuture(e);
+                    .execute().handle((handle, openError) -> {
+                        if (openError != null) {
+                            rethrowIfCancelled(openError);
+                            log.warn().attr("managedLedger", managedLedgerName).attr("cursor", cursorName)
+                                    .attr("ledgerId", ledgerId).exception(openError)
+                                    .log("Error opening metadata ledger for cursor, skipping cursor");
+                            return CompletableFuture.<CursorBacklog>completedFuture(null);
                         }
-                        return closeLedgerAfter(result, handle);
-                    });
-        });
+                        CompletableFuture<CursorBacklog> backlog = readCursorLedgerBacklogAsync(cursorName,
+                                ledgerId, handle, ledgers, request).exceptionally(readError -> {
+                                    rethrowIfCancelled(readError);
+                                    // Report the cursor with an unknown backlog, excluded from the total.
+                                    log.warn().attr("managedLedger", managedLedgerName)
+                                            .attr("cursor", cursorName).attr("ledgerId", ledgerId)
+                                            .exception(readError)
+                                            .log("Error reading from metadata ledger for cursor");
+                                    return CursorBacklog.unreadable(cursorName, ledgerId);
+                                });
+                        // The position has been read: failing to close the read-only handle doesn't change it.
+                        return closeLedgerAfter(backlog, handle, false);
+                    }).thenCompose(Function.identity());
+        }).thenCompose(Function.identity());
     }
 
-    private <T> CompletableFuture<T> closeLedgerAfter(CompletableFuture<T> operation, ReadHandle handle) {
+    private CompletableFuture<CursorBacklog> readCursorLedgerBacklogAsync(String cursorName, long ledgerId,
+            ReadHandle handle, NavigableMap<Long, LedgerInfo> ledgers, CompletableFuture<?> request) {
+        try {
+            checkOfflineBacklogRequest(request);
+            long entryId = handle.getLastAddConfirmed();
+            if (entryId == LedgerHandle.INVALID_ENTRY_ID) {
+                return CompletableFuture.completedFuture(
+                        new CursorBacklog(cursorName, ledgerId, UNKNOWN_CURSOR_BACKLOG, true));
+            }
+            return handle.readAsync(entryId, entryId).thenApply(entries -> {
+                try (LedgerEntries ledgerEntries = entries) {
+                    checkOfflineBacklogRequest(request);
+                    PositionInfo positionInfo = new PositionInfo();
+                    positionInfo.parseFrom(ledgerEntries.getEntry(entryId).getEntryBytes());
+                    Position position = PositionFactory.create(
+                            positionInfo.getLedgerId(), positionInfo.getEntryId());
+                    return cursorBacklog(cursorName, ledgerId, position, ledgers);
+                }
+            });
+        } catch (Exception e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @VisibleForTesting
+    void offlineCursorBacklogCompleted(OfflineBacklogProgress progress, CursorBacklog cursor) {
+        progress.cursorCompleted(cursor);
+    }
+
+    private <T> CompletableFuture<T> closeLedgerAfter(CompletableFuture<T> operation, ReadHandle handle,
+                                                      boolean failOnCloseError) {
         return operation.handle((value, error) -> {
             CompletableFuture<Void> close;
             try {
@@ -1591,10 +1868,14 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             }
             return close.handle((ignored, closeError) -> {
                 if (error != null) {
-                    throw new CompletionException(error);
+                    throw FutureUtil.wrapToCompletionException(error);
                 }
                 if (closeError != null) {
-                    throw new CompletionException(closeError);
+                    if (failOnCloseError) {
+                        throw FutureUtil.wrapToCompletionException(closeError);
+                    }
+                    log.warn().attr("ledgerId", handle.getId()).exception(closeError)
+                            .log("Failed to close ledger handle");
                 }
                 return value;
             });
@@ -1629,8 +1910,10 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             }
             Position position = tryGetMDPosition(bk, cursor.ledgerId(), cursor.cursorName(), digestType, password);
             if (position == null) {
-                throw new CompletionException(new ManagedLedgerException(
-                        "Unable to determine position for cursor " + cursor.cursorName()));
+                // Skip the cursor, as the blocking implementation did.
+                log.warn().attr("cursor", cursor.cursorName()).attr("ledgerId", cursor.ledgerId())
+                        .log("Unable to determine cursor position");
+                continue;
             }
             recovered.add(cursorBacklog(cursor.cursorName(), cursor.ledgerId(), position, ledgers));
         }
@@ -1658,7 +1941,7 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
 
     private void publishCursorBacklogs(PersistentOfflineTopicStats stats, List<CursorBacklog> cursors) {
         for (CursorBacklog cursor : cursors) {
-            if (!cursor.requiresRecovery()) {
+            if (cursor.backlog() != UNKNOWN_CURSOR_BACKLOG) {
                 stats.messageBacklog += cursor.backlog();
             }
             stats.addCursorDetails(cursor.cursorName(), cursor.backlog(), cursor.ledgerId());

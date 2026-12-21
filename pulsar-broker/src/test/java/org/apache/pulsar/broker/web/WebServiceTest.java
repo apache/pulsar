@@ -36,11 +36,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -294,6 +299,8 @@ public class WebServiceTest {
                 .hasLongSumSatisfying(
                         sum -> sum.hasPointsSatisfying(point -> point.hasAttributes(Result.REJECTED.attributes))));
 
+        // The Prometheus counter is static, so earlier brokers in this JVM may have moved it: compare to now.
+        double rejectedBefore = scrapeRejectedRequests();
         try {
             for (int i = 0; i < 500; i++) {
                 makeHttpRequest(false, false);
@@ -309,6 +316,21 @@ public class WebServiceTest {
                 Result.ACCEPTED.attributes, value -> assertThat(value).isGreaterThan(8));
         assertMetricLongSumValue(metrics, RateLimitingFilter.RATE_LIMIT_REQUEST_COUNT_METRIC_NAME,
                 Result.REJECTED.attributes, value -> assertThat(value).isPositive());
+        assertTrue(scrapeRejectedRequests() > rejectedBefore,
+                "the rejected requests must also reach the Prometheus counter");
+    }
+
+    /** The deprecated Prometheus counter of rate limited requests, read through the broker scrape. */
+    private double scrapeRejectedRequests() throws Exception {
+        ByteArrayOutputStream statsOut = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsar, false, false, false, statsOut);
+        String metricsStr = statsOut.toString();
+        assertTrue(metricsStr.contains("# TYPE pulsar_broker_http_rejected_requests_total counter\n"));
+        Collection<Metric> samples = parseMetrics(metricsStr).get("pulsar_broker_http_rejected_requests_total");
+        assertEquals(samples.size(), 1);
+        Metric sample = samples.iterator().next();
+        Assert.assertNotNull(sample.tags.get("cluster"));
+        return sample.value;
     }
 
     @Test
@@ -406,7 +428,7 @@ public class WebServiceTest {
 
         String metricsUrl = pulsar.getWebServiceAddress() + "/metrics/";
 
-        URL url = new URL(metricsUrl);
+        URL url = URI.create(metricsUrl).toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
         connection.setRequestProperty("Accept-Encoding", "gzip");
@@ -438,7 +460,7 @@ public class WebServiceTest {
 
         String metricsUrl = pulsar.getWebServiceAddress() + "/metrics/";
 
-        URL url = new URL(metricsUrl);
+        URL url = URI.create(metricsUrl).toURL();
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
 
@@ -486,9 +508,9 @@ public class WebServiceTest {
                 SSLContext sslCtx = SSLContext.getInstance("TLS");
                 sslCtx.init(keyManagers, trustManagers, new SecureRandom());
                 HttpsURLConnection.setDefaultSSLSocketFactory(sslCtx.getSocketFactory());
-                response = new URL(brokerLookUpUrlTls).openStream();
+                response = URI.create(brokerLookUpUrlTls).toURL().openStream();
             } else {
-                response = new URL(brokerLookUpUrl).openStream();
+                response = URI.create(brokerLookUpUrl).toURL().openStream();
             }
             String resp = CharStreams.toString(new InputStreamReader(response));
             log.info().attr("response", resp).log("Response");
@@ -496,6 +518,26 @@ public class WebServiceTest {
         } finally {
             Closeables.close(response, false);
         }
+    }
+
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        setupEnv(false, false, false, false, -1, false);
+        String baseUrl = "http://localhost:" + pulsar.getListenPortHTTP().get();
+        @Cleanup
+        HttpClient httpClient = HttpClient.newHttpClient();
+
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/my-property")).isEqualTo(200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/../my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/./my-property")).isEqualTo(400);
+        assertThat(getStatus(httpClient, baseUrl + "/admin/v2/tenants/other/%2e%2e/my-property")).isEqualTo(400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     private void setupEnv(boolean enableFilter, boolean enableTls, boolean enableAuth, boolean allowInsecure,

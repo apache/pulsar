@@ -402,9 +402,28 @@ public interface AuthorizationProvider extends Closeable {
     }
 
     /**
+     * Grant on a topic the permissions granted on another topic, for a topic that takes over from another one, such
+     * as the scalable topic a regular topic is migrated to: the roles allowed on the source topic keep their access.
+     *
+     * <p>Both topics are in the same namespace. Only the permissions granted on the source topic itself are copied,
+     * not those of the namespace. A role keeps the permissions already granted to it on the target topic, and gains
+     * those granted to it on the source topic.
+     *
+     * <p>The default implementation copies nothing: a provider that stores the permissions granted on topics should
+     * override it.
+     *
+     * @param sourceTopicName the topic whose permissions are copied
+     * @param targetTopicName the topic to grant them on
+     * @return a future that completes once the permissions are granted on the target topic
+     */
+    default CompletableFuture<Void> copyPermissionsAsync(TopicName sourceTopicName, TopicName targetTopicName) {
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
      * Get authorization-action permissions on a topic.
      * @param topicName
-     * @return CompletableFuture<Map<String, Set<AuthAction>>>
+     * @return {@code CompletableFuture<Map<String, Set<AuthAction>>>}
      */
     default CompletableFuture<Map<String, Set<AuthAction>>> getPermissionsAsync(TopicName topicName) {
         return FutureUtil.failedFuture(new IllegalStateException(
@@ -415,7 +434,7 @@ public interface AuthorizationProvider extends Closeable {
     /**
      * Get authorization-action permissions on a topic.
      * @param namespaceName
-     * @return CompletableFuture<Map<String, Set<String>>>
+     * @return {@code CompletableFuture<Map<String, Set<String>>>}
      */
     default CompletableFuture<Map<String, Set<String>>> getSubscriptionPermissionsAsync(NamespaceName namespaceName) {
         return FutureUtil.failedFuture(new IllegalStateException(
@@ -426,7 +445,7 @@ public interface AuthorizationProvider extends Closeable {
     /**
      * Get authorization-action permissions on a namespace.
      * @param namespaceName
-     * @return CompletableFuture<Map<String, Set<AuthAction>>>
+     * @return {@code CompletableFuture<Map<String, Set<AuthAction>>>}
      */
     default CompletableFuture<Map<String, Set<AuthAction>>> getPermissionsAsync(NamespaceName namespaceName) {
         return FutureUtil.failedFuture(new IllegalStateException(

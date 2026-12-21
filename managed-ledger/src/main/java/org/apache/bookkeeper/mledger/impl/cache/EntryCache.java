@@ -18,6 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl.cache;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
@@ -93,6 +94,23 @@ public interface EntryCache {
             IntSupplier expectedReadCount, ReadEntriesCallback callback, Object ctx);
 
     /**
+     * Range-read variant that never queue-waits for inflight-reads-limiter permits: when the permits
+     * are not immediately available, the callback fails synchronously with
+     * {@link org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException}. Used for
+     * the later ranges of a batched skip-read, whose batch may itself hold the permits a queued acquire
+     * would wait for; the first range of a batch queues for its permits like a regular read does. The
+     * default implementation falls back to queueing behavior.
+     *
+     * @param failFastWhenThrottled
+     *            whether to fail the read fast when the permits are not immediately available
+     */
+    default void asyncReadEntry(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
+            IntSupplier expectedReadCount, ReadEntriesCallback callback, Object ctx,
+            boolean failFastWhenThrottled) {
+        asyncReadEntry(lh, firstEntry, lastEntry, maxSizeBytes, expectedReadCount, callback, ctx);
+    }
+
+    /**
      * Read entry at given position from the cache or from bookkeeper.
      *
      * <p/>Get the entry data either from cache or bookkeeper and mixes up the results in a single list.
@@ -134,6 +152,21 @@ public interface EntryCache {
      * @return whether the cache has the entry; false when the cache keeps no entries
      */
     default boolean hasEntry(Position position) {
+        return false;
+    }
+
+    /**
+     * Reads a range of entries ahead of a cursor into the cache, unless the range's first entry is cached, the cache
+     * is at its eviction watermark, a read of an overlapping range is pending, the cache wouldn't keep the entries, or
+     * the permits of the reads in flight aren't available right away. The entries that the read returns are released
+     * without counting as reads of the cached entries.
+     *
+     * @param cacheKeepsEntries whether the cache would keep the entries, checked after the cheaper conditions
+     * @param onComplete run once when the read ahead completes or fails, if it was started
+     * @return whether the read ahead was started
+     */
+    default boolean readAhead(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
+                              BooleanSupplier cacheKeepsEntries, IntSupplier expectedReadCount, Runnable onComplete) {
         return false;
     }
 

@@ -78,7 +78,8 @@ public class TopicList {
                 .map(TopicName::get)
                 .filter(topicName -> {
                     String partitionedTopicName = topicName.getPartitionedTopicName();
-                    String removedScheme = SCHEME_SEPARATOR_PATTERN.split(partitionedTopicName)[1];
+                    int start = partitionedTopicName.indexOf(SCHEME_SEPARATOR) + SCHEME_SEPARATOR.length();
+                    String removedScheme = partitionedTopicName.substring(start);
                     return topicsPattern.matches(removedScheme);
                 })
                 .map(TopicName::toString);

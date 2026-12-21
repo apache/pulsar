@@ -27,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.LongStream;
 import lombok.Cleanup;
@@ -119,13 +121,16 @@ public class V5ProducerLayoutChangeOrderingTest extends V5ClientBaseTest {
 
         // Change the layout while sends keep flowing, so that some are in flight to the sealed
         // segment and the rest are routed to its successors once the new layout arrives.
+        // The change makes blocking admin calls, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService changeExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> layoutChange = CompletableFuture.runAsync(() -> {
             try {
                 change.run();
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
-        });
+        }, changeExecutor);
         while (!layoutChange.isDone()) {
             sends.add(sendNext(producer, nextSequence, sent++));
             if (sent % BURST == 0) {

@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.cli.ClientApi;
 import org.apache.pulsar.cli.ClientApiOptionGroups;
 import org.apache.pulsar.client.api.Authentication;
@@ -108,6 +109,10 @@ public class CmdRead extends AbstractCmdConsume {
 
     /** Options that only the v4 client supports. */
     public static class V4Options implements ClientApiOptionGroups.V4ClientOptions {
+        @Option(names = "--read-compacted", description = "Read from the compacted topic. Requires a persistent topic "
+                + "over the binary protocol.")
+        protected boolean readCompacted = false;
+
         @Option(names = { "-i", "--start-message-id-inclusive" },
                 description = "Whether to include the position specified by -m option.")
         protected boolean startMessageIdInclusive = false;
@@ -163,6 +168,11 @@ public class CmdRead extends AbstractCmdConsume {
             throw (new IllegalArgumentException("Number of messages should be zero or positive."));
         }
         ClientApi resolvedClientApi = resolveClientApi(commandSpec, clientApi, topic, serviceURL);
+        if (v4.readCompacted
+                && (isWebSocketUrl(serviceURL) || !TopicName.get(StringUtils.trim(topic)).isPersistent())) {
+            throw new CommandLine.ParameterException(commandSpec.commandLine(),
+                    "--read-compacted requires a persistent topic over the binary protocol.");
+        }
         validateStartMessageId(resolvedClientApi);
         if (resolvedClientApi == ClientApi.V5) {
             validateV5EncryptionKeyUri(commandSpec, encKeyValue);
@@ -234,74 +244,75 @@ public class CmdRead extends AbstractCmdConsume {
         WebSocketClient readClient = new WebSocketClient(httpClient);
         ClientUpgradeRequest readRequest = new ClientUpgradeRequest(readerUri);
         try {
-            if (authentication != null) {
-                authentication.start();
-                AuthenticationDataProvider authData = authentication.getAuthData(readerUri.getHost());
-                if (authData.hasDataForHttp()) {
-                    for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
-                        readRequest.setHeader(kv.getKey(), kv.getValue());
+            try {
+                if (authentication != null) {
+                    authentication.start();
+                    AuthenticationDataProvider authData = authentication.getAuthData(readerUri.getHost());
+                    if (authData.hasDataForHttp()) {
+                        for (Map.Entry<String, String> kv : authData.getHttpHeaders()) {
+                            readRequest.setHeader(kv.getKey(), kv.getValue());
+                        }
                     }
                 }
-            }
-        } catch (Exception e) {
-            LOG.error("Authentication plugin error: " + e.getMessage());
-            return -1;
-        }
-        CompletableFuture<Void> connected = new CompletableFuture<>();
-        ConsumerSocket readerSocket = new ConsumerSocket(connected);
-        try {
-            readClient.start();
-        } catch (Exception e) {
-            LOG.error("Failed to start websocket-client", e);
-            return -1;
-        }
-
-        try {
-            LOG.info("Trying to create websocket session..{}", readerUri);
-            readClient.connect(readerSocket, readRequest);
-            connected.get();
-        } catch (Exception e) {
-            LOG.error("Failed to create web-socket session", e);
-            return -1;
-        }
-
-        try {
-            RateLimiter limiter = (this.readRate > 0) ? RateLimiter.create(this.readRate) : null;
-            while (this.numMessagesToRead == 0 || numMessagesRead < this.numMessagesToRead) {
-                if (limiter != null) {
-                    limiter.acquire();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Authentication plugin error: " + e.getMessage());
                 }
-                String msg = readerSocket.receive(5, TimeUnit.SECONDS);
-                if (msg == null) {
-                    LOG.debug("No message to read after waiting for 5 seconds.");
-                } else {
-                    try {
-                        String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
-                        System.out.println(output); // print decode
-                    } catch (Exception e) {
-                        System.out.println(msg);
+                return -1;
+            }
+            CompletableFuture<Void> connected = new CompletableFuture<>();
+            ConsumerSocket readerSocket = new ConsumerSocket(connected);
+            try {
+                readClient.start();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Failed to start websocket-client", e);
+                }
+                return -1;
+            }
+
+            try {
+                LOG.info("Trying to create websocket session..{}", readerUri);
+                readClient.connect(readerSocket, readRequest);
+                connected.get();
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Failed to create web-socket session", e);
+                }
+                return -1;
+            }
+
+            try {
+                RateLimiter limiter = (this.readRate > 0) ? RateLimiter.create(this.readRate) : null;
+                while (this.numMessagesToRead == 0 || numMessagesRead < this.numMessagesToRead) {
+                    if (limiter != null) {
+                        limiter.acquire();
                     }
-                    numMessagesRead += 1;
+                    String msg = readerSocket.receive(5, TimeUnit.SECONDS);
+                    if (msg == null) {
+                        LOG.debug("No message to read after waiting for 5 seconds.");
+                    } else {
+                        try {
+                            String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
+                            System.out.println(output); // print decode
+                        } catch (Exception e) {
+                            System.out.println(msg);
+                        }
+                        numMessagesRead += 1;
+                    }
                 }
+                readerSocket.awaitClose(2, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                if (!isInterruption(e)) {
+                    LOG.error("Error while reading messages");
+                    LOG.error(e.getMessage(), e);
+                }
+                returnCode = -1;
+            } finally {
+                LOG.info("{} messages successfully read", numMessagesRead);
             }
-            readerSocket.awaitClose(2, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            LOG.error("Error while reading messages");
-            LOG.error(e.getMessage(), e);
-            returnCode = -1;
         } finally {
-            LOG.info("{} messages successfully read", numMessagesRead);
-        }
-
-        try {
-            readClient.stop();
-        } catch (Exception e) {
-            LOG.error("Failed to stop websocket-client", e);
-        }
-        try {
-            httpClient.stop();
-        } catch (Exception e) {
-            LOG.error("Failed to stop http-client", e);
+            stopWebSocketClients(readClient, httpClient, (msg, e) -> LOG.error(msg, e));
         }
 
         return returnCode;

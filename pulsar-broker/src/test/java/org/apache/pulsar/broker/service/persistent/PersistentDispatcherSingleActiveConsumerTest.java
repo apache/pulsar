@@ -22,11 +22,15 @@ import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.util.concurrent.Promise;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -36,11 +40,15 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
+import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -55,7 +63,11 @@ import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.KeySharedMeta;
+import org.apache.pulsar.common.api.proto.KeySharedMode;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.protocol.Commands;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -87,6 +99,67 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
                 null, 0);
 
         Assert.assertEquals(scheduledReads.get(), 0, "Closed cursor failures must not schedule another read");
+        admin.topics().delete(topicName, false);
+    }
+
+    /**
+     * The read-failure backoff settings ({@code dispatcherReadFailureBackoffInitialTimeInMs} and its siblings)
+     * are dynamic, but the dispatcher builds its read-failure {@code Backoff} once in its constructor from the
+     * values it reads there, and no configuration listener exists for them. A dynamic-config update therefore
+     * never reaches a dispatcher that is already running: it keeps backing off with the value captured at
+     * construction until the topic is unloaded or the broker restarts. The running dispatcher must retry a
+     * failed read with the live (dynamically updated) value. Reproduces apache/pulsar#28224.
+     */
+    @Test
+    public void testReadFailureBackoffFollowsDynamicConfigUpdate() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        ServiceConfiguration config = getConfig();
+        int originalInitialTimeInMs = config.getDispatcherReadFailureBackoffInitialTimeInMs();
+        // The value the running dispatcher captures in its constructor.
+        config.setDispatcherReadFailureBackoffInitialTimeInMs(100);
+        AtomicLong scheduledRetryDelayMillis = new AtomicLong(-1);
+        try {
+            PersistentDispatcherSingleActiveConsumer dispatcher =
+                    new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                            CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+                        @Override
+                        protected void scheduleReadOnActiveConsumer() {
+                            // The test only drives the read-failure path; do not arm a real read.
+                        }
+
+                        @Override
+                        void scheduleReadEntriesWithDelay(Consumer consumer, long delayMillis) {
+                            scheduledRetryDelayMillis.set(delayMillis);
+                        }
+                    };
+
+            Consumer consumer = mock(Consumer.class);
+            dispatcher.addConsumer(consumer).get();
+
+            // A dynamic-config update mutates exactly this ServiceConfiguration instance in place
+            // (BrokerService#configValueChanged sets the field on pulsar.getConfiguration()), which is the
+            // same object the running dispatcher reads its settings from.
+            config.setDispatcherReadFailureBackoffInitialTimeInMs(10_000);
+
+            dispatcher.readEntriesFailed(new ManagedLedgerException("read failed"), consumer, 0);
+
+            long delayMillis = scheduledRetryDelayMillis.get();
+            // Backoff#next applies up to ±5% jitter around the initial delay.
+            Assert.assertTrue(delayMillis >= 9_000 && delayMillis <= 11_000,
+                    "A read failure on the running dispatcher must retry with the dynamically updated "
+                            + "dispatcherReadFailureBackoffInitialTimeInMs (10000 ms), but the retry was scheduled "
+                            + "with " + delayMillis + " ms: the dispatcher built its read-failure Backoff from the "
+                            + "value captured at construction (100 ms) and the dynamic-config update never reached "
+                            + "the running dispatcher");
+        } finally {
+            config.setDispatcherReadFailureBackoffInitialTimeInMs(originalInitialTimeInMs);
+        }
         admin.topics().delete(topicName, false);
     }
 
@@ -127,6 +200,84 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
 
         // The dispatch quota must be charged with the counts of the messages that were written.
         verify(rateLimiter).consumeDispatchQuota(3, 300);
+    }
+
+    @Test
+    public void testRateLimitProgressionWithOutOfRangeInitialBacklog() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s-range";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+
+        DispatchRateLimiter rateLimiter = mock(DispatchRateLimiter.class);
+        when(rateLimiter.getAvailableDispatchRateLimitOnMsg()).thenReturn(50L);
+        when(rateLimiter.getAvailableDispatchRateLimitOnByte()).thenReturn(-1L);
+
+        PersistentDispatcherSingleActiveConsumer dispatcher =
+                new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                        CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+                    @Override
+                    public Optional<DispatchRateLimiter> getRateLimiter() {
+                        return Optional.of(rateLimiter);
+                    }
+                };
+
+        // Consumer configured with a specific key hash range [0, 10]
+        KeySharedMeta keySharedMeta = new KeySharedMeta()
+                .setKeySharedMode(KeySharedMode.STICKY);
+        keySharedMeta.addHashRange().setStart(0).setEnd(10);
+
+        Consumer consumer = mock(Consumer.class);
+        when(consumer.getKeySharedMeta()).thenReturn(keySharedMeta);
+        AtomicInteger consumerAvg = new AtomicInteger(0);
+        when(consumer.getAvgMessagesPerEntry()).thenAnswer(inv -> consumerAvg.get());
+        doAnswer(inv -> {
+            int msgs = inv.getArgument(0);
+            int entriesCount = inv.getArgument(1);
+            consumerAvg.set(Math.round((float) msgs / entriesCount));
+            return null;
+        }).when(consumer).updateAvgMessagesPerEntry(anyInt(), anyInt());
+
+        Promise<Void> writePromise = ImmediateEventExecutor.INSTANCE.newPromise();
+        writePromise.setSuccess(null);
+        when(consumer.sendMessages(any(), any(), any(), anyInt(), anyLong(), anyLong(), any(), anyLong()))
+                .thenReturn(writePromise);
+
+        dispatcher.addConsumer(consumer);
+
+        // 1. Initial read limit before any read: cold start with unknown average limits read to 1 entry
+        Pair<Integer, Long> limitsBeforeRead =
+                dispatcher.applyRateLimitsToMessagesAndBytesToRead(100, 1000L);
+        Assert.assertEquals(limitsBeforeRead.getLeft().intValue(), 1);
+
+        // 2. Read an entry with 10 batched messages whose sticky key hashes outside [0, 10] (out-of-range)
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("producer")
+                .setSequenceId(1)
+                .setPublishTime(System.currentTimeMillis())
+                .setPartitionKey("out-of-range-key-12345")
+                .setPartitionKeyB64Encoded(false)
+                .setNumMessagesInBatch(10);
+        // a batch payload takes at least 4 bytes per message, so size it to keep the batch size valid
+        ByteBuf buf = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata,
+                Unpooled.wrappedBuffer(new byte[10 * 4]));
+        Entry entry = EntryImpl.create(1, 1, buf);
+        buf.release();
+        List<Entry> entries = new ArrayList<>(List.of(entry));
+
+        dispatcher.readEntriesComplete(entries, consumer, DEFAULT_CONSUMER_EPOCH, 0, null);
+
+        // 3. Out-of-range entry was filtered, but consumer average was bootstrapped to 10
+        Assert.assertEquals(consumerAvg.get(), 10);
+
+        // 4. Subsequent read with 50 permits progresses to 50 / 10 = 5 entries instead of staying stuck at 1
+        Pair<Integer, Long> limitsAfterRead =
+                dispatcher.applyRateLimitsToMessagesAndBytesToRead(100, 1000L);
+        Assert.assertEquals(limitsAfterRead.getLeft().intValue(), 5);
+
+        admin.topics().delete(topicName, false);
     }
 
     @DataProvider

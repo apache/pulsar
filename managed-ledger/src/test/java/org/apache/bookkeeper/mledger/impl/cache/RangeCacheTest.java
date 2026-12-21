@@ -27,6 +27,7 @@ import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
 import java.util.List;
@@ -462,6 +463,41 @@ public class RangeCacheTest {
     }
 
     @Test
+    public void pressureClearStopsAtOriginalEntryEvenWhenTailChangesInTheSamePage() {
+        var cache = new RangeCache(createRemovalQueue());
+        EntryImpl first = markedEntry(0);
+        first.onDeallocate(() -> {
+            // Ordinary invalidation removes the endpoint and another publish appends in the same page.
+            cache.removeRange(createPosition(2), createPosition(2), true);
+            EntryImpl appended = markedEntry(3);
+            cache.put(appended.getPosition(), appended);
+        });
+        cache.put(first.getPosition(), first);
+        putToCache(cache, 1, "1");
+        EntryImpl last = markedEntry(2);
+        cache.put(last.getPosition(), last);
+        try {
+            assertEquals(cache.removeSharedPublishEntries().getLeft().intValue(), 1);
+            assertFalse(cache.exists(0, 0));
+            assertTrue(cache.exists(0, 1));
+            assertFalse(cache.exists(0, 2));
+            assertTrue(cache.exists(0, 3));
+            assertEquals(cache.removeSharedPublishEntries().getLeft().intValue(), 1);
+            assertEquals(cache.getSize(), 1L);
+        } finally {
+            cache.clear();
+        }
+    }
+
+    private static EntryImpl markedEntry(int id) {
+        ByteBuf data = Unpooled.buffer(1).writeByte(id);
+        EntryImpl entry = EntryImpl.create(0, id, data);
+        data.release();
+        entry.setSharedPublishCacheEntry(true);
+        return entry;
+    }
+
+    @Test
     public void rangesSpanPagesAndLedgers() {
         RangeCache cache = new RangeCache(createRemovalQueue());
         int pageSize = RangeCache.PAGE_SIZE;
@@ -479,6 +515,12 @@ public class RangeCacheTest {
                 PositionFactory.create(1, 3L * pageSize), PositionFactory.create(2, 0));
         assertTrue(cache.exists(PositionFactory.create(1, pageSize)));
         assertFalse(cache.exists(PositionFactory.create(1, pageSize + 1)));
+        assertTrue(cache.exists(1, pageSize));
+        assertTrue(cache.exists(2, 1));
+        assertFalse(cache.exists(1, pageSize + 1));
+        // a page that doesn't exist, and a ledger that doesn't
+        assertFalse(cache.exists(1, 2L * pageSize));
+        assertFalse(cache.exists(3, 0));
 
         // the end of a removed range is exclusive also at a page boundary
         assertEquals(cache.removeRange(PositionFactory.create(1, 0), PositionFactory.create(1, pageSize), false),

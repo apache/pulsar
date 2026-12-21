@@ -89,15 +89,18 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public ConsumerBuilder<T> loadConf(Map<String, Object> config) {
-        this.conf = ConfigurationDataUtils.loadData(config, conf, ConsumerConfigurationData.class);
+        this.conf = ConfigurationDataUtils.updateData(config, conf.clone());
         return this;
     }
 
     @Override
     public ConsumerBuilder<T> clone() {
-        return new ConsumerBuilderImpl<>(client, conf.clone(), schema);
+        ConsumerBuilderImpl<T> copy = new ConsumerBuilderImpl<>(client, conf.clone(), schema);
+        if (interceptorList != null) {
+            copy.interceptorList = new ArrayList<>(interceptorList);
+        }
+        return copy;
     }
 
     @Override
