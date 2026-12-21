@@ -763,4 +763,3 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
 }
-
