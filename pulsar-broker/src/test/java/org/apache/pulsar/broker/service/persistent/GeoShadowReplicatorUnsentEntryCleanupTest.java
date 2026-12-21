@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -35,8 +36,10 @@ import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -146,6 +149,64 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
             assertThat(request.inFlightTask().isDone()).isTrue();
         } finally {
             entry.releaseBuffer();
+        }
+    }
+
+    @DataProvider
+    public Object[][] failingBatches() {
+        // the replicator type, the number of entries sent before the entry that fails
+        return new Object[][] {{false, 0}, {false, 1}, {true, 0}, {true, 1}};
+    }
+
+    @Test(dataProvider = "failingBatches")
+    public void testRetryDelayGrowsWhileAnEntryKeepsFailing(boolean shadow, int sentEntries) throws Exception {
+        try (RetryFixture fixture = new RetryFixture(shadow)) {
+            for (int expectedSeconds : new int[] {1, 2, 4, 8, 16, 32, 60, 60}) {
+                fixture.completeReadWithFailingEntry(sentEntries);
+                fixture.runRetryScheduledAfter(expectedSeconds);
+            }
+        }
+    }
+
+    @Test
+    public void testRetryDelayGrowsWhileAsyncSchemaLookupKeepsFailing() throws Exception {
+        try (RetryFixture fixture = new RetryFixture(false)) {
+            for (int expectedSeconds : new int[] {1, 2, 4, 8}) {
+                CompletableFuture<SchemaInfo> schemaLookup = new CompletableFuture<>();
+                fixture.geoReplicator().schemaLookup = schemaLookup;
+                fixture.completeRead(entry(0));
+                assertThat(fixture.retries).isEmpty();
+
+                schemaLookup.completeExceptionally(new IllegalStateException("schema lookup failed"));
+
+                fixture.runRetryScheduledAfter(expectedSeconds);
+            }
+        }
+    }
+
+    @DataProvider
+    public Object[][] successfulBatches() {
+        // the replicator type, whether the replicator discards the batch or sends it
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "successfulBatches")
+    public void testRetryDelayShrinksWithEachSuccessfulBatch(boolean shadow, boolean discarded) throws Exception {
+        try (RetryFixture fixture = new RetryFixture(shadow)) {
+            for (int expectedSeconds : new int[] {1, 2, 4, 8}) {
+                fixture.completeReadWithFailingEntry(0);
+                fixture.runRetryScheduledAfter(expectedSeconds);
+            }
+
+            // from 16 seconds to 4 seconds
+            fixture.completeSuccessfulReads(2, discarded);
+            fixture.completeReadWithFailingEntry(0);
+            fixture.runRetryScheduledAfter(4);
+
+            // from 8 seconds to the minimum
+            fixture.completeSuccessfulReads(4, discarded);
+            fixture.completeReadWithFailingEntry(0);
+            fixture.runRetryScheduledAfter(1);
         }
     }
 
@@ -267,6 +328,116 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
     private record ReplicatorFixture(PersistentTopic topic, ManagedCursor cursor, BrokerService brokerService,
                                      PulsarClientImpl replicationClient, PulsarAdmin replicationAdmin,
                                      EventLoopGroup executor) {
+    }
+
+    private record ScheduledRetry(Runnable command, long delayMillis) {
+    }
+
+    /** Completes the reads of a replicator and runs its scheduled retries, one at a time on the test thread. */
+    private static final class RetryFixture implements AutoCloseable {
+        private final Queue<ReadRequest> reads = new ArrayDeque<>();
+        private final Queue<ScheduledRetry> retries = new ArrayDeque<>();
+        private final List<EntryFixture> entries = new ArrayList<>();
+        private final ProducerImpl<?> producer = mock(ProducerImpl.class);
+        private final PersistentReplicator replicator;
+
+        private RetryFixture(boolean shadow) throws Exception {
+            ReplicatorFixture fixture = newReplicatorFixture();
+            doAnswer(invocation -> {
+                reads.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+                return null;
+            }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+            doAnswer(invocation -> {
+                retries.add(new ScheduledRetry(invocation.getArgument(0), invocation.getArgument(1)));
+                return null;
+            }).when(fixture.executor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+            if (shadow) {
+                TestShadowReplicator shadowReplicator = new TestShadowReplicator(fixture);
+                shadowReplicator.startForTest(producer);
+                replicator = shadowReplicator;
+            } else {
+                TestGeoReplicator geoReplicator = new TestGeoReplicator(fixture);
+                geoReplicator.startForTest(producer);
+                replicator = geoReplicator;
+            }
+            replicator.readMoreEntries();
+        }
+
+        private TestGeoReplicator geoReplicator() {
+            return (TestGeoReplicator) replicator;
+        }
+
+        private void completeRead(EntryFixture... batch) {
+            entries.addAll(List.of(batch));
+            assertThat(reads).as("pending reads").hasSize(1);
+            ReadRequest read = reads.remove();
+            read.callback.readEntriesComplete(entryList(List.of(batch)), read.context);
+        }
+
+        /** The producer does not acknowledge the entries that are sent before the failing entry. */
+        private void completeReadWithFailingEntry(int sentEntries) {
+            EntryFixture[] batch = new EntryFixture[sentEntries + 1];
+            for (int i = 0; i <= sentEntries; i++) {
+                batch[i] = entry(i);
+            }
+            when(batch[sentEntries].entry.getLedgerId()).thenThrow(new IllegalStateException("entry always fails"));
+            completeRead(batch);
+        }
+
+        private void completeSuccessfulReads(int count, boolean discarded) {
+            doAnswer(invocation -> {
+                invocation.<SendCallback>getArgument(1).sendComplete(null, null);
+                return null;
+            }).when(producer).sendAsync(any(), any());
+            clearInvocations(producer);
+            // The entries are older than the TTL, so the replicator discards them.
+            replicator.updateMessageTTL(discarded ? 1 : 0);
+            for (int i = 0; i < count; i++) {
+                completeRead(entry(i));
+            }
+            replicator.updateMessageTTL(0);
+            verify(producer, times(discarded ? 0 : count)).sendAsync(any(), any());
+            assertThat(retries).isEmpty();
+        }
+
+        private void runRetryScheduledAfter(int expectedSeconds) {
+            assertThat(reads).as("reads before the retry").isEmpty();
+            assertThat(retries).as("scheduled retries").hasSize(1);
+            ScheduledRetry retry = retries.remove();
+            // The backoff has a jitter of 5% in both directions.
+            assertThat(retry.delayMillis).as("retry delay")
+                    .isBetween(expectedSeconds * 950L, expectedSeconds * 1050L);
+            retry.command.run();
+        }
+
+        @Override
+        public void close() {
+            entries.forEach(EntryFixture::releaseBuffer);
+        }
+    }
+
+    private static final class TestGeoReplicator extends GeoPersistentReplicator {
+        private CompletableFuture<SchemaInfo> schemaLookup = CompletableFuture.completedFuture(null);
+
+        private TestGeoReplicator(ReplicatorFixture fixture) throws PulsarServerException {
+            super(fixture.topic, fixture.cursor, "local", "remote", fixture.brokerService, fixture.replicationClient,
+                    fixture.replicationAdmin);
+        }
+
+        @Override
+        protected void startProducer() {
+            // The test installs a mock producer after construction.
+        }
+
+        private void startForTest(ProducerImpl<?> producer) {
+            this.producer = producer;
+            this.state = State.Started;
+        }
+
+        @Override
+        protected CompletableFuture<SchemaInfo> getSchemaInfo(MessageImpl msg) {
+            return schemaLookup;
+        }
     }
 
     private static final class SchemaFailingGeoReplicator extends GeoPersistentReplicator {
