@@ -1623,6 +1623,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         return state.isClosed();
     }
 
+    boolean isMarkedForDeletion() {
+        State current = state;
+        return current.isDeletingOrDeleted() || current == State.DeletingFailed;
+    }
+
     @Override
     public boolean cancelPendingReadRequest() {
         log.debug("Cancel pending read request");

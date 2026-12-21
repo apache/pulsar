@@ -1660,8 +1660,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private ManagedCursor getCachedCursor(String cursorName) throws CursorAlreadyClosedException {
         ManagedCursor cachedCursor = cursors.get(cursorName);
         if (cachedCursor instanceof ManagedCursorImpl cursor) {
-            ManagedCursorImpl.State cursorState = cursor.state;
-            if (cursorState.isDeletingOrDeleted() || cursorState == ManagedCursorImpl.State.DeletingFailed) {
+            if (cursor.isMarkedForDeletion()) {
                 throw new CursorAlreadyClosedException("Cursor is being deleted: " + cursorName);
             }
             log.debug().attr("cursor", cachedCursor).log("Cursor was already created");
