@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1153,7 +1154,8 @@ public class PersistentSubscription extends AbstractSubscription {
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
             if (dispatcher != null && dispatcher.isConsumerConnected()) {
-                disconnectFuture = dispatcher.disconnectActiveConsumers(true);
+                // Removing a shared consumer can schedule redelivery for the remaining consumers.
+                disconnectFuture = FutureUtil.supplySafely(() -> dispatcher.disconnectActiveConsumers(true));
             } else {
                 disconnectFuture = CompletableFuture.completedFuture(null);
             }
@@ -1214,7 +1216,13 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .log("Successfully reset subscription to position");
                             if (dispatcher != null) {
                                 dispatcher.cursorIsReset();
-                                dispatcher.afterAckMessages(null, finalPosition);
+                                // Resuming a paused dispatcher may reject the read after persistence has completed.
+                                try {
+                                    dispatcher.afterAckMessages(null, finalPosition);
+                                } catch (RejectedExecutionException e) {
+                                    failCursorReset(future, e);
+                                    return;
+                                }
                             }
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
@@ -1242,17 +1250,19 @@ public class PersistentSubscription extends AbstractSubscription {
                         }
                     });
                 }).exceptionally((e) -> {
-                    log.error()
-                            .exception(e)
-                            .log("Error while resetting cursor");
-                    IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                    inProgressResetCursorFuture = null;
-                    Throwable cause = FutureUtil.unwrapCompletionException(e);
-                    future.completeExceptionally(cause instanceof BrokerServiceException exception
-                            ? exception : new BrokerServiceException(cause));
+                    failCursorReset(future, e);
                     return null;
                 });
         return future;
+    }
+
+    private void failCursorReset(CompletableFuture<Void> future, Throwable error) {
+        log.error().exception(error).log("Error while resetting cursor");
+        IS_FENCED_UPDATER.set(this, FALSE);
+        inProgressResetCursorFuture = null;
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        future.completeExceptionally(cause instanceof BrokerServiceException exception
+                ? exception : new BrokerServiceException(cause));
     }
 
     /**

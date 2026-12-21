@@ -42,6 +42,7 @@ import java.util.SortedSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -137,8 +138,14 @@ public class NamespaceBundleFactory implements AutoCloseable {
         } else {
             log.warn().attr("namespace", namespace).exception(e).log("Error loading bundle. Retrying");
             long retryDelay = backoff.next().toMillis();
-            pulsar.getExecutor().schedule(() ->
-                    doLoadBundles(namespace, future, backoff, retryDeadline), retryDelay, TimeUnit.MILLISECONDS);
+            try {
+                pulsar.getExecutor().schedule(() ->
+                        doLoadBundles(namespace, future, backoff, retryDeadline), retryDelay, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ree) {
+                // The executor is shut down (the broker is closing), the retry can never run.
+                ree.addSuppressed(e);
+                future.completeExceptionally(ree);
+            }
         }
     }
 
