@@ -105,8 +105,12 @@ public class BatchReceivePolicy implements Serializable {
         }
     }
 
+    /**
+     * Returns the batch receive timeout in milliseconds, or zero if disabled.
+     * Positive timeouts below one millisecond use one millisecond to keep the timeout enabled.
+     */
     public long getTimeoutMs() {
-        return (timeout > 0 && timeoutUnit != null) ? timeoutUnit.toMillis(timeout) : 0L;
+        return (timeout > 0 && timeoutUnit != null) ? Math.max(1L, timeoutUnit.toMillis(timeout)) : 0L;
     }
 
     public int getMaxNumMessages() {
