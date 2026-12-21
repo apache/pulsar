@@ -85,7 +85,8 @@ public class PerformanceReader extends PerformanceTopicListArguments {
     public boolean useTls;
 
     @Option(names = {"-time",
-            "--test-duration"}, description = "Test duration in secs. If <= 0, it will keep consuming")
+            "--test-duration"}, description = "Test duration in secs. If <= 0, it will keep consuming",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
     public PerformanceReader() {
         super("read");

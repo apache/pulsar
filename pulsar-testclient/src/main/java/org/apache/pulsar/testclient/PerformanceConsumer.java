@@ -152,7 +152,8 @@ public class PerformanceConsumer extends PerformanceTopicListArguments{
     public String encKeyFile = null;
 
     @Option(names = { "-time",
-            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep consuming")
+            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep consuming",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     @Option(names = {"--batch-index-ack" }, description = "Enable or disable the batch index acknowledgment")

@@ -131,7 +131,8 @@ public class ManagedLedgerWriter extends CmdBase{
     public DigestType digestType = DigestType.CRC32C;
 
     @Option(names = { "-time",
-            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing")
+            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     public ManagedLedgerWriter() {
