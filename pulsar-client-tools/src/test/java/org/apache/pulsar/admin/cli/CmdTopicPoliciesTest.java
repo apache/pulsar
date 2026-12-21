@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertFalse;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.TopicPolicies;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
@@ -44,6 +47,20 @@ public class CmdTopicPoliciesTest {
 
         verify(topicPolicies, times(1)).setRetention("persistent://public/default/topic",
                 new RetentionPolicies(200 * 24 * 60, 2 * 1024 * 1024));
+    }
+
+    @Test
+    public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
+        TopicPolicies topicPolicies = mock(TopicPolicies.class);
+
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.topicPolicies(anyBoolean())).thenReturn(topicPolicies);
+
+        CmdTopicPolicies cmd = new CmdTopicPolicies(() -> admin);
+
+        // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
+        assertFalse(cmd.run("set-retention public/default/topic -s 10G -t 4294967296m".split("\\s+")));
+        verify(topicPolicies, never()).setRetention(any(), any(RetentionPolicies.class));
     }
 
     @Test

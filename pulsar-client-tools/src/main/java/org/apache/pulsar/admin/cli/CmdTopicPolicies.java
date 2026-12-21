@@ -26,7 +26,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
@@ -620,7 +619,7 @@ public class CmdTopicPolicies extends CmdBase {
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
             final int retentionTimeInMin = retentionTimeInSec != -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))

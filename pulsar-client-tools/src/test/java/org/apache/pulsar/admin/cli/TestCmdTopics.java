@@ -27,11 +27,13 @@ import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Lists;
 import java.io.IOException;
@@ -291,6 +293,14 @@ public class TestCmdTopics {
                 new RetentionPolicies(200 * 24 * 60, 2 * 1024 * 1024));
     }
 
+    @Test
+    public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
+        // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
+        assertFalse(cmdTopics.run("set-retention public/default/topic -s 10G -t 4294967296m".split("\\s+")));
+        verify(mockTopics, never()).setRetention(any(), any(RetentionPolicies.class));
+    }
+
+    @SuppressWarnings("deprecation")
     @Test
     public void testSetPersistenceWithDefaultMarkDeleteRate() throws Exception {
         // Test that the default value is now -1 (unset) instead of 0
