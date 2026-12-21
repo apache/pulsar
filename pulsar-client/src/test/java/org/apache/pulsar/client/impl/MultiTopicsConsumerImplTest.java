@@ -436,8 +436,9 @@ public class MultiTopicsConsumerImplTest {
     public void testSharedRetryProviderInstalledForPartitionedTopicAndReusedAcrossPartitions() {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
-        // Default: shareRetryAndDeadLetterProducers = true
+        // Explicitly opt in to sharing.
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
 
@@ -469,6 +470,7 @@ public class MultiTopicsConsumerImplTest {
     public void testSharedRetryProviderIsolatedPerSubscriptionTopic() {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
@@ -520,11 +522,13 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test
-    public void testSharedRetryProviderUsesSubscriptionLevelTopicNameForDefaultDlqTopics() {
-        // Build a DeadLetterPolicy without explicit retry/DLQ topic names, so the provider
-        // must synthesise defaults based on the subscription-level topic name.
+    public void testSharedRetryProviderNotInstalledWhenTopicNamesAreDefault() {
+        // Blank retry/DLQ names are derived from the physical partition on the legacy path
+        // ("<topic>-partition-N-<sub>-DLQ"). Sharing them would reroute dead letters to a
+        // subscription-level topic, so even an explicit opt-in must not install a provider.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("mySub");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(5).build());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
@@ -533,20 +537,9 @@ public class MultiTopicsConsumerImplTest {
                 mockPartitionConsumer("persistent://public/default/orders-partition-0");
         impl.installSharedRetryOrDlqProducerProviderIfNeeded(partition0, conf);
 
-        SharedRetryOrDlqProducerProvider provider = impl.getSharedRetryOrDlqProducerProvidersForTesting()
-                .get("persistent://public/default/orders");
-        assertNotNull(provider);
-        assertEquals(provider.getSubscriptionTopicNameForTesting(),
-                "persistent://public/default/orders");
-
-        DeadLetterPolicy effective = provider.getDeadLetterPolicyForTesting();
-        assertNotNull(effective);
-        // Defaults must be based on the subscription-level topic name, NOT the partition name.
-        assertEquals(effective.getRetryLetterTopic(),
-                "persistent://public/default/orders-mySub-RETRY");
-        assertEquals(effective.getDeadLetterTopic(),
-                "persistent://public/default/orders-mySub-DLQ");
-        assertEquals(effective.getMaxRedeliverCount(), 5);
+        assertTrue(impl.getSharedRetryOrDlqProducerProvidersForTesting().isEmpty(),
+                "Default (per-partition) DLQ/retry destinations must never be shared");
+        verify(partition0, never()).setRetryOrDlqProducerProvider(any());
     }
 
     @Test
@@ -556,6 +549,7 @@ public class MultiTopicsConsumerImplTest {
         // and must not blow up.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
@@ -592,6 +586,7 @@ public class MultiTopicsConsumerImplTest {
         // that was about to be closed (use-after-close).
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
@@ -631,6 +626,7 @@ public class MultiTopicsConsumerImplTest {
         // immediately-completed futures and must not throw or NPE.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
@@ -678,9 +674,10 @@ public class MultiTopicsConsumerImplTest {
     public void testSharedRetryProviderNotInstalledWhenCustomizerConfigured() {
         // A customizer receives the physical partition topic name as its input topic; sharing would
         // change that public contract, so a configured customizer must fall back to per-partition
-        // producers even though sharing is on by default.
+        // producers even when sharing is explicitly enabled.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         DeadLetterPolicy policy = sampleDeadLetterPolicy();
         policy.setDeadLetterProducerBuilderCustomizer((context, builder) -> {
         });
@@ -702,6 +699,7 @@ public class MultiTopicsConsumerImplTest {
         // from <topic>-partition-N-<sub>-DLQ to <topic>-<sub>-DLQ, rerouting existing DLQ consumers.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(DeadLetterPolicy.builder()
                 .maxRedeliverCount(3)
                 .retryLetterTopic("persistent://public/default/my-topic-RETRY")
@@ -730,6 +728,7 @@ public class MultiTopicsConsumerImplTest {
 
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
         conf.setAutoUpdatePartitions(true);
         conf.setAutoUpdatePartitionsIntervalSeconds(60);
@@ -778,6 +777,7 @@ public class MultiTopicsConsumerImplTest {
         // test can run without a real broker.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
+        conf.setShareRetryAndDeadLetterProducers(true);
         conf.setDeadLetterPolicy(sampleDeadLetterPolicy());
 
         MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);

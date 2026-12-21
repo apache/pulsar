@@ -382,13 +382,13 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
             description = "If `true`, all partition sub-consumers of a subscribed topic share a single pair of "
                     + "retry-letter / dead-letter producers, instead of one pair per partition. "
                     + "This reduces the broker-side producer footprint for topics with many partitions. "
-                    + "Sharing only applies when every partition resolves to the same retry / dead-letter "
-                    + "destination and no producer customizer is configured; otherwise the historical "
-                    + "per-partition producers are used. Each shared producer is counted once in the parent "
-                    + "consumer's retry / dead-letter producer stats. "
-                    + "Set to `false` to force the historical per-partition producer behaviour."
+                    + "Sharing only applies when both retry and dead-letter topic names are explicitly "
+                    + "configured and no producer customizer is set, so every partition resolves to the "
+                    + "same destination; otherwise the historical per-partition producers are used. "
+                    + "Each shared producer is counted once in the parent consumer's retry / dead-letter "
+                    + "producer stats. Disabled by default; set to `true` to opt in."
     )
-    private boolean shareRetryAndDeadLetterProducers = true;
+    private boolean shareRetryAndDeadLetterProducers = false;
 
     private boolean retryEnable = false;
 

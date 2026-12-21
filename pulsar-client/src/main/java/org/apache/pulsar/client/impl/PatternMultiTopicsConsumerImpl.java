@@ -354,28 +354,35 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                 List<String> removedPartitionedTopicsForLog = new ArrayList<>();
                 for (String groupedTopicRemoved : partialRemoved) {
                     Integer partitions = partitionedTopics.get(groupedTopicRemoved);
-                    if (partitions != null) {
-                        boolean allPartitionsHasBeenRemoved = true;
-                        for (int i = 0; i < partitions; i++) {
-                            if (consumers.containsKey(
-                                    TopicName.get(groupedTopicRemoved).getPartition(i).toString())) {
-                                allPartitionsHasBeenRemoved = false;
-                                break;
-                            }
+                    if (partitions == null) {
+                        // Non-partitioned topics have no entry in partitionedTopics. Their consumer
+                        // was closed above, so release the shared provider here as well; otherwise
+                        // the provider (and its producers) stays until the whole Pattern consumer
+                        // is closed.
+                        removeSharedRetryOrDlqProducerProvider(groupedTopicRemoved);
+                        removedPartitionedTopicsForLog.add(groupedTopicRemoved);
+                        continue;
+                    }
+                    boolean allPartitionsHasBeenRemoved = true;
+                    for (int i = 0; i < partitions; i++) {
+                        if (consumers.containsKey(
+                                TopicName.get(groupedTopicRemoved).getPartition(i).toString())) {
+                            allPartitionsHasBeenRemoved = false;
+                            break;
                         }
-                        if (allPartitionsHasBeenRemoved) {
-                            removedPartitionedTopicsForLog.add(String.format("%s with %s partitions",
-                                    groupedTopicRemoved, partitions));
-                            partitionedTopics.remove(groupedTopicRemoved, partitions);
-                            removeTopicMessagesFromUnackedTracker(groupedTopicRemoved);
-                            // The base topic is gone from this consumer, so nobody will ask for its
-                            // retry/DLQ producers again. Partition sub-consumers used to release
-                            // their own producers in closeAsync(); with a shared provider installed
-                            // they no longer own them, so release the provider here. Without this a
-                            // long-running Pattern consumer accumulates providers (and their open
-                            // producers) with topic churn until the whole consumer is closed.
-                            removeSharedRetryOrDlqProducerProvider(groupedTopicRemoved);
-                        }
+                    }
+                    if (allPartitionsHasBeenRemoved) {
+                        removedPartitionedTopicsForLog.add(String.format("%s with %s partitions",
+                                groupedTopicRemoved, partitions));
+                        partitionedTopics.remove(groupedTopicRemoved, partitions);
+                        removeTopicMessagesFromUnackedTracker(groupedTopicRemoved);
+                        // The base topic is gone from this consumer, so nobody will ask for its
+                        // retry/DLQ producers again. Partition sub-consumers used to release
+                        // their own producers in closeAsync(); with a shared provider installed
+                        // they no longer own them, so release the provider here. Without this a
+                        // long-running Pattern consumer accumulates providers (and their open
+                        // producers) with topic churn until the whole consumer is closed.
+                        removeSharedRetryOrDlqProducerProvider(groupedTopicRemoved);
                     }
                 }
                 log.debug().attr("removed", removedPartitionedTopicsForLog)

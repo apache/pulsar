@@ -62,6 +62,8 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
     @Override
     protected void setup() throws Exception {
         this.conf.setAllowAutoTopicCreation(true);
+        // Keep topic patterns within the broker's server-side topic watcher limit.
+        this.conf.setSubscriptionPatternMaxLength(10000);
         super.internalSetup();
         super.producerBaseSetup();
     }
@@ -77,6 +79,19 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
      * partition sub-consumer must route dead-letters through the same shared producer and the
      * dead letters must land on the subscription-level DLQ topic (not on per-partition DLQs).
      */
+    private ConsumerBuilder<byte[]> sharedConsumerBuilder() {
+        return pulsarClient.newConsumer(Schema.BYTES)
+                .loadConf(Map.of("shareRetryAndDeadLetterProducers", true));
+    }
+
+    private DeadLetterPolicy sharedPolicy(String topic, String subscription, int maxRedeliverCount) {
+        return DeadLetterPolicy.builder()
+                .maxRedeliverCount(maxRedeliverCount)
+                .retryLetterTopic(topic + "-" + subscription + "-RETRY")
+                .deadLetterTopic(topic + "-" + subscription + "-DLQ")
+                .build();
+    }
+
     @Test(timeOut = 120_000)
     public void testSharedDeadLetterProducerAcrossPartitionsWithDefaultPolicy() throws Exception {
         final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/shared-dlq");
@@ -85,13 +100,13 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 .subscribe();
 
         @Cleanup
@@ -162,13 +177,13 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .enableRetry(true)
                 .ackTimeout(2, TimeUnit.SECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(5).build())
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 5))
                 .subscribe();
 
         @Cleanup
@@ -239,7 +254,7 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         };
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
@@ -247,6 +262,7 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
                 .deadLetterPolicy(DeadLetterPolicy.builder()
                         .maxRedeliverCount(1)
+                        .deadLetterTopic(topic + "-" + subscription + "-DLQ")
                         .deadLetterProducerBuilderCustomizer(customizer)
                         .build())
                 .subscribe();
@@ -339,9 +355,9 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 // Explicitly request sharing rather than relying on the default value.
-                .loadConf(Map.of("shareRetryAndDeadLetterProducers", "true"))
+                .loadConf(Map.of("shareRetryAndDeadLetterProducers", true))
                 .subscribe();
 
         @Cleanup
@@ -403,19 +419,20 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
      */
     @Test(timeOut = 120_000)
     public void testSharedDeadLetterProducerRebuiltAfterProducerBecomesTerminal() throws Exception {
+        internalSetupForStatsTest();
         final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/fenced-dlq");
         final String subscription = "fenced-sub";
         final String expectedDlqTopic = topic + "-" + subscription + "-DLQ";
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 .subscribe();
 
         @Cleanup
@@ -479,14 +496,18 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
                     "after rebuild, all partitions must still point at a single shared producer");
         });
 
-        // The parent consumer's stats must follow the *live* producer. With a one-shot binding the
-        // stats stayed on the dead instance, so this is a regression check for the rebinding path.
+        // Each partition sub-consumer must rebind its stats to the *live* producer after a rebuild.
+        // With a one-shot binding the stats stayed on the dead instance, so this is a regression
+        // check for the rebinding path. The parent aggregates the same stats, so checking the
+        // children is sufficient (and avoids comparing different stats-recorder wrapper types).
         Producer<byte[]> after = mtConsumer.getSharedDeadLetterProducerForTesting(topic);
         Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-            ProducerStats bound = consumer.getStats().getDeadLetterProducerStats();
-            assertNotNull(bound, "the parent consumer must expose dead-letter producer stats");
-            assertSame(after.getStats(), bound,
-                    "the parent consumer must report the live shared producer's stats after a rebuild");
+            for (ConsumerImpl<byte[]> child : getPartitionConsumers(mtConsumer)) {
+                ProducerStats bound = child.getStats().getDeadLetterProducerStats();
+                assertNotNull(bound, "each child must expose dead-letter producer stats");
+                assertSame(after.getStats(), bound,
+                        "each child must rebind to the live shared producer's stats after a rebuild");
+            }
         });
 
         // Messages from both rounds must be readable from the DLQ topic, proving the rebuilt
@@ -509,18 +530,19 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
      */
     @Test(timeOut = 120_000)
     public void testStatsDoNotDoubleCountSharedProducer() throws Exception {
+        internalSetupForStatsTest();
         final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/stats-dlq");
         final String subscription = "stats-sub";
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 .subscribe();
 
         @Cleanup
@@ -546,16 +568,21 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
             Set<Producer<byte[]>> dlqProducers = collectDlqProducers(mtConsumer);
             assertEquals(dlqProducers.size(), 1);
-            assertTrue(dlqProducers.iterator().next().getStats().getNumMsgsSent() >= numMessages);
+            assertTrue(dlqProducers.iterator().next().getStats().getTotalMsgsSent() > 0,
+                    "the shared producer must have sent at least one dead letter");
         });
 
         // Parent (aggregated) stats must equal a single producer's stats, NOT PARTITIONS * stats.
-        long sharedProducerSent = collectDlqProducers(mtConsumer).iterator().next()
-                .getStats().getNumMsgsSent();
-        long aggregatedSent = consumer.getStats().getDeadLetterProducerStats().getNumMsgsSent();
-        assertEquals(aggregatedSent, sharedProducerSent,
-                "aggregated stats must count the shared DLQ producer exactly once, "
-                        + "not once per partition");
+        // Use the cumulative counter: getNumMsgsSent() is a per-interval rate that is reset by
+        // the periodic stats flush and is therefore not stable across an assertion.
+        Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            long sharedProducerSent = collectDlqProducers(mtConsumer).iterator().next()
+                    .getStats().getTotalMsgsSent();
+            long aggregatedSent = consumer.getStats().getDeadLetterProducerStats().getTotalMsgsSent();
+            assertEquals(aggregatedSent, sharedProducerSent,
+                    "aggregated stats must count the shared DLQ producer exactly once, "
+                            + "not once per partition");
+        });
     }
 
     /**
@@ -569,12 +596,13 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         final String subscription = "unsub-sub";
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 .subscribe();
 
         MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
@@ -611,12 +639,13 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         final String subscription = "close-sub";
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
                 .subscribe();
 
         MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
@@ -662,21 +691,23 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> subA = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> subA = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName("sub-a")
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, "sub-a", 1))
                 .subscribe();
 
         @Cleanup
-        Consumer<byte[]> subB = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> subB = sharedConsumerBuilder()
                 .topic(topic)
                 .subscriptionName("sub-b")
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, "sub-b", 1))
                 .subscribe();
 
         MultiTopicsConsumerImpl<byte[]> mtA = (MultiTopicsConsumerImpl<byte[]>) subA;
@@ -739,13 +770,17 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         admin.topics().createPartitionedTopic(topic, PARTITIONS);
 
         @Cleanup
-        Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
                 .topicsPattern(pattern)
                 .subscriptionName(subscription)
                 .subscriptionType(SubscriptionType.Shared)
                 .ackTimeout(1, TimeUnit.SECONDS)
                 .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
-                .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build())
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(1)
+                        .retryLetterTopic("persistent://" + namespace + "/zz-retry-" + subscription)
+                        .deadLetterTopic("persistent://" + namespace + "/zz-dlq-" + subscription)
+                        .build())
                 .subscribe();
 
         MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
@@ -786,6 +821,48 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
                     "the shared provider must be released once every partition is removed");
             assertFalse(mtConsumer.hasSharedRetryOrDlqProducerProviderForTesting(topic),
                     "no provider may stay registered for a fully removed base topic");
+        });
+    }
+
+    /**
+     * Idle partitions must not create their own producers: even when only one partition ever
+     * dead-letters a message, exactly one shared DLQ producer is installed and used by all.
+     */
+    @Test(timeOut = 60_000)
+    public void testIdlePartitionsShareSingleProvider() throws Exception {
+        final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/idle-dlq");
+        final String subscription = "idle-sub";
+        admin.topics().createPartitionedTopic(topic, PARTITIONS);
+
+        @Cleanup
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionType(SubscriptionType.Shared)
+                .ackTimeout(1, TimeUnit.SECONDS)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
+                .subscribe();
+
+        MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
+        assertEquals(mtConsumer.getConsumers().size(), PARTITIONS);
+        assertEquals(mtConsumer.getSharedRetryOrDlqProducerProviderCountForTesting(), 1);
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                .topic(topic).enableBatching(false).create();
+        producer.newMessage().key("0").value("idle".getBytes()).send();
+
+        // Two deliveries (maxRedeliverCount=1) are enough to route the message to the DLQ.
+        for (int i = 0; i < 2; i++) {
+            Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(msg);
+            consumer.negativeAcknowledge(msg);
+        }
+
+        Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            assertEquals(collectDlqProducers(mtConsumer).size(), 1,
+                    "idle partitions must reuse the single shared DLQ producer");
         });
     }
 

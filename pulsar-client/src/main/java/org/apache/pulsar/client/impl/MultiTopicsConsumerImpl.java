@@ -632,6 +632,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         }
         setState(State.Closing);
 
+        // A full-topic unsubscribe bypasses unsubscribeAsync(String), so release every shared
+        // provider here. close() early-returns once this consumer is Closing/Closed, meaning any
+        // provider left in the map at this point would leak its producer for the client lifetime.
+        List<CompletableFuture<Void>> providerCloses = sharedRetryOrDlqProducerProviders.values().stream()
+                .map(SharedRetryOrDlqProducerProvider::close)
+                .collect(Collectors.toList());
+        sharedRetryOrDlqProducerProviders.clear();
+        FutureUtil.waitForAll(providerCloses).exceptionally(ex -> null);
+
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
         List<CompletableFuture<Void>> futureList = consumers.values().stream()
             .map(c -> c.unsubscribeAsync(force)).collect(Collectors.toList());
@@ -692,7 +701,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 List<CompletableFuture<Void>> providerCloses = sharedRetryOrDlqProducerProviders.values().stream()
                         .map(SharedRetryOrDlqProducerProvider::close)
                         .collect(Collectors.toList());
-                sharedRetryOrDlqProducerProviders.clear();
+                // Keep the closed providers in the map: the consumer is being torn down anyway,
+                // and leaving them there lets callers observe that close() actually closed them.
                 return FutureUtil.waitForAll(providerCloses);
             }, internalPinnedExecutor)
             .thenComposeAsync((r) -> {
@@ -1290,30 +1300,20 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 || configuredPolicy.getDeadLetterProducerBuilderCustomizer() != null) {
             // A customizer receives the physical partition topic name as its input topic and may
             // derive the producer name / encryption settings from the partition suffix. Sharing
-            // would change that public contract for existing users (sharing is on by default), so
-            // keep the historical per-partition producers whenever a customizer is configured.
+            // would change that public contract, so keep the historical per-partition producers
+            // whenever a customizer is configured.
             return;
         }
         String subscriptionTopicName = TopicName.get(consumer.getTopic()).getPartitionedTopicName();
-        // Only share when every partition sub-consumer resolves to the same retry/DLQ destination.
-        // The resolved destination is identical across partitions only when the policy leaves either
-        // the retry topic or the DLQ topic unset (so it is derived from the subscription-level name):
-        // an explicitly configured name is also identical across partitions, but a *missing* name is
-        // derived from the physical partition on the historical path, so sharing it would reroute
-        // existing dead letters. Sharing applies solely to the documented "default" shapes:
-        //   - retry enabled with both names unset (builder filled in RETRY/DLQ based on the base topic)
-        //   - retry disabled with only a DLQ configured and no DLQ topic (per-partition default)
-        if (configuredPolicy.getRetryLetterTopic() != null && !configuredPolicy.getRetryLetterTopic().isEmpty()
-                && (configuredPolicy.getDeadLetterTopic() == null
-                        || configuredPolicy.getDeadLetterTopic().isEmpty())) {
-            // Mixed explicit retry + default DLQ: the DLQ name would move from per-partition to
-            // subscription-level, rerouting existing consumers. Do not share.
-            return;
-        }
-        if ((configuredPolicy.getRetryLetterTopic() == null || configuredPolicy.getRetryLetterTopic().isEmpty())
-                && configuredPolicy.getDeadLetterTopic() != null
-                && !configuredPolicy.getDeadLetterTopic().isEmpty()) {
-            // Mixed default retry + explicit DLQ: symmetric case, do not share.
+        // The legacy per-partition path derives any blank retry/DLQ topic name from the *physical*
+        // partition (e.g. "...-partition-0-<sub>-DLQ"). Such names differ per partition, so sharing
+        // them would silently reroute dead letters to a subscription-level topic. Only share when
+        // both destinations are already explicit (hence identical for every partition), which is
+        // the case when the user configured them or enableRetry resolved them in ConsumerBuilderImpl.
+        String configuredRetryTopic = configuredPolicy.getRetryLetterTopic();
+        String configuredDeadLetterTopic = configuredPolicy.getDeadLetterTopic();
+        if (configuredRetryTopic == null || configuredRetryTopic.isBlank()
+                || configuredDeadLetterTopic == null || configuredDeadLetterTopic.isBlank()) {
             return;
         }
         SharedRetryOrDlqProducerProvider provider =
@@ -1398,14 +1398,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     /**
      * Build the effective DeadLetterPolicy handed to the shared provider.
      *
-     * <p>The provider is shared across all partitions of a subscription, so any default name it
-     * synthesises is necessarily subscription-level. To avoid changing the observable DLQ/retry
-     * destination for existing users, the caller only installs a shared provider when the
-     * configured policy already yields the same destination for every partition (see
-     * {@link #installSharedRetryOrDlqProducerProviderIfNeeded}). Names are therefore filled in
-     * here only in the cases where {@link ConsumerImpl} would have derived them from the
-     * subscription-level topic as well; the original fallback rules (including the separate
-     * retry / DLQ naming) are preserved.
+     * <p>The caller only installs a shared provider when both retry and DLQ topic names are
+     * explicitly configured (see {@link #installSharedRetryOrDlqProducerProviderIfNeeded}), so
+     * the fallbacks below are defensive only: they keep the historical naming rules intact if
+     * a caller ever invokes this helper with a partially filled policy.
      */
     private DeadLetterPolicy buildSubscriptionLevelDeadLetterPolicy(DeadLetterPolicy configured,
                                                                     String subscriptionTopicName) {
