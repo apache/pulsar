@@ -42,6 +42,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -95,11 +96,14 @@ import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
@@ -2456,7 +2460,11 @@ public class ConsumerImplTest {
     }
 
     private void setupReadySharedConsumer(String topicName) {
-        consumerConf = new ConsumerConfigurationData<>();
+        setupReadySharedConsumer(topicName, new ConsumerConfigurationData<>());
+    }
+
+    private void setupReadySharedConsumer(String topicName, ConsumerConfigurationData<byte[]> conf) {
+        consumerConf = conf;
         consumerConf.setSubscriptionType(SubscriptionType.Shared);
         createConsumer(consumerConf, topicName, null, Schema.BYTES);
         ClientCnx cnx = ClientTestFixtures.mockClientCnx();
@@ -2471,5 +2479,161 @@ public class ConsumerImplTest {
         when(message.getMessageId()).thenReturn(messageId);
         when(message.size()).thenReturn(0);
         return message;
+    }
+
+    private static byte[] serializeSingleBatchEntry(String payloadText) {
+        ByteBuf entry = Unpooled.buffer();
+        ByteBuf payload = Unpooled.copiedBuffer(payloadText, StandardCharsets.UTF_8);
+        try {
+            Commands.serializeSingleMessageInBatchWithPayload(new SingleMessageMetadata(), payload, entry);
+            byte[] bytes = new byte[entry.readableBytes()];
+            entry.readBytes(bytes);
+            return bytes;
+        } finally {
+            payload.release();
+            entry.release();
+        }
+    }
+
+    private void deliverValidMessage(ClientCnx cnx, long ledgerId, long entryId, String payloadText) {
+        MessageMetadata validMetadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(entryId)
+                .setPublishTime(System.currentTimeMillis());
+        ByteBuf validPayload = Unpooled.copiedBuffer(payloadText, StandardCharsets.UTF_8);
+        ByteBuf validFrame;
+        try {
+            validFrame = Commands.serializeMetadataAndPayload(
+                    Commands.ChecksumType.Crc32c, validMetadata, validPayload);
+        } finally {
+            validPayload.release();
+        }
+        CommandMessage validCmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        validCmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        try {
+            consumer.messageReceived(validCmd, validFrame, cnx);
+        } finally {
+            validFrame.release();
+        }
+    }
+
+    private void deliverBatchFrameAndAssertReleased(ClientCnx cnx, long ledgerId, long entryId,
+                                                    int numMessagesInBatch, byte[] payloadBytes, String description) {
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(entryId)
+                .setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(numMessagesInBatch);
+        ByteBuf payloadBuf = Unpooled.wrappedBuffer(payloadBytes);
+        ByteBuf frame;
+        try {
+            frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payloadBuf);
+        } finally {
+            payloadBuf.release();
+        }
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        try {
+            consumer.messageReceived(cmd, frame, cnx);
+            assertThat(frame.refCnt())
+                    .as("consumer must release frame reference after discarding corrupted batch (%s)", description)
+                    .isEqualTo(1);
+        } finally {
+            frame.release();
+        }
+        assertThat(frame.refCnt()).as("frame buffer fully released (%s)", description).isZero();
+    }
+
+    private void assertReceivesPayload(String expectedPayload, String description) throws Exception {
+        Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(msg).as("received message (%s)", description).isNotNull();
+        try {
+            assertThat(new String(msg.getData(), StandardCharsets.UTF_8)).isEqualTo(expectedPayload);
+        } finally {
+            msg.release();
+        }
+    }
+
+    private static void assertBatchDeserializeErrorAck(CommandAck ack, long ledgerId, long entryId) {
+        assertThat(ack.getAckType()).isEqualTo(AckType.Individual);
+        assertThat(ack.getValidationError()).isEqualTo(ValidationError.BatchDeSerializeError);
+        assertThat(ack.getMessageIdsCount()).isEqualTo(1);
+        assertThat(ack.getMessageIdAt(0).getLedgerId()).isEqualTo(ledgerId);
+        assertThat(ack.getMessageIdAt(0).getEntryId()).isEqualTo(entryId);
+    }
+
+    @DataProvider
+    public Object[][] corruptedBatchCases() {
+        return new Object[][] {
+                {"empty batch payload", null, 1, 1},
+                {"zero numMessagesInBatch", null, 0, 0},
+                {"negative numMessagesInBatch", null, -1, 0},
+                {"default payload processor zero numMessagesInBatch", MessagePayloadProcessor.DEFAULT, 0, 0},
+                {"default payload processor negative numMessagesInBatch", MessagePayloadProcessor.DEFAULT, -1, 0}
+        };
+    }
+
+    @Test(dataProvider = "corruptedBatchCases", timeOut = 10000)
+    public void testCorruptedBatchIsDiscardedAndConsumerContinuesReceiving(
+            String description, MessagePayloadProcessor payloadProcessor, int numMessagesInBatch,
+            int expectedReturnedPermits) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setPayloadProcessor(payloadProcessor);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+        int initialPermits = consumer.getAvailablePermits();
+
+        deliverBatchFrameAndAssertReleased(cnx, 10L, 20L, numMessagesInBatch, new byte[0], description);
+
+        assertThat(writtenCommands).as("discard ack written (%s)", description).hasSize(1);
+        assertThat(writtenCommands.get(0).getType()).isEqualTo(BaseCommand.Type.ACK);
+        assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 10L, 20L);
+        assertThat(consumer.getAvailablePermits())
+                .as("permits returned on corrupted batch discard (%s)", description)
+                .isEqualTo(initialPermits + expectedReturnedPermits);
+
+        deliverValidMessage(cnx, 10L, 21L, "after-corrupted");
+        assertReceivesPayload("after-corrupted", description);
+    }
+
+    @DataProvider
+    public Object[][] payloadProcessorModes() {
+        return new Object[][] {
+                {"standard batch path", null},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT}
+        };
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testTruncatedMultiMessageBatchReturnsAllUndeliveredPermitsAndTriggersFlow(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(10);
+        conf.setPayloadProcessor(payloadProcessor);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        List<BaseCommand> writtenCommands = captureWrittenCommands();
+
+        // Batch claims 10 messages, but only 1 valid message is serialized before the payload ends.
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 10, serializeSingleBatchEntry("first"), description);
+
+        // 9 undelivered permits exceed receiverQueueSize / 2 (5), so FLOW(9) must follow the discard ACK.
+        assertThat(writtenCommands).as("discard ack and flow written (%s)", description)
+                .extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.ACK, BaseCommand.Type.FLOW);
+        assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 12L, 30L);
+        assertThat(writtenCommands.get(1).getFlow().getMessagePermits())
+                .as("all 9 undelivered permits returned via FLOW (%s)", description)
+                .isEqualTo(9);
+        assertThat(consumer.getAvailablePermits()).isZero();
+
+        assertReceivesPayload("first", description);
+        assertThat(consumer.getAvailablePermits())
+                .as("10th permit accounted for after receiving the 1 valid message (%s)", description)
+                .isEqualTo(1);
+
+        deliverValidMessage(cnx, 12L, 31L, "after-truncated-batch");
+        assertReceivesPayload("after-truncated-batch", description);
     }
 }

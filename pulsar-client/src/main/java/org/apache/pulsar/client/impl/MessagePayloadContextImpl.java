@@ -117,6 +117,10 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return messageMetadata.getNumMessagesInBatch();
     }
 
+    int getUnackedMessageCount() {
+        return ackSetInMessageId.cardinality();
+    }
+
     @Override
     public boolean isBatch() {
         return consumer.isBatch(messageMetadata);
