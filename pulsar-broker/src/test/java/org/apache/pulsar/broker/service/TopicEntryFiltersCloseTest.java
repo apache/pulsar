@@ -186,6 +186,31 @@ public class TopicEntryFiltersCloseTest extends ProducerConsumerBase {
     }
 
     @Test(dataProvider = "topicDomains", timeOut = 60_000)
+    public void testFilterBatchSpansBothTransferCloses(String domain) throws Exception {
+        EntryFilter first = mock(EntryFilter.class);
+        EntryFilter replacement = mock(EntryFilter.class);
+        Subscription sub = createSubscription(domain, first);
+        AbstractTopic topic = (AbstractTopic) sub.getTopic();
+        when(sub.close(eq(false), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(sub.disconnect(any())).thenReturn(CompletableFuture.completedFuture(null));
+        EntryFilterSupport dispatcher = new EntryFilterSupport(sub);
+        when(first.filterEntry(any(), any())).thenAnswer(invocation -> {
+            topic.close(false, false).get(30, TimeUnit.SECONDS);
+            // Model a different list at the second close while this batch still holds the first one.
+            topic.entryFilters = Pair.of("replacement", List.of(replacement));
+            topic.close(true, true).get(30, TimeUnit.SECONDS);
+            verify(first, never()).close();
+            dispatcher.refreshEntryFilters();
+            expectThrows(IllegalStateException.class, () -> dispatcher.runFiltersForEntry(null, null, null));
+            return EntryFilter.FilterResult.ACCEPT;
+        });
+
+        assertEquals(dispatcher.runFiltersForEntry(null, null, null), EntryFilter.FilterResult.ACCEPT);
+        verify(first).close();
+        verify(replacement).close();
+    }
+
+    @Test(dataProvider = "topicDomains", timeOut = 60_000)
     public void testLateRefreshAfterPolicySwap(String domain) throws Exception {
         Subscription sub = createSubscription(domain, mock(EntryFilter.class));
         AbstractTopic topic = (AbstractTopic) sub.getTopic();
