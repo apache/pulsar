@@ -586,7 +586,8 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> expireTimeOfIncompleteChunkedMessage(long duration, TimeUnit unit) {
-        conf.setExpireTimeOfIncompleteChunkedMessageMillis(unit.toMillis(duration));
+        long millis = unit.toMillis(duration);
+        conf.setExpireTimeOfIncompleteChunkedMessageMillis(duration > 0 ? Math.max(1L, millis) : millis);
         return this;
     }
 
