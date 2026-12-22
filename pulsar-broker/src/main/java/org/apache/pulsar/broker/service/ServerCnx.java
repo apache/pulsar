@@ -1495,6 +1495,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 ServerError.AuthorizationError, msg);
                         return;
                     }
+                    // Lookup accepts aliases, but controller registration requires the resolved parent.
+                    if (topicName.getDomain() != TopicDomain.topic) {
+                        getCommandSender().sendScalableTopicSubscribeError(requestId,
+                                ServerError.InvalidTopicName,
+                                "ScalableTopicSubscribe requires the resolved topic:// name from ScalableTopicLookup");
+                        return;
+                    }
                     // Record the registration BEFORE starting it, carrying its future: an
                     // unsubscribe (or the channelInactive sweep) arriving mid-registration
                     // chains behind it instead of silently missing it. The client's subscribe
