@@ -50,9 +50,11 @@ import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.auth.FunctionAuthData;
 import org.apache.pulsar.functions.instance.InstanceUtils;
 import org.apache.pulsar.functions.proto.Assignment;
+import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.PackageLocationMetaData;
+import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.utils.ComponentTypeUtils;
 import org.apache.pulsar.functions.utils.FunctionFilePackage;
 import org.apache.pulsar.functions.utils.FunctionMetaDataUtils;
@@ -381,6 +383,17 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            // LightProto copyFrom merges into existing ConsumerSpec entries without clearing omitted fields.
+            // Clear the mutually exclusive encoding field when an update switches between SerDe and schema.
+            SourceSpec mergedSource = functionMetaDataObj.getFunctionDetails().getSource();
+            functionDetails.getSource().forEachInputSpecs((topic, spec) -> {
+                ConsumerSpec mergedInput = mergedSource.getInputSpecs(topic);
+                if (isNotBlank(spec.getSchemaType())) {
+                    mergedInput.clearSerdeClassName();
+                } else if (isNotBlank(spec.getSerdeClassName())) {
+                    mergedInput.clearSchemaType();
+                }
+            });
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

@@ -48,6 +48,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
@@ -55,6 +56,7 @@ import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.examples.RecordFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.instance.InstanceUtils;
+import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.SourceSpec;
@@ -64,9 +66,11 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SinksImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -1558,6 +1562,112 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         } catch (RuntimeException e) {
             Assert.assertEquals(e.getMessage(), injectedErrMsg);
         }
+    }
+
+    @DataProvider
+    public Object[][] sinkEncodingSwitchCases() {
+        return new Object[][] {
+                {false, false, null, "STRING"},
+                {true, false, DEFAULT_SERDE, null},
+                {false, true, null, "STRING"},
+                {true, true, DEFAULT_SERDE, null}
+        };
+    }
+
+    @Test(dataProvider = "sinkEncodingSwitchCases")
+    public void testUpdateSinkSwitchBetweenSerdeAndSchema(boolean startWithSchema, boolean useTopicMap,
+                                                          String expectedSerde, String expectedSchema)
+            throws Exception {
+        String topic = "test_src";
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        ConsumerSpec existingInput = mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs(topic);
+        if (startWithSchema) {
+            existingInput.clearSerdeClassName().setSchemaType("STRING");
+        }
+        existingInput.setPoolMessages(true);
+        existingInput.putConsumerProperties("marker", "old");
+        byte[] originalMetadata = mockedFunctionMetaData.toByteArray();
+
+        SinkConfig switchRequest = new SinkConfig();
+        if (useTopicMap) {
+            if (expectedSchema != null) {
+                switchRequest.setTopicToSchemaType(Map.of(topic, expectedSchema));
+            } else {
+                switchRequest.setTopicToSerdeClassName(Map.of(topic, expectedSerde));
+            }
+        } else {
+            ConsumerConfig consumerConfig = expectedSchema != null
+                    ? ConsumerConfig.builder().schemaType(expectedSchema).build()
+                    : ConsumerConfig.builder().serdeClassName(expectedSerde).build();
+            switchRequest.setInputSpecs(Map.of(topic, consumerConfig));
+        }
+
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, switchRequest, null, null);
+
+        ArgumentCaptor<FunctionMetaData> submitted = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData stored = new FunctionMetaData();
+        stored.parseFrom(submitted.getValue().toByteArray());
+        ConsumerConfig storedInput = SinkConfigUtils.convertFromDetails(stored.getFunctionDetails())
+                .getInputSpecs().get(topic);
+        assertEquals(storedInput.getSerdeClassName(), expectedSerde);
+        assertEquals(storedInput.getSchemaType(), expectedSchema);
+        assertTrue(storedInput.isPoolMessages());
+        assertEquals(storedInput.getConsumerProperties(), Map.of("marker", "old"));
+        assertEquals(mockedFunctionMetaData.toByteArray(), originalMetadata);
+
+        // A subsequent unrelated update must succeed against the persisted metadata
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(stored);
+        SinkConfig parallelismUpdate = new SinkConfig();
+        parallelismUpdate.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, parallelismUpdate, null, null);
+
+        Mockito.verify(mockedManager, times(2)).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData updated = new FunctionMetaData();
+        updated.parseFrom(submitted.getValue().toByteArray());
+        assertEquals(updated.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+        ConsumerConfig updatedInput = SinkConfigUtils.convertFromDetails(updated.getFunctionDetails())
+                .getInputSpecs().get(topic);
+        assertEquals(updatedInput.getSerdeClassName(), expectedSerde);
+        assertEquals(updatedInput.getSchemaType(), expectedSchema);
+    }
+
+    @DataProvider
+    public Object[][] sinkEncodingPreservationCases() {
+        return new Object[][] {
+                {false, DEFAULT_SERDE, null},
+                {true, null, "STRING"}
+        };
+    }
+
+    @Test(dataProvider = "sinkEncodingPreservationCases")
+    public void testUpdateSinkPreservesEncodingOnPartialInputSpecUpdate(boolean startWithSchema,
+                                                                        String expectedSerde,
+                                                                        String expectedSchema)
+            throws Exception {
+        String topic = "test_src";
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        if (startWithSchema) {
+            mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs(topic)
+                    .clearSerdeClassName().setSchemaType("STRING");
+        }
+
+        SinkConfig request = new SinkConfig();
+        request.setInputSpecs(Map.of(topic,
+                ConsumerConfig.builder().consumerProperties(Map.of("k", "v")).build()));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, request, null, null);
+
+        ArgumentCaptor<FunctionMetaData> submitted = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(submitted.capture(), eq(false));
+        FunctionMetaData stored = new FunctionMetaData();
+        stored.parseFrom(submitted.getValue().toByteArray());
+        ConsumerConfig storedInput = SinkConfigUtils.convertFromDetails(stored.getFunctionDetails())
+                .getInputSpecs().get(topic);
+        assertEquals(storedInput.getSerdeClassName(), expectedSerde);
+        assertEquals(storedInput.getSchemaType(), expectedSchema);
+        assertEquals(storedInput.getConsumerProperties(), Map.of("k", "v"));
     }
 
     @Test
