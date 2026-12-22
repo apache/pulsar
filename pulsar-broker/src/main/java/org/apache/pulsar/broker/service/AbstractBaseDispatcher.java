@@ -54,6 +54,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ReplicatedSubscriptionsSnapshot;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.apache.pulsar.common.stats.Rate;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.Murmur3_32Hash;
 import org.apache.pulsar.compaction.Compactor;
@@ -77,7 +78,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     private static final int MIN_SERIALIZED_BATCHED_MESSAGE_SIZE = 4;
 
     protected final ServiceConfiguration serviceConfig;
-    protected final boolean dispatchThrottlingOnBatchMessageEnabled;
     private final LongAdder filterProcessedMsgs = new LongAdder();
     private final LongAdder filterAcceptedMsgs = new LongAdder();
     private final LongAdder filterRejectedMsgs = new LongAdder();
@@ -93,7 +93,6 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     protected AbstractBaseDispatcher(Subscription subscription, ServiceConfiguration serviceConfig) {
         super(subscription);
         this.serviceConfig = serviceConfig;
-        this.dispatchThrottlingOnBatchMessageEnabled = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled();
     }
 
 
@@ -126,6 +125,45 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     }
 
     /**
+     * Run {@link #filterEntriesForConsumer} for a dispatcher that has no cursor to rewind, such as a non-persistent
+     * dispatcher. When the filtering fails, for example because an {@link EntryFilter} or a
+     * {@link BrokerInterceptor} throws, the failure is contained to this dispatch: the entries that are still held
+     * are released and counted in {@code msgDrop}, the batch sizes are recycled and {@code false} is returned
+     * instead of letting the exception reach the caller, which runs on the connection of the producer.
+     *
+     * @param msgDrop the rate of dropped messages of the dispatcher
+     * @return true if the entries were filtered and the caller must dispatch them, false if they were dropped
+     */
+    protected boolean tryFilterEntriesForConsumer(List<Entry> entries, EntryBatchSizes batchSizes,
+                                                  SendMessageInfo sendMessageInfo, Consumer consumer,
+                                                  Rate msgDrop) {
+        try {
+            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, null, null, false, consumer);
+            return true;
+        } catch (Throwable t) {
+            log.warn()
+                    .attr("consumer", consumer)
+                    .exception(t)
+                    .log("Failed to filter the entries, dropping them");
+            // The entries that the filtering already handled were set to null in the list.
+            for (Entry entry : entries) {
+                if (entry != null) {
+                    try {
+                        int totalMsgs = getNumberOfMessagesInBatch(entry);
+                        if (totalMsgs > 0) {
+                            msgDrop.recordEvent(totalMsgs);
+                        }
+                    } finally {
+                        entry.release();
+                    }
+                }
+            }
+            batchSizes.recyle();
+            return false;
+        }
+    }
+
+    /**
      * Filter entries with prefetched message metadata range so that there is no need to peek metadata from Entry.
      *
      * @param metadataArray the optional message metadata array. need check if null pass.
@@ -149,6 +187,9 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int filteredMessageCount = 0;
         int filteredEntryCount = 0;
         long filteredBytesCount = 0;
+        // The entry filters can be refreshed while this batch is processed, so use one snapshot of them for all of it.
+        final List<EntryFilter> filters = entryFilters;
+        final boolean hasFilter = CollectionUtils.isNotEmpty(filters);
         List<Position> entriesToFiltered = hasFilter ? new ArrayList<>() : null;
         List<Position> entriesToRedeliver = hasFilter ? new ArrayList<>() : null;
         try {
@@ -194,7 +235,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 this.filterProcessedMsgs.add(entryMsgCnt);
             }
 
-            EntryFilter.FilterResult filterResult = runFiltersForEntry(entry, msgMetadata, consumer);
+            EntryFilter.FilterResult filterResult = runFiltersForEntry(filters, entry, msgMetadata, consumer);
             if (filterResult == EntryFilter.FilterResult.REJECT) {
                 entriesToFiltered.add(entry.getPosition());
                 entries.set(i, null);
@@ -208,6 +249,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                 continue;
             } else if (filterResult == EntryFilter.FilterResult.RESCHEDULE) {
                 entriesToRedeliver.add(entry.getPosition());
+                onEntryRescheduled(msgMetadata, consumer);
                 entries.set(i, null);
                 // FilterResult will be always `ACCEPTED` when there is No Filter
                 // dont need to judge whether `hasFilter` is true or not.
@@ -363,6 +405,13 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
     }
 
     /**
+     * Called when an entry filter returned RESCHEDULE for an entry that was about to be dispatched to the consumer.
+     * The entry is added to the replay queue later by {@link #settleFilteredEntries}.
+     */
+    protected void onEntryRescheduled(@Nullable MessageMetadata msgMetadata, Consumer consumer) {
+    }
+
+    /**
      * Acknowledge the entries the entry filters REJECTed and schedule the redelivery of the entries the entry
      * filters RESCHEDULEd. This runs when the filtering loop completed, and also when it failed midway: the read
      * completion only logs a dispatch failure, so without this the decided outcomes of the processed entries would
@@ -399,7 +448,8 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
                                                       long totalMessagesSent, long totalBytesSent) {
         if (serviceConfig.isDispatchThrottlingOnNonBacklogConsumerEnabled()
                 || (cursor != null && !cursor.isActive())) {
-            long permits = dispatchThrottlingOnBatchMessageEnabled ? totalEntries : totalMessagesSent;
+            long permits = serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()
+                    ? totalEntries : totalMessagesSent;
             topic.getBrokerDispatchRateLimiter().ifPresent(rateLimiter ->
                     rateLimiter.consumeDispatchQuota(permits, totalBytesSent));
             topic.getDispatchRateLimiter().ifPresent(rateLimter ->
@@ -487,7 +537,7 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         int availablePermitsOnMsg = (int) rateLimiter.getAvailableDispatchRateLimitOnMsg();
         if (availablePermitsOnMsg >= 0) {
             int maxEntriesByRateLimit = availablePermitsOnMsg;
-            if (!dispatchThrottlingOnBatchMessageEnabled) {
+            if (!serviceConfig.isDispatchThrottlingOnBatchMessageEnabled()) {
                 if (availablePermitsOnMsg == 0) {
                     maxEntriesByRateLimit = 0;
                 } else {

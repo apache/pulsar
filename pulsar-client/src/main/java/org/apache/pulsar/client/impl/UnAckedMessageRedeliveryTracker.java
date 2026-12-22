@@ -209,6 +209,10 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         try {
             UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId, redeliveryCount);
             HashSet<UnackMessageIdWrapper> partition = redeliveryTimePartitions.peekLast();
+            if (trackChunkDeliveries && messageId instanceof ChunkMessageIdImpl) {
+                ackTimeoutMessages.remove(messageId);
+                removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
+            }
             HashSet<UnackMessageIdWrapper> previousPartition = redeliveryMessageIdPartitionMap
                     .putIfAbsent(messageIdWrapper, partition);
             if (previousPartition == null) {
@@ -227,12 +231,7 @@ public class UnAckedMessageRedeliveryTracker extends UnAckedMessageTracker {
         writeLock.lock();
         UnackMessageIdWrapper messageIdWrapper = UnackMessageIdWrapper.valueOf(messageId);
         try {
-            boolean removed = false;
-            HashSet<UnackMessageIdWrapper> exist =
-                    redeliveryMessageIdPartitionMap.remove(messageIdWrapper);
-            if (exist != null) {
-                removed = exist.remove(messageIdWrapper);
-            }
+            boolean removed = removeFromPartition(redeliveryMessageIdPartitionMap, messageIdWrapper);
             localRedeliveryCounts.remove(messageId);
             return removed || ackTimeoutMessages.remove(messageId) != null;
         } finally {

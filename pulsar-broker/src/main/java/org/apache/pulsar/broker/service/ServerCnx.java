@@ -71,6 +71,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
@@ -95,6 +96,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authentication.AuthenticationProvider;
 import org.apache.pulsar.broker.authentication.AuthenticationState;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
+import org.apache.pulsar.broker.intercept.BrokerInterceptors;
 import org.apache.pulsar.broker.limiter.ConnectionController;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -245,6 +247,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final String listenerName;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
+    /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
+    private final ConcurrentLongHashMap<Producer> producersUnderCreation;
     private final ConcurrentLongHashMap<CompletableFuture<Consumer>> consumers;
     // Confined to the channel event loop. A consumer notification can itself trigger a write.
     private boolean notifyingConsumersWritable;
@@ -287,8 +291,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private RequestFrameMemoryController requestMemory;
     private PulsarFlowControlHandler requestFlowControl;
 
-    private boolean preciseDispatcherFlowControl;
-
     private boolean encryptionRequireOnProducer;
 
     @Getter
@@ -299,9 +301,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private static final KeySharedMeta emptyKeySharedMeta = new KeySharedMeta()
             .setKeySharedMode(KeySharedMode.AUTO_SPLIT);
-
-    private final long maxPendingBytesPerThread;
-    private final long resumeThresholdPendingBytesPerThread;
 
     private final long connectionLivenessCheckTimeoutMillis;
     private final boolean pauseReceivingRequestsIfUnwritable;
@@ -403,6 +402,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .expectedItems(8)
                 .concurrencyLevel(1)
                 .build();
+        this.producersUnderCreation = ConcurrentLongHashMap.<Producer>newBuilder()
+                .expectedItems(8)
+                .concurrencyLevel(1)
+                .build();
         this.consumers = ConcurrentLongHashMap.<CompletableFuture<Consumer>>newBuilder()
                 .expectedItems(8)
                 .concurrencyLevel(1)
@@ -414,12 +417,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxMessageSize = conf.getMaxMessageSize();
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
-        this.preciseDispatcherFlowControl = conf.isPreciseDispatcherFlowControl();
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
-        // Assign a portion of max-pending bytes to each IO thread
-        this.maxPendingBytesPerThread = conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L
-                / conf.getNumIOThreads();
-        this.resumeThresholdPendingBytesPerThread = this.maxPendingBytesPerThread / 2;
         this.connectionController = new ConnectionController.DefaultConnectionController(
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
@@ -524,18 +522,25 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
 
         // Connection is gone, close the producers immediately
-        producers.forEach((__, producerFuture) -> {
+        producers.forEach((producerId, producerFuture) -> {
             // prevent race conditions in completing producers
-            if (!producerFuture.isDone()
-                    && producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
-                return;
+            if (!producerFuture.isDone()) {
+                // Read before completing: whenComplete drops producersUnderCreation on the same thread.
+                Producer pending = producersUnderCreation.get(producerId);
+                if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
+                    // Only dequeue a producer still waiting for exclusive access. If admission is already in flight
+                    // (e.g. the topic epoch write), its completion path sees the inactive connection and cleans up;
+                    // closing here would make that cleanup a no-op and leave a stale exclusive owner.
+                    if (pending != null && pending.getTopic() instanceof AbstractTopic abstractTopic) {
+                        abstractTopic.removeWaitingExclusiveProducer(pending,
+                                new IllegalStateException("Producer connection closed while waiting for exclusive "
+                                        + "access"));
+                    }
+                    return;
+                }
             }
             if (producerFuture.isDone() && !producerFuture.isCompletedExceptionally()) {
-                Producer producer = producerFuture.getNow(null);
-                producer.closeNow(true);
-                if (brokerInterceptor != null) {
-                    brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
-                }
+                producerFuture.getNow(null).closeNow(true);
             }
         });
 
@@ -549,9 +554,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 Consumer consumer = consumerFuture.getNow(null);
                 try {
                     consumer.close();
-                    if (brokerInterceptor != null) {
-                        brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-                    }
                 } catch (BrokerServiceException e) {
                     log.warn().attr("consumer", consumer).exceptionMessage(e)
                             .log("Consumer was already closed");
@@ -2389,6 +2391,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final int priorityLevel = subscribe.hasPriorityLevel() ? subscribe.getPriorityLevel() : 0;
         final boolean readCompacted = subscribe.hasReadCompacted() && subscribe.isReadCompacted();
         final Map<String, String> metadata = CommandUtils.metadataFromCommand(subscribe);
+        final String consumerInstanceId = subscribe.hasConsumerInstanceId() ? subscribe.getConsumerInstanceId() : null;
         final InitialPosition initialPosition = subscribe.getInitialPosition();
         final long startMessageRollbackDurationSec = subscribe.hasStartMessageRollbackDurationSec()
                 ? subscribe.getStartMessageRollbackDurationSec()
@@ -2436,6 +2439,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("principal", getPrincipal())
                         .log("Subscribing on topic");
                 try {
+                    if (consumerInstanceId != null) {
+                        checkArgument(consumerInstanceId.length() <= Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH,
+                                "Consumer instance ID has a max size of %s characters",
+                                Commands.MAX_CONSUMER_INSTANCE_ID_LENGTH);
+                    }
                     Metadata.validateMetadata(metadata,
                             service.getPulsar().getConfiguration().getMaxConsumerMetadataSize());
                 } catch (IllegalArgumentException iae) {
@@ -2490,9 +2498,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 .log("Consumer with the same id is already created, closing it");
                         try {
                             consumer.close();
-                            if (brokerInterceptor != null) {
-                                brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-                            }
                         } catch (BrokerServiceException e) {
                             log.warn()
                                     .attr("consumer", consumer)
@@ -2560,7 +2565,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                 .subscriptionName(subscriptionName)
                                                 .consumerId(consumerId).subType(subType)
                                                 .priorityLevel(priorityLevel)
-                                                .consumerName(consumerName).isDurable(isDurable)
+                                                .consumerName(consumerName).consumerInstanceId(consumerInstanceId)
+                                                .isDurable(isDurable)
                                                 .startMessageId(startMessageId).metadata(metadata)
                                                 .readCompacted(readCompacted)
                                                 .initialPosition(initialPosition)
@@ -2598,15 +2604,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                         .attr("subscription", subscriptionName)
                                         .log("Created subscription on topic");
                                 commandSender.sendSuccessResponse(requestId);
-                                if (brokerInterceptor != null) {
-                                    try {
-                                        brokerInterceptor.consumerCreated(this, consumer, metadata);
-                                    } catch (Throwable t) {
-                                        log.error()
-                                                .exception(t)
-                                                .log("Exception occur when intercept consumer created.");
-                                    }
-                                }
+                                scheduleConsumerCreatedInterceptor(consumer, metadata);
                             } else {
                                 // The consumer future was completed before by a close command
                                 try {
@@ -2784,7 +2782,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         .attr("producerId", producerId)
                         .log("client doesn't support topic migration handling");
             }
-            closeProducer(producer);
+            // closeProducer(producer) waits for the create response, and this producer gets none
+            closeProducer(producer, Optional.empty());
         } else {
             if (clusterURL.isPresent()) {
                 log.info()
@@ -3150,9 +3149,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 getPrincipal(), isEncrypted, metadata, schemaVersion, epoch,
                 userProvidedProducerName, producerAccessMode, topicEpoch, supportsPartialProducer,
                 isAutoProduceBytes, requiresSchemaVersion);
+        producersUnderCreation.put(producerId, producer);
+        producerFuture.whenComplete((__, ___) -> producersUnderCreation.remove(producerId, producer));
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
+                producer.refreshPublishTraceRule();
                 if (producerFuture.complete(producer)) {
                     log.info()
                             .attr("producer", producer)
@@ -3161,13 +3163,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     commandSender.sendProducerSuccessResponse(requestId, producerName,
                             producer.getLastSequenceId(), producer.getSchemaVersion(),
                             newTopicEpoch, true /* producer is ready now */);
-                    if (brokerInterceptor != null) {
-                        try {
-                            brokerInterceptor.producerCreated(this, producer, metadata);
-                        } catch (Throwable t) {
-                            log.error().exception(t).log("Exception occur when intercept producer created.");
-                        }
-                    }
+                    scheduleProducerCreatedInterceptor(producer, metadata);
                     return;
                 } else {
                     // The producer's future was completed before by
@@ -3243,10 +3239,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 commandSender.sendProducerSuccessResponse(requestId, producerName,
                         producer.getLastSequenceId(), producer.getSchemaVersion(),
                         Optional.empty(), false/* producer is not ready now */);
-                if (brokerInterceptor != null) {
-                    brokerInterceptor.
-                            producerCreated(this, producer, metadata);
-                }
+                // WaitForExclusive: producerCreated is emitted when the producer becomes ready, not while queued.
             }
         }, ctx.executor());
     }
@@ -3614,9 +3607,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .log("Closed producer on cnx. producerId");
             commandSender.sendSuccessResponse(requestId);
             producers.remove(producerId, producerFuture);
-            if (brokerInterceptor != null) {
-                brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
-            }
         }, ctx.executor());
     }
 
@@ -3668,9 +3658,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             log.info()
                     .attr("consumerId", consumerId)
                     .log("Closed consumer, consumerId");
-            if (brokerInterceptor != null) {
-                brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
-            }
         } catch (BrokerServiceException e) {
             log.warn()
                     .attr("consumer", consumer)
@@ -3979,6 +3966,30 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     .map(p -> p.subscriptionPatternMaxLength)
                     .orElseGet(conf::getSubscriptionPatternMaxLength);
 
+            // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+            // fetched from the cache again when the topics are filtered.
+            final boolean filterByPattern = effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength;
+            if (filterByPattern) {
+                try {
+                    service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn()
+                            .attr("namespace", namespace)
+                            .attr("requestId", requestId)
+                            .attr("topicsPattern", topicsPattern.get())
+                            .exception(e)
+                            .log("Error GetTopicsOfNamespace: invalid pattern");
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            }
+
             BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
             TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
                     .getTopicListSize(namespaceName.toString(), mode, properties);
@@ -3997,7 +4008,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                                     List<String> filteredTopics = topics;
 
                                                     if (effectiveEvaluation && topicsPattern.isPresent()) {
-                                                        if (topicsPattern.get().length() <= effectiveMaxLength) {
+                                                        if (filterByPattern) {
                                                             filterTopics = true;
                                                             TopicsPattern.RegexImplementation regexImpl =
                                                                     conf.getTopicsPatternRegexImplementation();
@@ -4049,11 +4060,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                     }).whenComplete((__, ___) -> {
                                         lookupSemaphore.release();
                                     }).exceptionally(ex -> {
+                                        listSizeHolder.resetIfInitializing();
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PatternSyntaxException
+                                                || cause instanceof com.google.re2j.PatternSyntaxException) {
+                                            commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                                                    "Invalid topics pattern: " + cause.getMessage());
+                                            return null;
+                                        }
                                         log.warn()
                                                 .attr("namespace", namespace)
                                                 .attr("requestId", requestId)
                                                 .log("Error GetTopicsOfNamespace for namespace [// by");
-                                        listSizeHolder.resetIfInitializing();
                                         commandSender.sendErrorResponse(requestId,
                                                 BrokerServiceException.getClientErrorCode(
                                                         new ServerMetadataException(ex)),
@@ -5055,6 +5073,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void closeProducer(Producer producer) {
+        CompletableFuture<Producer> producerFuture = producers.get(producer.getProducerId());
+        if (producerFuture != null && !producerFuture.isDone()) {
+            // The create request has no answer yet. A client that receives the close command first ignores that
+            // answer, and reconnects without the topic epoch of the answer.
+            producerFuture.whenCompleteAsync((created, ex) -> {
+                if (created == producer) {
+                    closeProducer(producer);
+                }
+            }, ctx.executor());
+            return;
+        }
         // removes producer-connection from map and send close command to producer
         safelyRemoveProducer(producer);
         closeProducer(producer.getProducerId(), producer.getEpoch(), Optional.empty());
@@ -5159,9 +5188,124 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         safelyRemoveConsumer(consumer);
     }
 
+    /**
+     * Fires {@code consumerCreated} on the connection event loop, at most once per {@link Consumer}; skipped if the
+     * consumer already closed. A close that arrives meanwhile is delivered once the callback returns.
+     */
+    private void scheduleConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
+        if (brokerInterceptor == null || !consumer.startBrokerInterceptorCreate()) {
+            return;
+        }
+        runOnEventLoop(() -> runConsumerCreatedInterceptor(consumer, metadata));
+    }
+
+    /**
+     * Runs the task inline when already on the connection event loop, so a created callback is not ordered after
+     * work queued behind it (dispatch, acks); otherwise queues it there.
+     */
+    private void runOnEventLoop(Runnable task) {
+        // Same event loop that execute() queues on
+        if (ctx().channel().eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            executeOrRunInline(task);
+        }
+    }
+
+    private void runConsumerCreatedInterceptor(Consumer consumer, Map<String, String> metadata) {
+        try {
+            brokerInterceptor.consumerCreated(this, consumer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                consumer.markBrokerInterceptorCreatedNotified(0);
+            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept consumer created.");
+        } finally {
+            if (consumer.finishBrokerInterceptorCreate()) {
+                notifyConsumerClosed(consumer);
+            }
+        }
+    }
+
+    /**
+     * Fires {@code producerCreated} on the connection event loop when the producer is ready to publish (including
+     * WaitForExclusive after promotion), at most once per {@link Producer}; skipped if the producer already closed.
+     * A close that arrives meanwhile is delivered once the callback returns.
+     */
+    private void scheduleProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
+        if (brokerInterceptor == null || !producer.startBrokerInterceptorCreate()) {
+            return;
+        }
+        runOnEventLoop(() -> runProducerCreatedInterceptor(producer, metadata));
+    }
+
+    private void runProducerCreatedInterceptor(Producer producer, Map<String, String> metadata) {
+        try {
+            brokerInterceptor.producerCreated(this, producer, metadata);
+            // BrokerInterceptors marks each successful index itself; a lone interceptor uses index 0
+            if (!(brokerInterceptor instanceof BrokerInterceptors)) {
+                producer.markBrokerInterceptorCreatedNotified(0);
+            }
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept producer created.");
+        } finally {
+            if (producer.finishBrokerInterceptorCreate()) {
+                notifyProducerClosed(producer);
+            }
+        }
+    }
+
+    @Override
+    public void scheduleNotifyConsumerClosed(Consumer consumer) {
+        // Skip the task entirely without interceptors: closes are frequent (e.g. mass disconnects on unload)
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyConsumerClosed(consumer);
+        }
+    }
+
+    @Override
+    public void scheduleNotifyProducerClosed(Producer producer) {
+        if (brokerInterceptor != null) {
+            TransportCnx.super.scheduleNotifyProducerClosed(producer);
+        }
+    }
+
+    /**
+     * Delivers {@code consumerClosed} on the connection event loop, once, and only if {@code consumerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
+     */
+    @Override
+    public void notifyConsumerClosed(Consumer consumer) {
+        if (brokerInterceptor == null || !consumer.claimBrokerInterceptorClose()) {
+            return;
+        }
+        try {
+            brokerInterceptor.consumerClosed(this, consumer, consumer.getMetadata());
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept consumer closed.");
+        }
+    }
+
     @Override
     public void removedProducer(Producer producer) {
         safelyRemoveProducer(producer);
+    }
+
+    /**
+     * Delivers {@code producerClosed} on the connection event loop, once, and only if {@code producerCreated}
+     * succeeded for at least one interceptor. {@link BrokerInterceptors} pairs close per successful index.
+     */
+    @Override
+    public void notifyProducerClosed(Producer producer) {
+        if (brokerInterceptor == null || !producer.claimBrokerInterceptorClose()) {
+            return;
+        }
+        try {
+            brokerInterceptor.producerClosed(this, producer, producer.getMetadata());
+        } catch (Throwable t) {
+            log.error().exception(t).log("Exception occur when intercept producer closed.");
+        }
     }
 
     private void safelyRemoveProducer(Producer producer) {
@@ -5212,7 +5356,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (++pendingSendRequest == maxPendingSendRequests) {
             throttleTracker.markThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
         }
-        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread());
+    }
+
+    // maxMessagePublishBufferSizeInMB is a dynamic config, so the limit is read when it is used instead of being
+    // cached when the connection is created. A portion of the max-pending bytes is assigned to each IO thread.
+    private long maxPendingBytesPerThread() {
+        return conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L / conf.getNumIOThreads();
+    }
+
+    private long resumeThresholdPendingBytesPerThread() {
+        long maxPendingBytesPerThread = maxPendingBytesPerThread();
+        // A limit that was disabled (<= 0) while the IO thread was throttled must resume the connections.
+        return maxPendingBytesPerThread > 0 ? maxPendingBytesPerThread / 2 : Long.MAX_VALUE;
     }
 
 
@@ -5232,7 +5388,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void completedSendOperation(boolean isNonPersistentTopic, int msgSize) {
-        PendingBytesPerThreadTracker.getInstance().decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance()
+                .decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread());
 
         if (--pendingSendRequest == resumeReadsThreshold) {
             throttleTracker.unmarkThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
@@ -5456,7 +5613,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return conf.isPreciseDispatcherFlowControl();
     }
 
     public AuthenticationState getAuthState() {

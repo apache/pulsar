@@ -55,6 +55,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandleStats;
@@ -191,7 +192,21 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     // it will be helpful to make the exception handling clearer.
                     exceptionHandleFuture(t);
                     return null;
-                }, internalPinnedExecutor);
+                }, internalPinnedExecutor)
+                .exceptionally(this::failHandleFutureIfRejected);
+    }
+
+    /**
+     * The init stages above are handed to {@link #internalPinnedExecutor}, which is shut down when the broker closes.
+     * A rejected stage fails its future without running the handler, so no stage on that executor completes the
+     * handle future. This plain (non-async) fallback ends the chain on the calling thread so that the handle future
+     * is never left pending.
+     */
+    private Void failHandleFutureIfRejected(Throwable e) {
+        if (!pendingAckHandleCompletableFuture.isDone()) {
+            exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
+        }
+        return null;
     }
 
     private void initPendingAckStore() {
@@ -213,7 +228,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
             return null;
-        }, internalPinnedExecutor);
+        }, internalPinnedExecutor).exceptionally(this::failHandleFutureIfRejected);
         try {
             FutureUtil.completeAfter(storeFuture, pendingAckStoreProvider.newPendingAckStore(persistentSubscription));
         } catch (Exception e) {
@@ -239,7 +254,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendIndividualAck(txnID, positions).thenAcceptAsync(v -> {
                     synchronized (PendingAckHandleImpl.this) {
                         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
@@ -388,35 +403,13 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
                         log.debug()
                                 .attr("txnId", txnID)
                                 .attr("position", position)
                                 .log("cumulativeAcknowledgeMessage");
-                                        if (position.compareTo(persistentSubscription.getCursor()
-                            .getMarkDeletedPosition()) <= 0) {
-                        String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
-                                + " try to cumulative ack position: " + position + " within range of cursor's "
-                                + "markDeletePosition: "
-                                + persistentSubscription.getCursor().getMarkDeletedPosition();
-                        log.error(errorMsg);
-                        completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
-                        return;
-                    }
-
-                    if (cumulativeAckOfTransaction != null && (!cumulativeAckOfTransaction.getKey().equals(txnID)
-                            || compareToWithAckSet(position, cumulativeAckOfTransaction.getValue()) <= 0)) {
-                        String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
-                                + " try to cumulative batch ack position: " + position + " within range of current "
-                                + "currentPosition: " + cumulativeAckOfTransaction.getValue();
-                        log.error(errorMsg);
-                        completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
-                        return;
-                    }
-
-                    handleCumulativeAck(txnID, position);
-                    completableFuture.complete(null);
+                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, true);
                 }, internalPinnedExecutor).exceptionallyAsync(e -> {
                     //we also modify the in memory state when append fail, because we don't know the persistent
                     // state, when wereplay it, it will produce the wrong operation. so we append fail, we should
@@ -429,6 +422,52 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             completableFuture.completeExceptionally(e);
             return null;
         });
+    }
+
+    private void applyAppendedCumulativeAck(PendingAckStore pendingAckStore, TxnID txnID, Position position,
+                                            CompletableFuture<Void> completableFuture,
+                                            boolean applyOtherTxnIfTerminal) {
+        if (position.compareTo(persistentSubscription.getCursor().getMarkDeletedPosition()) <= 0) {
+            String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
+                    + " try to cumulative ack position: " + position + " within range of cursor's "
+                    + "markDeletePosition: "
+                    + persistentSubscription.getCursor().getMarkDeletedPosition();
+            log.error(errorMsg);
+            completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
+            return;
+        }
+
+        if (cumulativeAckOfTransaction != null && (!cumulativeAckOfTransaction.getKey().equals(txnID)
+                || compareToWithAckSet(position, cumulativeAckOfTransaction.getValue()) <= 0)) {
+            TxnID otherTxnID = cumulativeAckOfTransaction.getKey();
+            if (applyOtherTxnIfTerminal && !otherTxnID.equals(txnID)) {
+                // The other transaction may already be committed or aborted, with the outcome not applied here
+                // yet: apply it first, then check again.
+                pendingAckStore.applyIfTerminal(otherTxnID).whenCompleteAsync((__, e) -> {
+                    if (e != null) {
+                        log.warn()
+                                .attr("txnId", otherTxnID)
+                                .exception(e)
+                                .log("Failed to apply the outcome of the transaction holding the cumulative ack");
+                    }
+                    try {
+                        applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, false);
+                    } catch (Throwable t) {
+                        completableFuture.completeExceptionally(t);
+                    }
+                }, internalPinnedExecutor);
+                return;
+            }
+            String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
+                    + " try to cumulative batch ack position: " + position + " within range of current "
+                    + "currentPosition: " + cumulativeAckOfTransaction.getValue();
+            log.error(errorMsg);
+            completableFuture.completeExceptionally(new TransactionConflictException(errorMsg));
+            return;
+        }
+
+        handleCumulativeAck(txnID, position);
+        completableFuture.complete(null);
     }
 
     @Override
@@ -615,8 +654,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                             .log("Transaction pending ack store abort individual success");
                                                                 individualAckAbortCommon(txnId,
                                                                         pendingAckMessageForCurrentTxn);
+                                List<Position> positionsToRedeliver =
+                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values());
+                                releaseConsumersPendingAcks(positionsToRedeliver);
                                 persistentSubscription.redeliverUnacknowledgedMessages(consumer,
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values()));
+                                        positionsToRedeliver);
                                 abortFuture.complete(null);
                                 handleLowWaterMark(txnId, lowWaterMark);
                             } else {
@@ -753,6 +795,24 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 if (pendingAckMessageForCurrentTxn != null) {
                     individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
                 }
+            }
+        }
+    }
+
+    /**
+     * The entries of an aborted transaction are redelivered by the dispatcher, possibly to another consumer. A
+     * consumer that received an entry and acknowledged part of it in the transaction still holds its pending ack
+     * and the unacked messages of it, which nothing else releases once the entry is acknowledged through the
+     * consumer that receives the redelivery.
+     */
+    private void releaseConsumersPendingAcks(List<Position> positions) {
+        if (!Subscription.isIndividualAckMode(persistentSubscription.getType())) {
+            return;
+        }
+        for (Consumer subscriptionConsumer : persistentSubscription.getConsumers()) {
+            for (Position position : positions) {
+                subscriptionConsumer.removePendingAckAndDecrementUnacked(position.getLedgerId(),
+                        position.getEntryId());
             }
         }
     }
@@ -1071,6 +1131,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     @Override
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
+        handleStats.close();
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
                 CompletableFuture<Void> closeFuture = new CompletableFuture<>();
