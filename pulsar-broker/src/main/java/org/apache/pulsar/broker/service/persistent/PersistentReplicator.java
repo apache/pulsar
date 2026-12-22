@@ -145,7 +145,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 Codec.decode(cursor.getName()), cursor, null);
 
         readBatchSize = getMaxReadBatchSize();
-        producerQueueThreshold = (int) (producerQueueSize * 0.9);
+        // The send callback resumes reads strictly below this threshold, even for a one-entry queue.
+        producerQueueThreshold = Math.max(1, (int) (producerQueueSize * 0.9));
 
         this.initializeDispatchRateLimiterIfNeeded();
 
