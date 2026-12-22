@@ -47,6 +47,7 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-replication")
@@ -121,6 +122,42 @@ public class PersistentReplicatorReadProcessingTest {
         fixture.runQueuedWork();
 
         assertThat(byteLimits).containsExactly(1024L * 1024L, 1L);
+    }
+
+    @DataProvider
+    public Object[][] replicationQueueSizes() {
+        return new Object[][] {{1}, {1000}};
+    }
+
+    @Test(dataProvider = "replicationQueueSizes")
+    public void testFinalAckResumesReadsAfterBackpressure(int queueSize) throws Exception {
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        configuration.setReplicationProducerQueueSize(queueSize);
+        TestReplicatorFixture fixture = newTestReplicatorFixture(configuration);
+        TestPersistentReplicator replicator = fixture.replicator;
+
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        assertThat(requests).hasSize(1);
+        ReadRequest read = requests.get(0);
+
+        // The producer stops being writable, so the replicator pauses after sending the entry.
+        replicator.writable = false;
+        Entry entry = mock(Entry.class);
+        read.callback.readEntriesComplete(List.of(entry), read.context);
+        assertThat(replicator.getPermitsIfNoPendingRead()).isEqualTo(queueSize - 1);
+        assertThat(requests).hasSize(1);
+
+        // Deliver the ACK only after the batch has paused without requesting another read.
+        replicator.writable = true;
+        PersistentReplicator.ProducerSendCallback.create(replicator, entry, null, (InFlightTask) read.context)
+                .sendComplete(null, null);
+        assertThat(requests).hasSize(2);
     }
 
     @SuppressWarnings("unchecked")
@@ -200,6 +237,8 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     private static final class TestPersistentReplicator extends PersistentReplicator {
+        private volatile boolean writable = true;
+
         private TestPersistentReplicator(PersistentTopic topic, ManagedCursor cursor, BrokerService brokerService,
                                          PulsarClientImpl replicationClient, PulsarAdmin replicationAdmin)
                 throws PulsarServerException {
@@ -220,7 +259,7 @@ public class PersistentReplicatorReadProcessingTest {
 
         @Override
         protected boolean isWritable() {
-            return true;
+            return writable;
         }
 
         @Override
