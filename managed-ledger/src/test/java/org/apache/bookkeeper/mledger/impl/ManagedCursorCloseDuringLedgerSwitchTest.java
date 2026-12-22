@@ -642,6 +642,63 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         assertThat(recovered.getProperties()).isEqualTo(Map.of("ack", 4L));
     }
 
+    @Test(dataProvider = "booleans", timeOut = 30000)
+    public void testDeferredAckRemainsPendingFlushAfterLedgerCreationFailure(boolean queuedAck) throws Exception {
+        String ledgerName = "flush-during-cursor-ledger-switch";
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(ledgerName,
+                defaultConfig().setThrottleMarkDelete(0.001));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position first = ledger.addEntry("first".getBytes());
+        Position acknowledged = ledger.addEntry("acknowledged".getBytes());
+        if (!queuedAck) {
+            cursor.markDelete(first);
+        }
+        Position beforeSwitch = cursor.getPersistentMarkDeletedPosition();
+
+        CompletableFuture<Void> createGate = bkc.promiseAfter(0);
+        MarkDeleteCallback queued = mock(MarkDeleteCallback.class);
+        try {
+            if (queuedAck) {
+                cursor.asyncMarkDelete(first, queued, first);
+            } else {
+                cursor.startCreatingNewMetadataLedger();
+            }
+            assertThat(cursor.state).isEqualTo(ManagedCursorImpl.State.SwitchingLedger);
+
+            // The first ACK consumed the only permit. The second succeeds before reaching storage.
+            cursor.markDelete(acknowledged);
+            assertThat(cursor.isDirty()).isTrue();
+            cursor.setThrottleMarkDelete(0);
+            cursor.flush();
+
+            // A flush can queue by itself. If an ACK already owns the queue, it carries the new
+            // checkpoint and the flush must leave the dirty flag set instead of queuing a duplicate.
+            synchronized (cursor.pendingMarkDeleteOps) {
+                assertThat(cursor.pendingMarkDeleteOps).hasSize(1);
+                assertThat(cursor.pendingMarkDeleteOps.getFirst().newPosition).isEqualTo(acknowledged);
+            }
+            assertThat(cursor.isDirty()).isEqualTo(queuedAck);
+            metadataStore.failConditional(new MetadataStoreException("injected cursor metadata failure"),
+                    (op, path) -> op == OperationType.PUT && path.equals("/managed-ledgers/" + ledgerName + "/cursor"));
+        } finally {
+            createGate.complete(null);
+        }
+
+        if (queuedAck) {
+            verify(queued, timeout(5000)).markDeleteFailed(any(MetaStoreException.class), eq(first));
+            verifyNoMoreInteractions(queued);
+        }
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(cursor.state).isEqualTo(ManagedCursorImpl.State.NoLedger);
+            assertThat(cursor.isDirty()).isTrue();
+        });
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(beforeSwitch);
+        cursor.flush();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(acknowledged));
+    }
+
     @Test(timeOut = 30000)
     public void testCloseWaitsForMetadataFallbackAfterLedgerCreationFailure() throws Exception {
         String ledgerName = "close-during-cursor-metadata-fallback";
