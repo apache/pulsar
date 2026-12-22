@@ -90,6 +90,22 @@ public class PositionRangeSetTest {
     }
 
     @Test(dataProvider = "multiEntry")
+    public void testEmptyRangesDoNotAffectBounds(boolean enableMultiEntry) {
+        PositionRangeSet rangeSet = new PositionRangeSet(CONSUMER, enableMultiEntry);
+        rangeSet.addOpenClosed(1, -1, 1, -1);
+        assertNull(rangeSet.firstRange());
+        assertNull(rangeSet.lastRange());
+        assertNull(rangeSet.span());
+
+        rangeSet.addOpenClosed(2, -1, 2, 0);
+        rangeSet.addOpenClosed(3, 7, 3, 7);
+        Range<Position> expected = Range.openClosed(pos(2, -1), pos(2, 0));
+        assertEquals(rangeSet.firstRange(), expected);
+        assertEquals(rangeSet.lastRange(), expected);
+        assertEquals(rangeSet.span(), expected);
+    }
+
+    @Test(dataProvider = "multiEntry")
     public void addIfAbsentMatchesContainsThenAddOpenClosed(boolean enableMultiEntry) {
         Random random = new Random(1);
         PositionRangeSet expected = new PositionRangeSet(CONSUMER, enableMultiEntry);
