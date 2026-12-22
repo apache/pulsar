@@ -6392,18 +6392,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             currentLedgerId = nextValidPosition.getLedgerId();
             currentEntryId = nextValidPosition.getEntryId();
         }
-        boolean lastLedger = false;
-        long totalEntriesInCurrentLedger;
+        // A shadow cursor can wait at entry zero of a replacement ledger before its handle opens.
+        // Bound the walk by the confirmed position observed before reading the ledger counts.
+        Position lac = lastConfirmedEntry;
         while (entriesToSkip >= 0) {
-            // for the current ledger, the number of entries written is deduced from the lastConfirmedEntry
-            // for previous ledgers, LedgerInfo in ZK has the number of entries
-            if (currentLedger != null && currentLedgerId == currentLedger.getId()) {
-                lastLedger = true;
-                if (currentLedgerEntries > 0) {
-                    totalEntriesInCurrentLedger = lastConfirmedEntry.getEntryId() + 1;
-                } else {
-                    totalEntriesInCurrentLedger = 0;
-                }
+            if (currentLedgerId > lac.getLedgerId()) {
+                return lac;
+            }
+            LedgerHandle current = currentLedger;
+            boolean isCurrentLedger = current != null && currentLedgerId == current.getId();
+            long totalEntriesInCurrentLedger;
+            if (isCurrentLedger && currentLedgerId == lac.getLedgerId()) {
+                // A shadow handle can already expose entry zero while currentLedgerEntries is still zero.
+                totalEntriesInCurrentLedger = lac.getEntryId() + 1;
             } else {
                 LedgerInfo ledgerInfo = ledgers.get(currentLedgerId);
                 totalEntriesInCurrentLedger = ledgerInfo != null ? ledgerInfo.getEntries() : 0;
@@ -6418,20 +6419,20 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } else {
                 // skip remaining entry from the next ledger
                 entriesToSkip -= unreadEntriesInCurrentLedger;
-                if (lastLedger) {
-                    // there are no more ledgers, return the last position
+                Long nextLedgerId = isCurrentLedger ? null : ledgers.higherKey(currentLedgerId);
+                if (nextLedgerId == null) {
+                    // No successor: finish at this ledger's end instead of revisiting the last ledger.
                     currentEntryId = totalEntriesInCurrentLedger;
                     break;
                 }
-                Long lid = ledgers.ceilingKey(currentLedgerId + 1);
-                currentLedgerId = lid != null ? lid : ledgers.lastKey();
+                currentLedgerId = nextLedgerId;
                 currentEntryId = 0;
             }
         }
 
         Position positionToReturn = getPreviousPosition(PositionFactory.create(currentLedgerId, currentEntryId));
-        if (positionToReturn.compareTo(lastConfirmedEntry) > 0) {
-            positionToReturn = lastConfirmedEntry;
+        if (positionToReturn.compareTo(lac) > 0) {
+            positionToReturn = lac;
         }
         log.debug().attr("startPosition", startPosition)
                 .attr("startIncluded", startRange)

@@ -146,7 +146,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 30000)
-    public void testReadWhileOpeningReplacementLedger() throws Exception {
+    public void testReadAndSkipWhileOpeningReplacementLedger() throws Exception {
         @Cleanup
         ManagedLedger source = factory.open("source_replacement", defaultConfig());
         PulsarMockBookKeeper shadowBookKeeper = spy(bkc);
@@ -160,7 +160,7 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         long emptyLedger = shadow.getCurrentLedger().getId();
 
         // The source retries the failed first write on a new ledger. Let its metadata reach the shadow,
-        // but keep the new read handle in flight until the cursor has polled once.
+        // but keep the new read handle in flight while the cursor polls and skips.
         CompletableFuture<Void> resume = new CompletableFuture<>();
         OpenBuilder open = spy(bkc.newOpenLedgerOp());
         doAnswer(invocation -> {
@@ -183,6 +183,16 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             } finally {
                 poll.forEach(Entry::release);
             }
+
+            // With no confirmed entries, skip must finish without waiting for the new handle.
+            // Run it on another thread so the finally block can release the open even on timeout.
+            Position markDeleted = cursor.getMarkDeletedPosition();
+            cachedExecutor.submit(() -> {
+                cursor.skipEntries(1, ManagedCursor.IndividualDeletedEntries.Exclude);
+                return null;
+            }).get(5, TimeUnit.SECONDS);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(markDeleted);
+            assertThat(cursor.getReadPosition()).isEqualTo(first);
         } finally {
             resume.complete(null);
         }
@@ -193,6 +203,9 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         } finally {
             entries.forEach(Entry::release);
         }
+        // The same skip must now count the newly confirmed entry.
+        cursor.skipEntries(1, ManagedCursor.IndividualDeletedEntries.Exclude);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
     }
 
     @Test

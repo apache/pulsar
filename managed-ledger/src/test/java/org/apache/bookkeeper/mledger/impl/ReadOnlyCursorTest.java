@@ -154,6 +154,11 @@ public class ReadOnlyCursorTest extends MockedBookKeeperTestCase {
         assertEquals(cursor.getNumberOfEntries(), 0);
         assertFalse(cursor.hasMoreEntries());
 
+        // With no successor, another skip must not wrap back to the start of the last ledger.
+        Position end = cursor.getReadPosition();
+        cursor.skipEntries(1);
+        assertThat(cursor.getReadPosition()).isEqualTo(end);
+
         cursor.close();
     }
 
