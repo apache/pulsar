@@ -84,6 +84,10 @@ public class MessageIdImpl implements MessageIdAdv {
     };
 
     public static MessageId fromByteArray(byte[] data) throws IOException {
+        return decodeMessageId(data);
+    }
+
+    private static MessageIdAdv decodeMessageId(byte[] data) throws IOException {
         Objects.requireNonNull(data);
 
         MessageIdData idData = LOCAL_MESSAGE_ID.get();
@@ -120,32 +124,11 @@ public class MessageIdImpl implements MessageIdAdv {
     }
 
     public static MessageId fromByteArrayWithTopic(byte[] data, TopicName topicName) throws IOException {
-        Objects.requireNonNull(data);
-        MessageIdData idData = LOCAL_MESSAGE_ID.get();
-        try {
-            idData.parseFrom(Unpooled.wrappedBuffer(data, 0, data.length), data.length);
-        } catch (Exception e) {
-            throw new IOException(e);
+        MessageIdAdv messageId = decodeMessageId(data);
+        int partition = messageId.getPartitionIndex();
+        if (partition >= 0 && topicName != null) {
+            return new TopicMessageIdImpl(topicName.getPartition(partition).toString(), messageId);
         }
-
-        MessageIdAdv messageId;
-        if (idData.hasBatchIndex()) {
-            if (idData.hasBatchSize()) {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                        idData.getBatchIndex(), idData.getBatchSize(),
-                        BatchMessageIdImpl.newAckSet(idData.getBatchSize()));
-            } else {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                        idData.getBatchIndex(), 0, null);
-            }
-        } else {
-            messageId = new MessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition());
-        }
-        if (idData.getPartition() > -1 && topicName != null) {
-            messageId = new TopicMessageIdImpl(
-                    topicName.getPartition(idData.getPartition()).toString(), messageId);
-        }
-
         return messageId;
     }
 
