@@ -160,7 +160,10 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.msgRateRedeliver += stats.msgRateRedeliver;
         this.availablePermits += stats.availablePermits;
         this.unackedMessages += stats.unackedMessages;
-        this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs;
+        // Subscription stats can combine different consumers at the same list position.
+        boolean sameConsumer = this.consumerName != null && this.consumerName.equals(stats.consumerName);
+        this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs
+                || (sameConsumer && this.blockedConsumerOnUnackedMsgs);
         this.readPositionWhenJoining = stats.readPositionWhenJoining;
         this.drainingHashesCount = stats.drainingHashesCount;
         this.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
