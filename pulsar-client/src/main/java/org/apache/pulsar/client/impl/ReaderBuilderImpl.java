@@ -292,7 +292,8 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> expireTimeOfIncompleteChunkedMessage(long duration, TimeUnit unit) {
-        conf.setExpireTimeOfIncompleteChunkedMessageMillis(unit.toMillis(duration));
+        long millis = unit.toMillis(duration);
+        conf.setExpireTimeOfIncompleteChunkedMessageMillis(duration > 0 ? Math.max(1L, millis) : millis);
         return this;
     }
 

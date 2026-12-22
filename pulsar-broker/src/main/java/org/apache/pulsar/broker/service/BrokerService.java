@@ -4709,17 +4709,25 @@ public class BrokerService implements Closeable {
             // this update, so it is updated once it is loaded.
             topics.values().forEach(topicFuture -> topicFuture.thenAcceptAsync(
                     topic -> topic.ifPresent(this::applyBrokerEntryFilters), pulsar().getExecutor()));
-            // The dispatchers may be filtering a batch with the replaced filters, so they are closed after a delay.
-            if (!replaced.isEmpty()) {
-                try {
-                    pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
-                            REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
-                } catch (RejectedExecutionException e) {
-                    // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
-                    EntryFilterProvider.closeEntryFilters(replaced);
-                }
-            }
+            closeReplacedEntryFilters(replaced);
         });
+    }
+
+    /**
+     * Close entry filters that were replaced by a new set. The dispatchers may be filtering a batch with the replaced
+     * filters, so they are closed after a delay.
+     */
+    void closeReplacedEntryFilters(List<EntryFilter> replaced) {
+        if (replaced.isEmpty()) {
+            return;
+        }
+        try {
+            pulsar().getExecutor().schedule(() -> EntryFilterProvider.closeEntryFilters(replaced),
+                    REPLACED_ENTRY_FILTERS_CLOSE_DELAY_SECONDS, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException e) {
+            // The broker is shutting down, so nothing is dispatching with the replaced filters any more.
+            EntryFilterProvider.closeEntryFilters(replaced);
+        }
     }
 
     private void applyBrokerEntryFilters(Topic topic) {

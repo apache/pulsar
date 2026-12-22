@@ -81,7 +81,7 @@ public class ByteSchema extends AbstractSchema<Byte> {
             return null;
         }
         validate(byteBuf);
-        return byteBuf.getByte(0);
+        return byteBuf.getByte(byteBuf.readerIndex());
     }
 
     @Override
