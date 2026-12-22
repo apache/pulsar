@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -371,8 +372,8 @@ public class FutureUtil {
         if (future != null && future.isCompletedExceptionally()) {
             try {
                 future.get();
-            } catch (InterruptedException e) {
-                return Optional.ofNullable(e);
+            } catch (CancellationException | InterruptedException e) {
+                return Optional.of(e);
             } catch (ExecutionException e) {
                 return Optional.ofNullable(e.getCause());
             }
