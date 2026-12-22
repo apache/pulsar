@@ -24,6 +24,8 @@ import static org.awaitility.Awaitility.await;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -31,6 +33,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -40,6 +43,7 @@ import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
@@ -47,6 +51,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
@@ -365,6 +370,111 @@ public class ClusterSwitchConsumerTest extends ReplicatorTestBase {
                 // Before the close, not to leave the listener thread blocked
                 release.countDown();
             }
+        }
+    }
+
+    /**
+     * A consumer without a receiver queue hands each message to its listener in a task of the listener executor. A
+     * message of A whose task waits there across the switch is dropped, also when an interceptor replaced it with
+     * another {@link Message}, which doesn't carry what the consumer recorded when the message arrived.
+     */
+    @Test
+    public void testQueuedListenerTaskOfZeroQueueConsumerIsDroppedWhenInterceptorWrapsMessage() throws Exception {
+        String topic = newTopic();
+        produce(pulsar1, topic, "a-");
+        Map<String, MessageId> onB = produce(pulsar2, topic, "b-");
+        CountDownLatch blocking = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch arrived = new CountDownLatch(1);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // One listener thread, shared by both consumers: the blocker holds the zero-queue consumer's tasks behind it
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(pulsar1.getBrokerServiceUrl()).listenerThreads(1)
+                .build();
+             Consumer<String> blocker = client.newConsumer(Schema.STRING).topic(topic).subscriptionName("blocker")
+                     .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                     .messageListener((c, message) -> {
+                         blocking.countDown();
+                         try {
+                             release.await();
+                         } catch (InterruptedException e) {
+                             Thread.currentThread().interrupt();
+                         }
+                     }).subscribe()) {
+            try {
+                assertThat(blocking.await(TIMEOUT.toMillis(), MILLISECONDS)).as("listener thread blocked").isTrue();
+                try (Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic)
+                        .subscriptionName(SUBSCRIPTION).receiverQueueSize(0)
+                        // Tracks the messages for the ack timeout, without any timeout during the test
+                        .ackTimeout(1, TimeUnit.HOURS)
+                        .intercept(new WrappingInterceptor(arrived))
+                        .messageListener((c, message) -> delivered.add(message.getValue())).subscribe()) {
+                    // The consumer queues the listener task of a-0 before it handles the switch
+                    assertThat(arrived.await(TIMEOUT.toMillis(), MILLISECONDS)).as("a-0 arrived").isTrue();
+
+                    client.updateServiceUrl(pulsar2.getBrokerServiceUrl());
+                    await().atMost(TIMEOUT).until(() -> !admin2.topics().getStats(topic).getSubscriptions()
+                            .get(SUBSCRIPTION).getConsumers().isEmpty());
+                    release.countDown();
+
+                    await().atMost(TIMEOUT).until(() -> delivered.containsAll(onB.keySet()));
+                    assertThat(delivered).as("messages of A delivered").filteredOn(value -> value.startsWith("a-"))
+                            .isEmpty();
+                }
+            } finally {
+                // Before the close, not to leave the listener thread blocked
+                release.countDown();
+            }
+        }
+    }
+
+    /**
+     * Replaces each arriving message with a {@link Message} that delegates to it, as an interceptor may.
+     */
+    private static class WrappingInterceptor implements ConsumerInterceptor<String> {
+        private final CountDownLatch arrived;
+
+        WrappingInterceptor(CountDownLatch arrived) {
+            this.arrived = arrived;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public Message<String> onArrival(Consumer<String> consumer, Message<String> message) {
+            arrived.countDown();
+            return (Message<String>) Proxy.newProxyInstance(Message.class.getClassLoader(),
+                    new Class<?>[]{Message.class}, (proxy, method, args) -> {
+                        try {
+                            return method.invoke(message, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        }
+
+        @Override
+        public Message<String> beforeConsume(Consumer<String> consumer, Message<String> message) {
+            return message;
+        }
+
+        @Override
+        public void onAcknowledge(Consumer<String> consumer, MessageId messageId, Throwable exception) {
+        }
+
+        @Override
+        public void onAcknowledgeCumulative(Consumer<String> consumer, MessageId messageId, Throwable exception) {
+        }
+
+        @Override
+        public void onNegativeAcksSend(Consumer<String> consumer, Set<MessageId> messageIds) {
+        }
+
+        @Override
+        public void onAckTimeoutSend(Consumer<String> consumer, Set<MessageId> messageIds) {
+        }
+
+        @Override
+        public void close() {
         }
     }
 

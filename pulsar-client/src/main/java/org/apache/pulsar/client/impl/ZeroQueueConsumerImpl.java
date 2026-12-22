@@ -196,33 +196,28 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     @Override
-    protected boolean canEnqueueMessage(Message<T> message) {
+    protected void enqueueArrivedMessage(Message<T> msg, long seekCountOnArrival) {
         if (listener != null) {
-            triggerZeroQueueSizeListener(message);
-            return false;
+            triggerZeroQueueSizeListener(msg, seekCountOnArrival);
         } else {
-            return true;
+            super.enqueueArrivedMessage(msg, seekCountOnArrival);
         }
     }
 
-    private void triggerZeroQueueSizeListener(final Message<T> message) {
+    private void triggerZeroQueueSizeListener(final Message<T> message, long seekCountOnArrival) {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
         externalPinnedExecutor.get().execute(() -> {
             try {
-                MessageId id = MessageIdAdvUtils.discardBatch(message.getMessageId());
-                if (message instanceof MessageImpl<?> msgImpl) {
-                    if (!trackIfStillDeliverable(this, msgImpl, id, message.getRedeliveryCount())) {
-                        log.debug().attr("messageId", message.getMessageId())
-                                .log("Skipping an unqueued message received before a cluster switch");
-                        message.release();
-                        // No permit, and waitingOnListenerForZeroQueueSize was never set: the subscription on the new
-                        // cluster grants its own
-                        return;
-                    }
-                } else if (isAckTimeoutTrackingEnabled()) {
-                    unAckedMessageTracker.add(id, message.getRedeliveryCount());
+                if (!trackIfStillDeliverable(this, seekCountOnArrival,
+                        MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount())) {
+                    log.debug().attr("messageId", message.getMessageId())
+                            .log("Skipping an unqueued message received before a cluster switch");
+                    message.release();
+                    // No permit, and waitingOnListenerForZeroQueueSize was never set: the subscription on the new
+                    // cluster grants its own
+                    return;
                 }
                 stats.updateNumMsgsReceived(message);
                     log.debug().attr("messageId", message.getMessageId())

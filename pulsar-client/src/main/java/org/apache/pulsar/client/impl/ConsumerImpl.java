@@ -1740,10 +1740,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             if (hasNextPendingReceive()) {
                 notifyPendingReceivedCallback(interceptMsg, null);
-            } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
-                notifyPendingBatchReceivedCallBack();
+            } else {
+                enqueueArrivedMessage(interceptMsg, seekCountOnArrival);
             }
         });
+    }
+
+    /**
+     * Queue a message that no pending receive took. {@code seekCountOnArrival} is the seek count when it arrived, which
+     * {@code msg} may not carry: an interceptor may have replaced it with another {@link Message}.
+     */
+    protected void enqueueArrivedMessage(Message<T> msg, long seekCountOnArrival) {
+        if (enqueueMessageAndCheckBatchReceive(msg) && hasPendingBatchReceive()) {
+            notifyPendingBatchReceivedCallBack();
+        }
     }
 
     protected void processPayloadByProcessor(final BrokerEntryMetadata brokerEntryMetadata,
@@ -3555,11 +3565,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
-     * Whether {@code msg} was received from the cluster before the last cluster switch. Ordered against the switch
-     * only when the caller holds {@link #clusterSwitchLock}.
+     * Whether a message that arrived at {@code seekCountOnArrival} came from the cluster before the last cluster
+     * switch. Ordered against the switch only when the caller holds {@link #clusterSwitchLock}.
      */
-    boolean isFromPreviousCluster(MessageImpl<?> msg) {
-        return msg.getConsumerSeekCount() < seekCountAtLastSwitch;
+    boolean isFromPreviousCluster(long seekCountOnArrival) {
+        return seekCountOnArrival < seekCountAtLastSwitch;
     }
 
     void setClusterSwitchListener(Runnable clusterSwitchListener) {

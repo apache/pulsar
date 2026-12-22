@@ -1358,7 +1358,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             } else {
                 id = msg.getMessageId();
             }
-            if (!trackIfStillDeliverable(receivedConsumer, innerMessage, id, msg.getRedeliveryCount())) {
+            if (!trackIfStillDeliverable(receivedConsumer, innerMessage.getConsumerSeekCount(), id,
+                    msg.getRedeliveryCount())) {
                 log.debug().attr("messageId", msg.getMessageId())
                         .log("Skipping a message received before a cluster switch");
                 msg.release();
@@ -1381,19 +1382,19 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     /**
-     * Track {@code id} for the ack timeout, unless {@code msg} was received from the cluster before the last switch of
-     * {@code receivedConsumer}: such a message must not be delivered, and its ID must not be tracked for the new
-     * cluster. Returns whether the message is still to be delivered.
+     * Track {@code id} for the ack timeout, unless its message arrived at {@code seekCountOnArrival} from the cluster
+     * before the last switch of {@code receivedConsumer}: such a message must not be delivered, and its ID must not be
+     * tracked for the new cluster. Returns whether the message is still to be delivered.
      */
-    boolean trackIfStillDeliverable(ConsumerImpl<?> receivedConsumer, MessageImpl<?> msg, MessageId id,
+    boolean trackIfStillDeliverable(ConsumerImpl<?> receivedConsumer, long seekCountOnArrival, MessageId id,
                                     int redeliveryCount) {
         if (!isAckTimeoutTrackingEnabled()) {
-            return !receivedConsumer.isFromPreviousCluster(msg);
+            return !receivedConsumer.isFromPreviousCluster(seekCountOnArrival);
         }
         // The switch records its seek count under this lock, then resets the tracker (a parent's in a later task): an
         // ID tracked after a passing check is removed by that reset
         synchronized (receivedConsumer.clusterSwitchLock) {
-            if (receivedConsumer.isFromPreviousCluster(msg)) {
+            if (receivedConsumer.isFromPreviousCluster(seekCountOnArrival)) {
                 return false;
             }
             unAckedMessageTracker.add(id, redeliveryCount);
