@@ -2058,6 +2058,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 unregisterTopicPolicyListener();
                 topicPolicyListenerUnregisteredOnDelete = true;
             }
+            // close() is idempotent, so a retried cleanup is safe.
+            replicatedSubscriptionsController.ifPresent(ReplicatedSubscriptionsController::close);
             closeEntryFilters();
             // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
             return brokerService.removeTopicFromCache(PersistentTopic.this);
