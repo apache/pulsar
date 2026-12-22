@@ -5000,6 +5000,54 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 .containsExactlyInAnyOrderElementsOf(existingLedgers);
     }
 
+    @Test(timeOut = 30000)
+    public void testThrowingMarkDeleteCallbackDoesNotBlockLedgerSwitchFailure() throws Exception {
+        String ledgerName = "throwing_mark_delete_callback_switch_failure";
+        ManagedLedger ledger = factory.open(ledgerName, defaultConfig());
+        ManagedCursorImpl c1 = (ManagedCursorImpl) ledger.openCursor("c1");
+        Position position = ledger.addEntry("entry".getBytes(Encoding));
+
+        // Make the next cursor-ledger switch fail with a MetaStoreException (stale version).
+        String path = "/managed-ledgers/" + ledgerName + "/c1";
+        byte[] cursorInfo = metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue();
+        metadataStore.put(path, cursorInfo, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        CountDownLatch secondFailed = new CountDownLatch(1);
+        MarkDeleteCallback throwing = new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                throw new IllegalStateException("callback failure");
+            }
+        };
+        MarkDeleteCallback healthy = new MarkDeleteCallback() {
+            @Override
+            public void markDeleteComplete(Object ctx) {
+            }
+
+            @Override
+            public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
+                secondFailed.countDown();
+            }
+        };
+        synchronized (c1.pendingMarkDeleteOps) {
+            c1.pendingMarkDeleteOps.add(c1.new MarkDeleteEntry(position, Map.of(), throwing, null));
+            c1.pendingMarkDeleteOps.add(c1.new MarkDeleteEntry(position, Map.of(), healthy, null));
+        }
+
+        c1.startCreatingNewMetadataLedger();
+
+        assertTrue(secondFailed.await(10, TimeUnit.SECONDS),
+                "every queued mark-delete callback must be failed even if an earlier one throws");
+        Field switchField = ManagedCursorImpl.class.getDeclaredField("ledgerSwitchFuture");
+        switchField.setAccessible(true);
+        CompletableFuture<?> switchFuture = (CompletableFuture<?>) switchField.get(c1);
+        switchFuture.get(10, TimeUnit.SECONDS);
+    }
+
     @Test(timeOut = 20000)
     public void testCursorLedgerIsRetainedWhenMetadataCommitResponseIsLost() throws Exception {
         String ledgerName = "cursor_ledger_lost_commit_response";
