@@ -368,6 +368,17 @@ public class FutureUtil {
         }
     }
 
+    /**
+     * Returns the failure of a future without waiting for it to complete.
+     *
+     * <p>For a cancelled future, the returned {@link Optional} contains a {@link CancellationException}
+     * whose message may be {@code null}. If {@link CompletableFuture#get()} throws an {@link ExecutionException},
+     * this method returns its cause, if present. An {@link InterruptedException} is returned as is.
+     *
+     * @param future the future to inspect, which may be {@code null}
+     * @param <T> the result type of the future
+     * @return the failure, or an empty optional if the future is null, incomplete, or completed normally
+     */
     public static <T> Optional<Throwable> getException(CompletableFuture<T> future) {
         if (future != null && future.isCompletedExceptionally()) {
             try {
