@@ -3164,9 +3164,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } else {
             LedgerInfo ledgerInfo = ledgers.get(ledgerId);
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
-                // Cursor is pointing to an empty ledger, there's no need to try opening it. Skip this ledger and
-                // move to the next one
-                opReadEntry.updateReadPosition(PositionFactory.create(opReadEntry.readPosition.getLedgerId() + 1, 0));
+                // A new ledger is in the map before its handle becomes current. In particular, a shadow
+                // ledger may still be opening it. Its zero entry count is not a final count.
+                if (currentLedger != null && ledgerId > currentLedger.getId()) {
+                    opReadEntry.updateReadPosition(opReadEntry.readPosition);
+                } else {
+                    opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
+                }
                 opReadEntry.checkReadCompletion();
                 return;
             }
@@ -3632,7 +3636,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .attr("readEntry", firstEntry)
                     .log("No more messages to read from ledger");
 
-            if (currentLedger == null || ledger.getId() != currentLedger.getId()) {
+            LedgerHandle current = currentLedger;
+            boolean skipLedger = current == null || ledger.getId() != current.getId();
+            if (skipLedger && ledger.getId() >= lastPosition.getLedgerId()) {
+                // The ledger may have rolled over after we sampled the read limit. Recheck its final
+                // entry count before advancing, so the continuation can still read a newly confirmed tail.
+                skipLedger = !isValidPosition(opReadEntry.readPosition);
+            }
+            if (skipLedger) {
                 // Cursor was placed past the end of one ledger, move it to the
                 // beginning of the next ledger
                 Long nextLedgerId = ledgers.ceilingKey(ledger.getId() + 1);
@@ -6319,13 +6330,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // 1. Add the entries in the ledger pointed by toPosition.
         //    Add nothing if "toPosition" does not exit in "ledgers".
         //    Add nothing if "toPosition.entryId < 0".
+        // Read the LAC before the ledger metadata. Rollover publishes the final entry count before an
+        // entry in the next ledger can be confirmed. Pairing the open ledger's zero count with a later
+        // LAC could make an individual ACK advance the mark-delete position over unacknowledged entries.
+        Position lac = lastConfirmedEntry;
         LedgerInfo toLedger = ledgers.get(toPosition.getLedgerId());
         if (toPosition.getEntryId() >= 0 && toLedger != null) {
             // To support the use case "cursor.getNumberOfEntries()", which will use a "toPosition" that is larger
             // than the LAC.
             // To support this case, use "Long.MAX_VALUE" if the ledger is the last one.
-            long entriesInLedger = comparePositions(toPosition, lastConfirmedEntry) >= 0
-                    || toPosition.getLedgerId() == lastConfirmedEntry.getLedgerId()
+            long entriesInLedger = comparePositions(toPosition, lac) >= 0
+                    || toPosition.getLedgerId() == lac.getLedgerId()
                     ? Long.MAX_VALUE : toLedger.getEntries();
             count += Math.min(toPosition.getEntryId(), entriesInLedger - 1);
             count += toIncluded ? 1 : 0;
@@ -6497,38 +6512,32 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * @return true if the position is valid, false otherwise
      */
     public boolean isValidPosition(Position position) {
-        Position lac = lastConfirmedEntry;
+        // Only the current ledger accepts LAC + 1. A rollover between the two reads could pair the old
+        // LAC with the new ledger (or vice versa) and cause the cursor to skip the old ledger's tail.
+        LedgerHandle current;
+        Position lac;
+        do {
+            current = currentLedger;
+            lac = lastConfirmedEntry;
+        } while (current != currentLedger);
         log.debug().attr("position", position).attr("lastConfirmedEntry", lac).log("IsValid position");
 
-        if (!ledgers.containsKey(position.getLedgerId())){
+        long ledgerId = position.getLedgerId();
+        long entryId = position.getEntryId();
+        LedgerInfo info = ledgers.get(ledgerId);
+        if (info == null || entryId < 0) {
             return false;
-        } else if (position.getEntryId() < 0) {
-            return false;
-        } else if (currentLedger != null && position.getLedgerId() == currentLedger.getId()) {
-            // If current ledger is empty, the largest read position can be "{current_ledger: 0}".
-            // Else, the read position can be set to "{LAC + 1}" when subscribe at LATEST,
-            return (position.getLedgerId() == lac.getLedgerId() && position.getEntryId() <= lac.getEntryId() + 1)
-                    || position.getEntryId() == 0;
-        } else if (position.getLedgerId() == lac.getLedgerId()) {
-            // The ledger witch maintains LAC was closed, and there is an empty current ledger.
-            // If entry id is larger than LAC, it should be "{current_ledger: 0}".
-            return position.getEntryId() <= lac.getEntryId();
-        } else {
-            // Look in the ledgers map
-            LedgerInfo ls = ledgers.get(position.getLedgerId());
-
-            if (ls == null) {
-                if (position.getLedgerId() < lac.getLedgerId()) {
-                    // Pointing to a non-existing ledger that is older than the current ledger is invalid
-                    return false;
-                } else {
-                    // Pointing to a non-existing ledger is only legitimate if the ledger was empty
-                    return position.getEntryId() == 0;
-                }
-            }
-
-            return position.getEntryId() < ls.getEntries();
         }
+        if (entryId == 0 && current != null && ledgerId >= current.getId()) {
+            // A cursor can wait at entry zero even while the new ledger handle is still being opened.
+            return true;
+        }
+        if (current != null && ledgerId == current.getId()) {
+            return ledgerId == lac.getLedgerId() && entryId <= lac.getEntryId() + 1;
+        }
+        // A shadow ledger can install the new handle before updating its LAC. The previous ledger's
+        // final entry count already includes the tail that the shadow has yet to observe.
+        return (ledgerId == lac.getLedgerId() && entryId <= lac.getEntryId()) || entryId < info.getEntries();
     }
 
     public boolean ledgerExists(long ledgerId) {
@@ -6547,13 +6556,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     public Position getValidPositionAfterSkippedEntries(final Position position, int skippedEntryNum) {
         Position skippedPosition = position.getPositionAfterEntries(skippedEntryNum);
         while (!isValidPosition(skippedPosition)) {
+            // Sample the fallback before looking for a successor. After a failed first write the empty
+            // ledger may be gone and the replacement might confirm entries just after the lookup.
+            LedgerHandle current = currentLedger;
+            Position lac = lastConfirmedEntry;
             Long nextLedgerId = ledgers.ceilingKey(skippedPosition.getLedgerId() + 1);
             // This means it has jumped to the last position
             if (nextLedgerId == null) {
-                if (currentLedgerEntries == 0 && currentLedger != null) {
-                    return PositionFactory.create(currentLedger.getId(), 0);
+                if (current != null && current.getId() > lac.getLedgerId()) {
+                    return PositionFactory.create(current.getId(), 0);
                 }
-                return lastConfirmedEntry.getNext();
+                return lac.getNext();
             }
             skippedPosition = PositionFactory.create(nextLedgerId, 0);
         }

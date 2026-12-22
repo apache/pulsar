@@ -3112,6 +3112,94 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public Object[][] rolloverSequences() {
+        return new Object[][]{{0xC0FFEE42L, true}, {0xBACC10CL, false}};
+    }
+
+    @Test(dataProvider = "rolloverSequences", timeOut = 60000)
+    public void testConcurrentRolloverAgainstEntryModel(long seed, boolean persistAsLongArray) throws Exception {
+        Random random = new Random(seed);
+        int rounds = 32;
+        int entriesPerLedger = 3 + random.nextInt(6);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(entriesPerLedger)
+                .setPersistIndividualAckAsLongArray(persistAsLongArray)
+                .setMaxUnackedRangesToPersistInMetadataStore(0);
+        String name = "cursor-rollover-" + seed;
+        EntryModel model = new EntryModel();
+        ManagedLedger ledger = factory.open(name, config);
+        int step = 0;
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            for (; step < rounds; step++) {
+                // Each round starts with a partially filled ledger and ends one entry into the next.
+                int start = step * entriesPerLedger;
+                int prefix = 2 + random.nextInt(entriesPerLedger - 2);
+                appendEntries(ledger, model, start + prefix - model.size());
+                List<Position> delivered = readPositions(cursor, prefix);
+                assertThat(delivered).isEqualTo(model.positions.subList(start, start + prefix));
+                Collections.shuffle(delivered, random);
+                boolean ackAll = random.nextBoolean();
+                int count = ackAll ? prefix : 1 + random.nextInt(prefix - 1);
+                List<Position> acks = delivered.subList(0, count);
+                for (Position ack : acks) {
+                    model.acknowledged.set(model.positions.indexOf(ack), true);
+                }
+                if (ackAll) {
+                    cursor.delete(acks);
+                }
+
+                boolean rewind = !ackAll || random.nextBoolean();
+                int batch = 1 + random.nextInt(entriesPerLedger);
+                CyclicBarrier barrier = new CyclicBarrier(2);
+                Future<List<Position>> read = cachedExecutor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    if (!ackAll) {
+                        cursor.delete(acks);
+                    }
+                    if (rewind) {
+                        cursor.rewind();
+                    }
+                    return readPositions(cursor, batch);
+                });
+                barrier.await(5, TimeUnit.SECONDS);
+                appendEntries(ledger, model, entriesPerLedger - prefix + 1);
+
+                // The racing read may be empty. Drain without rewinding so a skipped tail cannot be hidden.
+                List<Position> actual = read.get(10, TimeUnit.SECONDS);
+                actual.addAll(readPositions(cursor, entriesPerLedger + 1));
+                List<Position> expected = IntStream.range(start, model.size())
+                        .filter(i -> !model.acknowledged.get(i)).mapToObj(model.positions::get).toList();
+                assertThat(actual).as("ACKs %s, rewind %s, batch %s", acks, rewind, batch).isEqualTo(expected);
+                assertStateAndReadAll(cursor, model, random, cursorStateContext(seed, step));
+                if (step + 1 < rounds) {
+                    // Leave the first entry of the next ledger for the next round. In the last round,
+                    // keep the outstanding entries for the recovery check.
+                    cursor.delete(model.positions.subList(start, start + entriesPerLedger));
+                    model.reset(start + entriesPerLedger);
+                    cursor.rewind();
+                }
+            }
+        } catch (Exception | AssertionError error) {
+            throw new AssertionError(cursorStateContext(seed, step), error);
+        } finally {
+            ledger.close();
+        }
+        @Cleanup
+        ManagedLedger reopened = factory.open(name, config);
+        assertStateAndReadAll((ManagedCursorImpl) reopened.openCursor("cursor"), model, random,
+                cursorStateContext(seed, step));
+    }
+
+    private static List<Position> readPositions(ManagedCursor cursor, int count) throws Exception {
+        List<Entry> entries = cursor.readEntries(count);
+        try {
+            return entries.stream().map(Entry::getPosition).collect(Collectors.toCollection(ArrayList::new));
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     private static void appendEntries(ManagedLedger ledger, EntryModel model, int count) throws Exception {
         for (int i = 0; i < count; i++) {
             Position position = ledger.addEntry(payload(model.size()));
