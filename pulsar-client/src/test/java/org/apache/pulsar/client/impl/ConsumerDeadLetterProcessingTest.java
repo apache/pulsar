@@ -404,6 +404,26 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void testDirectDeadLetterFailureBatchesChunkRedelivery() throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            fixture.sourceEntries.clear();
+            for (long entry = 1; entry <= 1001; entry++) {
+                fixture.sourceEntries.add(entry);
+            }
+            fixture.deliverChunks(MAX_REDELIVERIES + 1);
+            assertThat(fixture.sends).hasSize(1);
+            assertThat(fixture.redeliveries).isZero();
+            fixture.completeSend(0, SendCompletion.FAILURE);
+
+            assertThat(fixture.acknowledgments).isEmpty();
+            fixture.assertEntries(fixture.writtenEntries.stream().flatMap(List::stream).toList());
+            assertThat(fixture.writtenEntries).extracting(List::size).allMatch(size -> size > 0 && size <= 1000);
+            // The fixture normally checks each command against the entire sequence on close.
+            fixture.writtenEntries.clear();
+        }
+    }
+
     @Test(dataProvider = "duplicateBatchMessages", timeOut = 30000)
     public void testDuplicateBatchMessagesAreReleasedAndExcludedFromDeadLetter(int redeliveryCount,
                                                                              int acknowledgedMessages)
@@ -1413,7 +1433,7 @@ public class ConsumerDeadLetterProcessingTest {
                         boolean groupAcknowledgments, boolean retryEnable,
                         ScheduledExecutorService customScheduledExecutor, ChunkTimeout timeoutMode) throws Exception {
             // Other messages can be interleaved with the chunks.
-            this.sourceEntries = timeoutMode == null ? List.of(1L) : List.of(1L, 3L, 5L);
+            this.sourceEntries = timeoutMode == null ? List.of(1L) : new ArrayList<>(List.of(1L, 3L, 5L));
             this.batch = batch;
             ClientConfigurationData clientConf = new ClientConfigurationData();
             clientConf.setStatsIntervalSeconds(0);

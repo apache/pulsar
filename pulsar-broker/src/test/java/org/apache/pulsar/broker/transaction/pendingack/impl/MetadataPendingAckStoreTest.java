@@ -80,6 +80,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
@@ -146,7 +147,7 @@ public class MetadataPendingAckStoreTest {
         replayExecutor = Executors.newSingleThreadExecutor();
         when(handle.commitTxn(any(), any(), anyLong()))
                 .thenReturn(CompletableFuture.completedFuture(null));
-        when(handle.commitRecoveredTxn(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(handle.commitRecoveredTxn(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         when(handle.abortTxn(any(), any(), anyLong()))
                 .thenReturn(CompletableFuture.completedFuture(null));
     }
@@ -244,6 +245,108 @@ public class MetadataPendingAckStoreTest {
         closed.get(5, TimeUnit.SECONDS);
         assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(MetadataStoreException.class);
+    }
+
+    @Test
+    public void replayAsync_failsTheHandleWhenTheExecutorIsShutDown() throws Exception {
+        replayExecutor.shutdownNow();
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, replayExecutor);
+
+        // Recovery includes restoring the ACKs on the pinned executor, so rejection must fail both futures.
+        assertThatThrownBy(() -> ackStore.recoveryFuture().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(RejectedExecutionException.class);
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).exceptionHandleFuture(any(RejectedExecutionException.class)));
+        verify(handle, never()).completeHandleFuture();
+    }
+
+    @Test
+    public void replayAsync_completesTheHandleWhenShutdownNowDiscardsTheQueuedHandOff() throws Exception {
+        ExecutorProvider provider = new ExecutorProvider(1, "pending-ack-test");
+        ExecutorService executor = provider.getExecutor();
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        try {
+            blockUntilShutdown(executor);
+
+            // Observe the submission itself. Recovery now completes only after the queued hand-off runs.
+            CountDownLatch queued = new CountDownLatch(1);
+            ExecutorService observed = mock(ExecutorService.class);
+            doAnswer(invocation -> {
+                executor.execute(invocation.getArgument(0));
+                queued.countDown();
+                return null;
+            }).when(observed).execute(any());
+            ackStore.replayAsync(handle, observed);
+            assertThat(queued.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(ackStore.recoveryFuture()).isNotDone();
+            verify(handle, never()).completeHandleFuture();
+        } finally {
+            provider.shutdownNow();
+        }
+
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        verify(handle).completeHandleFuture();
+    }
+
+    private static void blockUntilShutdown(ExecutorService executor) throws InterruptedException {
+        CountDownLatch blockerStarted = new CountDownLatch(1);
+        executor.execute(() -> {
+            blockerStarted.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(blockerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] recoveredAckTypes() {
+        return new Object[][]{{AckType.Individual}, {AckType.Cumulative}};
+    }
+
+    @Test(dataProvider = "recoveredAckTypes")
+    public void replayAsync_shutdownWithRecoveredCursorAckQueued(AckType type) throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        TxnOp op = new TxnOp(TxnOpKind.ACK, SEGMENT, SUB, 7L, 1L, type == AckType.Cumulative);
+        op.setBatchSize(1);
+        txnStore.appendOp(TxnIds.toKey(txnId), op).get();
+        commitHeader(txnId);
+        when(cursor.getMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 0));
+        PersistentSubscription sub = newRecoverySubscription();
+        CompletableFuture<Void> cursorAck = new CompletableFuture<>();
+        CountDownLatch ackStarted = new CountDownLatch(1);
+        when(sub.acknowledgeMessageAsync(anyList(), eq(type), any())).thenAnswer(invocation -> {
+            ackStarted.countDown();
+            return cursorAck;
+        });
+        MetadataPendingAckStore recovered = new MetadataPendingAckStore(sub, txnStore);
+        ExecutorProvider provider = new ExecutorProvider(1, "pending-ack-test");
+        ExecutorService executor = provider.getExecutor();
+        PendingAckHandleImpl recovering = startRecovery(sub, recovered, executor);
+        try {
+            assertThat(ackStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            // Wait until the handle has registered its cursor callback, then queue it behind the blocker.
+            blockUntilShutdown(executor);
+            cursorAck.complete(null);
+            assertThat(recovered.recoveryFuture()).isNotDone();
+            provider.shutdownNow();
+
+            // The queued callback must run. The next hand-off is rejected and must fail both futures.
+            assertThatThrownBy(() -> recovered.recoveryFuture().get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(RejectedExecutionException.class);
+            assertThatThrownBy(() -> recovering.pendingAckHandleFuture().get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class);
+        } finally {
+            if (!provider.isShutdown()) {
+                provider.shutdownNow();
+            }
+            recovering.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test
@@ -400,7 +503,7 @@ public class MetadataPendingAckStoreTest {
         verify(handle, times(2)).handleIndividualAckRecover(eq(openTxn), any());
         verify(handle).handleIndividualAckRecover(eq(committedTxn), any());
         var order = inOrder(handle);
-        order.verify(handle).commitRecoveredTxn(eq(committedTxn));
+        order.verify(handle).commitRecoveredTxn(eq(committedTxn), any());
         order.verify(handle).changeToReadyState();
         Awaitility.await().untilAsserted(() ->
                 verify(handle).commitTxn(eq(committedTxn), eq(Map.of()), eq(0L)));
@@ -491,10 +594,7 @@ public class MetadataPendingAckStoreTest {
         AtomicReference<Position> markDeleted = new AtomicReference<>(PositionFactory.create(7, 0));
         when(cursor.getMarkDeletedPosition()).thenAnswer(invocation -> markDeleted.get());
         when(cursor.getPersistentMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 0));
-        PersistentSubscription recoveredSubscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
-        when(recoveredSubscription.getTopicName()).thenReturn(SEGMENT);
-        when(recoveredSubscription.getName()).thenReturn(SUB);
-        when(recoveredSubscription.getCursor()).thenReturn(cursor);
+        PersistentSubscription recoveredSubscription = newRecoverySubscription();
         CompletableFuture<Void> firstCursorAck = new CompletableFuture<>();
         CompletableFuture<Void> cursorAckStarted = new CompletableFuture<>();
         AtomicInteger cursorAcks = new AtomicInteger();
@@ -508,18 +608,8 @@ public class MetadataPendingAckStoreTest {
                     return persisted.thenRun(() -> markDeleted.updateAndGet(current ->
                             position.compareTo(current) > 0 ? position : current));
                 });
-        var pulsar = recoveredSubscription.getTopic().getBrokerService().getPulsar();
-        when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
-                .thenReturn(replayExecutor);
-        TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
-        when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
-        when(provider.checkInitializedBefore(recoveredSubscription))
-                .thenReturn(CompletableFuture.completedFuture(true));
         MetadataPendingAckStore recovered = new MetadataPendingAckStore(recoveredSubscription, txnStore);
-        when(provider.newPendingAckStore(recoveredSubscription))
-                .thenReturn(CompletableFuture.completedFuture(recovered));
-
-        PendingAckHandleImpl recoveredHandle = new PendingAckHandleImpl(recoveredSubscription);
+        PendingAckHandleImpl recoveredHandle = startRecovery(recoveredSubscription, recovered, replayExecutor);
         try {
             cursorAckStarted.get(5, TimeUnit.SECONDS);
             assertThat(recoveredHandle.pendingAckHandleFuture()).as("cursor ACK is still outstanding").isNotDone();
@@ -746,7 +836,7 @@ public class MetadataPendingAckStoreTest {
         recovered.replayAsync(recovering, replayExecutor);
         recovered.recoveryFuture().get(5, TimeUnit.SECONDS);
         verify(recovering, never()).handleIndividualAckRecover(eq(txnId), anyList());
-        verify(recovering, never()).commitRecoveredTxn(txnId);
+        verify(recovering, never()).commitRecoveredTxn(eq(txnId), any());
         Awaitility.await().untilAsserted(() -> assertThat(ackOps()).as("the marked record is deleted").isEmpty());
     }
 
@@ -1095,21 +1185,34 @@ public class MetadataPendingAckStoreTest {
         }
     }
 
-    /** A real handle on a mocked subscription, recovered from this test's metadata store. */
-    private PendingAckHandleImpl newLiveHandle() throws Exception {
-        PersistentSubscription liveSubscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
-        when(liveSubscription.getTopicName()).thenReturn(SEGMENT);
-        when(liveSubscription.getName()).thenReturn(SUB);
-        when(liveSubscription.getCursor()).thenReturn(cursor);
-        var pulsar = liveSubscription.getTopic().getBrokerService().getPulsar();
+    private PersistentSubscription newRecoverySubscription() {
+        PersistentSubscription recoveredSubscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
+        when(recoveredSubscription.getTopicName()).thenReturn(SEGMENT);
+        when(recoveredSubscription.getName()).thenReturn(SUB);
+        when(recoveredSubscription.getCursor()).thenReturn(cursor);
+        return recoveredSubscription;
+    }
+
+    private PendingAckHandleImpl startRecovery(PersistentSubscription recoveredSubscription,
+                                               MetadataPendingAckStore recovered, ExecutorService executor) {
+        var pulsar = recoveredSubscription.getTopic().getBrokerService().getPulsar();
         when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
-                .thenReturn(replayExecutor);
+                .thenReturn(executor);
         TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
         when(pulsar.getTransactionPendingAckStoreProvider()).thenReturn(provider);
-        when(provider.checkInitializedBefore(liveSubscription)).thenReturn(CompletableFuture.completedFuture(true));
-        MetadataPendingAckStore liveStore = new MetadataPendingAckStore(liveSubscription, txnStore);
-        when(provider.newPendingAckStore(liveSubscription)).thenReturn(CompletableFuture.completedFuture(liveStore));
-        PendingAckHandleImpl liveHandle = new PendingAckHandleImpl(liveSubscription);
+        when(provider.checkInitializedBefore(recoveredSubscription))
+                .thenReturn(CompletableFuture.completedFuture(true));
+        when(provider.newPendingAckStore(recoveredSubscription))
+                .thenReturn(CompletableFuture.completedFuture(recovered));
+
+        return new PendingAckHandleImpl(recoveredSubscription);
+    }
+
+    /** A real handle on a mocked subscription, recovered from this test's metadata store. */
+    private PendingAckHandleImpl newLiveHandle() throws Exception {
+        PersistentSubscription sub = newRecoverySubscription();
+        MetadataPendingAckStore liveStore = new MetadataPendingAckStore(sub, txnStore);
+        PendingAckHandleImpl liveHandle = startRecovery(sub, liveStore, replayExecutor);
         liveHandle.pendingAckHandleFuture().get(5, TimeUnit.SECONDS);
         return liveHandle;
     }
@@ -1155,13 +1258,13 @@ public class MetadataPendingAckStoreTest {
         recovered.replayAsync(recovering, replayExecutor);
         recovered.recoveryFuture().get(5, TimeUnit.SECONDS);
         verify(recovering, times(acks)).handleIndividualAckRecover(eq(txnId), anyList());
-        verify(recovering).commitRecoveredTxn(txnId);
+        verify(recovering).commitRecoveredTxn(eq(txnId), any());
     }
 
     private PendingAckHandleImpl newRecoveringHandle() {
         PendingAckHandleImpl recovering = mock(PendingAckHandleImpl.class);
         when(recovering.changeToReadyState()).thenReturn(true);
-        when(recovering.commitRecoveredTxn(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(recovering.commitRecoveredTxn(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         when(recovering.commitTxn(any(), any(), anyLong())).thenReturn(CompletableFuture.completedFuture(null));
         when(recovering.abortTxn(any(), any(), anyLong())).thenReturn(CompletableFuture.completedFuture(null));
         return recovering;

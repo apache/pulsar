@@ -33,6 +33,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.CustomLog;
@@ -57,6 +58,7 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -169,6 +171,11 @@ public class MetadataPendingAckStore implements PendingAckStore {
             return;
         }
 
+        // ExecutorProvider.shutdownNow() runs queued CleanupTasks after the pinned executor terminates.
+        // Wrap the stages submitted by CompletableFuture so neither a recovered commit nor the final
+        // hand-off can be discarded. A rejected submission fails the stage and reaches whenComplete below.
+        Executor replayExecutor = task -> executorService.execute((CleanupTask) task::run);
+
         // Keep the positions as well as transaction ids: a fresh handle must recover the actual
         // pending acknowledgements before it becomes Ready or applies a terminal decision.
         // The store delivers per-entry errors via this scan's returned future as well — recovery
@@ -255,8 +262,8 @@ public class MetadataPendingAckStore implements PendingAckStore {
                     String txnIdKey = entry.getKey();
                     commits = commits.thenComposeAsync(ignored -> {
                         hydrateAcks(pendingAckHandle, recoveredAcks.get(txnIdKey));
-                        return pendingAckHandle.commitRecoveredTxn(TxnIds.fromKey(txnIdKey));
-                    }, executorService);
+                        return pendingAckHandle.commitRecoveredTxn(TxnIds.fromKey(txnIdKey), replayExecutor);
+                    }, replayExecutor);
                 }
             }
             // A recovered committed ACK must already be applied before attaching consumers.
@@ -286,14 +293,14 @@ public class MetadataPendingAckStore implements PendingAckStore {
             // All hydration, readiness and terminal scheduling share the handle's pinned executor.
             // Events arriving during recovery were gated by recoveryFuture and are re-read now.
             triggerReconcile();
-        }, executorService)
+        }, replayExecutor)
         .whenComplete((__, err) -> {
             if (err != null) {
                 log.error().attr("segment", segmentName).attr("sub", subscriptionName)
                         .exception(err).log("PendingAckStore recovery failed");
                 closeSubscriptionQuietly();
                 recoveryFuture.completeExceptionally(err);
-                pendingAckHandle.exceptionHandleFuture(err);
+                pendingAckHandle.exceptionHandleFuture(FutureUtil.unwrapCompletionException(err));
             }
         });
     }

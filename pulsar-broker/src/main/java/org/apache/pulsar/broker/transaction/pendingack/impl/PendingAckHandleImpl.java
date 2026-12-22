@@ -37,6 +37,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.Semaphore;
@@ -56,6 +57,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.NotAllowedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandleStats;
@@ -192,7 +194,21 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                     // it will be helpful to make the exception handling clearer.
                     exceptionHandleFuture(t);
                     return null;
-                }, internalPinnedExecutor);
+                }, internalPinnedExecutor)
+                .exceptionally(this::failHandleFutureIfRejected);
+    }
+
+    /**
+     * The init stages above are handed to {@link #internalPinnedExecutor}, which is shut down when the broker closes.
+     * A rejected stage fails its future without running the handler, so no stage on that executor completes the
+     * handle future. This plain (non-async) fallback ends the chain on the calling thread so that the handle future
+     * is never left pending.
+     */
+    private Void failHandleFutureIfRejected(Throwable e) {
+        if (!pendingAckHandleCompletableFuture.isDone()) {
+            exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
+        }
+        return null;
     }
 
     private void initPendingAckStore() {
@@ -214,7 +230,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
             return null;
-        }, internalPinnedExecutor);
+        }, internalPinnedExecutor).exceptionally(this::failHandleFutureIfRejected);
         try {
             FutureUtil.completeAfter(storeFuture, pendingAckStoreProvider.newPendingAckStore(persistentSubscription));
         } catch (Exception e) {
@@ -240,7 +256,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             return;
         }
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendIndividualAck(txnID, positions).thenAcceptAsync(v -> {
                     synchronized (PendingAckHandleImpl.this) {
                         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
@@ -389,7 +405,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
-        this.pendingAckStoreFuture.thenAccept(pendingAckStore ->
+        this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
                         log.debug()
                                 .attr("txnId", txnID)
@@ -491,11 +507,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private void addCommitTxnRequest(TxnID txnId, Map<String, Long> properties, long lowWaterMark,
                                     CompletableFuture<Void> completableFuture) {
-        acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
+        acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture,
+                internalPinnedExecutor));
     }
 
     private void internalCommitTxn(TxnID txnID, Map<String, Long> properties, long lowWaterMark,
-                                   CompletableFuture<Void> commitFuture) {
+                                   CompletableFuture<Void> commitFuture, Executor executor) {
         // It's valid to create transaction then commit without doing any operation, which will cause
         // pendingAckMessagesMap to be null.
         if (this.cumulativeAckOfTransaction != null) {
@@ -511,11 +528,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                     .thenRunAsync(() -> {
                                         cumulativeAckOfTransaction = null;
                                         commitFuture.complete(null);
-                                    }, internalPinnedExecutor).exceptionally(ackError -> {
+                                    }, executor).exceptionally(ackError -> {
                                         commitFuture.completeExceptionally(ackError);
                                         return null;
                                     });
-                        }, internalPinnedExecutor).exceptionally(e -> {
+                        }, executor).exceptionally(e -> {
                             log.error()
                                     .attr("txnId", txnID)
                                     .exception(e)
@@ -539,7 +556,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                     log.debug()
                                             .attr("txnId", txnID)
                                             .log("Transaction pending ack store commit individual success");
-                                individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, properties)
+                                individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, properties, executor)
                                         .thenRun(() -> {
                                             commitFuture.complete(null);
                                             handleLowWaterMark(txnID, lowWaterMark);
@@ -551,7 +568,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 commitFuture.complete(null);
                             }
                         }
-                    }, internalPinnedExecutor).exceptionally(e -> {
+                    }, executor).exceptionally(e -> {
                         log.error()
                                 .attr("txnId", txnID)
                                 .exception(e)
@@ -590,7 +607,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                         return;
                 }
             }
-            internalCommitTxn(txnID, properties, lowWaterMark, commitFuture);
+            internalCommitTxn(txnID, properties, lowWaterMark, commitFuture, internalPinnedExecutor);
         });
         return commitFuture.whenComplete((__, t) ->
                 this.handleStats.recordCommitTxn(t == null, System.nanoTime() - start)
@@ -614,11 +631,14 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         });
     }
 
-    /** Apply hydrated metadata-store ACKs on the pinned executor before recovery changes this handle to Ready. */
-    CompletableFuture<Void> commitRecoveredTxn(TxnID txnID) {
+    /**
+     * Apply hydrated metadata-store ACKs before switching to Ready. Use the replay wrapper around the pinned
+     * executor for the cursor callbacks too, so shutdown cannot discard a stage that recovery is waiting for.
+     */
+    CompletableFuture<Void> commitRecoveredTxn(TxnID txnID, Executor replayExecutor) {
         return FutureUtil.supplySafely(() -> {
             CompletableFuture<Void> result = new CompletableFuture<>();
-            internalCommitTxn(txnID, Map.of(), 0L, result);
+            internalCommitTxn(txnID, Map.of(), 0L, result, replayExecutor);
             return result;
         });
     }
@@ -668,8 +688,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                             .log("Transaction pending ack store abort individual success");
                                                                 individualAckAbortCommon(txnId,
                                                                         pendingAckMessageForCurrentTxn);
+                                List<Position> positionsToRedeliver =
+                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values());
+                                releaseConsumersPendingAcks(positionsToRedeliver);
                                 persistentSubscription.redeliverUnacknowledgedMessages(consumer,
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values()));
+                                        positionsToRedeliver);
                                 abortFuture.complete(null);
                                 handleLowWaterMark(txnId, lowWaterMark);
                             } else {
@@ -810,6 +833,24 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    /**
+     * The entries of an aborted transaction are redelivered by the dispatcher, possibly to another consumer. A
+     * consumer that received an entry and acknowledged part of it in the transaction still holds its pending ack
+     * and the unacked messages of it, which nothing else releases once the entry is acknowledged through the
+     * consumer that receives the redelivery.
+     */
+    private void releaseConsumersPendingAcks(List<Position> positions) {
+        if (!Subscription.isIndividualAckMode(persistentSubscription.getType())) {
+            return;
+        }
+        for (Consumer subscriptionConsumer : persistentSubscription.getConsumers()) {
+            for (Position position : positions) {
+                subscriptionConsumer.removePendingAckAndDecrementUnacked(position.getLedgerId(),
+                        position.getEntryId());
+            }
+        }
+    }
+
     private void individualAckAbortCommon(TxnID txnID, HashMap<Position, Position> currentTxn) {
         for (Map.Entry<Position, Position> entry :
                 currentTxn.entrySet()) {
@@ -852,7 +893,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 HashMap<Position, Position> pendingAckMessageForCurrentTxn =
                         individualAckOfTransaction.get(txnID);
                 if (pendingAckMessageForCurrentTxn != null) {
-                    individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, null);
+                    individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, null, internalPinnedExecutor);
                 }
             }
         }
@@ -860,7 +901,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private CompletableFuture<Void> individualAckCommitCommon(TxnID txnID,
                                                               HashMap<Position, Position> currentTxn,
-                                                              Map<String, Long> properties) {
+                                                              Map<String, Long> properties, Executor executor) {
         if (currentTxn != null) {
             // The cursor completes the ack on its own thread, while other transactions may be updating
             // individualAckOfTransaction, so the removal must go back to the pinned executor and the lock.
@@ -869,7 +910,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                         synchronized (PendingAckHandleImpl.this) {
                             individualAckOfTransaction.remove(txnID);
                         }
-                    }, internalPinnedExecutor);
+                    }, executor);
         } else {
             return CompletableFuture.completedFuture(null);
         }
