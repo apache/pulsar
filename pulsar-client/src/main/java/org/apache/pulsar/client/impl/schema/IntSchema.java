@@ -91,11 +91,12 @@ public class IntSchema extends AbstractSchema<Integer> {
             return null;
         }
         validate(byteBuf);
+        int readerIndex = byteBuf.readerIndex();
         int value = 0;
 
         for (int i = 0; i < 4; i++) {
             value <<= 8;
-            value |= byteBuf.getByte(i) & 0xFF;
+            value |= byteBuf.getByte(readerIndex + i) & 0xFF;
         }
 
         return value;

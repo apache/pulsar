@@ -44,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -1517,6 +1518,37 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             }
         }
         return count;
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplicatedSubscriptionsControllerIsClosedWhenTopicIsDeleted() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscription");
+        String topicName = "persistent://" + namespace + "/testControllerClosedOnDelete";
+        admin1.namespaces().createNamespace(namespace);
+        admin1.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("r1", "r2"), false);
+
+        @Cleanup
+        PulsarClient client1 = PulsarClient.builder()
+                .serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS)
+                .build();
+        createReplicatedSubscription(client1, topicName, "sub", true);
+
+        PersistentTopic t1 = (PersistentTopic) pulsar1.getBrokerService()
+                .getTopic(topicName, false).get().get();
+        ReplicatedSubscriptionsController controller = t1.getReplicatedSubscriptionController().get();
+        Field timerField = ReplicatedSubscriptionsController.class.getDeclaredField("timer");
+        timerField.setAccessible(true);
+        ScheduledFuture<?> timer = (ScheduledFuture<?>) timerField.get(controller);
+        assertFalse(timer.isCancelled());
+
+        // A replicated topic can only be deleted forcefully.
+        admin1.topics().delete(topicName, true);
+
+        // The snapshot timer of the deleted topic must be cancelled, otherwise it retains the topic forever.
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertTrue(timer.isCancelled(),
+                        "ReplicatedSubscriptionsController of the deleted topic was not closed"));
     }
 
     void createReplicatedSubscription(PulsarClient pulsarClient, String topicName, String subscriptionName,

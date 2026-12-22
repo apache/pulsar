@@ -67,7 +67,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.LongStream;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.DeadLetterProducerBuilderCustomizer;
@@ -405,22 +404,33 @@ public class ConsumerDeadLetterProcessingTest {
         }
     }
 
-    @Test(timeOut = 30000)
-    public void testFailedDeadLetterSendSplitsChunkRedeliveryCommands() throws Exception {
-        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
-            fixture.deliverChunks(MAX_REDELIVERIES, 1001);
-            expireMessage(fixture.consumer, fixture.receiveChunk());
+    @DataProvider
+    public Object[][] chunkRedeliveryCounts() {
+        return new Object[][] {{MAX_REDELIVERIES}, {MAX_REDELIVERIES + 1}};
+    }
 
+    @Test(dataProvider = "chunkRedeliveryCounts", timeOut = 30000)
+    public void testDeadLetterFailureBatchesChunkRedelivery(int redeliveryCount) throws Exception {
+        try (Fixture fixture = new Fixture(ChunkTimeout.SINGLE_TOPIC, false)) {
+            fixture.sourceEntries.clear();
+            for (long i = 0; i < 1001; i++) {
+                fixture.sourceEntries.add(2 * i + 1);
+            }
+            fixture.deliverChunks(redeliveryCount);
+            if (redeliveryCount == MAX_REDELIVERIES) {
+                assertThat(fixture.sends).isEmpty();
+                expireMessage(fixture.consumer, fixture.receiveChunk());
+            }
             assertThat(fixture.sends).hasSize(1);
             assertThat(fixture.writtenEntries).isEmpty();
             fixture.completeSend(0, SendCompletion.FAILURE);
 
             assertThat(fixture.acknowledgments).isEmpty();
-            assertThat(fixture.writtenEntries).extracting(List::size).as("chunk IDs per redelivery command")
-                    .hasSizeGreaterThan(1)
-                    .allSatisfy(size -> assertThat(size).isBetween(1, 1000));
             fixture.assertEntries(fixture.writtenEntries.stream().flatMap(List::stream).toList());
-            // Consume the verified partitions before close() checks each remaining command individually.
+            assertThat(fixture.writtenEntries).extracting(List::size)
+                    .hasSizeGreaterThan(1)
+                    .allMatch(size -> size > 0 && size <= 1000);
+            // The fixture normally checks each command against the entire sequence on close.
             fixture.writtenEntries.clear();
         }
     }
@@ -1387,7 +1397,7 @@ public class ConsumerDeadLetterProcessingTest {
         private Runnable onTimeout;
         private Timeout lastTimeout;
         private int redeliveries;
-        private List<Long> sourceEntries = List.of(1L);
+        private final List<Long> sourceEntries;
         private final List<List<MessageIdData>> writtenEntries = new ArrayList<>();
         private long nextTransactionId;
 
@@ -1433,6 +1443,8 @@ public class ConsumerDeadLetterProcessingTest {
                         DeadLetterProducerBuilderCustomizer retryCustomizer, boolean failProducerCreation,
                         boolean groupAcknowledgments, boolean retryEnable,
                         ScheduledExecutorService customScheduledExecutor, ChunkTimeout timeoutMode) throws Exception {
+            // Other messages can be interleaved with the chunks.
+            this.sourceEntries = timeoutMode == null ? List.of(1L) : new ArrayList<>(List.of(1L, 3L, 5L));
             this.batch = batch;
             ClientConfigurationData clientConf = new ClientConfigurationData();
             clientConf.setStatsIntervalSeconds(0);
@@ -1683,12 +1695,6 @@ public class ConsumerDeadLetterProcessingTest {
         }
 
         private void deliverChunks(int redeliveryCount) {
-            deliverChunks(redeliveryCount, 3);
-        }
-
-        private void deliverChunks(int redeliveryCount, int chunkCount) {
-            // Other messages can be interleaved with the chunks.
-            sourceEntries = LongStream.range(0, chunkCount).map(i -> 2 * i + 1).boxed().toList();
             for (int i = 0; i < sourceEntries.size(); i++) {
                 deliver(redeliveryCount, null, i);
             }

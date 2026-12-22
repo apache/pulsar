@@ -48,6 +48,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
@@ -64,6 +65,7 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SinksImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -889,6 +891,24 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(true);
 
         updateDefaultSink();
+    }
+
+    @Test
+    public void testUpdateSinkSetsReceiverQueueSizeToZero() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockedFunctionMetaData.getFunctionDetails().getSource().getInputSpecs("test_src")
+                .setReceiverQueueSize().setValue(10);
+
+        SinkConfig update = new SinkConfig();
+        update.setInputSpecs(Map.of("test_src", ConsumerConfig.builder().receiverQueueSize(0).build()));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var input = metadata.getValue().getFunctionDetails().getSource().getInputSpecs("test_src");
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 0);
     }
 
     @Test
