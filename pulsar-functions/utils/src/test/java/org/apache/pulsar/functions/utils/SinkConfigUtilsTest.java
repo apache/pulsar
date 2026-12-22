@@ -365,6 +365,34 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testTopicsPatternSuppliesRegexFlagForExplicitInputSpec() {
+        SinkConfig existing = createSinkConfig();
+        SinkConfig update = createSinkConfig();
+        update.setTopicsPattern("test-input");
+        ConsumerConfig spec = ConsumerConfig.builder().receiverQueueSize(20).poolMessages(true).build();
+        update.getInputSpecs().put("test-input", spec);
+
+        ConsumerConfig merged = SinkConfigUtils.validateUpdate(existing, update).getInputSpecs().get("test-input");
+        assertThat(merged.isRegexPattern()).isTrue();
+        assertThat(merged.getReceiverQueueSize()).isEqualTo(20);
+        assertThat(merged.isPoolMessages()).isTrue();
+        assertThat(spec.isRegexPattern()).isFalse();
+    }
+
+    @Test
+    public void testTopicsPatternCannotTurnLiteralInputIntoRegex() {
+        SinkConfig existing = createSinkConfig();
+        existing.getInputSpecs().get("test-input").setRegexPattern(false);
+        SinkConfig update = createSinkConfig();
+        update.setTopicsPattern("test-input");
+        update.getInputSpecs().put("test-input", new ConsumerConfig());
+
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+    }
+
+    @Test
     public void testMergeDifferentInputSpec() {
         SinkConfig sinkConfig = createSinkConfig();
         sinkConfig.getInputSpecs().put("test-input", ConsumerConfig.builder().isRegexPattern(true)
