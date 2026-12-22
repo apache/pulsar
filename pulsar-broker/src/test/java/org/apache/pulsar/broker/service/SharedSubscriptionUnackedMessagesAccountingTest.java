@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.testng.Assert.assertEquals;
 import io.netty.channel.Channel;
 import java.util.Collections;
 import java.util.Optional;
@@ -29,6 +30,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleC
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.KeySharedPolicy;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
@@ -113,6 +115,157 @@ public class SharedSubscriptionUnackedMessagesAccountingTest extends ProducerCon
                 assertUnackedMessagesCleared(dispatcher, brokerService, "first removal");
                 dispatcher.removeConsumer(brokerConsumer);
                 assertUnackedMessagesCleared(dispatcher, brokerService, "repeated removal");
+            }
+        }
+    }
+
+    // Repro for apache/pulsar#27556: last consumer removed, client still connected and acks afterwards.
+    @Test(timeOut = 60_000)
+    public void testAckAfterLastConsumerRemovedDoesNotDebitTwice() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topicName).enableBatching(false).create();
+             var client = pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topicName)
+                     .subscriptionName("ack-after-last-removed-sub")
+                     .subscriptionType(SubscriptionType.Shared)
+                     .consumerName("last")
+                     .isAckReceiptEnabled(true)
+                     .receiverQueueSize(10)
+                     .subscribe()) {
+            for (int i = 0; i < 10; i++) {
+                producer.send("m-" + i);
+            }
+            Message<String> firstReceived = null;
+            for (int i = 0; i < 5; i++) {
+                Message<String> msg = client.receive(5, TimeUnit.SECONDS);
+                assertThat(msg).as("delivery %s", i).isNotNull();
+                if (firstReceived == null) {
+                    firstReceived = msg;
+                }
+            }
+
+            BrokerService brokerService = pulsar.getBrokerService();
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            AbstractPersistentDispatcherMultipleConsumers dispatcher =
+                    (AbstractPersistentDispatcherMultipleConsumers) topic
+                            .getSubscription("ack-after-last-removed-sub").getDispatcher();
+            Consumer brokerConsumer = dispatcher.getConsumers().get(0);
+
+            dispatcher.removeConsumer(brokerConsumer);
+            assertEquals(dispatcher.getTotalUnackedMessages(), 0);
+            assertEquals(brokerService.getTotalUnackedMessages(), 0);
+
+            try {
+                client.acknowledgeAsync(firstReceived).get(5, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // the ack may be rejected or time out; only the resulting counters matter
+            }
+
+            Awaitility.await().pollDelay(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertEquals(dispatcher.getTotalUnackedMessages(), 0);
+                assertEquals(brokerService.getTotalUnackedMessages(), 0);
+            });
+        }
+    }
+
+    // Reproduces the race window of apache/pulsar#27556: removal of a non-last consumer runs between the two
+    // steps of an ack (pending-ack removal, then the unacked-count debit). The debit must happen only once.
+    @Test(timeOut = 60_000)
+    public void testAckRacingNonLastConsumerRemovalDebitsOnce() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "ack-racing-non-last-removal-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        ConsumerBuilder<String> builder = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName)
+                .subscriptionName(subscriptionName)
+                .subscriptionType(SubscriptionType.Shared)
+                .receiverQueueSize(10);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topicName).enableBatching(false).create();
+             var clientA = builder.clone().consumerName("consumer-a").subscribe();
+             var clientB = builder.clone().consumerName("consumer-b").subscribe()) {
+            for (int i = 0; i < 20; i++) {
+                producer.send("m-" + i);
+            }
+            for (int i = 0; i < 3; i++) {
+                assertThat(clientA.receive(5, TimeUnit.SECONDS)).as("delivery to A %s", i).isNotNull();
+                assertThat(clientB.receive(5, TimeUnit.SECONDS)).as("delivery to B %s", i).isNotNull();
+            }
+
+            BrokerService brokerService = pulsar.getBrokerService();
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            Subscription subscription = topic.getSubscription(subscriptionName);
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    (PersistentDispatcherMultipleConsumers) subscription.getDispatcher();
+            Consumer brokerA = subscription.getConsumers().stream()
+                    .filter(c -> "consumer-a".equals(c.consumerName())).findFirst().orElseThrow();
+            Consumer brokerB = subscription.getConsumers().stream()
+                    .filter(c -> "consumer-b".equals(c.consumerName())).findFirst().orElseThrow();
+            long[] acked = {-1, -1};
+            brokerA.getPendingAcks().forEach((ledgerId, entryId, remainingUnacked, stickyKeyHash) -> {
+                acked[0] = ledgerId;
+                acked[1] = entryId;
+            });
+            assertThat(acked[0]).as("pending ack of A").isGreaterThanOrEqualTo(0);
+
+            // Holding the dispatcher monitor keeps dispatch, including the replay of A's drained entries to B,
+            // from changing any counter while the interleaving runs.
+            synchronized (dispatcher) {
+                int removed = brokerA.removePendingAckAndGetRemainingUnacked(acked[0], acked[1]);
+                dispatcher.removeConsumer(brokerA);
+                brokerA.decrementUnackedMessagesAndReconcileBlockedStateForTesting(removed);
+
+                assertThat(dispatcher.getTotalUnackedMessages()).as("subscription balance")
+                        .isEqualTo(brokerB.getUnackedMessages());
+                assertThat(brokerService.getTotalUnackedMessages()).as("broker balance")
+                        .isEqualTo(brokerB.getUnackedMessages());
+            }
+        }
+    }
+
+    // An entry that the pending acks map refuses (for example a Key_Shared hash that is still draining) is skipped,
+    // never sent, and never enters the map, so nothing would ever debit it. It must not be counted as unacked.
+    @Test(timeOut = 60_000)
+    public void testEntriesRefusedByPendingAcksAreNotCountedAsUnacked() throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "refused-pending-acks-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                     .topic(topicName).enableBatching(false).create();
+             var client = pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topicName)
+                     .subscriptionName(subscriptionName)
+                     .subscriptionType(SubscriptionType.Shared)
+                     .receiverQueueSize(10)
+                     .subscribe()) {
+            BrokerService brokerService = pulsar.getBrokerService();
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            Subscription subscription = topic.getSubscription(subscriptionName);
+            PersistentDispatcherMultipleConsumers dispatcher =
+                    (PersistentDispatcherMultipleConsumers) subscription.getDispatcher();
+            Consumer brokerConsumer = dispatcher.getConsumers().get(0);
+            // The client's initial flow command arrives asynchronously, wait for it before taking the baseline.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertEquals(brokerConsumer.getAvailablePermits(), 10));
+            int permitsBefore = brokerConsumer.getAvailablePermits();
+
+            brokerConsumer.setPendingAcksAddHandler((c, ledgerId, entryId, stickyKeyHash) -> false);
+            for (int i = 0; i < 5; i++) {
+                producer.send("m-" + i);
+            }
+
+            // The dispatcher consumes permits for the skipped entries even though nothing is sent.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertThat(brokerConsumer.getAvailablePermits()).isLessThan(permitsBefore));
+
+            // Dispatch holds the dispatcher monitor while it counts, so this waits for it to finish.
+            synchronized (dispatcher) {
+                assertEquals(brokerConsumer.getPendingAcks().size(), 0);
+                assertEquals(brokerConsumer.getUnackedMessages(), 0);
+                assertEquals(dispatcher.getTotalUnackedMessages(), 0);
+                assertEquals(brokerService.getTotalUnackedMessages(), 0);
             }
         }
     }
