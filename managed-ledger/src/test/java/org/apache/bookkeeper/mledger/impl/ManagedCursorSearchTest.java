@@ -27,6 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.FindEntryCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.FindPositionConstraint;
@@ -111,17 +112,26 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
         }
     }
 
-    @Test(timeOut = 20000)
-    public void testConsecutiveMissingLedgers() throws Exception {
+    @DataProvider
+    public Object[][] missingLedgerSearchSizes() {
+        // With seven entries the first midpoint is entry 3 even before the end offset fix.
+        // Rejecting it leaves entries 1 and 2 as the only candidates, both in missing ledgers.
+        return new Object[][] {{7}, {8}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "missingLedgerSearchSizes")
+    public void testConsecutiveMissingLedgers(int entryCount) throws Exception {
         ManagedLedgerConfig config = searchConfig(1);
         config.setAutoSkipNonRecoverableData(true);
-        @Cleanup ManagedLedger ledger = factory.open("search-missing-ledgers", config);
+        @Cleanup ManagedLedger ledger = factory.open("search-missing-ledgers-" + entryCount, config);
         @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
         cursor.setInactive();
-        List<Position> entries = append(ledger, 8);
+        List<Position> entries = append(ledger, entryCount);
         // Retain the metadata so both middle probes can fail with a missing ledger.
         bkc.deleteLedger(entries.get(1).getLedgerId());
         bkc.deleteLedger(entries.get(2).getLedgerId());
+        // Stop a retry loop before it floods the test logs. A bounded search never hits this failure.
+        bkc.failAfter(2 * entryCount, BKException.Code.ReadException);
 
         Position first = entries.getFirst();
         var result = find(cursor, first, entries.getLast(), first, true, new ConcurrentLinkedQueue<>());
