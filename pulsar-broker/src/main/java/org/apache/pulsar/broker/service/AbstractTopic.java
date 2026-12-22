@@ -50,7 +50,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
@@ -210,7 +209,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected final LongAdder bytesOutFromRemovedSubscriptions = new LongAdder();
     protected final LongAdder bytesOutFromRemovedSystemSubscriptions = new LongAdder();
     protected volatile Pair<String, List<EntryFilter>> entryFilters;
-    private final AtomicReference<List<EntryFilter>> closedEntryFilters = new AtomicReference<>();
+    private final Object entryFiltersUpdateLock = new Object();
+    // guarded by entryFiltersUpdateLock
+    private List<EntryFilter> closedEntryFilters;
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
     protected final Clock clock;
@@ -1458,8 +1459,12 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     public void updateEntryFilters() {
-        reloadEntryFilters();
+        final List<EntryFilter> replaced = reloadEntryFilters();
+        // The existing dispatchers cache the filters, so they have to switch to the new ones before the replaced
+        // filters are closed.
         refreshSubscriptionEntryFilters();
+        // A dispatcher may be filtering a batch with the replaced filters, so they are closed after a delay.
+        brokerService.closeReplacedEntryFilters(replaced);
     }
 
     /**
@@ -1488,42 +1493,57 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         });
     }
 
-    private void reloadEntryFilters() {
-        if (isSystemTopic()) {
-            entryFilters = Pair.of(null, Collections.emptyList());
-            return;
-        }
-        final EntryFilters entryFiltersPolicy = getEntryFiltersPolicy();
-        if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
-            entryFilters = Pair.of(null, Collections.emptyList());
-            return;
-        }
-        final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
-        if (entryFilters != null && entryFilterNames.equals(entryFilters.getLeft())) {
-            return;
-        }
-        try {
-            final List<EntryFilter> filters =
-                    brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
-            entryFilters = Pair.of(entryFilterNames, filters);
-        } catch (Throwable e) {
-            log.error()
-                    .exceptionMessage(e)
-                    .log("Failed to load entry filters on topic");
-            throw new RuntimeException(e);
+    /**
+     * Loads the entry filters of the current policy.
+     *
+     * @return the filters that were replaced and have to be closed once no dispatcher uses them any more
+     */
+    private List<EntryFilter> reloadEntryFilters() {
+        synchronized (entryFiltersUpdateLock) {
+            if (closedEntryFilters != null) {
+                // The topic is closed, so a list loaded now would never be closed.
+                return Collections.emptyList();
+            }
+            final Pair<String, List<EntryFilter>> previous = entryFilters;
+            final List<EntryFilter> replaced = previous == null ? Collections.emptyList() : previous.getRight();
+            final EntryFilters entryFiltersPolicy = isSystemTopic() ? null : getEntryFiltersPolicy();
+            if (entryFiltersPolicy == null || StringUtils.isBlank(entryFiltersPolicy.getEntryFilterNames())) {
+                entryFilters = Pair.of(null, Collections.emptyList());
+                return replaced;
+            }
+            final String entryFilterNames = entryFiltersPolicy.getEntryFilterNames();
+            if (previous != null && entryFilterNames.equals(previous.getLeft())) {
+                return Collections.emptyList();
+            }
+            try {
+                final List<EntryFilter> filters =
+                        brokerService.getEntryFilterProvider().loadEntryFiltersForPolicy(entryFiltersPolicy);
+                entryFilters = Pair.of(entryFilterNames, filters);
+            } catch (Throwable e) {
+                log.error()
+                        .exceptionMessage(e)
+                        .log("Failed to load entry filters on topic");
+                throw new RuntimeException(e);
+            }
+            return replaced;
         }
     }
 
     /**
-     * Close the entry filters loaded by this topic. It is called when the topic is closed and when it is deleted,
-     * which both release the topic. A list is closed once, and a list that replaced it in between is closed by the
-     * next call.
+     * Close the entry filters of the topic and stop loading new ones. It is synchronized with
+     * {@link #updateEntryFilters()}, so that a filter list is closed either here or as a replaced list, never both.
      */
     protected void closeEntryFilters() {
-        final Pair<String, List<EntryFilter>> current = entryFilters;
-        if (current != null && closedEntryFilters.getAndSet(current.getRight()) != current.getRight()) {
-            EntryFilterProvider.closeEntryFilters(current.getRight());
+        final List<EntryFilter> filters;
+        synchronized (entryFiltersUpdateLock) {
+            filters = entryFilters == null ? Collections.emptyList() : entryFilters.getRight();
+            // Close and delete can both reach this method. A transferring topic can have a different list later.
+            if (closedEntryFilters == filters) {
+                return;
+            }
+            closedEntryFilters = filters;
         }
+        EntryFilterProvider.closeEntryFilters(filters);
     }
 
     public long getMsgInCounter() {
