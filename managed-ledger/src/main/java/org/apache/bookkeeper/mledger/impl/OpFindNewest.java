@@ -314,8 +314,7 @@ class OpFindNewest implements ReadEntryCallback {
 
     private void moveToIndexedEntry(Position midPosition, long floorEntryId, long ceilingEntryId) {
         if (mid >= max) {
-            // "midPosition" may have been clamped to the last position, so it may not be the entry at "mid", which
-            // the shifts below assume. Below "max", it is always the entry at "mid".
+            // Keep the final probe at its computed position.
             return;
         }
         long midEntryId = midPosition.getEntryId();
@@ -325,7 +324,10 @@ class OpFindNewest implements ReadEntryCallback {
         long bestMid = mid;
         long bestEntryId = midEntryId;
         long bestDistance = Long.MAX_VALUE;
-        if (floorEntryId >= 0 && mid - (midEntryId - floorEntryId) >= lowestMid) {
+        // A clamped midpoint can be closer to the last match than its offset suggests.
+        if (floorEntryId >= 0 && mid - (midEntryId - floorEntryId) >= lowestMid
+                && (midPosition.getLedgerId() != lastMatchedPosition.getLedgerId()
+                    || floorEntryId > lastMatchedPosition.getEntryId())) {
             bestDistance = midEntryId - floorEntryId;
             bestMid = mid - bestDistance;
             bestEntryId = floorEntryId;

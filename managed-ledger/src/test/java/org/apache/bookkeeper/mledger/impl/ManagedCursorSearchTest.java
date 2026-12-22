@@ -20,14 +20,19 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.FindEntryCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.FindPositionConstraint;
@@ -35,8 +40,11 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.OffloadPrefixReadTest.MockLedgerOffloader;
+import org.apache.bookkeeper.mledger.impl.OffloadPrefixReadTest.MockOffloadReadHandle;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.policies.data.OffloadedReadPriority;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -156,6 +164,65 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
         // The open ledger has confirmed entries even though its persisted entry count is zero.
         var result = find(cursor, entries.getFirst(), entries.getLast(), target, true, probes);
         assertThat(result.get(5, TimeUnit.SECONDS)).isEqualTo(target);
+    }
+
+    @Test(timeOut = 30000)
+    public void offloadedProbeRespectsStartAfterReopeningTerminatedLedger() throws Exception {
+        @Cleanup MockLedgerOffloader offloader = new MockLedgerOffloader() {
+            private final ConcurrentLinkedQueue<MockOffloadReadHandle> copies = new ConcurrentLinkedQueue<>();
+
+            @Override
+            @SneakyThrows
+            public CompletableFuture<ReadHandle> readOffloaded(long ledgerId, UUID uuid,
+                                                               Map<String, String> offloadDriverMetadata) {
+                MockOffloadReadHandle copy = new MockOffloadReadHandle(offloads.get(uuid)) {
+                    @Override
+                    public long getIndexedEntryIdFloor(long entryId) {
+                        return entryId - entryId % 5;
+                    }
+
+                    @Override
+                    public long getIndexedEntryIdCeiling(long entryId) {
+                        long ceiling = entryId + (5 - entryId % 5) % 5;
+                        return ceiling <= getLastAddConfirmed() ? ceiling : -1;
+                    }
+                };
+                copies.add(copy);
+                return CompletableFuture.completedFuture(copy);
+            }
+
+            @Override
+            public void close() {
+                copies.forEach(handle -> handle.entries.forEach(ByteBuf::release));
+                offloads.values().forEach(handle -> ((MockOffloadReadHandle) handle).entries.forEach(ByteBuf::release));
+            }
+        };
+        offloader.getOffloadPolicies()
+                .setManagedLedgerOffloadedReadPriority(OffloadedReadPriority.TIERED_STORAGE_FIRST);
+        ManagedLedgerConfig config = searchConfig(8).setLedgerOffloader(offloader);
+        String name = "indexed-terminated-prefix";
+        ManagedLedgerImpl original = (ManagedLedgerImpl) factory.open(name, config);
+        List<Position> positions;
+        try {
+            positions = append(original, 15);
+            original.offloadPrefix(positions.getLast());
+            assertThat(original.getLedgersInfoAsList()).hasSize(2);
+            assertThat(original.getLedgersInfoAsList().getFirst().getOffloadContext().isComplete()).isTrue();
+            assertThat(original.terminate()).isEqualTo(positions.getLast());
+        } finally {
+            original.close();
+        }
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        // The index entry before the first ledger's last entry precedes the requested start.
+        Position start = positions.get(6);
+        Position end = positions.getLast();
+        Position target = positions.get(7);
+        var probes = new ConcurrentLinkedQueue<Position>();
+        Position match = find(cursor, start, end, target, true, probes).get(5, TimeUnit.SECONDS);
+        assertThat(match).as("probes %s", probes).isEqualTo(target);
+        assertThat(probes).as("range [%s, %s], match %s", start, end, match)
+                .allMatch(p -> p.compareTo(start) >= 0 && p.compareTo(end) <= 0);
     }
 
     private ManagedLedgerConfig searchConfig(int entriesPerLedger) {
