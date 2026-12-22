@@ -87,7 +87,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
      * {@link #individualAckPositions} may be pruned before the transaction finishes. The position used as
      * the key holds the transaction's ack set, which is updated in place for subsequent acks of the same batch.
      * <p>
-     * Not thread safe: it is only modified on {@link #internalPinnedExecutor} while holding the handle's monitor.
+     * All mutations, including store replay on {@link #internalPinnedExecutor}, must hold the handle's
+     * monitor because the cursor reset callback iterates both maps on another thread.
      */
     private LinkedMap<TxnID, Map<Position, MutablePair<Position, Integer>>> individualAckOfTransaction;
 
@@ -779,7 +780,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    protected void handleAbort(TxnID txnID, AckType ackType) {
+    protected synchronized void handleAbort(TxnID txnID, AckType ackType) {
         if (ackType == AckType.Cumulative) {
             this.cumulativeAckOfTransaction = null;
         } else {
@@ -936,7 +937,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    protected void handleIndividualAckRecover(TxnID txnID, List<MutablePair<Position, Integer>> positions) {
+    protected synchronized void handleIndividualAckRecover(TxnID txnID,
+                                                           List<MutablePair<Position, Integer>> positions) {
         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
             Position position = positionIntegerMutablePair.left;
 
@@ -1008,7 +1010,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     @Override
     public synchronized void rebuildIndividualAckPositionsAfterReset() {
-        if (individualAckPositions == null) {
+        var previous = individualAckPositions;
+        if (previous == null) {
             return;
         }
         // An individual ack can prune entries below mark-delete even while a transaction is open.
@@ -1022,6 +1025,14 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             }
         }
         individualAckPositions = rebuilt;
+        log.debug(e -> {
+            long retained = previous.keySet().stream().filter(rebuilt::containsKey).count();
+            e.attr("readPosition", persistentSubscription.getCursor().getReadPosition())
+                    .attr("droppedPositions", previous.size() - retained)
+                    .attr("retainedPositions", retained)
+                    .attr("restoredPositions", rebuilt.size() - retained)
+                    .log("Rebuilt individual pending acks after cursor reset");
+        });
     }
 
     @Override
