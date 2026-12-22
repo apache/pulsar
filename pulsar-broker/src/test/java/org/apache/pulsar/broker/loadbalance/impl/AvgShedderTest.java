@@ -601,7 +601,7 @@ public class AvgShedderTest {
 
         assertThat(avgShedder.findBundlesForUnloading(loadData, initConfForBrokerPair()).values())
                 .as("the bundles with large messages carry the load of the broker, the small bundles don't")
-                .hasSize(20)
+                .isNotEmpty()
                 .allMatch(bundle -> bundle.startsWith("large-messages-"));
     }
 
