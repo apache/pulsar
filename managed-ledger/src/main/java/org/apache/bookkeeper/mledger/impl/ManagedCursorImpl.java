@@ -1879,27 +1879,18 @@ public class ManagedCursorImpl implements ManagedCursor {
             callback.findEntryComplete(null, ctx);
             return;
         }
-        // Calculate the end position
-        Position endPosition = end == null ? ledger.lastConfirmedEntry : end;
-        endPosition = endPosition.compareTo(ledger.lastConfirmedEntry) > 0 ? ledger.lastConfirmedEntry : endPosition;
-        // Calculate the number of entries between the startPosition and endPosition
-        long max = 0;
-        if (startPosition.compareTo(endPosition) <= 0) {
-            max = ledger.getNumberOfEntries(Range.closed(startPosition, endPosition));
-        }
-
-        if (max <= 0) {
+        Position endPosition = OpFindNewest.getSearchEnd(ledger, end);
+        if (startPosition.compareTo(endPosition) > 0) {
             callback.findEntryComplete(null, ctx);
             return;
         }
-
-        OpFindNewest op;
-        if (isFindFromLedger) {
-            op = new OpFindNewest(this.ledger, startPosition, condition, max, callback, ctx);
-        } else {
-            op = new OpFindNewest(this, startPosition, condition, max, callback, ctx);
+        long count = ledger.getNumberOfEntries(Range.closed(startPosition, endPosition));
+        if (count <= 0) {
+            callback.findEntryComplete(null, ctx);
+            return;
         }
-        op.find();
+        new OpFindNewest(ledger, isFindFromLedger ? null : this, startPosition, endPosition,
+                condition, count - 1, callback, ctx).find();
     }
 
     @Override
