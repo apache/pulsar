@@ -33,10 +33,12 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -715,6 +717,44 @@ public class BrokerServiceTopicDeletionTest {
                 .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
         assertThat(metadataDeletes.get()).isEqualTo(1);
         assertThat(broker.getTopics()).doesNotContainKey(name);
+    }
+
+    @Test
+    public void testBundleUnloadClosesRemainingTopicsAfterCancelledLookup() throws Exception {
+        String name = "persistent://public/default/cancelled-lookup";
+        String otherName = "persistent://public/default/other-topic";
+        CompletableFuture<Void> deleting = new CompletableFuture<>();
+        metadataDeletion.set(deleting);
+        CompletableFuture<Void> deletion = broker.deleteTopic(name, true);
+        try {
+            CompletableFuture<Optional<Topic>> lookup = broker.getTopic(name, true);
+            Topic other = mock(Topic.class);
+            CompletableFuture<Void> closing = new CompletableFuture<>();
+            when(other.close(true, true)).thenReturn(closing);
+            broker.getTopics().put(otherName, CompletableFuture.completedFuture(Optional.of(other)));
+
+            NamespaceBundle bundle = mock(NamespaceBundle.class);
+            when(bundle.includes(any(TopicName.class))).thenReturn(true);
+            var cached = broker.getTopicFuturesInBundle(bundle);
+            // Visit the cancelled lookup first, regardless of the cache iteration order.
+            Map<String, CompletableFuture<Optional<Topic>>> snapshot = new LinkedHashMap<>();
+            snapshot.put(name, cached.get(name));
+            snapshot.put(otherName, cached.get(otherName));
+            assertThat(lookup).isSameAs(snapshot.get(name)).isNotDone();
+            assertThat(lookup.cancel(false)).isTrue();
+
+            CompletableFuture<Integer> unloading =
+                    broker.unloadServiceUnit(bundle, true, true, 10, TimeUnit.SECONDS, snapshot);
+
+            verify(other).close(true, true);
+            assertThat(unloading).isNotDone();
+            closing.complete(null);
+            assertThatThrownBy(() -> unloading.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(CancellationException.class);
+        } finally {
+            deleting.complete(null);
+            deletion.get(5, TimeUnit.SECONDS);
+        }
     }
 
     @DataProvider

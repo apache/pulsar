@@ -2971,7 +2971,8 @@ public class BrokerService implements Closeable {
 
             // Topic needs to be unloaded
             log.info("[{}] Unloading topic", topicName);
-            if (topicFuture.isCompletedExceptionally()) {
+            // get() throws directly on cancellation. Let the close stage below propagate it to waitForAll.
+            if (topicFuture.isCompletedExceptionally() && !topicFuture.isCancelled()) {
                 try {
                     topicFuture.get();
                 } catch (InterruptedException | ExecutionException ex) {
