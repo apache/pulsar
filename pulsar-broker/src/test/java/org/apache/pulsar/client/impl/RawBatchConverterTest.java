@@ -21,57 +21,60 @@ package org.apache.pulsar.client.impl;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-impl")
 public class RawBatchConverterTest {
-    @Test
-    public void testReleasesDecodedBufferOnTruncatedBatch() {
-        ByteBuf batch = Unpooled.buffer();
-        try {
-            writeSingleRecord(batch, 2);
-            MessageIdData id = new MessageIdData().setLedgerId(1).setEntryId(1);
-            try (RawMessageImpl message = new RawMessageImpl(id, batch)) {
-                int before = batch.refCnt();
-                expectThrows(IndexOutOfBoundsException.class,
-                        () -> RawBatchConverter.extractMessageCompactionData(message, null));
-                assertEquals(batch.refCnt(), before, "Truncated batch leaked a decoded buffer reference");
-            }
-        } finally {
-            batch.release(batch.refCnt());
+    @DataProvider
+    public static Object[][] pooledDirect() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "pooledDirect")
+    public void testReleasesDecodedBufferOnTruncatedBatch(boolean pooledDirect) {
+        try (RawMessageImpl message = singleRecordBatch(2, pooledDirect)) {
+            // A pooled retained slice has its own reference count, independent of the original batch.
+            ByteBuf payload = message.getHeadersAndPayload();
+            int before = payload.refCnt();
+            expectThrows(IndexOutOfBoundsException.class,
+                    () -> RawBatchConverter.extractMessageCompactionData(message, null));
+            assertEquals(payload.refCnt(), before, "Truncated batch leaked a decoded buffer reference");
         }
     }
 
-    @Test
-    public void testReleasesMessageSliceWhenFilterThrows() {
-        ByteBuf batch = Unpooled.buffer();
-        try {
-            writeSingleRecord(batch, 1);
-            MessageIdData id = new MessageIdData().setLedgerId(1).setEntryId(1);
-            try (RawMessageImpl message = new RawMessageImpl(id, batch)) {
-                int before = batch.refCnt();
-                expectThrows(IllegalArgumentException.class, () ->
-                        RawBatchConverter.rebatchMessage(message, (key, messageId) -> {
-                            throw new IllegalArgumentException("Filter failed");
-                        }));
-                assertEquals(batch.refCnt(), before, "Failed filter leaked a message slice");
-            }
-        } finally {
-            batch.release(batch.refCnt());
+    @Test(dataProvider = "pooledDirect")
+    public void testReleasesMessageSliceWhenFilterThrows(boolean pooledDirect) {
+        try (RawMessageImpl message = singleRecordBatch(1, pooledDirect)) {
+            ByteBuf payload = message.getHeadersAndPayload();
+            int before = payload.refCnt();
+            expectThrows(IllegalArgumentException.class, () ->
+                    RawBatchConverter.rebatchMessage(message, (key, messageId) -> {
+                        throw new IllegalArgumentException("Filter failed");
+                    }));
+            assertEquals(payload.refCnt(), before, "Failed filter leaked a message slice");
         }
     }
 
-    private static void writeSingleRecord(ByteBuf batch, int declaredCount) {
-        MessageMetadata metadata = new MessageMetadata().setProducerName("producer")
-                .setSequenceId(1).setPublishTime(1).setNumMessagesInBatch(declaredCount);
-        batch.writeInt(metadata.getSerializedSize());
-        metadata.writeTo(batch);
-        Commands.serializeSingleMessageInBatchWithPayload(
-                new SingleMessageMetadata().setPartitionKey("key"), Unpooled.EMPTY_BUFFER, batch);
+    private static RawMessageImpl singleRecordBatch(int declaredCount, boolean pooledDirect) {
+        ByteBuf batch = pooledDirect ? PooledByteBufAllocator.DEFAULT.directBuffer() : Unpooled.buffer();
+        try {
+            MessageMetadata metadata = new MessageMetadata().setProducerName("producer")
+                    .setSequenceId(1).setPublishTime(1).setNumMessagesInBatch(declaredCount);
+            batch.writeInt(metadata.getSerializedSize());
+            metadata.writeTo(batch);
+            Commands.serializeSingleMessageInBatchWithPayload(
+                    new SingleMessageMetadata().setPartitionKey("key"), Unpooled.EMPTY_BUFFER, batch);
+            MessageIdData id = new MessageIdData().setLedgerId(1).setEntryId(1);
+            return new RawMessageImpl(id, batch);
+        } finally {
+            batch.release();
+        }
     }
 }
