@@ -522,7 +522,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 String key = String.format("%s/%s", LoadManager.LOADBALANCE_BROKERS_ROOT, broker);
                 Optional<LocalBrokerData> localData = brokersData.readLock(key).get();
                 if (!localData.isPresent()) {
-                    brokerDataMap.remove(broker);
+                    removeBrokerData(broker);
                     log.info("[{}] Broker load report is not present", broker);
                     continue;
                 }
@@ -542,9 +542,26 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         // Remove obsolete brokers.
         for (final String broker : brokerDataMap.keySet()) {
             if (!activeBrokers.contains(broker)) {
-                brokerDataMap.remove(broker);
+                removeBrokerData(broker);
             }
         }
+    }
+
+    private void removeBrokerData(String broker) {
+        // Placement strategies and preallocation look up the same report several times. Only serialize
+        // its removal with selection, never the metadata reads that precede it.
+        synchronized (brokerCandidateCache) {
+            BrokerData removed = loadData.getBrokerData().remove(broker);
+            if (removed != null) {
+                removed.getPreallocatedBundleData().keySet().forEach(bundle ->
+                        preallocatedBundleToBroker.remove(bundle, broker));
+            }
+        }
+    }
+
+    private boolean hasBrokerData(String broker) {
+        BrokerData data = loadData.getBrokerData().get(broker);
+        return data != null && data.getLocalData() != null;
     }
 
     // As the leader broker, use the local broker data saved on metadata store to update the bundle stats so that better
@@ -726,12 +743,13 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     public boolean shouldNamespacePoliciesUnload(String namespace, String bundle, String currentBroker) {
+        Set<String> availableBrokers = getAvailableBrokers();
         synchronized (brokerCandidateCache) {
             brokerCandidateCache.clear();
             ServiceUnitId serviceUnit = pulsar.getNamespaceService().getNamespaceBundleFactory()
                     .getBundle(namespace, bundle);
             LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                    getAvailableBrokers(), brokerTopicLoadingPredicate);
+                    Sets.filter(availableBrokers, this::hasBrokerData), brokerTopicLoadingPredicate);
 
             // if only current broker satisfy the NamespacePolicies should not unload.
             brokerCandidateCache.remove(currentBroker);
@@ -746,12 +764,13 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 return true;
             }
 
+            Set<String> availableBrokers = getAvailableBrokers();
             synchronized (brokerCandidateCache) {
                 brokerCandidateCache.clear();
                 ServiceUnitId serviceUnit = pulsar.getNamespaceService().getNamespaceBundleFactory()
                         .getBundle(namespace, bundle);
                 LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                        getAvailableBrokers(), brokerTopicLoadingPredicate);
+                        Sets.filter(availableBrokers, this::hasBrokerData), brokerTopicLoadingPredicate);
                 return LoadManagerShared.shouldAntiAffinityNamespaceUnload(namespace, bundle, currentBroker, pulsar,
                         brokerToNamespaceToBundleRange, brokerCandidateCache);
             }
@@ -862,9 +881,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         try {
             synchronized (brokerCandidateCache) {
                 final String bundle = serviceUnit.toString();
-                if (preallocatedBundleToBroker.containsKey(bundle)) {
-                    // If the given bundle is already in preallocated, return the selected broker.
-                    return Optional.of(preallocatedBundleToBroker.get(bundle));
+                String preallocated = preallocatedBundleToBroker.get(bundle);
+                if (preallocated != null && hasBrokerData(preallocated)) {
+                    return Optional.of(preallocated);
                 }
 
                 Optional<String> broker = selectBroker(serviceUnit);
@@ -903,14 +922,27 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     }
 
     @VisibleForTesting
+    LoadData getLoadData() {
+        return loadData;
+    }
+
+    @VisibleForTesting
+    void setPlacementStrategy(ModularLoadManagerStrategy strategy) {
+        placementStrategy = strategy;
+    }
+
+    @VisibleForTesting
     Optional<String> selectBroker(final ServiceUnitId serviceUnit) {
         synchronized (brokerCandidateCache) {
             final String bundle = serviceUnit.toString();
             final BundleData data = loadData.getBundleData().computeIfAbsent(bundle,
                     key -> getBundleDataOrDefault(bundle));
+            // A registration can be visible before its report. Count only usable primaries when deciding
+            // whether to include secondaries, including when rebuilding candidates after filtering or overload.
+            final Set<String> availableBrokers = Sets.filter(getAvailableBrokers(), this::hasBrokerData);
             brokerCandidateCache.clear();
             LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                    getAvailableBrokers(),
+                    availableBrokers,
                     brokerTopicLoadingPredicate);
 
             // filter brokers which owns topic higher than threshold
@@ -945,15 +977,20 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
             } catch (BrokerFilterException x) {
                 // restore the list of brokers to the full set
                 LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                        getAvailableBrokers(),
+                        availableBrokers,
                         brokerTopicLoadingPredicate);
             }
 
             if (brokerCandidateCache.isEmpty()) {
                 // restore the list of brokers to the full set
                 LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                        getAvailableBrokers(),
+                        availableBrokers,
                         brokerTopicLoadingPredicate);
+            }
+
+            // AvgShedder requires at least one candidate.
+            if (brokerCandidateCache.isEmpty()) {
+                return Optional.empty();
             }
 
             // Choose a broker among the potentially smaller filtered list, when possible
@@ -972,7 +1009,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
             if (maxUsage > overloadThreshold) {
                 // All brokers that were in the filtered list were overloaded, so check if there is a better broker
                 LoadManagerShared.applyNamespacePolicies(serviceUnit, policies, brokerCandidateCache,
-                        getAvailableBrokers(),
+                        availableBrokers,
                         brokerTopicLoadingPredicate);
                 Optional<String> brokerTmp =
                         placementStrategy.selectBroker(brokerCandidateCache, data, loadData, conf);
@@ -1246,7 +1283,9 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     @Override
     public String setNamespaceBundleAffinity(String bundle, String broker) {
         if (StringUtils.isBlank(broker)) {
-            return this.bundleBrokerAffinityMap.remove(bundle);
+            // The wrapper consumes the destination here before normal broker selection.
+            String destination = bundleBrokerAffinityMap.remove(bundle);
+            return destination != null && hasBrokerData(destination) ? destination : null;
         }
         return this.bundleBrokerAffinityMap.put(bundle, broker);
     }
