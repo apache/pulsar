@@ -21,6 +21,9 @@ package org.apache.pulsar.broker.resourcegroup;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
@@ -31,6 +34,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testng.Assert;
@@ -255,6 +259,32 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertThrows(PulsarAdminException.class, () -> rgs.getPublishRateLimiters(rgName));
 
         Assert.assertEquals(rgs.getNumResourceGroups(), 0);
+    }
+
+    @Test
+    public void testRemoteUsageLogKeepsPreviousReport() throws Exception {
+        String name = "rg-usage-log";
+        ResourceGroup group = new ResourceGroup(rgs, name, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        var logger = LogManager.getLogger(ResourceGroupService.class);
+        Level previous = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroupService.class)) {
+            ResourceUsage report = new ResourceUsage();
+            report.setPublish().setBytesPerPeriod(100).setMessagesPerPeriod(2);
+            group.rgResourceUsageListener("broker-1", report);
+            report.getPublish().setBytesPerPeriod(350).setMessagesPerPeriod(7);
+            group.rgResourceUsageListener("broker-1", report);
+
+            var updates = appender.getEvents().stream()
+                    .map(event -> event.getMessage().getFormattedMessage())
+                    .filter(message -> message.startsWith("resourceUsageListener for RG=" + name + ":"))
+                    .toList();
+            Assert.assertEquals(updates.size(), 2);
+            Assert.assertTrue(updates.get(0).endsWith("bytes=100 (old =-1), messages=2 (old=-1)"), updates.get(0));
+            Assert.assertTrue(updates.get(1).endsWith("bytes=350 (old =100), messages=7 (old=2)"), updates.get(1));
+        } finally {
+            Configurator.setLevel(logger.getName(), previous);
+        }
     }
 
     /**
