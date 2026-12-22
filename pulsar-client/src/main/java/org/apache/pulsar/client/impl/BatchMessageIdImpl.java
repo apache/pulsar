@@ -28,6 +28,7 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     private final int batchSize;
 
     private final BitSet ackSet;
+    private final transient DiscardedBatchIndexes discardedBatchIndexes;
 
     // Private constructor used only for json deserialization
     @SuppressWarnings("unused")
@@ -36,20 +37,27 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     }
 
     public BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex) {
-        this(ledgerId, entryId, partitionIndex, batchIndex, 0, null);
+        this(ledgerId, entryId, partitionIndex, batchIndex, 0, null, null);
     }
 
     public BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex, int batchSize,
                               BitSet ackSet) {
+        this(ledgerId, entryId, partitionIndex, batchIndex, batchSize, ackSet, null);
+    }
+
+    BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex, int batchSize,
+                       BitSet ackSet, DiscardedBatchIndexes discardedBatchIndexes) {
         super(ledgerId, entryId, partitionIndex);
         this.batchIndex = batchIndex;
         this.batchSize = batchSize;
         this.ackSet = ackSet;
+        this.discardedBatchIndexes = discardedBatchIndexes;
     }
 
     public BatchMessageIdImpl(MessageIdAdv other) {
         this(other.getLedgerId(), other.getEntryId(), other.getPartitionIndex(),
-                other.getBatchIndex(), other.getBatchSize(), other.getAckSet());
+                other.getBatchIndex(), other.getBatchSize(), other.getAckSet(),
+                discardedIndexesOf(other));
     }
 
     @Override
@@ -120,9 +128,52 @@ public class BatchMessageIdImpl extends MessageIdImpl {
         return ackSet;
     }
 
+    DiscardedBatchIndexes getDiscardedBatchIndexes() {
+        return discardedBatchIndexes;
+    }
+
+    static DiscardedBatchIndexes discardedIndexesOf(MessageIdAdv messageId) {
+        MessageIdAdv current = messageId;
+        while (current instanceof TopicMessageIdImpl topicMessageId) {
+            current = topicMessageId.getWrappedMessageId();
+        }
+        return current instanceof BatchMessageIdImpl batchMessageId
+                ? batchMessageId.getDiscardedBatchIndexes() : null;
+    }
+
     static BitSet newAckSet(int batchSize) {
         final BitSet ackSet = new BitSet(batchSize);
         ackSet.set(0, batchSize);
         return ackSet;
+    }
+
+    /**
+     * Tracks unacknowledged batch indexes discarded on decode failure when client batch-index ACK is disabled.
+     * Shared across delivered {@link BatchMessageIdImpl} instances of the batch; callers must synchronize on the
+     * batch's shared {@link #getAckSet()}.
+     */
+    static final class DiscardedBatchIndexes {
+        private BitSet discarded;
+        private boolean pendingClaimed;
+
+        void record(BitSet indexes) {
+            discarded = indexes;
+        }
+
+        BitSet getAll() {
+            return discarded;
+        }
+
+        BitSet claimPending() {
+            if (discarded == null || pendingClaimed) {
+                return null;
+            }
+            pendingClaimed = true;
+            return discarded;
+        }
+
+        void releasePending() {
+            pendingClaimed = false;
+        }
     }
 }

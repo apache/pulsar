@@ -108,6 +108,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl.DiscardedBatchIndexes;
 import org.apache.pulsar.client.impl.UnAckedMessageTracker.RedeliverySet;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -559,6 +560,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return negativeAcksTracker;
     }
 
+    @VisibleForTesting
+    AcknowledgmentsGroupingTracker getAcknowledgmentsGroupingTracker() {
+        return acknowledgmentsGroupingTracker;
+    }
+
     @Override
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
         final ClientCnx cnx;
@@ -744,8 +750,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
                     prepareDeadLetterAcknowledgments(Collections.singletonList(messageId), ackType);
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageId, ackType, null,
-                    properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
-            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+                    properties, txn);
+            return registerTransactionCommitCleanup(txn, ackFuture, ackType,
+                    Collections.singletonList(messageId), deadLetterAcknowledgments);
         }
         return acknowledgmentsGroupingTracker.addAcknowledgment(messageId, ackType, properties);
     }
@@ -769,8 +776,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             List<DeadLetterAcknowledgment> deadLetterAcknowledgments =
                     prepareDeadLetterAcknowledgments(messageIdList, ackType);
             CompletableFuture<Void> ackFuture = doTransactionAcknowledgeForResponse(messageIdList, ackType,
-                    properties, new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits()));
-            return registerDeadLetterCommitCleanup(txn, ackFuture, deadLetterAcknowledgments);
+                    properties, txn);
+            return registerTransactionCommitCleanup(txn, ackFuture, ackType, messageIdList, deadLetterAcknowledgments);
         } else {
             return this.acknowledgmentsGroupingTracker.addListAcknowledgment(messageIdList, ackType, properties);
         }
@@ -817,13 +824,34 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return acknowledgments;
     }
 
-    private CompletableFuture<Void> registerDeadLetterCommitCleanup(TransactionImpl txn,
-            CompletableFuture<Void> ackFuture, List<DeadLetterAcknowledgment> acknowledgments) {
-        if (acknowledgments.isEmpty()) {
+    private static List<MessageIdAdv> collectBatchIdsWithAckSet(List<MessageId> messageIds) {
+        List<MessageIdAdv> batchIds = null;
+        for (MessageId messageId : messageIds) {
+            if (messageId instanceof MessageIdAdv messageIdAdv
+                    && MessageIdAdvUtils.isBatch(messageIdAdv)
+                    && messageIdAdv.getAckSet() != null) {
+                if (batchIds == null) {
+                    batchIds = new ArrayList<>(1);
+                }
+                batchIds.add(messageIdAdv);
+            }
+        }
+        return batchIds != null ? batchIds : Collections.emptyList();
+    }
+
+    private CompletableFuture<Void> registerTransactionCommitCleanup(
+            TransactionImpl txn, CompletableFuture<Void> ackFuture, AckType ackType,
+            List<MessageId> messageIds, List<DeadLetterAcknowledgment> acknowledgments) {
+        List<MessageIdAdv> batchIds = collectBatchIdsWithAckSet(messageIds);
+        if (acknowledgments.isEmpty() && batchIds.isEmpty()) {
             return ackFuture;
         }
+        boolean individual = ackType == AckType.Individual;
         // ConsumerBase registers this dependent future as the ACK operation: commit cannot overtake registration.
         return ackFuture.thenRun(() -> txn.registerCommitAction(() -> {
+            for (MessageIdAdv batchId : batchIds) {
+                completeCommittedBatchAck(batchId, individual);
+            }
             for (DeadLetterAcknowledgment acknowledgment : acknowledgments) {
                 for (MessageIdAdv candidateId : acknowledgment.candidateIds()) {
                     // A pending DLQ operation may already have captured the old candidate list.
@@ -843,6 +871,40 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 });
             }
         }));
+    }
+
+    private void completeCommittedBatchAck(MessageIdAdv batchId, boolean individual) {
+        BitSet ackSet = batchId.getAckSet();
+        if (ackSet == null) {
+            return;
+        }
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(batchId);
+        boolean sendDeferredDiscard = false;
+        synchronized (ackSet) {
+            if (individual) {
+                ackSet.clear(batchId.getBatchIndex());
+            } else {
+                ackSet.clear(0, batchId.getBatchIndex() + 1);
+            }
+            if (ackSet.isEmpty() && discardedIndexes != null) {
+                BitSet unclaimedDiscarded = discardedIndexes.claimPending();
+                if (unclaimedDiscarded != null && !unclaimedDiscarded.isEmpty()) {
+                    sendDeferredDiscard = true;
+                }
+            }
+        }
+        if (sendDeferredDiscard) {
+            try {
+                MessageIdImpl entryId = new MessageIdImpl(batchId.getLedgerId(), batchId.getEntryId(),
+                        batchId.getPartitionIndex());
+                unAckedMessageTracker.remove(entryId);
+                sendDiscardAck(batchId.getLedgerId(), batchId.getEntryId(), null, cnx(),
+                        ValidationError.BatchDeSerializeError);
+            } catch (Throwable t) {
+                log.warn().attr("ledgerId", batchId.getLedgerId()).attr("entryId", batchId.getEntryId())
+                        .exception(t).log("Failed to send deferred discard ACK after transaction commit");
+            }
+        }
     }
 
     private static void copyMessageKeysIfNeeded(Message<?> message, TypedMessageBuilder<?> typedMessageBuilderNew) {
@@ -1547,6 +1609,26 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                   final int redeliveryCount,
                                                   final long consumerEpoch,
                                                   final boolean isEncrypted) {
+        return newSingleMessage(index, numMessages, brokerEntryMetadata, msgMetadata, singleMessageMetadata, payload,
+                messageId, schema, containMetadata, ackBitSet, ackSetInMessageId, null, redeliveryCount,
+                consumerEpoch, isEncrypted);
+    }
+
+    <V> MessageImpl<V> newSingleMessage(final int index,
+                                        final int numMessages,
+                                        final BrokerEntryMetadata brokerEntryMetadata,
+                                        final MessageMetadata msgMetadata,
+                                        final SingleMessageMetadata singleMessageMetadata,
+                                        final ByteBuf payload,
+                                        final MessageIdImpl messageId,
+                                        final Schema<V> schema,
+                                        final boolean containMetadata,
+                                        final BitSetRecyclable ackBitSet,
+                                        final BitSet ackSetInMessageId,
+                                        final DiscardedBatchIndexes discardedBatchIndexes,
+                                        final int redeliveryCount,
+                                        final long consumerEpoch,
+                                        final boolean isEncrypted) {
         log.debug().attr("index", index)
                 .log("processing message num - in batch");
 
@@ -1576,7 +1658,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             BatchMessageIdImpl batchMessageIdImpl = new BatchMessageIdImpl(messageId.getLedgerId(),
-                    messageId.getEntryId(), getPartitionIndex(), index, numMessages, ackSetInMessageId);
+                    messageId.getEntryId(), getPartitionIndex(), index, numMessages, ackSetInMessageId,
+                    discardedBatchIndexes);
 
             final ByteBuf payloadBuffer = (singleMessagePayload != null) ? singleMessagePayload : payload;
             final MessageImpl<V> message = MessageImpl.create(topicName.toString(), batchMessageIdImpl,
@@ -1690,7 +1773,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ClientCnx currentCnx = cnx();
             if (entryContext != null && !deliveredIndexes.isEmpty()) {
                 discardCorruptedBatch(messageId, currentCnx, entryContext.getAckSetInMessageId(),
-                        deliveredIndexes, ValidationError.BatchDeSerializeError, remainingPermits);
+                        entryContext.getDiscardedBatchIndexes(), deliveredIndexes,
+                        ValidationError.BatchDeSerializeError, remainingPermits);
             } else if (deliveredMessages.get() == 0) {
                 discardCorruptedMessage(messageId, currentCnx, ValidationError.BatchDeSerializeError, remainingPermits);
             } else {
@@ -2218,6 +2302,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 && redeliveryCount == deadLetterPolicy.getMaxRedeliverCount() ? new ArrayDeque<>() : null;
 
         BitSet ackSetInMessageId = BatchMessageIdImpl.newAckSet(batchSize);
+        DiscardedBatchIndexes discardedBatchIndexes =
+                conf.isBatchIndexAckEnabled() ? null : new DiscardedBatchIndexes();
         BitSetRecyclable ackBitSet = null;
         if (ackSet != null && ackSet.length > 0) {
             ackBitSet = BitSetRecyclable.valueOf(ackSet);
@@ -2230,6 +2316,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         int skippedMessages = 0;
         int deliveredMessages = 0;
         BitSet skippedPrefixIndexes = null;
+        BitSet duplicatePrefixIndexes = null;
         boolean failed = false;
         try {
             for (int i = 0; i < batchSize; ++i) {
@@ -2237,15 +2324,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 try {
                     message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
                             singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
-                            ackBitSet, ackSetInMessageId, redeliveryCount, consumerEpoch, isEncrypted);
+                            ackBitSet, ackSetInMessageId, discardedBatchIndexes, redeliveryCount, consumerEpoch,
+                            isEncrypted);
                 } catch (IllegalStateException e) {
                     failed = true;
                     log.warn().attr("messageId", batchMessage).attr("failedIndex", i)
                             .attr("batchSize", batchSize).exception(e)
                             .log("unable to obtain message in batch");
                     int remainingPermits = Math.max(0, chargedPermits - deliveredMessages);
-                    discardCorruptedBatchTail(batchMessage, cnx, ackSetInMessageId, i, batchSize,
-                            skippedPrefixIndexes, deliveredMessages > 0,
+                    discardCorruptedBatchTail(batchMessage, cnx, ackSetInMessageId, discardedBatchIndexes, i, batchSize,
+                            skippedPrefixIndexes, duplicatePrefixIndexes, deliveredMessages > 0,
                             ValidationError.BatchDeSerializeError, remainingPermits);
                     break;
                 }
@@ -2258,7 +2346,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     if (!isSingleMessageAcked(ackBitSet, i)) {
                         skippedMessages++;
                         if (skippedPrefixIndexes == null) {
-                            skippedPrefixIndexes = new BitSet(batchSize);
+                            skippedPrefixIndexes = new BitSet();
                         }
                         skippedPrefixIndexes.set(i);
                     }
@@ -2267,10 +2355,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (acknowledgmentsGroupingTracker.isDuplicate(message.getMessageId())) {
                     message.release();
                     skippedMessages++;
-                    if (skippedPrefixIndexes == null) {
-                        skippedPrefixIndexes = new BitSet(batchSize);
+                    if (duplicatePrefixIndexes == null) {
+                        duplicatePrefixIndexes = new BitSet();
                     }
-                    skippedPrefixIndexes.set(i);
+                    duplicatePrefixIndexes.set(i);
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2730,41 +2818,102 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void discardCorruptedBatch(MessageIdImpl messageId, ClientCnx currentCnx,
-                                       BitSet ackSetInMessageId, BitSet retainedIndexes,
-                                       ValidationError validationError, int permits) {
+                                       BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
+                                       BitSet retainedIndexes, ValidationError validationError, int permits) {
         BitSetRecyclable pendingAckSet = null;
         boolean emptyAfterClear;
         synchronized (ackSetInMessageId) {
-            ackSetInMessageId.and(retainedIndexes);
-            emptyAfterClear = ackSetInMessageId.isEmpty();
-            if (!emptyAfterClear && conf.isBatchIndexAckEnabled()) {
-                pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+            if (!ackSetInMessageId.intersects(retainedIndexes)) {
+                ackSetInMessageId.clear();
+                emptyAfterClear = true;
+            } else {
+                if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
+                    BitSet discarded = BitSet.valueOf(ackSetInMessageId.toLongArray());
+                    discarded.andNot(retainedIndexes);
+                    if (!discarded.isEmpty()) {
+                        discardedBatchIndexes.record(discarded);
+                    }
+                }
+                ackSetInMessageId.and(retainedIndexes);
+                emptyAfterClear = false;
+                if (conf.isBatchIndexAckEnabled()) {
+                    pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+                }
             }
         }
         sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
     }
 
     private void discardCorruptedBatchTail(MessageIdImpl messageId, ClientCnx currentCnx,
-                                           BitSet ackSetInMessageId, int failedIndex, int batchSize,
-                                           BitSet skippedPrefixIndexes, boolean anyDelivered,
+                                           BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
+                                           int failedIndex, int batchSize, BitSet skippedPrefixIndexes,
+                                           BitSet duplicatePrefixIndexes, boolean anyDelivered,
                                            ValidationError validationError, int permits) {
         BitSetRecyclable pendingAckSet = null;
         boolean emptyAfterClear;
         synchronized (ackSetInMessageId) {
-            if (!anyDelivered) {
+            if (!anyDelivered || !hasRemainingPrefixBit(ackSetInMessageId, failedIndex,
+                    skippedPrefixIndexes, duplicatePrefixIndexes)) {
                 ackSetInMessageId.clear();
+                emptyAfterClear = true;
             } else {
+                if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
+                    BitSet discarded = collectDiscardedIndexes(ackSetInMessageId, failedIndex, batchSize,
+                            skippedPrefixIndexes);
+                    if (discarded != null) {
+                        discardedBatchIndexes.record(discarded);
+                    }
+                }
                 ackSetInMessageId.clear(failedIndex, batchSize);
                 if (skippedPrefixIndexes != null) {
                     ackSetInMessageId.andNot(skippedPrefixIndexes);
                 }
-            }
-            emptyAfterClear = ackSetInMessageId.isEmpty();
-            if (!emptyAfterClear && conf.isBatchIndexAckEnabled()) {
-                pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+                if (duplicatePrefixIndexes != null) {
+                    ackSetInMessageId.andNot(duplicatePrefixIndexes);
+                }
+                emptyAfterClear = false;
+                if (conf.isBatchIndexAckEnabled()) {
+                    pendingAckSet = BitSetRecyclable.valueOf(ackSetInMessageId.toLongArray());
+                }
             }
         }
         sendCorruptedBatchDiscardAck(messageId, currentCnx, emptyAfterClear, pendingAckSet, validationError, permits);
+    }
+
+    private static boolean hasRemainingPrefixBit(BitSet ackSetInMessageId, int failedIndex,
+                                                 BitSet skippedPrefixIndexes, BitSet duplicatePrefixIndexes) {
+        for (int i = ackSetInMessageId.nextSetBit(0); i >= 0 && i < failedIndex;
+                i = ackSetInMessageId.nextSetBit(i + 1)) {
+            if ((skippedPrefixIndexes == null || !skippedPrefixIndexes.get(i))
+                    && (duplicatePrefixIndexes == null || !duplicatePrefixIndexes.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static BitSet collectDiscardedIndexes(BitSet ackSetInMessageId, int failedIndex, int batchSize,
+                                                  BitSet skippedPrefixIndexes) {
+        BitSet discarded = null;
+        for (int i = ackSetInMessageId.nextSetBit(failedIndex); i >= 0 && i < batchSize;
+                i = ackSetInMessageId.nextSetBit(i + 1)) {
+            if (discarded == null) {
+                discarded = new BitSet();
+            }
+            discarded.set(i);
+        }
+        if (skippedPrefixIndexes != null) {
+            for (int i = skippedPrefixIndexes.nextSetBit(0); i >= 0;
+                    i = skippedPrefixIndexes.nextSetBit(i + 1)) {
+                if (ackSetInMessageId.get(i)) {
+                    if (discarded == null) {
+                        discarded = new BitSet();
+                    }
+                    discarded.set(i);
+                }
+            }
+        }
+        return discarded;
     }
 
     private void sendCorruptedBatchDiscardAck(MessageIdImpl messageId, ClientCnx currentCnx,
@@ -4090,22 +4239,108 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         pendingChunkedMessageCount--;
     }
 
+    private record ClaimedDiscardedBatchIndexes(BitSet sharedAckSet, DiscardedBatchIndexes discardedIndexes) {
+        void release() {
+            synchronized (sharedAckSet) {
+                discardedIndexes.releasePending();
+            }
+        }
+    }
+
+    private static ClaimedDiscardedBatchIndexes claimIndividualDiscardedBatchIndexes(MessageIdAdv messageId,
+                                                                                     BitSetRecyclable ackSet) {
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(messageId);
+        BitSet sharedAckSet = messageId.getAckSet();
+        if (discardedIndexes == null || sharedAckSet == null) {
+            return null;
+        }
+        synchronized (sharedAckSet) {
+            BitSet claimed = discardedIndexes.claimPending();
+            if (claimed == null || claimed.isEmpty()) {
+                return null;
+            }
+            clearBits(ackSet, claimed);
+            return new ClaimedDiscardedBatchIndexes(sharedAckSet, discardedIndexes);
+        }
+    }
+
+    private static ClaimedDiscardedBatchIndexes claimCumulativeDiscardedBatchIndexes(MessageIdAdv messageId,
+                                                                                     BitSetRecyclable ackSet) {
+        DiscardedBatchIndexes discardedIndexes = BatchMessageIdImpl.discardedIndexesOf(messageId);
+        BitSet sharedAckSet = messageId.getAckSet();
+        if (discardedIndexes == null || sharedAckSet == null) {
+            return null;
+        }
+        synchronized (sharedAckSet) {
+            BitSet discarded = discardedIndexes.getAll();
+            if (discarded == null || discarded.isEmpty()) {
+                return null;
+            }
+            if (sharedAckSet.nextSetBit(messageId.getBatchIndex() + 1) < 0) {
+                clearBits(ackSet, discarded);
+                if (discardedIndexes.claimPending() != null) {
+                    return new ClaimedDiscardedBatchIndexes(sharedAckSet, discardedIndexes);
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void clearBits(BitSetRecyclable target, BitSet bitsToClear) {
+        for (int i = bitsToClear.nextSetBit(0); i >= 0; i = bitsToClear.nextSetBit(i + 1)) {
+            target.clear(i);
+        }
+    }
+
+    private static void releaseAll(List<ClaimedDiscardedBatchIndexes> claimedList) {
+        if (claimedList == null) {
+            return;
+        }
+        for (ClaimedDiscardedBatchIndexes claimed : claimedList) {
+            claimed.release();
+        }
+    }
+
+    private static CompletableFuture<Void> attachDiscardedBatchRollback(
+            TransactionImpl txn, CompletableFuture<Void> ackFuture,
+            List<ClaimedDiscardedBatchIndexes> claimedList) {
+        if (claimedList == null || claimedList.isEmpty()) {
+            return ackFuture;
+        }
+        AtomicBoolean released = new AtomicBoolean(false);
+        Runnable releaseAction = () -> {
+            if (released.compareAndSet(false, true)) {
+                releaseAll(claimedList);
+            }
+        };
+        txn.registerAbortAction(releaseAction);
+        return ackFuture.whenComplete((ignored, ex) -> {
+            if (ex != null) {
+                releaseAction.run();
+            }
+        });
+    }
+
     private CompletableFuture<Void> doTransactionAcknowledgeForResponse(MessageId messageId, AckType ackType,
                                                                         ValidationError validationError,
-                                                                        Map<String, Long> properties, TxnID txnID) {
+                                                                        Map<String, Long> properties,
+                                                                        TransactionImpl txn) {
+        TxnID txnID = new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits());
         long requestId = client.newRequestId();
         final MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
         final long ledgerId = messageIdAdv.getLedgerId();
         final long entryId = messageIdAdv.getEntryId();
         final List<ByteBuf> cmdList;
+        ClaimedDiscardedBatchIndexes claimedDiscarded = null;
         if (MessageIdAdvUtils.isBatch(messageIdAdv)) {
             BitSetRecyclable bitSetRecyclable = BitSetRecyclable.create();
             bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
             if (ackType == AckType.Cumulative) {
-                MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                 bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
+                claimedDiscarded = claimCumulativeDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
             } else {
                 bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
+                claimedDiscarded = claimIndividualDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
             }
             cmdList = Collections.singletonList(Commands.newAck(consumerId, ledgerId, entryId, bitSetRecyclable,
                     ackType, validationError, properties, txnID.getLeastSigBits(), txnID.getMostSigBits(), requestId,
@@ -4147,13 +4382,25 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         ClientCnx cnx = cnx();
         if (cnx == null) {
+            if (claimedDiscarded != null) {
+                claimedDiscarded.release();
+            }
+            cmdList.forEach(ByteBuf::release);
             return FutureUtil.failedFuture(new PulsarClientException
                     .ConnectException("Failed to ack message [" + messageId + "] "
                     + "for transaction [" + txnID + "] due to consumer connect fail, consumer state: " + getState()));
         } else {
             List<CompletableFuture<Void>> completableFutures = new LinkedList<>();
-            cmdList.forEach(cmd -> completableFutures.add(cnx.newAckForReceipt(cmd, requestId)));
-            return FutureUtil.waitForAll(completableFutures);
+            try {
+                cmdList.forEach(cmd -> completableFutures.add(cnx.newAckForReceipt(cmd, requestId)));
+            } catch (Throwable t) {
+                if (claimedDiscarded != null) {
+                    claimedDiscarded.release();
+                }
+                throw t;
+            }
+            return attachDiscardedBatchRollback(txn, FutureUtil.waitForAll(completableFutures),
+                    claimedDiscarded == null ? null : Collections.singletonList(claimedDiscarded));
         }
     }
 
@@ -4202,9 +4449,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private CompletableFuture<Void> doTransactionAcknowledgeForResponse(List<MessageId> messageIds, AckType ackType,
-                                                                        Map<String, Long> properties, TxnID txnID) {
+                                                                        Map<String, Long> properties,
+                                                                        TransactionImpl txn) {
+        TxnID txnID = new TxnID(txn.getTxnIdMostBits(), txn.getTxnIdLeastBits());
         long requestId = client.newRequestId();
         List<MessageIdData> messageIdDataList = new LinkedList<>();
+        List<ClaimedDiscardedBatchIndexes> claimedDiscardedList = null;
         for (MessageId messageId : messageIds) {
             final MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
             final MessageIdData messageIdData = new MessageIdData();
@@ -4214,11 +4464,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 final BitSetRecyclable bitSetRecyclable = BitSetRecyclable.create();
                 bitSetRecyclable.set(0, messageIdAdv.getBatchSize());
                 messageIdData.setBatchSize(messageIdAdv.getBatchSize());
+                final ClaimedDiscardedBatchIndexes claimed;
                 if (ackType == AckType.Cumulative) {
-                    MessageIdAdvUtils.acknowledge(messageIdAdv, false);
                     bitSetRecyclable.clear(0, messageIdAdv.getBatchIndex() + 1);
+                    claimed = claimCumulativeDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
                 } else {
                     bitSetRecyclable.clear(messageIdAdv.getBatchIndex());
+                    claimed = claimIndividualDiscardedBatchIndexes(messageIdAdv, bitSetRecyclable);
+                }
+                if (claimed != null) {
+                    if (claimedDiscardedList == null) {
+                        claimedDiscardedList = new ArrayList<>(1);
+                    }
+                    claimedDiscardedList.add(claimed);
                 }
                 for (long x : bitSetRecyclable.toLongArray()) {
                     messageIdData.addAckSet(x);
@@ -4247,9 +4505,23 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 unAckedMessageTracker.remove(messageId);
             }
         }
+        ClientCnx cnx = cnx();
+        if (cnx == null) {
+            releaseAll(claimedDiscardedList);
+            return FutureUtil.failedFuture(new PulsarClientException
+                    .ConnectException("Failed to ack messages " + messageIds
+                    + " for transaction [" + txnID + "] due to consumer connect fail, consumer state: " + getState()));
+        }
         final ByteBuf cmd = Commands.newAck(consumerId, messageIdDataList, ackType, null, properties,
                 txnID.getLeastSigBits(), txnID.getMostSigBits(), requestId);
-        return cnx().newAckForReceipt(cmd, requestId);
+        CompletableFuture<Void> ackFuture;
+        try {
+            ackFuture = cnx.newAckForReceipt(cmd, requestId);
+        } catch (Throwable t) {
+            releaseAll(claimedDiscardedList);
+            throw t;
+        }
+        return attachDiscardedBatchRollback(txn, ackFuture, claimedDiscardedList);
     }
 
     public Map<MessageIdAdv, List<MessageImpl<T>>> getPossibleSendToDeadLetterTopicMessages() {
